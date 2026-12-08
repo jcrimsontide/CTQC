@@ -3,7 +3,7 @@
 //!
 //! Amortizes a single composite Dual-PQC signature (`ML-DSA-87 + SLH-DSA-256{f,s}`) across
 //! `1..=65,536` independent messages with per-leaf blinding (preventing sibling length/content
-//! correlation) and compact `$O(\log_2 N)$` inclusion proofs verifiable in `< 2 us`.
+//! correlation) and compact `$O(\log_2 N)$` inclusion proofs verifiable in `~4 us`.
 
 use alloc::vec::Vec;
 use core::marker::PhantomData;
@@ -13,7 +13,7 @@ use ctai_primitives::drbg::CtaiRng;
 use ctai_primitives::hash::sha3_512;
 use ctai_primitives::turbo_hash::{TURBOSHAKE_DEFAULT_DOMAIN, TurboShake256Hasher};
 use ctai_primitives::{CtaiError, MinimumPolicy, SigningSeed, VerifyingKey, ct_eq};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::EnvelopeSuite;
 use crate::wire::{EnvelopeType, parse_header, read_exact, read_u32_be, write_header};
@@ -93,6 +93,23 @@ fn compute_batch_sig_digest(
     sha3_512(&buf)
 }
 
+/// Computes the exact canonical number of sibling hashes in an RFC 9162 §2.1.1 odd-promoted
+/// Merkle tree inclusion proof for `leaf_index` in a batch of `leaf_count` leaves.
+fn expected_sibling_count(leaf_index: u32, leaf_count: u32) -> usize {
+    let mut idx = leaf_index as usize;
+    let mut level_len = leaf_count as usize;
+    let mut count = 0usize;
+    while level_len > 1 {
+        let sib_idx = idx ^ 1;
+        if sib_idx < level_len {
+            count += 1;
+        }
+        idx >>= 1;
+        level_len = (level_len + 1) >> 1;
+    }
+    count
+}
+
 /// Compact `$O(\log_2 N)$` blinded inclusion proof for a single item in a `0x07` Merkle batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MerkleInclusionProof {
@@ -110,6 +127,16 @@ impl MerkleInclusionProof {
     /// Serializes this proof into canonical wire bytes:
     /// `u32be(leaf_index) || u32be(leaf_count) || blind[32] || u16be(|siblings|) || siblings[*]`.
     pub fn to_bytes(&self) -> Result<Vec<u8>, CtaiError> {
+        if self.leaf_count == 0
+            || (self.leaf_count as usize) > MAX_MERKLE_BATCH_ITEMS
+            || self.leaf_index >= self.leaf_count
+        {
+            return Err(CtaiError::MalformedHeader);
+        }
+        let expected = expected_sibling_count(self.leaf_index, self.leaf_count);
+        if self.siblings.len() != expected {
+            return Err(CtaiError::MalformedHeader);
+        }
         let sib_cnt = u16::try_from(self.siblings.len()).map_err(|_| CtaiError::MalformedHeader)?;
         let mut out = Vec::with_capacity(
             4 + 4 + MERKLE_BLIND_BYTES + 2 + self.siblings.len() * MERKLE_DIGEST_BYTES,
@@ -124,7 +151,8 @@ impl MerkleInclusionProof {
         Ok(out)
     }
 
-    /// Parses a canonical wire [`MerkleInclusionProof`], rejecting malformed lengths or trailing bytes.
+    /// Parses a canonical wire [`MerkleInclusionProof`], rejecting malformed lengths, non-canonical
+    /// sibling counts, or trailing bytes.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, CtaiError> {
         let mut cursor = bytes;
         let leaf_index = read_u32_be(&mut cursor)?;
@@ -144,7 +172,8 @@ impl MerkleInclusionProof {
                 .try_into()
                 .map_err(|_| CtaiError::MalformedHeader)?,
         ));
-        if sib_cnt > 16 {
+        let expected = expected_sibling_count(leaf_index, leaf_count);
+        if sib_cnt != expected {
             return Err(CtaiError::MalformedHeader);
         }
         let mut siblings = Vec::with_capacity(sib_cnt);
@@ -176,6 +205,16 @@ pub struct MerkleBatchResult<S: EnvelopeSuite> {
     levels: Vec<Vec<[u8; MERKLE_DIGEST_BYTES]>>,
     _suite: PhantomData<S>,
 }
+
+impl<S: EnvelopeSuite> Drop for MerkleBatchResult<S> {
+    fn drop(&mut self) {
+        for blind in &mut self.blinds {
+            blind.zeroize();
+        }
+    }
+}
+
+impl<S: EnvelopeSuite> ZeroizeOnDrop for MerkleBatchResult<S> {}
 
 impl<S: EnvelopeSuite> MerkleBatchResult<S> {
     /// Returns the signed `0x07 = MerkleBatchSigned` canonical wire header (verified once per batch).
@@ -232,8 +271,8 @@ impl<S: EnvelopeSuite> MerkleBatchResult<S> {
 
 /// Cryptographically verified `0x07` Merkle root returned by [`verify_merkle_batch_header`].
 ///
-/// Can verify any number of item proofs from the same batch in `< 2 us` per item without
-/// re-verifying the Dual-PQC signature.
+/// Can verify any number of item proofs from the same batch in `$O(\log_2 N)$` (`~4 us`) per item
+/// without re-verifying the Dual-PQC signature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerifiedMerkleRoot<S: EnvelopeSuite> {
     root: [u8; MERKLE_DIGEST_BYTES],
@@ -357,12 +396,16 @@ pub fn sign_merkle_batch<S: EnvelopeSuite, R: CtaiRng>(
     ext_aad: &[u8],
     policy: &MinimumPolicy,
 ) -> Result<MerkleBatchResult<S>, CtaiError> {
+    if messages.is_empty() || messages.len() > MAX_MERKLE_BATCH_ITEMS {
+        return Err(CtaiError::MalformedHeader);
+    }
+    policy.check_suite::<S>(sender_sk.key_epoch(), false)?;
     let prepared = PreparedSigningKey::from_seed(sender_sk)?;
     sign_merkle_batch_prepared(rng, &prepared, messages, ext_aad, policy)
 }
 
 /// Authenticates a `0x07 = MerkleBatchSigned` header ONCE against `sender_vk` and `policy`,
-/// returning a [`VerifiedMerkleRoot<S>`] for `< 2 us` per-item inclusion verification.
+/// returning a [`VerifiedMerkleRoot<S>`] for `$O(\log_2 N)$` (`~4 us`) per-item inclusion verification.
 pub fn verify_merkle_batch_header<S: EnvelopeSuite>(
     sender_vk: &VerifyingKey<S>,
     header_wire: &[u8],
@@ -412,7 +455,7 @@ pub fn verify_merkle_batch_header<S: EnvelopeSuite>(
 }
 
 /// Verifies a single item's blinded RFC 9162 inclusion proof against an already-verified
-/// [`VerifiedMerkleRoot<S>`] in `$O(\log_2 N)$` (`< 2 us`, constant-time root comparison).
+/// [`VerifiedMerkleRoot<S>`] in `$O(\log_2 N)$` (`~4 us`, constant-time root comparison).
 pub fn verify_merkle_item_proof<S: EnvelopeSuite>(
     verified_root: &VerifiedMerkleRoot<S>,
     message: &[u8],

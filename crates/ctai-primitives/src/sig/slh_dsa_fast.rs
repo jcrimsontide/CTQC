@@ -722,6 +722,33 @@ fn build_xmss_tree(
     nodes
 }
 
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+#[inline]
+fn fill_xmss_leaf_chunk(
+    pk_seed: &[u8; N],
+    sk_seed: &[u8; N],
+    layer: u32,
+    tree: u64,
+    start_kp: u32,
+    chunk: &mut [[u8; N]],
+) {
+    let mut t_bufs = Box::new([[0u8; WOTS_T_IN_BYTES]; 4]);
+    for (grp_idx, [o0, o1, o2, o3]) in chunk.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        wots_pk_gen_4x(
+            pk_seed,
+            sk_seed,
+            layer,
+            tree,
+            start_kp + (grp_idx * 4) as u32,
+            &mut t_bufs,
+            o0,
+            o1,
+            o2,
+            o3,
+        );
+    }
+}
+
 /// Multi-core variant of [`build_xmss_tree`] used for large top-tree generation (`256s`, `256` leaves).
 fn build_xmss_tree_parallel(
     pk_seed: &[u8; N],
@@ -731,7 +758,7 @@ fn build_xmss_tree_parallel(
     h_prime: usize,
 ) -> Vec<[u8; N]> {
     let leaves = 1usize << h_prime;
-    #[cfg(feature = "std")]
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     if leaves >= 32 {
         let workers = std::thread::available_parallelism()
             .map(|n| n.get().min(8))
@@ -745,31 +772,39 @@ fn build_xmss_tree_parallel(
                 _ => leaves >> 1,
             };
             if let Some(leaf_slice) = nodes.get_mut(leaves..2 * leaves) {
+                let (first_chunk, rest_chunks) = leaf_slice.split_at_mut(chunk_leaves);
+                let completed = core::sync::atomic::AtomicU32::new(0);
                 std::thread::scope(|scope| {
-                    for (w_idx, chunk) in leaf_slice.chunks_mut(chunk_leaves).enumerate() {
-                        let start_kp = (w_idx * chunk_leaves) as u32;
-                        scope.spawn(move || {
-                            let _dit = DitGuard::enter();
-                            let mut t_bufs = Box::new([[0u8; WOTS_T_IN_BYTES]; 4]);
-                            for (grp_idx, [o0, o1, o2, o3]) in
-                                chunk.as_chunks_mut::<4>().0.iter_mut().enumerate()
-                            {
-                                wots_pk_gen_4x(
-                                    pk_seed,
-                                    sk_seed,
-                                    layer,
-                                    tree,
-                                    start_kp + (grp_idx * 4) as u32,
-                                    &mut t_bufs,
-                                    o0,
-                                    o1,
-                                    o2,
-                                    o3,
+                    let mut spawn_ok = true;
+                    for (w_idx, chunk) in rest_chunks.chunks_mut(chunk_leaves).enumerate() {
+                        if !spawn_ok {
+                            break;
+                        }
+                        let start_kp = ((w_idx + 1) * chunk_leaves) as u32;
+                        let done = &completed;
+                        let bit = 1u32 << w_idx;
+                        if std::thread::Builder::new()
+                            .spawn_scoped(scope, move || {
+                                let _dit = DitGuard::enter();
+                                fill_xmss_leaf_chunk(
+                                    pk_seed, sk_seed, layer, tree, start_kp, chunk,
                                 );
-                            }
-                        });
+                                done.fetch_or(bit, core::sync::atomic::Ordering::Release);
+                            })
+                            .is_err()
+                        {
+                            spawn_ok = false;
+                        }
                     }
+                    fill_xmss_leaf_chunk(pk_seed, sk_seed, layer, tree, 0, first_chunk);
                 });
+                let mask = completed.load(core::sync::atomic::Ordering::Acquire);
+                for (w_idx, chunk) in rest_chunks.chunks_mut(chunk_leaves).enumerate() {
+                    if (mask & (1u32 << w_idx)) == 0 {
+                        let start_kp = ((w_idx + 1) * chunk_leaves) as u32;
+                        fill_xmss_leaf_chunk(pk_seed, sk_seed, layer, tree, start_kp, chunk);
+                    }
+                }
             }
 
             let mut in0 = [0u8; 128];
@@ -1150,6 +1185,7 @@ fn split_digest(digest: &[u8], params: SlhParams) -> (&[u8], u64, u32) {
 /// Top-tree cache (`NIST SP 800-230 IPD` §3):
 /// - `256s`: caches layer `7` (256 leaves = `16 KiB`)
 /// - `256f`: caches layer `16` (`1 KiB`) + all 16 subtrees of layer `15` (`16 KiB`)
+#[derive(Zeroize)]
 struct TopTreeCache {
     top_tree: Vec<[u8; N]>,
     second_layer_trees: Vec<Vec<[u8; N]>>,
@@ -1170,6 +1206,7 @@ impl Drop for FastSlhSigningKey {
     fn drop(&mut self) {
         self.sk_seed.zeroize();
         self.sk_prf.zeroize();
+        self.cache.zeroize();
     }
 }
 
@@ -1195,7 +1232,7 @@ impl FastSlhSigningKey {
         // For 256f (h' = 4, 16 leaves/tree), also cache all 16 layer-(d-2) subtrees (16 KiB total)
         let second_layer_trees = if params.h_prime == 4 {
             let second_layer = (params.d - 2) as u32;
-            #[cfg(feature = "std")]
+            #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
             {
                 let mut trees: Vec<Vec<[u8; N]>> = (0..16).map(|_| Vec::new()).collect();
                 let workers = std::thread::available_parallelism()
@@ -1205,34 +1242,43 @@ impl FastSlhSigningKey {
                     let next_idx = core::sync::atomic::AtomicUsize::new(0);
                     let slots: Vec<std::sync::Mutex<Vec<[u8; N]>>> =
                         (0..16).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+                    let run_second_layer =
+                        |ni: &core::sync::atomic::AtomicUsize,
+                         sl: &[std::sync::Mutex<Vec<[u8; N]>>]| {
+                            loop {
+                                let t = ni.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                                if t >= 16 {
+                                    break;
+                                }
+                                let tr = build_xmss_tree(
+                                    &pk_seed,
+                                    &sk_seed,
+                                    second_layer,
+                                    t as u64,
+                                    params.h_prime,
+                                );
+                                if let Some(m) = sl.get(t)
+                                    && let Ok(mut g) = m.lock()
+                                {
+                                    *g = tr;
+                                }
+                            }
+                        };
                     std::thread::scope(|scope| {
-                        for _ in 0..workers {
+                        for _ in 0..workers.saturating_sub(1) {
                             let ni = &next_idx;
                             let sl = &slots;
-                            let pk_r = &pk_seed;
-                            let sk_r = &sk_seed;
-                            scope.spawn(move || {
-                                let _dit = DitGuard::enter();
-                                loop {
-                                    let t = ni.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                                    if t >= 16 {
-                                        break;
-                                    }
-                                    let tr = build_xmss_tree(
-                                        pk_r,
-                                        sk_r,
-                                        second_layer,
-                                        t as u64,
-                                        params.h_prime,
-                                    );
-                                    if let Some(m) = sl.get(t)
-                                        && let Ok(mut g) = m.lock()
-                                    {
-                                        *g = tr;
-                                    }
-                                }
-                            });
+                            if std::thread::Builder::new()
+                                .spawn_scoped(scope, move || {
+                                    let _dit = DitGuard::enter();
+                                    run_second_layer(ni, sl);
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
+                        run_second_layer(&next_idx, &slots);
                     });
                     for (dst, m) in trees.iter_mut().zip(slots) {
                         if let Ok(g) = m.into_inner() {
@@ -1248,7 +1294,7 @@ impl FastSlhSigningKey {
                         .collect()
                 }
             }
-            #[cfg(not(feature = "std"))]
+            #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
             {
                 (0..16u64)
                     .map(|t| build_xmss_tree(&pk_seed, &sk_seed, second_layer, t, params.h_prime))
@@ -1343,7 +1389,7 @@ impl FastSlhSigningKey {
         let uncached_layers = if has_second_cache { p.d - 2 } else { p.d - 1 };
 
         // Storage for FORS outputs and XMSS layer auths + roots
-        let mut fors_sks = vec![[0u8; N]; p.k];
+        let mut fors_sks = Zeroizing::new(vec![[0u8; N]; p.k]);
         let mut fors_auths: Vec<Vec<[u8; N]>> = (0..p.k).map(|_| vec![[0u8; N]; p.a]).collect();
         let mut fors_roots = vec![[0u8; N]; p.k];
 
@@ -1374,91 +1420,119 @@ impl FastSlhSigningKey {
 
         // 3. Execute ALL K FORS trees + ALL uncached XMSS trees in ONE parallel work-stealing pool!
         let total_jobs = p.k + uncached_layers;
-        #[cfg(feature = "std")]
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         {
             let workers = std::thread::available_parallelism()
                 .map(|n| n.get().min(8))
                 .unwrap_or(1);
             if workers > 1 {
-                let next_job = core::sync::atomic::AtomicUsize::new(0);
-                type ForsTreeOut = ([u8; N], Vec<[u8; N]>, [u8; N]);
+                #[derive(Zeroize)]
+                struct ForsTreeOut {
+                    sk: [u8; N],
+                    auth: Vec<[u8; N]>,
+                    root: [u8; N],
+                }
                 type XmssTreeOut = (Vec<[u8; N]>, [u8; N]);
-                let fors_out: Vec<std::sync::Mutex<ForsTreeOut>> = (0..p.k)
-                    .map(|_| std::sync::Mutex::new(([0u8; N], Vec::new(), [0u8; N])))
+
+                let next_job = core::sync::atomic::AtomicUsize::new(0);
+                let fors_out: Vec<std::sync::Mutex<Zeroizing<ForsTreeOut>>> = (0..p.k)
+                    .map(|_| {
+                        std::sync::Mutex::new(Zeroizing::new(ForsTreeOut {
+                            sk: [0u8; N],
+                            auth: Vec::new(),
+                            root: [0u8; N],
+                        }))
+                    })
                     .collect();
                 let xmss_out: Vec<std::sync::Mutex<XmssTreeOut>> = (0..uncached_layers)
                     .map(|_| std::sync::Mutex::new((Vec::new(), [0u8; N])))
                     .collect();
 
+                let run_worker =
+                    |nj: &core::sync::atomic::AtomicUsize,
+                     fo: &[std::sync::Mutex<Zeroizing<ForsTreeOut>>],
+                     xo: &[std::sync::Mutex<XmssTreeOut>]| {
+                        loop {
+                            let job = nj.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                            if job >= total_jobs {
+                                break;
+                            }
+                            if job < uncached_layers {
+                                let j = job;
+                                let tr_id = layer_trees.get(j).copied().unwrap_or(0);
+                                let lf_id = layer_leaves.get(j).copied().unwrap_or(0);
+                                let nodes = build_xmss_tree(
+                                    &self.pk_seed,
+                                    &self.sk_seed,
+                                    j as u32,
+                                    tr_id,
+                                    p.h_prime,
+                                );
+                                let mut auth = vec![[0u8; N]; p.h_prime];
+                                let root =
+                                    extract_xmss_auth_and_root(&nodes, p.h_prime, lf_id, &mut auth);
+                                if let Some(m) = xo.get(j)
+                                    && let Ok(mut g) = m.lock()
+                                {
+                                    *g = (auth, root);
+                                }
+                            } else {
+                                let fors_i = job - uncached_layers;
+                                let target = fors_indices.get(fors_i).copied().unwrap_or(0);
+                                let mut sk = Zeroizing::new([0u8; N]);
+                                let mut auth = vec![[0u8; N]; p.a];
+                                let root = fors_sign_one_tree(
+                                    &self.pk_seed,
+                                    &self.sk_seed,
+                                    idx_tree,
+                                    idx_leaf,
+                                    fors_i as u32,
+                                    target,
+                                    p.a,
+                                    &mut sk,
+                                    &mut auth,
+                                );
+                                if let Some(m) = fo.get(fors_i)
+                                    && let Ok(mut g) = m.lock()
+                                {
+                                    *g = Zeroizing::new(ForsTreeOut {
+                                        sk: *sk,
+                                        auth,
+                                        root,
+                                    });
+                                }
+                            }
+                        }
+                    };
+
                 std::thread::scope(|scope| {
-                    for _ in 0..workers {
+                    for _ in 0..workers.saturating_sub(1) {
                         let nj = &next_job;
                         let fo = &fors_out;
                         let xo = &xmss_out;
-                        let fi = &fors_indices;
-                        let lt = &layer_trees;
-                        let ll = &layer_leaves;
-                        let pk_s = &self.pk_seed;
-                        let sk_s = &self.sk_seed;
-                        scope.spawn(move || {
-                            let _dit = DitGuard::enter();
-                            loop {
-                                let job = nj.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                                if job >= total_jobs {
-                                    break;
-                                }
-                                if job < uncached_layers {
-                                    let j = job;
-                                    let tr_id = lt.get(j).copied().unwrap_or(0);
-                                    let lf_id = ll.get(j).copied().unwrap_or(0);
-                                    let nodes =
-                                        build_xmss_tree(pk_s, sk_s, j as u32, tr_id, p.h_prime);
-                                    let mut auth = vec![[0u8; N]; p.h_prime];
-                                    let root = extract_xmss_auth_and_root(
-                                        &nodes, p.h_prime, lf_id, &mut auth,
-                                    );
-                                    if let Some(m) = xo.get(j)
-                                        && let Ok(mut g) = m.lock()
-                                    {
-                                        *g = (auth, root);
-                                    }
-                                } else {
-                                    let fors_i = job - uncached_layers;
-                                    let target = fi.get(fors_i).copied().unwrap_or(0);
-                                    let mut sk = [0u8; N];
-                                    let mut auth = vec![[0u8; N]; p.a];
-                                    let root = fors_sign_one_tree(
-                                        pk_s,
-                                        sk_s,
-                                        idx_tree,
-                                        idx_leaf,
-                                        fors_i as u32,
-                                        target,
-                                        p.a,
-                                        &mut sk,
-                                        &mut auth,
-                                    );
-                                    if let Some(m) = fo.get(fors_i)
-                                        && let Ok(mut g) = m.lock()
-                                    {
-                                        *g = (sk, auth, root);
-                                    }
-                                }
-                            }
-                        });
+                        if std::thread::Builder::new()
+                            .spawn_scoped(scope, move || {
+                                let _dit = DitGuard::enter();
+                                run_worker(nj, fo, xo);
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
+                    run_worker(&next_job, &fors_out, &xmss_out);
                 });
 
                 for (i, m) in fors_out.into_iter().enumerate() {
-                    if let Ok((sk, auth, root)) = m.into_inner() {
+                    if let Ok(mut entry) = m.into_inner() {
                         if let Some(dst) = fors_sks.get_mut(i) {
-                            *dst = sk;
+                            *dst = entry.sk;
                         }
                         if let Some(dst) = fors_auths.get_mut(i) {
-                            *dst = auth;
+                            *dst = core::mem::take(&mut entry.auth);
                         }
                         if let Some(dst) = fors_roots.get_mut(i) {
-                            *dst = root;
+                            *dst = entry.root;
                         }
                     }
                 }
@@ -1488,7 +1562,7 @@ impl FastSlhSigningKey {
                 );
             }
         }
-        #[cfg(not(feature = "std"))]
+        #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
         {
             let _ = total_jobs;
             self.run_trees_sequential(

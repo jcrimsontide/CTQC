@@ -32,14 +32,17 @@ pub use multi::{
     seal_multi_recipient_prepared,
 };
 pub use session::{
-    MAX_SESSION_KEY_PHASE_FRAMES, PendingPqRekey, SESSION_DATA_HEADER_BYTES, SESSION_ID_BYTES,
-    SessionChannel,
+    MAX_SESSION_KEY_PHASE_FRAMES, MIN_SESSION_KEY_PHASE_FRAMES, PendingPqRekey,
+    PendingSessionInitiator, SESSION_DATA_HEADER_BYTES, SESSION_ID_BYTES, SessionChannel,
 };
 pub use signed::{sign_envelope, sign_envelope_prepared, verify_signed_envelope};
-pub use single::{open_envelope, open_envelope_expanded, seal_envelope, seal_envelope_prepared};
+pub use single::{
+    open_envelope, open_envelope_expanded, open_envelope_expanded_serial, seal_envelope,
+    seal_envelope_prepared,
+};
 pub use stream::{StreamOpener, StreamSealer};
 pub use wire::{
     EnvelopeType, FLAG_ATTACHED_SIG, FLAG_DETACHED_SIG, FLAG_SESSION_HANDSHAKE,
-    FLAG_SESSION_KEY_PHASE, FLAG_SESSION_REKEY, MAX_HEADER_EXT_BYTES, MAX_RECIPIENTS,
-    MAX_STREAM_CHUNK_BYTES, ParsedHeader, TlvEntry,
+    FLAG_SESSION_HANDSHAKE_ACK, FLAG_SESSION_KEY_PHASE, FLAG_SESSION_REKEY, MAX_HEADER_EXT_BYTES,
+    MAX_RECIPIENTS, MAX_STREAM_CHUNK_BYTES, ParsedHeader, TlvEntry,
 };

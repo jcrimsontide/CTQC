@@ -4,7 +4,7 @@
 //! and non-canonical points, plus mandatory [`verify_after_sign`] before releasing any signature.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use zeroize::ZeroizeOnDrop;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::CtaiError;
 use crate::hw_guard::DitGuard;
@@ -44,12 +44,15 @@ impl Ed25519PreparedKey {
 
     /// Signs `message` deterministically per RFC 8032 with mandatory verify-after-sign.
     pub fn sign(&self, message: &[u8]) -> Result<[u8; ED25519_SIG_BYTES], CtaiError> {
-        let sig = self.sign_unverified(message);
-        verify_after_sign(&sig, |s| {
+        let mut sig = self.sign_unverified(message);
+        if let Err(e) = verify_after_sign(&sig, |s| {
             let arr: [u8; ED25519_SIG_BYTES] =
                 s.try_into().map_err(|_| CtaiError::AuthenticationFailed)?;
             Ed25519Sig::verify(&self.vk_bytes, message, &arr)
-        })?;
+        }) {
+            sig.zeroize();
+            return Err(e);
+        }
         Ok(sig)
     }
 

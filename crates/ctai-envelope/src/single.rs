@@ -4,8 +4,8 @@ use alloc::vec::Vec;
 
 use ctai_aead::AeadSession;
 use ctai_combiners::{
-    ExpandedDecapsulationKey, PreparedSigningKey, SigDomain, decapsulate_expanded, encapsulate,
-    sign_message_prepared, verify_message,
+    ExpandedDecapsulationKey, PreparedSigningKey, SigDomain, decapsulate_expanded,
+    decapsulate_expanded_serial, encapsulate, sign_message_prepared, verify_message,
 };
 use ctai_primitives::drbg::CtaiRng;
 use ctai_primitives::{
@@ -166,7 +166,7 @@ pub fn open_envelope<S: EnvelopeSuite>(
     )?;
     let dk = ExpandedDecapsulationKey::from_seed(recipient_sk)
         .map_err(|_| CtaiError::AuthenticationFailed)?;
-    open_single_parsed(&dk, expected_sender_pk, expected_aad, &parsed)
+    open_single_parsed(&dk, expected_sender_pk, expected_aad, &parsed, false)
 }
 
 /// Opens and authenticates a `0x01 = SingleRecip` envelope using a pre-expanded
@@ -184,7 +184,41 @@ pub fn open_envelope_expanded<S: EnvelopeSuite>(
         envelope,
         policy,
     )?;
-    open_single_parsed(recipient_dk, expected_sender_pk, expected_aad, &parsed)
+    open_single_parsed(
+        recipient_dk,
+        expected_sender_pk,
+        expected_aad,
+        &parsed,
+        false,
+    )
+}
+
+/// Opens and authenticates a `0x01 = SingleRecip` envelope using a pre-expanded
+/// [`ExpandedDecapsulationKey<S>`] without internal multi-threaded KEM fan-out.
+///
+/// Designed for caller-managed batch worker pools and FFI worker threads to prevent nested
+/// thread-pool oversubscription while executing the exact same cryptographic checks as
+/// [`open_envelope_expanded`].
+pub fn open_envelope_expanded_serial<S: EnvelopeSuite>(
+    recipient_dk: &ExpandedDecapsulationKey<S>,
+    expected_sender_pk: Option<&VerifyingKey<S>>,
+    envelope: &[u8],
+    expected_aad: &[u8],
+    policy: &MinimumPolicy,
+) -> Result<Zeroizing<Vec<u8>>, CtaiError> {
+    let parsed = parse_single_wire::<S>(
+        recipient_dk.key_epoch(),
+        expected_sender_pk,
+        envelope,
+        policy,
+    )?;
+    open_single_parsed(
+        recipient_dk,
+        expected_sender_pk,
+        expected_aad,
+        &parsed,
+        true,
+    )
 }
 
 struct ParsedSingle<'a> {
@@ -259,10 +293,15 @@ fn open_single_parsed<S: EnvelopeSuite>(
     expected_sender_pk: Option<&VerifyingKey<S>>,
     expected_aad: &[u8],
     parsed: &ParsedSingle<'_>,
+    serial: bool,
 ) -> Result<Zeroizing<Vec<u8>>, CtaiError> {
     let recipient_ek = recipient_dk.encapsulation_key();
-    let ss = decapsulate_expanded(recipient_dk, parsed.kem_ct)
-        .map_err(|_| CtaiError::AuthenticationFailed)?;
+    let ss = if serial {
+        decapsulate_expanded_serial(recipient_dk, parsed.kem_ct)
+    } else {
+        decapsulate_expanded(recipient_dk, parsed.kem_ct)
+    }
+    .map_err(|_| CtaiError::AuthenticationFailed)?;
     let (k_root, cnsa_iv) =
         derive_root_aead_material(&ss, EnvelopeType::SingleRecip, recipient_ek, parsed.kem_ct)
             .map_err(|_| CtaiError::AuthenticationFailed)?;

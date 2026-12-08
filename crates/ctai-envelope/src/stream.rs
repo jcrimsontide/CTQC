@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use ctai_aead::{AeadSession, derive_cnsa_stream_nonce};
+use ctai_aead::{AeadSession, CNSA_MAX_STREAM_CHUNKS, derive_cnsa_stream_nonce};
 use ctai_combiners::{ExpandedDecapsulationKey, decapsulate_expanded, encapsulate};
 use ctai_primitives::drbg::CtaiRng;
 use ctai_primitives::{CtaiError, DecapsulationSeed, EncapsulationKey, MinimumPolicy, SuiteId};
@@ -49,6 +49,7 @@ pub struct StreamSealer<S: EnvelopeSuite> {
     initial_kem_ct: Option<Vec<u8>>,
     aad: Vec<u8>,
     next_seq: u64,
+    exhausted: bool,
     bytes_sealed: u64,
     max_stream_bytes: u64,
     max_envelope_bytes: usize,
@@ -109,6 +110,7 @@ impl<S: EnvelopeSuite> StreamSealer<S> {
             initial_kem_ct: Some(kem_ct),
             aad: aad.to_vec(),
             next_seq: 0,
+            exhausted: false,
             bytes_sealed: 0,
             max_stream_bytes: policy.max_stream_bytes,
             max_envelope_bytes: policy.max_envelope_bytes,
@@ -119,7 +121,17 @@ impl<S: EnvelopeSuite> StreamSealer<S> {
     /// Returns the exact wire byte length that sealing `plaintext_len` bytes on the next chunk
     /// will produce, without mutating stream state.
     pub fn next_chunk_wire_len(&self, plaintext_len: usize) -> Result<usize, CtaiError> {
-        if self.finalized || plaintext_len > MAX_STREAM_CHUNK_BYTES {
+        if self.finalized || self.exhausted || plaintext_len > MAX_STREAM_CHUNK_BYTES {
+            return Err(CtaiError::StreamStateViolation);
+        }
+        if self.cnsa_base_iv.is_some() && self.next_seq >= CNSA_MAX_STREAM_CHUNKS {
+            return Err(CtaiError::StreamStateViolation);
+        }
+        let next_bytes = self
+            .bytes_sealed
+            .checked_add(plaintext_len as u64)
+            .ok_or(CtaiError::StreamStateViolation)?;
+        if next_bytes > self.max_stream_bytes {
             return Err(CtaiError::StreamStateViolation);
         }
         let kem_part = if self.next_seq == 0 {
@@ -162,7 +174,7 @@ impl<S: EnvelopeSuite> StreamSealer<S> {
         is_final: bool,
         out: &mut [u8],
     ) -> Result<usize, CtaiError> {
-        if self.finalized || plaintext.len() > MAX_STREAM_CHUNK_BYTES {
+        if self.finalized || self.exhausted || plaintext.len() > MAX_STREAM_CHUNK_BYTES {
             return Err(CtaiError::StreamStateViolation);
         }
         let next_bytes = self
@@ -177,7 +189,7 @@ impl<S: EnvelopeSuite> StreamSealer<S> {
             return Err(CtaiError::InvalidKeyLength);
         }
 
-        let mut nonce_buf = [0u8; 32];
+        let mut nonce_buf = Zeroizing::new([0u8; 32]);
         let aead_nonce = nonce_buf
             .get_mut(..S::AEAD_NONCE_BYTES)
             .ok_or(CtaiError::InvalidKeyLength)?;
@@ -255,23 +267,22 @@ impl<S: EnvelopeSuite> StreamSealer<S> {
         ];
         if let Err(err) = self
             .aead
-            .seal_in_place_parts(aead_nonce, &aad_parts, None, ct_slot, tag_slot)
+            .seal_in_place_parts(aead_nonce, &aad_parts, ct_slot, tag_slot)
         {
             dst_all.zeroize();
+            // Permanently poison sealer on any failure after encryption starts so deterministic
+            // nonces (e.g., 0x0301 AES-256-GCM) can never be reused on retry.
+            self.finalized = true;
             return Err(err);
         }
 
-        let next_seq = match self.next_seq.checked_add(1) {
-            Some(next) => next,
-            None => {
-                self.finalized = true;
-                return Err(CtaiError::StreamStateViolation);
-            }
-        };
         if self.next_seq == 0 {
             self.initial_kem_ct = None;
         }
-        self.next_seq = next_seq;
+        match self.next_seq.checked_add(1) {
+            Some(next) => self.next_seq = next,
+            None => self.exhausted = true,
+        }
         self.bytes_sealed = next_bytes;
         self.finalized = is_final;
         Ok(projected_len)
@@ -319,6 +330,7 @@ pub struct StreamOpener<'a, S: EnvelopeSuite> {
     cnsa_base_iv: Option<[u8; 12]>,
     stream_id: Option<[u8; STREAM_ID_BYTES]>,
     expected_seq: u64,
+    exhausted: bool,
     bytes_opened: u64,
     finalized: bool,
 }
@@ -350,6 +362,7 @@ impl<'a, S: EnvelopeSuite> StreamOpener<'a, S> {
             cnsa_base_iv: None,
             stream_id: None,
             expected_seq: 0,
+            exhausted: false,
             bytes_opened: 0,
             finalized: false,
         })
@@ -374,6 +387,7 @@ impl<'a, S: EnvelopeSuite> StreamOpener<'a, S> {
             cnsa_base_iv: None,
             stream_id: None,
             expected_seq: 0,
+            exhausted: false,
             bytes_opened: 0,
             finalized: false,
         })
@@ -382,7 +396,7 @@ impl<'a, S: EnvelopeSuite> StreamOpener<'a, S> {
     /// Peeks the exact plaintext length encoded in `chunk_wire` without decrypting or
     /// advancing stream state.
     pub fn peek_chunk_plaintext_len(&self, chunk_wire: &[u8]) -> Result<usize, CtaiError> {
-        if self.finalized {
+        if self.finalized || self.exhausted {
             return Err(CtaiError::StreamStateViolation);
         }
         if chunk_wire.len() > self.policy.max_envelope_bytes {
@@ -450,7 +464,7 @@ impl<'a, S: EnvelopeSuite> StreamOpener<'a, S> {
         chunk_wire: &[u8],
         out: &mut [u8],
     ) -> Result<usize, CtaiError> {
-        if self.finalized {
+        if self.finalized || self.exhausted {
             return Err(CtaiError::StreamStateViolation);
         }
         if chunk_wire.len() > self.policy.max_envelope_bytes {
@@ -583,8 +597,7 @@ impl<'a, S: EnvelopeSuite> StreamOpener<'a, S> {
             &ext_len_be,
             &self.expected_aad,
         ];
-        let open_res =
-            aead_ref.open_in_place_parts(aead_nonce, &aad_parts, None, out_slice, wire_tag);
+        let open_res = aead_ref.open_in_place_parts(aead_nonce, &aad_parts, out_slice, wire_tag);
 
         let nonce_ok = match expected_cnsa_nonce {
             Some(exp) => aead_nonce.ct_eq(&exp),
@@ -597,16 +610,16 @@ impl<'a, S: EnvelopeSuite> StreamOpener<'a, S> {
             return Err(CtaiError::AuthenticationFailed);
         }
 
-        // Atomic state transition ONLY after cryptographic authentication succeeds
+        // Infallible atomic state transition ONLY after cryptographic authentication succeeds
         if chunk_seq == 0 {
             self.aead = chunk0_session;
             self.cnsa_base_iv = cnsa_iv;
             self.stream_id = Some(stream_id);
         }
-        self.expected_seq = self
-            .expected_seq
-            .checked_add(1)
-            .ok_or(CtaiError::StreamStateViolation)?;
+        match self.expected_seq.checked_add(1) {
+            Some(next) => self.expected_seq = next,
+            None => self.exhausted = true,
+        }
         self.bytes_opened = next_bytes;
         self.finalized = is_final;
         Ok(ct_len)

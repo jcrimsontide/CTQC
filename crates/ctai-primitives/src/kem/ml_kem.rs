@@ -7,6 +7,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 use crate::error::CtaiError;
 use crate::hw_guard::DitGuard;
 
+#[inline(always)]
 fn zeroize_mlkem_sk<const N: usize>(sk: libcrux_ml_kem::MlKemPrivateKey<N>) {
     let mut raw: [u8; N] = sk.into();
     raw.zeroize();

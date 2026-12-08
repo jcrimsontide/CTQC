@@ -5,10 +5,7 @@
 //! 256-bit quantum collision resistance and 384-bit chosen-key `CMT-4` commitment security at
 //! ~2× the throughput of 24-round `SHAKE256` / `KMAC256`.
 
-#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-use alloc::vec::Vec;
-use keccak::Keccak;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::error::CtaiError;
 
@@ -28,7 +25,7 @@ const KT256_CV_BYTES: usize = 64;
 
 #[inline]
 fn keccak_p1600_12(lanes: &mut [u64; 25]) {
-    Keccak::new().with_p1600::<12>(|p| p(lanes));
+    crate::simd_accel::keccak_p1600_12(lanes);
 }
 
 /// Incremental RFC 9861 `TurboSHAKE256` sponge (`r = 136`, `c = 512`, `Keccak-p[1600, 12]`).
@@ -271,42 +268,81 @@ pub fn kt256(message: &[u8], customization: &[u8], out: &mut [u8]) -> Result<(),
     let mut cv_count = full_m_chunks.len();
 
     if !full_m_chunks.is_empty() {
-        let mut cvs = alloc::vec![[0u8; KT256_CV_BYTES]; full_m_chunks.len()];
+        let mut cvs = Zeroizing::new(alloc::vec![[0u8; KT256_CV_BYTES]; full_m_chunks.len()]);
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         {
-            let workers = std::thread::available_parallelism()
-                .map(|n| n.get().min(8).min(full_m_chunks.len()))
+            let avail = std::thread::available_parallelism()
+                .map(|n| n.get())
                 .unwrap_or(1);
-            if workers > 1 && full_m_chunks.len() >= 4 {
-                let next_idx = core::sync::atomic::AtomicUsize::new(0);
-                let slots: Vec<std::sync::Mutex<[u8; KT256_CV_BYTES]>> = (0..full_m_chunks.len())
-                    .map(|_| std::sync::Mutex::new([0u8; KT256_CV_BYTES]))
-                    .collect();
-                std::thread::scope(|scope| {
-                    for _ in 0..workers {
-                        let ni = &next_idx;
-                        let sl = &slots;
-                        scope.spawn(move || {
-                            loop {
-                                let i = ni.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                                let Some(chunk) = full_m_chunks.get(i) else {
-                                    break;
-                                };
-                                let mut cv = [0u8; KT256_CV_BYTES];
-                                let _ = turboshake256(chunk, 0x0B, &mut cv);
-                                if let Some(m) = sl.get(i)
-                                    && let Ok(mut g) = m.lock()
-                                {
-                                    *g = cv;
+            if avail > 1 && full_m_chunks.len() >= 4 {
+                let shift = match avail {
+                    8.. if full_m_chunks.len() >= 8 => 3usize,
+                    4.. => 2usize,
+                    _ => 1usize,
+                };
+                let workers = 1usize << shift;
+                let chunk_len = (full_m_chunks.len() + workers - 1) >> shift;
+                let first_len = chunk_len.min(full_m_chunks.len());
+                let (src0, src_rest) = full_m_chunks.split_at(first_len);
+                let (dst0, dst_rest) = cvs.split_at_mut(first_len);
+                let completed = core::sync::atomic::AtomicU32::new(0);
+
+                let first_res = std::thread::scope(|scope| {
+                    let mut spawn_ok = true;
+                    let mut src_cur = src_rest;
+                    let mut dst_cur = &mut *dst_rest;
+                    let mut w_idx = 0usize;
+                    while !src_cur.is_empty() && spawn_ok {
+                        let take = chunk_len.min(src_cur.len());
+                        let (src_part, src_next) = src_cur.split_at(take);
+                        let (dst_part, dst_next) = dst_cur.split_at_mut(take);
+                        src_cur = src_next;
+                        dst_cur = dst_next;
+                        let done = &completed;
+                        let bit = 1u32 << w_idx;
+                        w_idx += 1;
+                        if std::thread::Builder::new()
+                            .spawn_scoped(scope, move || {
+                                let mut all_ok = true;
+                                for (chunk, dst) in src_part.iter().zip(dst_part.iter_mut()) {
+                                    if turboshake256(chunk, 0x0B, dst).is_err() {
+                                        all_ok = false;
+                                        break;
+                                    }
                                 }
-                            }
-                        });
+                                if all_ok {
+                                    done.fetch_or(bit, core::sync::atomic::Ordering::Release);
+                                }
+                            })
+                            .is_err()
+                        {
+                            spawn_ok = false;
+                        }
                     }
+
+                    for (chunk, dst) in src0.iter().zip(dst0.iter_mut()) {
+                        turboshake256(chunk, 0x0B, dst)?;
+                    }
+                    Ok::<(), CtaiError>(())
                 });
-                for (dst, m) in cvs.iter_mut().zip(slots) {
-                    if let Ok(v) = m.into_inner() {
-                        *dst = v;
+                first_res?;
+
+                let mask = completed.load(core::sync::atomic::Ordering::Acquire);
+                let mut src_cur = src_rest;
+                let mut dst_cur = dst_rest;
+                let mut w_idx = 0usize;
+                while !src_cur.is_empty() {
+                    let take = chunk_len.min(src_cur.len());
+                    let (src_part, src_next) = src_cur.split_at(take);
+                    let (dst_part, dst_next) = dst_cur.split_at_mut(take);
+                    src_cur = src_next;
+                    dst_cur = dst_next;
+                    if (mask & (1u32 << w_idx)) == 0 {
+                        for (chunk, dst) in src_part.iter().zip(dst_part.iter_mut()) {
+                            turboshake256(chunk, 0x0B, dst)?;
+                        }
                     }
+                    w_idx += 1;
                 }
             } else {
                 for (chunk, dst) in full_m_chunks.iter().zip(cvs.iter_mut()) {
@@ -320,7 +356,7 @@ pub fn kt256(message: &[u8], customization: &[u8], out: &mut [u8]) -> Result<(),
                 turboshake256(chunk, 0x0B, dst)?;
             }
         }
-        for cv in &cvs {
+        for cv in cvs.iter() {
             final_h.update(cv);
         }
     }
@@ -347,9 +383,10 @@ pub fn kt256(message: &[u8], customization: &[u8], out: &mut [u8]) -> Result<(),
                 chunk_rem -= take;
                 produced += take;
             }
-            let mut cv = [0u8; KT256_CV_BYTES];
-            h_leaf.finalize_xof(0x0B, &mut cv)?;
-            final_h.update(&cv);
+            let mut cv = Zeroizing::new([0u8; KT256_CV_BYTES]);
+            h_leaf.finalize_xof(0x0B, &mut *cv)?;
+            final_h.update(&*cv);
+            cv.zeroize();
             cv_count += 1;
         }
     }
@@ -371,7 +408,9 @@ pub fn hopmac256(
     if key.len() < TURBOSHAKE256_MIN_KEY_BYTES {
         return Err(CtaiError::InvalidKeyLength);
     }
-    let mut inner = [0u8; KT256_CV_BYTES];
-    kt256(message, customization, &mut inner)?;
-    kt256(key, &inner, out)
+    let mut inner = Zeroizing::new([0u8; KT256_CV_BYTES]);
+    kt256(message, customization, &mut *inner)?;
+    let res = kt256(key, &*inner, out);
+    inner.zeroize();
+    res
 }

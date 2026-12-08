@@ -14,8 +14,9 @@ pub mod xwing;
 
 pub use kem_combiner::{
     ExpandedDecapsulationKey, HybridKemSuite, SharedSecretMaster, decapsulate,
-    decapsulate_expanded, derive_cnsa2_keys, derive_cnsa2_keys_raw, derive_envelope_root_key,
-    derive_multirecip_kek, encapsulate, keygen_from_seed, parse_encapsulation_key,
+    decapsulate_expanded, decapsulate_expanded_serial, derive_cnsa2_keys, derive_cnsa2_keys_raw,
+    derive_envelope_root_key, derive_multirecip_kek, encapsulate, keygen_from_seed,
+    parse_encapsulation_key,
 };
 pub use rfc10073::{Rfc10073MlDsa65Ed25519, Rfc10073PreparedKey};
 pub use sig_combiner::{

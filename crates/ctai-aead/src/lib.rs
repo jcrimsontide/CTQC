@@ -16,9 +16,10 @@ pub mod xchacha_siv;
 
 pub use aegis256::{
     AEGIS256_CTX384_TAG_BYTES, AEGIS256_KEY_BYTES, AEGIS256_NONCE_BYTES, AEGIS256_RAW_TAG256_BYTES,
-    Aegis256Ctx384Session, Aegis256State, raw_aegis256_decrypt_in_place_256,
-    raw_aegis256_encrypt_in_place,
+    Aegis256Ctx384Session, Aegis256State,
 };
+#[doc(hidden)]
+pub use aegis256::{raw_aegis256_decrypt_in_place_256, raw_aegis256_encrypt_in_place};
 pub use cnsa_gcm::{
     AES_GCM_NONCE_BYTES, AES_GCM_TAG_BYTES, CNSA_MAX_STREAM_CHUNKS, derive_cnsa_stream_nonce,
     open_aes256_gcm_detached, seal_aes256_gcm_detached,

@@ -6,11 +6,171 @@
 //! `libcrux-sha3` 4-way AVX2 intrinsics and 16-wide `u16` vector MAC kernels into YMM
 //! registers without out-of-line call overhead.
 
+use zeroize::Zeroize;
+
 use crate::hash::Shake256Hasher;
 
 const FRODO_N: usize = 1344;
 const FRODO_ROW_BYTES: usize = FRODO_N * 2; // 2,688 B == 16 * 168 B (exact SHAKE128 rate)
 const FRODO_IN_BYTES: usize = 18; // u16le(row_idx) || seed_a[16]
+
+/// FIPS 202 §3.2.5 `Keccak-f[1600]` round constants `RC[0..24]`.
+#[cfg(any(test, feature = "portable-scalar"))]
+const KECCAK_RC: [u64; 24] = [
+    0x0000_0000_0000_0001,
+    0x0000_0000_0000_8082,
+    0x8000_0000_0000_808A,
+    0x8000_0000_8000_8000,
+    0x0000_0000_0000_808B,
+    0x0000_0000_8000_0001,
+    0x8000_0000_8000_8081,
+    0x8000_0000_0000_8009,
+    0x0000_0000_0000_008A,
+    0x0000_0000_0000_0088,
+    0x0000_0000_8000_8009,
+    0x0000_0000_8000_000A,
+    0x0000_0000_8000_808B,
+    0x8000_0000_0000_008B,
+    0x8000_0000_0000_8089,
+    0x8000_0000_0000_8003,
+    0x8000_0000_0000_8002,
+    0x8000_0000_0000_0080,
+    0x0000_0000_0000_800A,
+    0x8000_0000_8000_000A,
+    0x8000_0000_8000_8081,
+    0x8000_0000_0000_8080,
+    0x0000_0000_8000_0001,
+    0x8000_0000_8000_8008,
+];
+
+/// Constant-time pure-Rust scalar `Keccak-p[1600, ROUNDS]` permutation (`1 <= ROUNDS <= 24`).
+///
+/// Executes the final `ROUNDS` rounds (`KECCAK_RC[24 - ROUNDS .. 24]`), supporting both
+/// full 24-round `Keccak-f[1600]` (`ROUNDS = 24`) and 12-round `TurboSHAKE256` (`ROUNDS = 12`)
+/// without invoking target-specific SIMD instructions (such as ARMv8.4 SHA3).
+#[cfg(any(test, feature = "portable-scalar"))]
+#[inline]
+pub(crate) fn keccak_p1600_scalar<const ROUNDS: usize>(lanes: &mut [u64; 25]) {
+    let start = 24usize.saturating_sub(ROUNDS);
+    let mut b = [0u64; 25];
+    for &rc in KECCAK_RC.get(start..).unwrap_or(&[]) {
+        // Theta
+        let c0 = lanes[0] ^ lanes[5] ^ lanes[10] ^ lanes[15] ^ lanes[20];
+        let c1 = lanes[1] ^ lanes[6] ^ lanes[11] ^ lanes[16] ^ lanes[21];
+        let c2 = lanes[2] ^ lanes[7] ^ lanes[12] ^ lanes[17] ^ lanes[22];
+        let c3 = lanes[3] ^ lanes[8] ^ lanes[13] ^ lanes[18] ^ lanes[23];
+        let c4 = lanes[4] ^ lanes[9] ^ lanes[14] ^ lanes[19] ^ lanes[24];
+
+        let d0 = c4 ^ c1.rotate_left(1);
+        let d1 = c0 ^ c2.rotate_left(1);
+        let d2 = c1 ^ c3.rotate_left(1);
+        let d3 = c2 ^ c4.rotate_left(1);
+        let d4 = c3 ^ c0.rotate_left(1);
+
+        lanes[0] ^= d0;
+        lanes[5] ^= d0;
+        lanes[10] ^= d0;
+        lanes[15] ^= d0;
+        lanes[20] ^= d0;
+
+        lanes[1] ^= d1;
+        lanes[6] ^= d1;
+        lanes[11] ^= d1;
+        lanes[16] ^= d1;
+        lanes[21] ^= d1;
+
+        lanes[2] ^= d2;
+        lanes[7] ^= d2;
+        lanes[12] ^= d2;
+        lanes[17] ^= d2;
+        lanes[22] ^= d2;
+
+        lanes[3] ^= d3;
+        lanes[8] ^= d3;
+        lanes[13] ^= d3;
+        lanes[18] ^= d3;
+        lanes[23] ^= d3;
+
+        lanes[4] ^= d4;
+        lanes[9] ^= d4;
+        lanes[14] ^= d4;
+        lanes[19] ^= d4;
+        lanes[24] ^= d4;
+
+        // Rho + Pi
+        b[0] = lanes[0];
+        b[10] = lanes[1].rotate_left(1);
+        b[7] = lanes[10].rotate_left(3);
+        b[11] = lanes[7].rotate_left(6);
+        b[17] = lanes[11].rotate_left(10);
+        b[18] = lanes[17].rotate_left(15);
+        b[3] = lanes[18].rotate_left(21);
+        b[5] = lanes[3].rotate_left(28);
+        b[16] = lanes[5].rotate_left(36);
+        b[8] = lanes[16].rotate_left(45);
+        b[21] = lanes[8].rotate_left(55);
+        b[24] = lanes[21].rotate_left(2);
+        b[4] = lanes[24].rotate_left(14);
+        b[15] = lanes[4].rotate_left(27);
+        b[23] = lanes[15].rotate_left(41);
+        b[19] = lanes[23].rotate_left(56);
+        b[13] = lanes[19].rotate_left(8);
+        b[12] = lanes[13].rotate_left(25);
+        b[2] = lanes[12].rotate_left(43);
+        b[20] = lanes[2].rotate_left(62);
+        b[14] = lanes[20].rotate_left(18);
+        b[22] = lanes[14].rotate_left(39);
+        b[9] = lanes[22].rotate_left(61);
+        b[6] = lanes[9].rotate_left(20);
+        b[1] = lanes[6].rotate_left(44);
+
+        // Chi
+        for (dst, &[x0, x1, x2, x3, x4]) in lanes
+            .as_chunks_mut::<5>()
+            .0
+            .iter_mut()
+            .zip(b.as_chunks::<5>().0.iter())
+        {
+            dst[0] = x0 ^ ((!x1) & x2);
+            dst[1] = x1 ^ ((!x2) & x3);
+            dst[2] = x2 ^ ((!x3) & x4);
+            dst[3] = x3 ^ ((!x4) & x0);
+            dst[4] = x4 ^ ((!x0) & x1);
+        }
+
+        // Iota
+        lanes[0] ^= rc;
+    }
+    b.zeroize();
+}
+
+/// Dispatches 24-round `Keccak-f[1600]` through [`keccak_p1600_scalar`] when `portable-scalar`
+/// is enabled, or `keccak::Keccak::with_f1600` otherwise.
+#[inline]
+pub(crate) fn keccak_f1600(lanes: &mut [u64; 25]) {
+    #[cfg(feature = "portable-scalar")]
+    {
+        keccak_p1600_scalar::<24>(lanes);
+    }
+    #[cfg(not(feature = "portable-scalar"))]
+    {
+        keccak::Keccak::new().with_f1600(|f| f(lanes));
+    }
+}
+
+/// Dispatches 12-round `Keccak-p[1600, 12]` through [`keccak_p1600_scalar`] when `portable-scalar`
+/// is enabled, or `keccak::Keccak::with_p1600::<12>` otherwise.
+#[inline]
+pub(crate) fn keccak_p1600_12(lanes: &mut [u64; 25]) {
+    #[cfg(feature = "portable-scalar")]
+    {
+        keccak_p1600_scalar::<12>(lanes);
+    }
+    #[cfg(not(feature = "portable-scalar"))]
+    {
+        keccak::Keccak::new().with_p1600::<12>(|p| p(lanes));
+    }
+}
 
 /// Runtime AVX2 feature check (`false` whenever `portable-scalar` is active).
 #[cfg(all(target_arch = "x86_64", not(feature = "portable-scalar")))]
@@ -26,10 +186,17 @@ fn has_avx2() -> bool {
     }
 }
 
-/// Fast single-block (`input.len() < 136`) `SHAKE256` returning 32 bytes via inline `keccak::f1600`.
+/// Fast single-block (`input.len() < 136`) `SHAKE256` returning 32 bytes via inline `Keccak-f[1600]`,
+/// falling back safely to [`Shake256Hasher`] for inputs `>= 136` bytes.
 #[inline]
 pub(crate) fn shake256_single_block_32(input: &[u8]) -> [u8; 32] {
-    debug_assert!(input.len() < 136);
+    if input.len() >= 136 {
+        let mut out = [0u8; 32];
+        let mut h = Shake256Hasher::new();
+        h.update(input);
+        h.finalize_xof(&mut out);
+        return out;
+    }
     let mut block = [0u8; 136];
     if let Some(dst) = block.get_mut(..input.len()) {
         dst.copy_from_slice(input);
@@ -44,13 +211,15 @@ pub(crate) fn shake256_single_block_32(input: &[u8]) -> [u8; 32] {
     for (lane, chunk) in state.iter_mut().zip(chunks.iter()) {
         *lane = u64::from_le_bytes(*chunk);
     }
-    keccak::Keccak::new().with_f1600(|f| f(&mut state));
+    keccak_f1600(&mut state);
 
     let mut out = [0u8; 32];
     let (out_chunks, _) = out.as_chunks_mut::<8>();
     for (dst, &lane) in out_chunks.iter_mut().zip(state.iter()) {
         *dst = lane.to_le_bytes();
     }
+    block.zeroize();
+    state.zeroize();
     out
 }
 
@@ -93,7 +262,11 @@ pub(crate) fn shake256_32_x4(
         return;
     }
 
-    #[cfg(all(target_arch = "aarch64", not(feature = "portable-scalar")))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        not(feature = "portable-scalar")
+    ))]
     {
         libcrux_sha3::neon::x2::shake256(in0, in1, out0, out1);
         libcrux_sha3::neon::x2::shake256(in2, in3, out2, out3);
@@ -169,7 +342,7 @@ fn shake128_scalar_frodo_row(inp: &[u8; FRODO_IN_BYTES], out: &mut [u8; FRODO_RO
     }
     let (out_blocks, _) = out.as_chunks_mut::<168>();
     for dst_blk in out_blocks {
-        keccak::Keccak::new().with_f1600(|f| f(&mut state));
+        keccak_f1600(&mut state);
         let (dst_words, _) = dst_blk.as_chunks_mut::<8>();
         for (dw, &lane) in dst_words.iter_mut().zip(state.iter()) {
             *dw = lane.to_le_bytes();
@@ -200,7 +373,11 @@ pub(crate) fn shake128_x4_frodo_rows(
         return;
     }
 
-    #[cfg(all(target_arch = "aarch64", not(feature = "portable-scalar")))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        not(feature = "portable-scalar")
+    ))]
     {
         use libcrux_sha3::neon::x2::incremental as sha3x2;
         let mut st_a = sha3x2::init();
@@ -378,7 +555,8 @@ fn has_aesni() -> bool {
 #[allow(unsafe_code)]
 mod aegis256_aesni {
     use core::arch::x86_64::{
-        __m128i, _mm_aesenc_si128, _mm_and_si128, _mm_loadu_si128, _mm_storeu_si128, _mm_xor_si128,
+        __m128i, _mm_aesenc_si128, _mm_and_si128, _mm_loadu_si128, _mm_setzero_si128,
+        _mm_storeu_si128, _mm_xor_si128,
     };
     use zeroize::Zeroize;
 
@@ -492,6 +670,7 @@ mod aegis256_aesni {
             // SAFETY: `partial` is 16 bytes; AES-NI verified by caller.
             unsafe { update(s, load16(&partial)) };
         }
+        partial.zeroize();
         total_bytes
     }
 
@@ -572,7 +751,14 @@ mod aegis256_aesni {
             z_bytes.zeroize();
             xi_bytes.zeroize();
         }
-        unsafe { finalize(&mut s, ad_bytes, msg_bytes) }
+        let tags = unsafe { finalize(&mut s, ad_bytes, msg_bytes) };
+        let z = _mm_setzero_si128();
+        for slot in &mut s {
+            // SAFETY: `slot` is a valid, aligned mutable reference to stack state `s`.
+            unsafe { core::ptr::write_volatile(slot, z) };
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        tags
     }
 
     #[target_feature(enable = "aes")]
@@ -617,7 +803,14 @@ mod aegis256_aesni {
             z_bytes.zeroize();
             xi_bytes.zeroize();
         }
-        unsafe { finalize(&mut s, ad_bytes, msg_bytes) }
+        let tags = unsafe { finalize(&mut s, ad_bytes, msg_bytes) };
+        let z = _mm_setzero_si128();
+        for slot in &mut s {
+            // SAFETY: `slot` is a valid, aligned mutable reference to stack state `s`.
+            unsafe { core::ptr::write_volatile(slot, z) };
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        tags
     }
 }
 
@@ -660,4 +853,44 @@ pub fn aegis256_decrypt_hw(
     }
     let _ = (key, nonce, ad_parts, buffer);
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keccak_p1600_scalar_matches_reference_for_24_and_12_rounds() {
+        let mut init = [0u64; 25];
+        for (i, lane) in init.iter_mut().enumerate() {
+            *lane = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A_1234_5678;
+        }
+
+        for state in [[0u64; 25], init] {
+            let mut scalar24 = state;
+            let mut ref24 = state;
+            keccak_p1600_scalar::<24>(&mut scalar24);
+            keccak::Keccak::new().with_f1600(|f| f(&mut ref24));
+            assert_eq!(scalar24, ref24);
+
+            let mut scalar12 = state;
+            let mut ref12 = state;
+            keccak_p1600_scalar::<12>(&mut scalar12);
+            keccak::Keccak::new().with_p1600::<12>(|p| p(&mut ref12));
+            assert_eq!(scalar12, ref12);
+        }
+    }
+
+    #[test]
+    fn shake256_single_block_32_handles_short_boundary_and_long_inputs() {
+        for len in [0usize, 1, 96, 128, 135, 136, 137, 272] {
+            let input: alloc::vec::Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(29)).collect();
+            let actual = shake256_single_block_32(&input);
+            let mut expected = [0u8; 32];
+            let mut h = Shake256Hasher::new();
+            h.update(&input);
+            h.finalize_xof(&mut expected);
+            assert_eq!(actual, expected, "mismatch for input len {len}");
+        }
+    }
 }

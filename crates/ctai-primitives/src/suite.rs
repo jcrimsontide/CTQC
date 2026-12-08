@@ -391,7 +391,7 @@ pub struct MinimumPolicy {
 }
 
 impl MinimumPolicy {
-    /// Interim `CTAI-Sovereign-Max` default policy (accepts `0x0102` and `0x0101`; rejects `0x0201`, `0x0103`, `0x0301`).
+    /// Interim `CTAI-Sovereign-Max` default policy (accepts `0x0101`, `0x0102`, `0x0112`, and `0x0113`; rejects `0x0114`, `0x0201`, `0x0103`, and `0x0301`).
     pub const fn sovereign_max(min_key_epoch: u32) -> Self {
         Self {
             min_pq_kem_families: 1,
@@ -651,6 +651,93 @@ mod tests {
         assert_eq!(SuiteId::from_u16(0x9999), Err(CtaiError::MalformedHeader));
         assert_eq!(AlgId::from_u16(0xFFFF), Err(CtaiError::MalformedHeader));
         assert_eq!(SuiteId::from_u16(0x0101), Ok(SuiteId::CtaiSovereignMaxHqc));
+    }
+
+    #[test]
+    fn turbo_and_stream_suites_policy_enforcement() {
+        assert_eq!(
+            SuiteId::from_u16(0x0112),
+            Ok(SuiteId::CtaiSovereignTurboMrae)
+        );
+        assert_eq!(
+            SuiteId::from_u16(0x0113),
+            Ok(SuiteId::CtaiSovereignTurboSwMrae)
+        );
+        assert_eq!(
+            SuiteId::from_u16(0x0114),
+            Ok(SuiteId::CtaiSovereignStreamAegis)
+        );
+
+        const {
+            assert!(CtaiSovereignTurboMrae::IS_MRAE);
+            assert!(CtaiSovereignTurboSwMrae::IS_MRAE);
+            assert!(!CtaiSovereignStreamAegis::IS_MRAE);
+        }
+        assert_eq!(CtaiSovereignTurboMrae::CMT4_BITS, 384);
+        assert_eq!(CtaiSovereignTurboSwMrae::CMT4_BITS, 384);
+        assert_eq!(CtaiSovereignStreamAegis::CMT4_BITS, 384);
+        assert_eq!(CtaiSovereignTurboMrae::AEAD_NONCE_BYTES, 12);
+        assert_eq!(CtaiSovereignTurboSwMrae::AEAD_NONCE_BYTES, 24);
+        assert_eq!(CtaiSovereignStreamAegis::AEAD_NONCE_BYTES, 32);
+        assert_eq!(CtaiSovereignTurboMrae::WIRE_TAG_BYTES, 64);
+        assert_eq!(CtaiSovereignTurboSwMrae::WIRE_TAG_BYTES, 72);
+        assert_eq!(CtaiSovereignStreamAegis::WIRE_TAG_BYTES, 48);
+
+        // sovereign_max accepts 0x0112 & 0x0113 (MRAE) and rejects 0x0114 (non-MRAE)
+        let sov_max = MinimumPolicy::sovereign_max(1);
+        assert_eq!(
+            sov_max.check_suite::<CtaiSovereignTurboMrae>(1, true),
+            Ok(())
+        );
+        assert_eq!(
+            sov_max.check_suite::<CtaiSovereignTurboSwMrae>(1, true),
+            Ok(())
+        );
+        assert_eq!(
+            sov_max.check_suite::<CtaiSovereignStreamAegis>(1, false),
+            Err(CtaiError::PolicyViolation)
+        );
+
+        // sovereign_max_non_lattice rejects 0x0112/0x0113/0x0114 (single PQ KEM family)
+        let non_lat = MinimumPolicy::sovereign_max_non_lattice(1);
+        assert_eq!(
+            non_lat.check_suite::<CtaiSovereignTurboMrae>(1, true),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            non_lat.check_suite::<CtaiSovereignTurboSwMrae>(1, true),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            non_lat.check_suite::<CtaiSovereignStreamAegis>(1, false),
+            Err(CtaiError::PolicyViolation)
+        );
+
+        // sovereign_stream_hft permits 0x0114 alongside MRAE Cat-5 Dual-PQC suites,
+        // while still rejecting 0x0103 (single PQ sig), 0x0201 (Cat-3), 0x0301 (no CMT-4),
+        // and enforcing min_key_epoch.
+        let hft = MinimumPolicy::sovereign_stream_hft(5);
+        assert_eq!(hft.check_suite::<CtaiSovereignStreamAegis>(5, true), Ok(()));
+        assert_eq!(hft.check_suite::<CtaiSovereignTurboMrae>(5, true), Ok(()));
+        assert_eq!(hft.check_suite::<CtaiSovereignTurboSwMrae>(5, true), Ok(()));
+        assert_eq!(hft.check_suite::<CtaiSovereignMaxFrodo>(5, true), Ok(()));
+        assert_eq!(hft.check_suite::<CtaiSovereignMaxHqc>(5, true), Ok(()));
+        assert_eq!(
+            hft.check_suite::<CtaiSovereignStreamAegis>(4, false),
+            Err(CtaiError::KeyEpochExpired)
+        );
+        assert_eq!(
+            hft.check_suite::<CtaiSovereignBalanced>(5, false),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            hft.check_suite::<CtaiInteropXWing>(5, false),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            hft.check_suite::<Cnsa2Strict>(5, false),
+            Err(CtaiError::PolicyViolation)
+        );
     }
 
     #[cfg(feature = "legacy-mceliece-hybrid-only")]

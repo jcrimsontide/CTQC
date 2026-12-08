@@ -3,8 +3,9 @@
 //! 100% constant-time, zero-`unsafe`, `#![no_std]` + `alloc` plain-LWE KEM over
 //! $q = 2^{16}$, $n = 1344$, $\bar{m} = \bar{n} = 8$, $B = 4$, `len_salt = 64 B`,
 //! `len_seedSE = 64 B`, backed by F*-verified `libcrux-sha3` (`SHAKE128` / `SHAKE256`).
-//! Generates the $1344 \times 1344$ matrix $A$ row-by-row on the fly (`2,688 B` scratch)
-//! so peak heap usage stays minimal even on constrained targets.
+//! Generates the $1344 \times 1344$ matrix $A$ in 4-row cache-tiled strips
+//! (`4 × 2,688 B = 10,752 B` per 4-row `u16` tile plus `10,752 B` `SHAKE128` byte scratch)
+//! on the fly so peak memory usage stays minimal even on constrained targets.
 
 use alloc::boxed::Box;
 use alloc::vec;
@@ -53,7 +54,7 @@ const CDF_TABLE_1344: [u16; 6] = [9142, 23462, 30338, 32361, 32725, 32765];
 #[derive(ZeroizeOnDrop)]
 pub struct Frodo1344ExpandedKey {
     s: [u8; LEN_S],
-    st: Vec<u16>,
+    st: Zeroizing<Vec<u16>>,
     #[zeroize(skip)]
     seed_a: [u8; LEN_SEED_A],
     #[zeroize(skip)]
@@ -119,6 +120,22 @@ impl Frodo1344ExpandedKey {
 
     /// Decapsulates `ct_bytes` using the cached `S^T` and `pkh` with constant-time FO rejection.
     pub fn decapsulate(&self, ct_bytes: &[u8]) -> Result<[u8; FRODO1344_SS_BYTES], CtaiError> {
+        self.decapsulate_inner(ct_bytes, true)
+    }
+
+    /// Decapsulates `ct` sequentially on the caller thread without spawning worker threads.
+    ///
+    /// Intended for outer batch-parallel callers (such as multi-threaded FFI workers) to avoid
+    /// nested thread fan-out while preserving identical constant-time FO implicit rejection.
+    pub fn decapsulate_serial(&self, ct: &[u8]) -> Result<[u8; 32], CtaiError> {
+        self.decapsulate_inner(ct, false)
+    }
+
+    fn decapsulate_inner(
+        &self,
+        ct_bytes: &[u8],
+        allow_parallel: bool,
+    ) -> Result<[u8; FRODO1344_SS_BYTES], CtaiError> {
         let _dit = DitGuard::enter();
         if ct_bytes.len() != FRODO1344_CT_BYTES {
             return Err(CtaiError::InvalidKeyLength);
@@ -174,6 +191,7 @@ impl Frodo1344ExpandedKey {
             seed_se_prime,
             &mu_prime,
             self.matrix_a.as_deref(),
+            allow_parallel,
         );
         mu_prime.zeroize();
 
@@ -228,15 +246,15 @@ impl FrodoKem1344Shake {
         let mut pkh = [0u8; LEN_PKH];
         shake256(pk_bytes, &mut pkh);
 
-        let mut seed_se_k = [0u8; LEN_SEED_SE + FRODO1344_SS_BYTES];
+        let mut seed_se_k = Zeroizing::new([0u8; LEN_SEED_SE + FRODO1344_SS_BYTES]);
         let mut h_g = Shake256Hasher::new();
         h_g.update(&pkh);
         h_g.update(mu);
         h_g.update(salt);
-        h_g.finalize_xof(&mut seed_se_k);
+        h_g.finalize_xof(&mut *seed_se_k);
         let (seed_se, k_slice) = seed_se_k.split_at(LEN_SEED_SE);
 
-        let mut c1_c2 = encrypt_pke(&seed_a, b_bytes, seed_se, mu, None);
+        let mut c1_c2 = encrypt_pke(&seed_a, b_bytes, seed_se, mu, None, true);
 
         let mut ct = Vec::with_capacity(FRODO1344_CT_BYTES);
         ct.extend_from_slice(&c1_c2);
@@ -325,7 +343,7 @@ fn accum_4_rows_sp_a(
 }
 
 /// Returns compile-time-constant `(worker_count, rows_per_worker)` with zero hardware divisions.
-#[cfg(feature = "std")]
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 #[inline]
 fn frodo_thread_split() -> (usize, usize) {
     let avail = std::thread::available_parallelism()
@@ -339,27 +357,53 @@ fn frodo_thread_split() -> (usize, usize) {
     }
 }
 
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+#[inline]
+fn fill_matrix_a_chunk(seed_a: &[u8; LEN_SEED_A], start_row: usize, chunk: &mut [u16]) {
+    let (rows, _) = chunk.as_chunks_mut::<N>();
+    for (blk_idx, [r0, r1, r2, r3]) in rows.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        gen_4_rows_a(seed_a, start_row + blk_idx * 4, r0, r1, r2, r3);
+    }
+}
+
 /// Pre-expands the entire public $1344 \times 1344$ matrix $A$ (`3.45 MiB`) from `seed_a`.
 pub fn expand_matrix_a(seed_a: &[u8; LEN_SEED_A]) -> Box<[u16]> {
     let mut mat = vec![0u16; N * N];
-    #[cfg(feature = "std")]
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     {
         let (workers, rows_per_worker) = frodo_thread_split();
         if workers > 1 {
+            let chunk_elems = rows_per_worker * N;
+            let (first_chunk, rest_chunks) = mat.split_at_mut(chunk_elems);
+            let completed = core::sync::atomic::AtomicU32::new(0);
             std::thread::scope(|scope| {
-                for (w_idx, chunk) in mat.chunks_mut(rows_per_worker * N).enumerate() {
-                    let start_row = w_idx * rows_per_worker;
-                    scope.spawn(move || {
-                        let _dit = DitGuard::enter();
-                        let (rows, _) = chunk.as_chunks_mut::<N>();
-                        for (blk_idx, [r0, r1, r2, r3]) in
-                            rows.as_chunks_mut::<4>().0.iter_mut().enumerate()
-                        {
-                            gen_4_rows_a(seed_a, start_row + blk_idx * 4, r0, r1, r2, r3);
-                        }
-                    });
+                let mut spawn_ok = true;
+                for (w_idx, chunk) in rest_chunks.chunks_mut(chunk_elems).enumerate() {
+                    if !spawn_ok {
+                        break;
+                    }
+                    let start_row = (w_idx + 1) * rows_per_worker;
+                    let done = &completed;
+                    let bit = 1u32 << w_idx;
+                    if std::thread::Builder::new()
+                        .spawn_scoped(scope, move || {
+                            let _dit = DitGuard::enter();
+                            fill_matrix_a_chunk(seed_a, start_row, chunk);
+                            done.fetch_or(bit, core::sync::atomic::Ordering::Release);
+                        })
+                        .is_err()
+                    {
+                        spawn_ok = false;
+                    }
                 }
+                fill_matrix_a_chunk(seed_a, 0, first_chunk);
             });
+            let mask = completed.load(core::sync::atomic::Ordering::Acquire);
+            for (w_idx, chunk) in rest_chunks.chunks_mut(chunk_elems).enumerate() {
+                if (mask & (1u32 << w_idx)) == 0 {
+                    fill_matrix_a_chunk(seed_a, (w_idx + 1) * rows_per_worker, chunk);
+                }
+            }
             return mat.into_boxed_slice();
         }
     }
@@ -395,7 +439,7 @@ fn keygen_rows_range(
 }
 
 /// Expands `(pk, S^T)` from `seed = s [32] || seedSE [64] || z [16]`.
-fn keygen_internal(seed: &[u8; FRODO1344_SEED_BYTES]) -> (Vec<u8>, Vec<u16>) {
+fn keygen_internal(seed: &[u8; FRODO1344_SEED_BYTES]) -> (Vec<u8>, Zeroizing<Vec<u16>>) {
     let (_, rest) = seed.split_at(LEN_S);
     let (seed_se, z) = rest.split_at(LEN_SEED_SE);
 
@@ -404,39 +448,60 @@ fn keygen_internal(seed: &[u8; FRODO1344_SEED_BYTES]) -> (Vec<u8>, Vec<u16>) {
 
     // Sample r = SHAKE256(0x5F || seedSE, 2 * N * NBAR * 2 bytes)
     let total_samples = 2 * N * NBAR;
-    let mut r_bytes = vec![0u8; total_samples * 2];
+    let mut r_bytes = Zeroizing::new(vec![0u8; total_samples * 2]);
     let mut h_r = Shake256Hasher::new();
     h_r.update(&[0x5Fu8]);
     h_r.update(seed_se);
     h_r.finalize_xof(&mut r_bytes);
 
     let (r_st_bytes, r_e_bytes) = r_bytes.split_at(N * NBAR * 2);
-    let st = sample_matrix(r_st_bytes, NBAR * N);
-    let mut b_mat = sample_matrix(r_e_bytes, N * NBAR); // initialize B = E
+    let st = Zeroizing::new(sample_matrix(r_st_bytes, NBAR * N));
+    let mut b_mat = Zeroizing::new(sample_matrix(r_e_bytes, N * NBAR)); // initialize B = E
     r_bytes.zeroize();
 
     let (st_rows, _) = st.as_chunks::<N>();
     let (b_rows, _) = b_mat.as_chunks_mut::<NBAR>();
 
-    #[cfg(feature = "std")]
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     {
         let (workers, rows_per_worker) = frodo_thread_split();
         if workers > 1 {
+            let (first_b, rest_b) = b_rows.split_at_mut(rows_per_worker);
+            let completed = core::sync::atomic::AtomicU32::new(0);
             std::thread::scope(|scope| {
-                for (w_idx, b_chunk) in b_rows.chunks_mut(rows_per_worker).enumerate() {
-                    let start_row = w_idx * rows_per_worker;
+                let mut spawn_ok = true;
+                for (w_idx, b_chunk) in rest_b.chunks_mut(rows_per_worker).enumerate() {
+                    if !spawn_ok {
+                        break;
+                    }
+                    let start_row = (w_idx + 1) * rows_per_worker;
                     let seed_ref = &seed_a;
-                    scope.spawn(move || {
-                        let _dit = DitGuard::enter();
-                        keygen_rows_range(seed_ref, st_rows, start_row, b_chunk);
-                    });
+                    let done = &completed;
+                    let bit = 1u32 << w_idx;
+                    if std::thread::Builder::new()
+                        .spawn_scoped(scope, move || {
+                            let _dit = DitGuard::enter();
+                            keygen_rows_range(seed_ref, st_rows, start_row, b_chunk);
+                            done.fetch_or(bit, core::sync::atomic::Ordering::Release);
+                        })
+                        .is_err()
+                    {
+                        spawn_ok = false;
+                    }
                 }
+                keygen_rows_range(&seed_a, st_rows, 0, first_b);
             });
+            let mask = completed.load(core::sync::atomic::Ordering::Acquire);
+            for (w_idx, b_chunk) in rest_b.chunks_mut(rows_per_worker).enumerate() {
+                if (mask & (1u32 << w_idx)) == 0 {
+                    keygen_rows_range(&seed_a, st_rows, (w_idx + 1) * rows_per_worker, b_chunk);
+                }
+            }
         } else {
             keygen_rows_range(&seed_a, st_rows, 0, b_rows);
         }
     }
-    #[cfg(not(feature = "std"))]
+    #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
     {
         keygen_rows_range(&seed_a, st_rows, 0, b_rows);
     }
@@ -487,9 +552,10 @@ fn encrypt_pke(
     seed_se: &[u8],
     mu: &[u8; FRODO1344_MU_BYTES],
     cached_matrix_a: Option<&[u16]>,
+    allow_parallel: bool,
 ) -> Vec<u8> {
     let total_samples = (2 * MBAR * N) + (MBAR * NBAR);
-    let mut r_bytes = vec![0u8; total_samples * 2];
+    let mut r_bytes = Zeroizing::new(vec![0u8; total_samples * 2]);
     let mut h_r = Shake256Hasher::new();
     h_r.update(&[0x96u8]);
     h_r.update(seed_se);
@@ -498,9 +564,9 @@ fn encrypt_pke(
     let (r_sp_bytes, rem) = r_bytes.split_at(MBAR * N * 2);
     let (r_ep_bytes, r_epp_bytes) = rem.split_at(MBAR * N * 2);
 
-    let mut sp = sample_matrix(r_sp_bytes, MBAR * N);
-    let mut bp = sample_matrix(r_ep_bytes, MBAR * N); // initialize B' = E'
-    let mut v_mat = sample_matrix(r_epp_bytes, MBAR * NBAR); // initialize V = E''
+    let mut sp = Zeroizing::new(sample_matrix(r_sp_bytes, MBAR * N));
+    let mut bp = Zeroizing::new(sample_matrix(r_ep_bytes, MBAR * N)); // initialize B' = E'
+    let mut v_mat = Zeroizing::new(sample_matrix(r_epp_bytes, MBAR * NBAR)); // initialize V = E''
     r_bytes.zeroize();
 
     // B' += S' * A (4-row tiled + 4-way AVX2/NEON SHAKE128 or cached Matrix A)
@@ -511,34 +577,67 @@ fn encrypt_pke(
             let (bp_rows, _) = bp.as_chunks_mut::<N>();
             enc_rows_range_cached(a_rows, sp_rows, 0, bp_rows);
         } else {
-            #[cfg(feature = "std")]
+            #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
             {
-                let (workers, rows_per_worker) = frodo_thread_split();
+                let (workers, rows_per_worker) = if allow_parallel {
+                    frodo_thread_split()
+                } else {
+                    (1, N)
+                };
                 if workers > 1 {
-                    let mut locals: Vec<Zeroizing<Vec<u16>>> = (0..workers)
+                    let mut locals: Vec<Zeroizing<Vec<u16>>> = (0..workers - 1)
                         .map(|_| Zeroizing::new(vec![0u16; MBAR * N]))
                         .collect();
-                    std::thread::scope(|scope| {
-                        for (w_idx, local) in locals.iter_mut().enumerate() {
-                            let start_row = w_idx * rows_per_worker;
-                            let seed_ref = seed_a;
-                            let local_slice: &mut [u16] = local.as_mut_slice();
-                            scope.spawn(move || {
-                                let _dit = DitGuard::enter();
-                                let (local_rows, _) = local_slice.as_chunks_mut::<N>();
-                                enc_rows_range_streamed(
-                                    seed_ref,
-                                    sp_rows,
-                                    start_row,
-                                    rows_per_worker,
-                                    local_rows,
-                                );
-                            });
-                        }
-                    });
-                    for mut local in locals {
-                        for (dst, &src) in bp.iter_mut().zip(local.iter()) {
-                            *dst = dst.wrapping_add(src);
+                    let completed = core::sync::atomic::AtomicU32::new(0);
+                    {
+                        let (bp_rows, _) = bp.as_chunks_mut::<N>();
+                        std::thread::scope(|scope| {
+                            let mut spawn_ok = true;
+                            for (w_idx, local) in locals.iter_mut().enumerate() {
+                                if !spawn_ok {
+                                    break;
+                                }
+                                let start_row = (w_idx + 1) * rows_per_worker;
+                                let seed_ref = seed_a;
+                                let local_slice: &mut [u16] = local.as_mut_slice();
+                                let done = &completed;
+                                let bit = 1u32 << w_idx;
+                                if std::thread::Builder::new()
+                                    .spawn_scoped(scope, move || {
+                                        let _dit = DitGuard::enter();
+                                        let (local_rows, _) = local_slice.as_chunks_mut::<N>();
+                                        enc_rows_range_streamed(
+                                            seed_ref,
+                                            sp_rows,
+                                            start_row,
+                                            rows_per_worker,
+                                            local_rows,
+                                        );
+                                        done.fetch_or(bit, core::sync::atomic::Ordering::Release);
+                                    })
+                                    .is_err()
+                                {
+                                    spawn_ok = false;
+                                }
+                            }
+                            enc_rows_range_streamed(seed_a, sp_rows, 0, rows_per_worker, bp_rows);
+                        });
+                    }
+                    let mask = completed.load(core::sync::atomic::Ordering::Acquire);
+                    for (w_idx, mut local) in locals.into_iter().enumerate() {
+                        if (mask & (1u32 << w_idx)) != 0 {
+                            for (dst, &src) in bp.iter_mut().zip(local.iter()) {
+                                *dst = dst.wrapping_add(src);
+                            }
+                        } else {
+                            let (bp_rows, _) = bp.as_chunks_mut::<N>();
+                            enc_rows_range_streamed(
+                                seed_a,
+                                sp_rows,
+                                (w_idx + 1) * rows_per_worker,
+                                rows_per_worker,
+                                bp_rows,
+                            );
                         }
                         local.zeroize();
                     }
@@ -547,8 +646,9 @@ fn encrypt_pke(
                     enc_rows_range_streamed(seed_a, sp_rows, 0, N, bp_rows);
                 }
             }
-            #[cfg(not(feature = "std"))]
+            #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
             {
+                let _ = allow_parallel;
                 let (bp_rows, _) = bp.as_chunks_mut::<N>();
                 enc_rows_range_streamed(seed_a, sp_rows, 0, N, bp_rows);
             }
@@ -573,7 +673,7 @@ fn encrypt_pke(
     sp.zeroize();
 
     // C = V + Frodo.Encode(mu)
-    let mut enc_mu = encode_mu(mu);
+    let mut enc_mu = Zeroizing::new(encode_mu(mu));
     for (v_ij, &e_ij) in v_mat.iter_mut().zip(enc_mu.iter()) {
         *v_ij = v_ij.wrapping_add(e_ij);
     }

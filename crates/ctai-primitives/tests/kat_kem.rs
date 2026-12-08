@@ -272,13 +272,17 @@ fn iso18033_frodokem1344_shake_roundtrip_and_implicit_rejection() {
         *last ^= 0x01;
     }
     assert_eq!(exp_uncached.decapsulate(&ct), Ok(ss_enc));
+    assert_eq!(exp_uncached.decapsulate_serial(&ct), Ok(ss_enc));
     assert_eq!(exp_cached.decapsulate(&ct), Ok(ss_enc));
+    assert_eq!(exp_cached.decapsulate_serial(&ct), Ok(ss_enc));
 
     // Flip salt byte again and verify identical implicit-rejection secret
     if let Some(last) = ct.last_mut() {
         *last ^= 0x01;
     }
+    assert_eq!(exp_uncached.decapsulate_serial(&ct), Ok(ss_bad));
     assert_eq!(exp_cached.decapsulate(&ct), Ok(ss_bad));
+    assert_eq!(exp_cached.decapsulate_serial(&ct), Ok(ss_bad));
 }
 
 fn nist_aes256_ctr_update(provided: Option<&[u8; 48]>, key: &mut [u8; 32], v: &mut [u8; 16]) {

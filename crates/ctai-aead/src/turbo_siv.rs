@@ -9,7 +9,7 @@ use chacha20::cipher::{KeyIvInit, StreamCipher};
 use ctai_primitives::turbo_hash::{TURBOSHAKE_DEFAULT_DOMAIN, TurboShake256KeyedState};
 use ctai_primitives::{CtaiError, SuiteId};
 use subtle::{Choice, ConstantTimeEq};
-use zeroize::{ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// `XChaCha20-TurboSIV` nonce size in bytes (`192` bits).
 pub const TURBO_SIV_NONCE_BYTES: usize = 24;
@@ -59,7 +59,10 @@ impl XChaCha20TurboSivSession {
         plaintext: &[u8],
         out_siv: &mut [u8; TURBO_SIV_TAG_BYTES],
     ) -> Result<(), CtaiError> {
-        let aad_len: usize = aad_parts.iter().map(|p| p.len()).sum();
+        let aad_len: usize = aad_parts
+            .iter()
+            .try_fold(0usize, |acc, p| acc.checked_add(p.len()))
+            .ok_or(CtaiError::MalformedHeader)?;
         let mut h = self.mac_state.hasher();
         h.update(&(TURBO_SIV_NONCE_BYTES as u16).to_be_bytes());
         h.update(nonce);
@@ -117,7 +120,10 @@ impl XChaCha20TurboSivSession {
         cipher.apply_keystream(buffer);
 
         let mut expected_siv = Zeroizing::new([0u8; TURBO_SIV_TAG_BYTES]);
-        self.compute_siv_parts_into(nonce, aad_parts, buffer, &mut expected_siv)?;
+        if let Err(e) = self.compute_siv_parts_into(nonce, aad_parts, buffer, &mut expected_siv) {
+            buffer.zeroize();
+            return Err(e);
+        }
         Ok(expected_siv.ct_eq(tag))
     }
 

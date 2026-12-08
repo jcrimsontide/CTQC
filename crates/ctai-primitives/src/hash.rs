@@ -5,7 +5,6 @@
 //! (`SHA-384`, `SHA-512`, `HKDF-SHA-512` for `0x0201` RFC 10073 & `0x0301` CNSA 2.0).
 
 use hkdf::Hkdf;
-use keccak::Keccak;
 use libcrux_sha3::portable::incremental::{
     CShake, CShake256, Shake256Xof, Xof, left_encode, left_encode_byte, right_encode,
 };
@@ -237,7 +236,7 @@ pub struct Kmac256FastHasher {
 impl Kmac256FastHasher {
     #[inline]
     fn permute(&mut self) {
-        Keccak::new().with_f1600(|f| f(&mut self.lanes));
+        crate::simd_accel::keccak_f1600(&mut self.lanes);
     }
 
     #[inline]

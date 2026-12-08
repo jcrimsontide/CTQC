@@ -48,8 +48,8 @@ const DUMMY_DEK_DOMAIN: &[u8] = b"CTAI-DUMMY-DEK-v1";
 
 #[derive(ZeroizeOnDrop)]
 enum ExpandedKemComp {
-    X25519([u8; 32]),
-    X448([u8; 56]),
+    X25519(Zeroizing<[u8; 32]>),
+    X448(Zeroizing<[u8; 56]>),
     MlKem768(MlKem768ExpandedKey),
     MlKem1024(MlKem1024ExpandedKey),
     Hqc256(Hqc256ExpandedKey),
@@ -68,25 +68,64 @@ impl ExpandedKemComp {
         }
     }
 
-    fn decapsulate(&self, reject_seed: &[u8; 32], ct_bytes: &[u8]) -> Result<Vec<u8>, CtaiError> {
+    fn decapsulate_with_mode(
+        &self,
+        reject_seed: &[u8; 32],
+        ct_bytes: &[u8],
+        serial: bool,
+    ) -> Result<Zeroizing<Vec<u8>>, CtaiError> {
         match self {
             Self::X25519(s) => {
                 let ct: [u8; 32] = ct_bytes
                     .try_into()
                     .map_err(|_| CtaiError::InvalidKeyLength)?;
-                Ok(X25519DhKem::decapsulate(s, reject_seed, &ct).to_vec())
+                let ss = Zeroizing::new(X25519DhKem::decapsulate(s, reject_seed, &ct));
+                Ok(Zeroizing::new(ss.to_vec()))
             }
             Self::X448(s) => {
                 let ct: [u8; 56] = ct_bytes
                     .try_into()
                     .map_err(|_| CtaiError::InvalidKeyLength)?;
-                Ok(X448DhKem::decapsulate(s, reject_seed, &ct).to_vec())
+                let ss = Zeroizing::new(X448DhKem::decapsulate(s, reject_seed, &ct));
+                Ok(Zeroizing::new(ss.to_vec()))
             }
-            Self::MlKem768(k) => Ok(k.decapsulate(ct_bytes)?.to_vec()),
-            Self::MlKem1024(k) => Ok(k.decapsulate(ct_bytes)?.to_vec()),
-            Self::Hqc256(k) => Ok(k.decapsulate(ct_bytes)?.to_vec()),
-            Self::Frodo1344(k) => Ok(k.decapsulate(ct_bytes)?.to_vec()),
+            Self::MlKem768(k) => {
+                let ss = Zeroizing::new(k.decapsulate(ct_bytes)?);
+                Ok(Zeroizing::new(ss.to_vec()))
+            }
+            Self::MlKem1024(k) => {
+                let ss = Zeroizing::new(k.decapsulate(ct_bytes)?);
+                Ok(Zeroizing::new(ss.to_vec()))
+            }
+            Self::Hqc256(k) => {
+                let ss = Zeroizing::new(k.decapsulate(ct_bytes)?);
+                Ok(Zeroizing::new(ss.to_vec()))
+            }
+            Self::Frodo1344(k) => {
+                let ss = Zeroizing::new(if serial {
+                    k.decapsulate_serial(ct_bytes)?
+                } else {
+                    k.decapsulate(ct_bytes)?
+                });
+                Ok(Zeroizing::new(ss.to_vec()))
+            }
         }
+    }
+
+    fn decapsulate(
+        &self,
+        reject_seed: &[u8; 32],
+        ct_bytes: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, CtaiError> {
+        self.decapsulate_with_mode(reject_seed, ct_bytes, false)
+    }
+
+    fn decapsulate_serial(
+        &self,
+        reject_seed: &[u8; 32],
+        ct_bytes: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, CtaiError> {
+        self.decapsulate_with_mode(reject_seed, ct_bytes, true)
     }
 }
 
@@ -94,7 +133,7 @@ enum ExpandedKemInner {
     XWing(Box<XWingExpandedKey>),
     Cnsa2(MlKem1024ExpandedKey),
     Hybrid {
-        reject_seed: [u8; 32],
+        reject_seed: Zeroizing<[u8; 32]>,
         comps: Vec<ExpandedKemComp>,
     },
 }
@@ -155,7 +194,7 @@ impl<S: HybridKemSuite> ExpandedDecapsulationKey<S> {
                 (ExpandedKemInner::Cnsa2(expanded), pks)
             }
             _ => {
-                let mut reject_seed = [0u8; 32];
+                let mut reject_seed = Zeroizing::new([0u8; 32]);
                 expand_reject_seed(seed.as_seed_bytes(), S::ID, epoch, &mut reject_seed)?;
                 let mut comps = Vec::with_capacity(S::KEM_ALGS.len());
                 let mut pks = Vec::with_capacity(S::KEM_ALGS.len());
@@ -224,14 +263,14 @@ fn expand_component(
 ) -> Result<(ExpandedKemComp, Vec<u8>), CtaiError> {
     match alg {
         AlgId::X25519 => {
-            let mut s = [0u8; 32];
-            expand_seed(root_seed, suite_id, epoch, alg, 0x00, &mut s)?;
+            let mut s = Zeroizing::new([0u8; 32]);
+            expand_seed(root_seed, suite_id, epoch, alg, 0x00, &mut *s)?;
             let pk = X25519DhKem::public_key_from_seed(&s).to_vec();
             Ok((ExpandedKemComp::X25519(s), pk))
         }
         AlgId::X448 => {
-            let mut s = [0u8; 56];
-            expand_seed(root_seed, suite_id, epoch, alg, 0x00, &mut s)?;
+            let mut s = Zeroizing::new([0u8; 56]);
+            expand_seed(root_seed, suite_id, epoch, alg, 0x00, &mut *s)?;
             let pk = X448DhKem::public_key_from_seed(&s).to_vec();
             Ok((ExpandedKemComp::X448(s), pk))
         }
@@ -273,6 +312,26 @@ pub fn decapsulate_expanded<S: HybridKemSuite>(
     dk: &ExpandedDecapsulationKey<S>,
     ct_wire: &[u8],
 ) -> Result<SharedSecretMaster, CtaiError> {
+    decapsulate_expanded_inner(dk, ct_wire, true)
+}
+
+/// Decapsulates `ct_wire` sequentially on the caller thread using a pre-expanded
+/// [`ExpandedDecapsulationKey<S>`] without spawning worker threads.
+///
+/// Intended for outer batch-parallel callers to prevent nested thread fan-out while
+/// producing bit-for-bit identical [`SharedSecretMaster`] outputs to [`decapsulate_expanded`].
+pub fn decapsulate_expanded_serial<S: HybridKemSuite>(
+    dk: &ExpandedDecapsulationKey<S>,
+    ct_wire: &[u8],
+) -> Result<SharedSecretMaster, CtaiError> {
+    decapsulate_expanded_inner(dk, ct_wire, false)
+}
+
+fn decapsulate_expanded_inner<S: HybridKemSuite>(
+    dk: &ExpandedDecapsulationKey<S>,
+    ct_wire: &[u8],
+    allow_parallel: bool,
+) -> Result<SharedSecretMaster, CtaiError> {
     let _dit = DitGuard::enter();
     let epoch = dk.key_epoch();
     let comp_cts = parse_composite_ct::<S>(ct_wire)?;
@@ -306,40 +365,66 @@ pub fn decapsulate_expanded<S: HybridKemSuite>(
             let mut secrets: Vec<(AlgId, Zeroizing<Vec<u8>>)> = Vec::with_capacity(comps.len());
             let mut ct_refs: Vec<(AlgId, &[u8])> = Vec::with_capacity(comps.len());
 
-            #[cfg(feature = "std")]
-            let ran_parallel =
-                if let ([c0, c1, c2], [ct0, ct1, ct2]) = (comps.as_slice(), comp_cts.as_slice()) {
-                    let (r01, r2) = std::thread::scope(|scope| {
-                        let h = scope.spawn(move || -> Result<(Vec<u8>, Vec<u8>), CtaiError> {
+            #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+            let ran_parallel = if allow_parallel
+                && std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+                    > 1
+                && let ([c0, c1, c2], [ct0, ct1, ct2]) = (comps.as_slice(), comp_cts.as_slice())
+            {
+                type DecapPair = (Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>);
+                let (r01, r2) = std::thread::scope(|scope| {
+                    let spawn_res = std::thread::Builder::new().spawn_scoped(
+                        scope,
+                        move || -> Result<DecapPair, CtaiError> {
                             let _dit = DitGuard::enter();
                             let s0 = c0.decapsulate(reject_seed, ct0)?;
                             let s1 = c1.decapsulate(reject_seed, ct1)?;
                             Ok((s0, s1))
-                        });
-                        let s2 = c2.decapsulate(reject_seed, ct2);
-                        let res01 = h.join().unwrap_or(Err(CtaiError::FaultDetected));
-                        (res01, s2)
-                    });
-                    let (s0, s1) = r01?;
-                    let s2 = r2?;
-                    secrets.push((c0.alg_id(), Zeroizing::new(s0)));
-                    secrets.push((c1.alg_id(), Zeroizing::new(s1)));
-                    secrets.push((c2.alg_id(), Zeroizing::new(s2)));
-                    ct_refs.push((c0.alg_id(), *ct0));
-                    ct_refs.push((c1.alg_id(), *ct1));
-                    ct_refs.push((c2.alg_id(), *ct2));
-                    true
-                } else {
-                    false
-                };
-            #[cfg(not(feature = "std"))]
+                        },
+                    );
+                    match spawn_res {
+                        Ok(h) => {
+                            let s2 = c2.decapsulate(reject_seed, ct2);
+                            let res01 = h.join().unwrap_or(Err(CtaiError::FaultDetected));
+                            (res01, s2)
+                        }
+                        Err(_) => {
+                            let res01 = (|| -> Result<DecapPair, CtaiError> {
+                                let s0 = c0.decapsulate(reject_seed, ct0)?;
+                                let s1 = c1.decapsulate(reject_seed, ct1)?;
+                                Ok((s0, s1))
+                            })();
+                            let s2 = c2.decapsulate(reject_seed, ct2);
+                            (res01, s2)
+                        }
+                    }
+                });
+                let (s0, s1) = r01?;
+                let s2 = r2?;
+                secrets.push((c0.alg_id(), s0));
+                secrets.push((c1.alg_id(), s1));
+                secrets.push((c2.alg_id(), s2));
+                ct_refs.push((c0.alg_id(), *ct0));
+                ct_refs.push((c1.alg_id(), *ct1));
+                ct_refs.push((c2.alg_id(), *ct2));
+                true
+            } else {
+                false
+            };
+            #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
             let ran_parallel = false;
 
             if !ran_parallel {
                 for (comp, &ct_bytes) in comps.iter().zip(comp_cts.iter()) {
                     let alg = comp.alg_id();
-                    let ss = comp.decapsulate(reject_seed, ct_bytes)?;
-                    secrets.push((alg, Zeroizing::new(ss)));
+                    let ss = if allow_parallel {
+                        comp.decapsulate(reject_seed, ct_bytes)?
+                    } else {
+                        comp.decapsulate_serial(reject_seed, ct_bytes)?
+                    };
+                    secrets.push((alg, ss));
                     ct_refs.push((alg, ct_bytes));
                 }
             }
@@ -550,45 +635,68 @@ pub fn encapsulate<S: HybridKemSuite, R: CtaiRng>(
             let mut secrets: Vec<(AlgId, Zeroizing<Vec<u8>>)> =
                 Vec::with_capacity(S::KEM_ALGS.len());
 
-            #[cfg(feature = "std")]
-            let ran_parallel =
-                if let ([a0, a1, a2], [pk0, pk1, pk2]) = (S::KEM_ALGS, comp_pks.as_slice()) {
-                    // Draw component randomness in exact canonical sequential order first
-                    let r0 = draw_encap_rand(*a0, rng)?;
-                    let r1 = draw_encap_rand(*a1, rng)?;
-                    let r2 = draw_encap_rand(*a2, rng)?;
-                    type EncapPair = ((Vec<u8>, Vec<u8>), (Vec<u8>, Vec<u8>));
-                    let (res01, res2) = std::thread::scope(|scope| {
-                        let h = scope.spawn(move || -> Result<EncapPair, CtaiError> {
+            #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+            let ran_parallel = if std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                > 1
+                && let ([a0, a1, a2], [pk0, pk1, pk2]) = (S::KEM_ALGS, comp_pks.as_slice())
+            {
+                // Draw component randomness in exact canonical sequential order first
+                let r0 = draw_encap_rand(*a0, rng)?;
+                let r1 = draw_encap_rand(*a1, rng)?;
+                let r2 = draw_encap_rand(*a2, rng)?;
+                let r0_ref = &r0;
+                let r1_ref = &r1;
+                type EncapCompOut = (Vec<u8>, Zeroizing<Vec<u8>>);
+                type EncapPair = (EncapCompOut, EncapCompOut);
+                let (res01, res2) = std::thread::scope(|scope| {
+                    let spawn_res = std::thread::Builder::new().spawn_scoped(
+                        scope,
+                        move || -> Result<EncapPair, CtaiError> {
                             let _dit = DitGuard::enter();
-                            let e0 = encapsulate_component_with_rand(*a0, pk0, &r0)?;
-                            let e1 = encapsulate_component_with_rand(*a1, pk1, &r1)?;
+                            let e0 = encapsulate_component_with_rand(*a0, pk0, r0_ref)?;
+                            let e1 = encapsulate_component_with_rand(*a1, pk1, r1_ref)?;
                             Ok((e0, e1))
-                        });
-                        let e2 = encapsulate_component_with_rand(*a2, pk2, &r2);
-                        let j01 = h.join().unwrap_or(Err(CtaiError::FaultDetected));
-                        (j01, e2)
-                    });
-                    let ((ct0, ss0), (ct1, ss1)) = res01?;
-                    let (ct2, ss2) = res2?;
-                    cts_owned.push((*a0, ct0));
-                    cts_owned.push((*a1, ct1));
-                    cts_owned.push((*a2, ct2));
-                    secrets.push((*a0, Zeroizing::new(ss0)));
-                    secrets.push((*a1, Zeroizing::new(ss1)));
-                    secrets.push((*a2, Zeroizing::new(ss2)));
-                    true
-                } else {
-                    false
-                };
-            #[cfg(not(feature = "std"))]
+                        },
+                    );
+                    match spawn_res {
+                        Ok(h) => {
+                            let e2 = encapsulate_component_with_rand(*a2, pk2, &r2);
+                            let j01 = h.join().unwrap_or(Err(CtaiError::FaultDetected));
+                            (j01, e2)
+                        }
+                        Err(_) => {
+                            let j01 = (|| -> Result<EncapPair, CtaiError> {
+                                let e0 = encapsulate_component_with_rand(*a0, pk0, r0_ref)?;
+                                let e1 = encapsulate_component_with_rand(*a1, pk1, r1_ref)?;
+                                Ok((e0, e1))
+                            })();
+                            let e2 = encapsulate_component_with_rand(*a2, pk2, &r2);
+                            (j01, e2)
+                        }
+                    }
+                });
+                let ((ct0, ss0), (ct1, ss1)) = res01?;
+                let (ct2, ss2) = res2?;
+                cts_owned.push((*a0, ct0));
+                cts_owned.push((*a1, ct1));
+                cts_owned.push((*a2, ct2));
+                secrets.push((*a0, ss0));
+                secrets.push((*a1, ss1));
+                secrets.push((*a2, ss2));
+                true
+            } else {
+                false
+            };
+            #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
             let ran_parallel = false;
 
             if !ran_parallel {
                 for (&alg, pk_bytes) in S::KEM_ALGS.iter().zip(comp_pks.iter()) {
                     let (ct, ss) = encapsulate_component(alg, pk_bytes, rng)?;
                     cts_owned.push((alg, ct));
-                    secrets.push((alg, Zeroizing::new(ss)));
+                    secrets.push((alg, ss));
                 }
             }
 
@@ -677,7 +785,7 @@ pub fn decapsulate<S: HybridKemSuite>(
                     alg,
                     ct_bytes,
                 )?;
-                secrets.push((alg, Zeroizing::new(ss)));
+                secrets.push((alg, ss));
                 ct_refs.push((alg, ct_bytes));
             }
             reject_seed.zeroize();
@@ -861,7 +969,7 @@ fn derive_component_pk(
     }
 }
 
-#[cfg(feature = "std")]
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 #[derive(Zeroize, ZeroizeOnDrop)]
 enum EncapRand {
     X25519([u8; 32]),
@@ -871,78 +979,84 @@ enum EncapRand {
     Frodo([u8; FRODO1344_MU_BYTES], [u8; FRODO1344_SALT_BYTES]),
 }
 
-#[cfg(feature = "std")]
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 fn draw_encap_rand<R: CtaiRng>(alg: AlgId, rng: &mut R) -> Result<EncapRand, CtaiError> {
     match alg {
         AlgId::X25519 => {
-            let mut eph = [0u8; 32];
-            rng.fill_bytes(&mut eph)?;
-            Ok(EncapRand::X25519(eph))
+            let mut eph = Zeroizing::new([0u8; 32]);
+            rng.fill_bytes(&mut *eph)?;
+            Ok(EncapRand::X25519(*eph))
         }
         AlgId::X448 => {
-            let mut eph = [0u8; 56];
-            rng.fill_bytes(&mut eph)?;
-            Ok(EncapRand::X448(eph))
+            let mut eph = Zeroizing::new([0u8; 56]);
+            rng.fill_bytes(&mut *eph)?;
+            Ok(EncapRand::X448(*eph))
         }
         AlgId::MlKem1024 | AlgId::MlKem768 => {
-            let mut r = [0u8; MLKEM_ENCAP_RAND_BYTES];
-            rng.fill_bytes(&mut r)?;
-            Ok(EncapRand::MlKem(r))
+            let mut r = Zeroizing::new([0u8; MLKEM_ENCAP_RAND_BYTES]);
+            rng.fill_bytes(&mut *r)?;
+            Ok(EncapRand::MlKem(*r))
         }
         AlgId::Hqc256 => {
-            let mut msg = [0u8; HQC256_MSG_BYTES];
-            let mut salt = [0u8; HQC256_SALT_BYTES];
-            rng.fill_bytes(&mut msg)?;
-            rng.fill_bytes(&mut salt)?;
-            Ok(EncapRand::Hqc(msg, salt))
+            let mut msg = Zeroizing::new([0u8; HQC256_MSG_BYTES]);
+            let mut salt = Zeroizing::new([0u8; HQC256_SALT_BYTES]);
+            rng.fill_bytes(&mut *msg)?;
+            rng.fill_bytes(&mut *salt)?;
+            Ok(EncapRand::Hqc(*msg, *salt))
         }
         AlgId::FrodoKem1344Shake => {
-            let mut mu = [0u8; FRODO1344_MU_BYTES];
-            let mut salt = [0u8; FRODO1344_SALT_BYTES];
-            rng.fill_bytes(&mut mu)?;
-            rng.fill_bytes(&mut salt)?;
-            Ok(EncapRand::Frodo(mu, salt))
+            let mut mu = Zeroizing::new([0u8; FRODO1344_MU_BYTES]);
+            let mut salt = Zeroizing::new([0u8; FRODO1344_SALT_BYTES]);
+            rng.fill_bytes(&mut *mu)?;
+            rng.fill_bytes(&mut *salt)?;
+            Ok(EncapRand::Frodo(*mu, *salt))
         }
         _ => Err(CtaiError::MalformedHeader),
     }
 }
 
-#[cfg(feature = "std")]
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 fn encapsulate_component_with_rand(
     alg: AlgId,
     pk_bytes: &[u8],
     rand: &EncapRand,
-) -> Result<(Vec<u8>, Vec<u8>), CtaiError> {
+) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), CtaiError> {
     match (alg, rand) {
         (AlgId::X25519, EncapRand::X25519(eph)) => {
             let pk: [u8; 32] = pk_bytes
                 .try_into()
                 .map_err(|_| CtaiError::InvalidKeyLength)?;
-            let (ct, ss) = X25519DhKem::encapsulate_deterministic(&pk, eph)?;
-            Ok((ct.to_vec(), ss.to_vec()))
+            let (ct, ss_raw) = X25519DhKem::encapsulate_deterministic(&pk, eph)?;
+            let ss = Zeroizing::new(ss_raw);
+            Ok((ct.to_vec(), Zeroizing::new(ss.to_vec())))
         }
         (AlgId::X448, EncapRand::X448(eph)) => {
             let pk: [u8; 56] = pk_bytes
                 .try_into()
                 .map_err(|_| CtaiError::InvalidKeyLength)?;
-            let (ct, ss) = X448DhKem::encapsulate_deterministic(&pk, eph)?;
-            Ok((ct.to_vec(), ss.to_vec()))
+            let (ct, ss_raw) = X448DhKem::encapsulate_deterministic(&pk, eph)?;
+            let ss = Zeroizing::new(ss_raw);
+            Ok((ct.to_vec(), Zeroizing::new(ss.to_vec())))
         }
         (AlgId::MlKem1024, EncapRand::MlKem(r)) => {
-            let (ct, ss) = MlKem1024Kem::encapsulate_deterministic(pk_bytes, r)?;
-            Ok((ct, ss.to_vec()))
+            let (ct, ss_raw) = MlKem1024Kem::encapsulate_deterministic(pk_bytes, r)?;
+            let ss = Zeroizing::new(ss_raw);
+            Ok((ct, Zeroizing::new(ss.to_vec())))
         }
         (AlgId::MlKem768, EncapRand::MlKem(r)) => {
-            let (ct, ss) = MlKem768Kem::encapsulate_deterministic(pk_bytes, r)?;
-            Ok((ct, ss.to_vec()))
+            let (ct, ss_raw) = MlKem768Kem::encapsulate_deterministic(pk_bytes, r)?;
+            let ss = Zeroizing::new(ss_raw);
+            Ok((ct, Zeroizing::new(ss.to_vec())))
         }
         (AlgId::Hqc256, EncapRand::Hqc(msg, salt)) => {
-            let (ct, ss) = Hqc256Kem::encapsulate_deterministic(pk_bytes, msg, salt)?;
-            Ok((ct, ss.to_vec()))
+            let (ct, ss_raw) = Hqc256Kem::encapsulate_deterministic(pk_bytes, msg, salt)?;
+            let ss = Zeroizing::new(ss_raw);
+            Ok((ct, Zeroizing::new(ss.to_vec())))
         }
         (AlgId::FrodoKem1344Shake, EncapRand::Frodo(mu, salt)) => {
-            let (ct, ss) = FrodoKem1344Shake::encapsulate_deterministic(pk_bytes, mu, salt)?;
-            Ok((ct, ss.to_vec()))
+            let (ct, ss_raw) = FrodoKem1344Shake::encapsulate_deterministic(pk_bytes, mu, salt)?;
+            let ss = Zeroizing::new(ss_raw);
+            Ok((ct, Zeroizing::new(ss.to_vec())))
         }
         _ => Err(CtaiError::MalformedHeader),
     }
@@ -952,7 +1066,7 @@ fn encapsulate_component<R: CtaiRng>(
     alg: AlgId,
     pk_bytes: &[u8],
     rng: &mut R,
-) -> Result<(Vec<u8>, Vec<u8>), CtaiError> {
+) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), CtaiError> {
     match alg {
         AlgId::X25519 => {
             let pk: [u8; 32] = pk_bytes
@@ -960,9 +1074,10 @@ fn encapsulate_component<R: CtaiRng>(
                 .map_err(|_| CtaiError::InvalidKeyLength)?;
             let mut eph = Zeroizing::new([0u8; 32]);
             rng.fill_bytes(&mut *eph)?;
-            let (ct, ss) = X25519DhKem::encapsulate_deterministic(&pk, &eph)?;
+            let (ct, ss_raw) = X25519DhKem::encapsulate_deterministic(&pk, &eph)?;
             eph.zeroize();
-            Ok((ct.to_vec(), ss.to_vec()))
+            let ss = Zeroizing::new(ss_raw);
+            Ok((ct.to_vec(), Zeroizing::new(ss.to_vec())))
         }
         AlgId::X448 => {
             let pk: [u8; 56] = pk_bytes
@@ -970,43 +1085,48 @@ fn encapsulate_component<R: CtaiRng>(
                 .map_err(|_| CtaiError::InvalidKeyLength)?;
             let mut eph = Zeroizing::new([0u8; 56]);
             rng.fill_bytes(&mut *eph)?;
-            let (ct, ss) = X448DhKem::encapsulate_deterministic(&pk, &eph)?;
+            let (ct, ss_raw) = X448DhKem::encapsulate_deterministic(&pk, &eph)?;
             eph.zeroize();
-            Ok((ct.to_vec(), ss.to_vec()))
+            let ss = Zeroizing::new(ss_raw);
+            Ok((ct.to_vec(), Zeroizing::new(ss.to_vec())))
         }
         AlgId::MlKem1024 => {
             let mut rand = Zeroizing::new([0u8; MLKEM_ENCAP_RAND_BYTES]);
             rng.fill_bytes(&mut *rand)?;
-            let (ct, ss) = MlKem1024Kem::encapsulate_deterministic(pk_bytes, &rand)?;
+            let (ct, ss_raw) = MlKem1024Kem::encapsulate_deterministic(pk_bytes, &rand)?;
             rand.zeroize();
-            Ok((ct, ss.to_vec()))
+            let ss = Zeroizing::new(ss_raw);
+            Ok((ct, Zeroizing::new(ss.to_vec())))
         }
         AlgId::MlKem768 => {
             let mut rand = Zeroizing::new([0u8; MLKEM_ENCAP_RAND_BYTES]);
             rng.fill_bytes(&mut *rand)?;
-            let (ct, ss) = MlKem768Kem::encapsulate_deterministic(pk_bytes, &rand)?;
+            let (ct, ss_raw) = MlKem768Kem::encapsulate_deterministic(pk_bytes, &rand)?;
             rand.zeroize();
-            Ok((ct, ss.to_vec()))
+            let ss = Zeroizing::new(ss_raw);
+            Ok((ct, Zeroizing::new(ss.to_vec())))
         }
         AlgId::Hqc256 => {
             let mut msg = Zeroizing::new([0u8; HQC256_MSG_BYTES]);
             let mut salt = Zeroizing::new([0u8; HQC256_SALT_BYTES]);
             rng.fill_bytes(&mut *msg)?;
             rng.fill_bytes(&mut *salt)?;
-            let (ct, ss) = Hqc256Kem::encapsulate_deterministic(pk_bytes, &msg, &salt)?;
+            let (ct, ss_raw) = Hqc256Kem::encapsulate_deterministic(pk_bytes, &msg, &salt)?;
             msg.zeroize();
             salt.zeroize();
-            Ok((ct, ss.to_vec()))
+            let ss = Zeroizing::new(ss_raw);
+            Ok((ct, Zeroizing::new(ss.to_vec())))
         }
         AlgId::FrodoKem1344Shake => {
             let mut mu = Zeroizing::new([0u8; FRODO1344_MU_BYTES]);
             let mut salt = Zeroizing::new([0u8; FRODO1344_SALT_BYTES]);
             rng.fill_bytes(&mut *mu)?;
             rng.fill_bytes(&mut *salt)?;
-            let (ct, ss) = FrodoKem1344Shake::encapsulate_deterministic(pk_bytes, &mu, &salt)?;
+            let (ct, ss_raw) = FrodoKem1344Shake::encapsulate_deterministic(pk_bytes, &mu, &salt)?;
             mu.zeroize();
             salt.zeroize();
-            Ok((ct, ss.to_vec()))
+            let ss = Zeroizing::new(ss_raw);
+            Ok((ct, Zeroizing::new(ss.to_vec())))
         }
         _ => Err(CtaiError::MalformedHeader),
     }
@@ -1019,7 +1139,7 @@ fn decapsulate_component(
     epoch: u32,
     alg: AlgId,
     ct_bytes: &[u8],
-) -> Result<Vec<u8>, CtaiError> {
+) -> Result<Zeroizing<Vec<u8>>, CtaiError> {
     match alg {
         AlgId::X25519 => {
             let ct: [u8; 32] = ct_bytes
@@ -1027,9 +1147,9 @@ fn decapsulate_component(
                 .map_err(|_| CtaiError::InvalidKeyLength)?;
             let mut s = Zeroizing::new([0u8; 32]);
             expand_seed(root_seed, suite_id, epoch, alg, 0x00, &mut *s)?;
-            let ss = X25519DhKem::decapsulate(&s, reject_seed, &ct);
+            let ss = Zeroizing::new(X25519DhKem::decapsulate(&s, reject_seed, &ct));
             s.zeroize();
-            Ok(ss.to_vec())
+            Ok(Zeroizing::new(ss.to_vec()))
         }
         AlgId::X448 => {
             let ct: [u8; 56] = ct_bytes
@@ -1037,37 +1157,37 @@ fn decapsulate_component(
                 .map_err(|_| CtaiError::InvalidKeyLength)?;
             let mut s = Zeroizing::new([0u8; 56]);
             expand_seed(root_seed, suite_id, epoch, alg, 0x00, &mut *s)?;
-            let ss = X448DhKem::decapsulate(&s, reject_seed, &ct);
+            let ss = Zeroizing::new(X448DhKem::decapsulate(&s, reject_seed, &ct));
             s.zeroize();
-            Ok(ss.to_vec())
+            Ok(Zeroizing::new(ss.to_vec()))
         }
         AlgId::MlKem1024 => {
             let mut s = Zeroizing::new([0u8; MLKEM_SEED_BYTES]);
             expand_seed(root_seed, suite_id, epoch, alg, 0x00, &mut *s)?;
-            let ss = MlKem1024Kem::decapsulate_from_seed(&s, ct_bytes)?;
+            let ss = Zeroizing::new(MlKem1024Kem::decapsulate_from_seed(&s, ct_bytes)?);
             s.zeroize();
-            Ok(ss.to_vec())
+            Ok(Zeroizing::new(ss.to_vec()))
         }
         AlgId::MlKem768 => {
             let mut s = Zeroizing::new([0u8; MLKEM_SEED_BYTES]);
             expand_seed(root_seed, suite_id, epoch, alg, 0x00, &mut *s)?;
-            let ss = MlKem768Kem::decapsulate_from_seed(&s, ct_bytes)?;
+            let ss = Zeroizing::new(MlKem768Kem::decapsulate_from_seed(&s, ct_bytes)?);
             s.zeroize();
-            Ok(ss.to_vec())
+            Ok(Zeroizing::new(ss.to_vec()))
         }
         AlgId::Hqc256 => {
             let mut s = Zeroizing::new([0u8; HQC256_SEED_BYTES]);
             expand_seed(root_seed, suite_id, epoch, alg, 0x00, &mut *s)?;
-            let ss = Hqc256Kem::decapsulate_from_seed(&s, ct_bytes)?;
+            let ss = Zeroizing::new(Hqc256Kem::decapsulate_from_seed(&s, ct_bytes)?);
             s.zeroize();
-            Ok(ss.to_vec())
+            Ok(Zeroizing::new(ss.to_vec()))
         }
         AlgId::FrodoKem1344Shake => {
             let mut s = Zeroizing::new([0u8; FRODO1344_SEED_BYTES]);
             expand_seed(root_seed, suite_id, epoch, alg, 0x00, &mut *s)?;
-            let ss = FrodoKem1344Shake::decapsulate_from_seed(&s, ct_bytes)?;
+            let ss = Zeroizing::new(FrodoKem1344Shake::decapsulate_from_seed(&s, ct_bytes)?);
             s.zeroize();
-            Ok(ss.to_vec())
+            Ok(Zeroizing::new(ss.to_vec()))
         }
         _ => Err(CtaiError::MalformedHeader),
     }
@@ -1219,11 +1339,11 @@ fn combine_two_stage(
     outer.update(KEM_BIND_DOMAIN);
     outer.update(&*s_xor);
     outer.update(transcript);
-    let mut ss_master = [0u8; 64];
-    outer.finalize_xof(&mut ss_master);
+    let mut ss_master = Zeroizing::new([0u8; 64]);
+    outer.finalize_xof(&mut *ss_master);
     s_xor.zeroize();
 
-    Ok(SharedSecretMaster::from_64(ss_master))
+    Ok(SharedSecretMaster::from_64(*ss_master))
 }
 
 fn bind_xwing_ss(ss_xwing: &[u8; 32], transcript: &[u8]) -> SharedSecretMaster {
@@ -1231,9 +1351,9 @@ fn bind_xwing_ss(ss_xwing: &[u8; 32], transcript: &[u8]) -> SharedSecretMaster {
     outer.update(KEM_BIND_DOMAIN);
     outer.update(ss_xwing);
     outer.update(transcript);
-    let mut ss_master = [0u8; 64];
-    outer.finalize_xof(&mut ss_master);
-    SharedSecretMaster::from_64(ss_master)
+    let mut ss_master = Zeroizing::new([0u8; 64]);
+    outer.finalize_xof(&mut *ss_master);
+    SharedSecretMaster::from_64(*ss_master)
 }
 
 fn read_u16_be(cursor: &mut &[u8]) -> Result<u16, CtaiError> {

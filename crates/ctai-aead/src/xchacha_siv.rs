@@ -62,8 +62,11 @@ impl XChaCha20SivSession {
         aad_parts: &[&[u8]],
         plaintext: &[u8],
         out_siv: &mut [u8; XCHACHA_SIV_TAG_BYTES],
-    ) {
-        let aad_len: usize = aad_parts.iter().map(|p| p.len()).sum();
+    ) -> Result<(), CtaiError> {
+        let aad_len: usize = aad_parts
+            .iter()
+            .try_fold(0usize, |acc, p| acc.checked_add(p.len()))
+            .ok_or(CtaiError::MalformedHeader)?;
         let mut hasher = self.mac_state.hasher();
         hasher.update(&(XCHACHA_SIV_NONCE_BYTES as u16).to_be_bytes());
         hasher.update(nonce);
@@ -74,6 +77,7 @@ impl XChaCha20SivSession {
         hasher.update(&(plaintext.len() as u64).to_be_bytes());
         hasher.update(plaintext);
         hasher.finalize(out_siv);
+        Ok(())
     }
 
     /// Encrypts `buffer` in-place (zero heap allocation) and returns `siv_tag`.
@@ -82,12 +86,12 @@ impl XChaCha20SivSession {
         nonce: &[u8; XCHACHA_SIV_NONCE_BYTES],
         aad_parts: &[&[u8]],
         buffer: &mut [u8],
-    ) -> [u8; XCHACHA_SIV_TAG_BYTES] {
+    ) -> Result<[u8; XCHACHA_SIV_TAG_BYTES], CtaiError> {
         let mut siv = [0u8; XCHACHA_SIV_TAG_BYTES];
-        self.compute_siv_parts_into(nonce, aad_parts, buffer, &mut siv);
+        self.compute_siv_parts_into(nonce, aad_parts, buffer, &mut siv)?;
         let mut cipher = XChaCha20::new((&self.k_enc).into(), (&siv).into());
         cipher.apply_keystream(buffer);
-        siv
+        Ok(siv)
     }
 
     /// Unconditionally decrypts `buffer` in-place (zero heap allocation) and returns constant-time tag validity.
@@ -97,13 +101,16 @@ impl XChaCha20SivSession {
         aad_parts: &[&[u8]],
         buffer: &mut [u8],
         tag: &[u8; XCHACHA_SIV_TAG_BYTES],
-    ) -> Choice {
+    ) -> Result<Choice, CtaiError> {
         let mut cipher = XChaCha20::new((&self.k_enc).into(), tag.into());
         cipher.apply_keystream(buffer);
 
         let mut expected_siv = Zeroizing::new([0u8; XCHACHA_SIV_TAG_BYTES]);
-        self.compute_siv_parts_into(nonce, aad_parts, buffer, &mut expected_siv);
-        expected_siv.ct_eq(tag)
+        if let Err(e) = self.compute_siv_parts_into(nonce, aad_parts, buffer, &mut expected_siv) {
+            buffer.zeroize();
+            return Err(e);
+        }
+        Ok(expected_siv.ct_eq(tag))
     }
 
     /// Encrypts `plaintext` directly into `out_buf` (appending ciphertext) and returns `siv_tag`.
@@ -113,9 +120,9 @@ impl XChaCha20SivSession {
         aad_parts: &[&[u8]],
         plaintext: &[u8],
         out_buf: &mut Vec<u8>,
-    ) -> [u8; XCHACHA_SIV_TAG_BYTES] {
+    ) -> Result<[u8; XCHACHA_SIV_TAG_BYTES], CtaiError> {
         let mut siv = [0u8; XCHACHA_SIV_TAG_BYTES];
-        self.compute_siv_parts_into(nonce, aad_parts, plaintext, &mut siv);
+        self.compute_siv_parts_into(nonce, aad_parts, plaintext, &mut siv)?;
 
         let start = out_buf.len();
         out_buf.extend_from_slice(plaintext);
@@ -123,7 +130,7 @@ impl XChaCha20SivSession {
             let mut cipher = XChaCha20::new((&self.k_enc).into(), (&siv).into());
             cipher.apply_keystream(ct_slice);
         }
-        siv
+        Ok(siv)
     }
 
     /// Encrypts `plaintext` with multi-part AAD returning `(ciphertext, siv_tag)`.
@@ -132,10 +139,11 @@ impl XChaCha20SivSession {
         nonce: &[u8; XCHACHA_SIV_NONCE_BYTES],
         aad_parts: &[&[u8]],
         plaintext: &[u8],
-    ) -> (Vec<u8>, [u8; XCHACHA_SIV_TAG_BYTES]) {
+    ) -> Result<(Vec<u8>, [u8; XCHACHA_SIV_TAG_BYTES]), CtaiError> {
+        let _dit = DitGuard::enter();
         let mut out = Vec::with_capacity(plaintext.len());
-        let siv = self.seal_into_parts(nonce, aad_parts, plaintext, &mut out);
-        (out, siv)
+        let siv = self.seal_into_parts(nonce, aad_parts, plaintext, &mut out)?;
+        Ok((out, siv))
     }
 
     /// Unconditionally decrypts `ciphertext` and verifies `tag` in constant time over multi-part AAD.
@@ -145,15 +153,10 @@ impl XChaCha20SivSession {
         aad_parts: &[&[u8]],
         ciphertext: &[u8],
         tag: &[u8; XCHACHA_SIV_TAG_BYTES],
-    ) -> (Zeroizing<Vec<u8>>, Choice) {
+    ) -> Result<(Zeroizing<Vec<u8>>, Choice), CtaiError> {
         let mut plaintext = Zeroizing::new(ciphertext.to_vec());
-        let mut cipher = XChaCha20::new((&self.k_enc).into(), tag.into());
-        cipher.apply_keystream(&mut plaintext);
-
-        let mut expected_siv = Zeroizing::new([0u8; XCHACHA_SIV_TAG_BYTES]);
-        self.compute_siv_parts_into(nonce, aad_parts, &plaintext, &mut expected_siv);
-        let ok = expected_siv.ct_eq(tag);
-        (plaintext, ok)
+        let ok = self.open_in_place_choice_parts(nonce, aad_parts, &mut plaintext, tag)?;
+        Ok((plaintext, ok))
     }
 }
 
@@ -167,7 +170,7 @@ pub fn xchacha20_siv_seal_detached(
 ) -> Result<(Vec<u8>, [u8; XCHACHA_SIV_TAG_BYTES]), CtaiError> {
     let _dit = DitGuard::enter();
     let session = XChaCha20SivSession::new(suite_id, k_root)?;
-    Ok(session.seal_detached_parts(nonce, &[aad], plaintext))
+    session.seal_detached_parts(nonce, &[aad], plaintext)
 }
 
 /// Internal helper performing unconditional `XChaCha20-SIV` decryption and returning
@@ -181,7 +184,7 @@ pub(crate) fn xchacha20_siv_open_detached_choice(
     tag: &[u8; XCHACHA_SIV_TAG_BYTES],
 ) -> Result<(Zeroizing<Vec<u8>>, Choice), CtaiError> {
     let session = XChaCha20SivSession::new(suite_id, k_root)?;
-    Ok(session.open_detached_choice_parts(nonce, &[aad], ciphertext, tag))
+    session.open_detached_choice_parts(nonce, &[aad], ciphertext, tag)
 }
 
 /// Decrypts and authenticates `ciphertext` under `XChaCha20-SIV`, wiping plaintext on failure.

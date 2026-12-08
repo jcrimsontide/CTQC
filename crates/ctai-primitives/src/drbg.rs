@@ -10,10 +10,8 @@
 //! Explicitly documented as defense-in-depth (distinct from NIST SP 800-90C formal
 //! certification); `CNSA-2.0-Strict (0x0301)` uses [`crate::cnsa_drbg::CnsaCtrDrbg`].
 
-use alloc::vec;
 use chacha20::ChaCha20;
 use chacha20::cipher::{KeyIvInit, StreamCipher};
-use keccak::Keccak;
 use sha2::{Digest, Sha512};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -106,13 +104,7 @@ impl Keccak1600SpongePrng {
         self.permute();
     }
 
-    fn squeeze_xor_and_forget(&mut self, dest: &mut [u8]) {
-        for chunk in dest.chunks_mut(SPONGE_RATE) {
-            for (dst, &src) in chunk.iter_mut().zip(self.state.iter()) {
-                *dst ^= src;
-            }
-            self.permute();
-        }
+    fn forget(&mut self) {
         // Mandatory forget(): zero entire 136-byte rate block and permute for backtracking resistance.
         for slot in self.state.iter_mut().take(SPONGE_RATE) {
             *slot = 0;
@@ -126,7 +118,7 @@ impl Keccak1600SpongePrng {
         for (lane, chunk) in lanes.iter_mut().zip(chunks.iter()) {
             *lane = u64::from_le_bytes(*chunk);
         }
-        Keccak::new().with_f1600(|f| f(&mut lanes));
+        crate::simd_accel::keccak_f1600(&mut lanes);
         let (chunks_mut, _) = self.state.as_chunks_mut::<8>();
         for (lane, chunk) in lanes.iter().zip(chunks_mut.iter_mut()) {
             *chunk = lane.to_le_bytes();
@@ -149,16 +141,6 @@ impl ChaCha20Fke {
     fn reseed(&mut self, entropy: &[u8]) {
         let digest = sha512_len_prefixed(b"CTAI-PRNG-C-RESEED-v2", &self.key, entropy);
         self.key.copy_from_slice(digest.split_at(32).0);
-    }
-
-    fn generate_and_erase(&mut self, dest: &mut [u8]) {
-        let nonce = [0u8; 12];
-        let mut cipher = ChaCha20::new(&self.key.into(), &nonce.into());
-        let mut next_key = [0u8; 32];
-        cipher.apply_keystream(&mut next_key);
-        cipher.apply_keystream(dest);
-        self.key.copy_from_slice(&next_key);
-        next_key.zeroize();
     }
 }
 
@@ -291,10 +273,14 @@ const FAST_DRBG_BUF_BYTES: usize = 4096;
 /// High-frequency buffered Fork-Safe Dual-PRNG (`CTAI-DRBG-v1`, `SPEC.md` §2.5).
 ///
 /// Uses the exact same independent `Keccak1600-SpongePRNG ⊕ ChaCha20-FKE` dual-generator
-/// architecture, `current_fork_epoch()` process-fork detection on every draw, and automatic
-/// `1 MiB` reseed interval as [`CtaiDrbg`], while amortizing OS entropy reseeds and dual-PRNG
-/// refills across a `4 KiB` forward-secure inline buffer (immediately wiping every consumed
-/// byte on draw for backtracking resistance).
+/// architecture, `current_fork_epoch()` process-fork detection on every draw, and strict
+/// `1 MiB` generated-byte automatic reseed bound as [`CtaiDrbg`], while amortizing OS entropy
+/// reads (`32 B` mixed into both generators on every `4 KiB` refill and on every direct
+/// `>= 4 KiB` draw) across a `4 KiB` forward-secure inline buffer (immediately wiping every
+/// consumed byte on draw for backtracking resistance).
+///
+/// Callers requiring per-draw prediction resistance or sub-`4 KiB` VM-snapshot divergence
+/// (especially when generating non-MRAE AEAD nonces) should use [`CtaiDrbg`].
 ///
 /// Deliberately omits `Clone` and `Debug` and zeroizes all state unconditionally on drop.
 #[derive(ZeroizeOnDrop)]
@@ -312,11 +298,14 @@ pub struct CtaiFastDrbg<E: EntropySource> {
     reseed_count: u64,
     #[zeroize(skip)]
     fork_epoch: (u32, u64),
+    #[zeroize(skip)]
+    mix_entropy_on_refill: bool,
 }
 
 impl<E: EntropySource> CtaiFastDrbg<E> {
     /// Instantiates a high-frequency buffered `CTAI-DRBG-v1` with two independent OS/HW
-    /// entropy reads (`64 B` + `32 B`).
+    /// entropy reads (`64 B` + `32 B`), mixing `32 B` of fresh entropy on every `4 KiB` refill
+    /// and every direct `>= 4 KiB` draw.
     pub fn new_from_entropy(mut entropy: E) -> Result<Self, CtaiError> {
         let _dit = DitGuard::enter();
         let mut seed_1 = Zeroizing::new([0u8; 64]);
@@ -336,6 +325,7 @@ impl<E: EntropySource> CtaiFastDrbg<E> {
             bytes_since_reseed: 0,
             reseed_count: 0,
             fork_epoch: current_fork_epoch(),
+            mix_entropy_on_refill: true,
         })
     }
 
@@ -356,6 +346,7 @@ impl<E: EntropySource> CtaiFastDrbg<E> {
             bytes_since_reseed: 0,
             reseed_count: 0,
             fork_epoch: current_fork_epoch(),
+            mix_entropy_on_refill: false,
         }
     }
 
@@ -389,11 +380,35 @@ impl<E: EntropySource> CtaiFastDrbg<E> {
         self.reseed_count
     }
 
+    #[inline]
+    fn mix_fresh_entropy(&mut self) -> Result<(), CtaiError> {
+        if self.mix_entropy_on_refill {
+            let mut fresh = Zeroizing::new([0u8; 32]);
+            self.entropy.fill_entropy(&mut *fresh)?;
+            self.keccak.absorb_reseed(&*fresh);
+            self.chacha.reseed(&*fresh);
+        }
+        Ok(())
+    }
+
     #[inline(never)]
-    fn refill_buf(&mut self) {
+    fn refill_buf(&mut self, already_reseeded: bool) -> Result<(), CtaiError> {
+        if self
+            .bytes_since_reseed
+            .saturating_add(FAST_DRBG_BUF_BYTES as u64)
+            > RESEED_INTERVAL_BYTES
+        {
+            self.reseed_with_additional(&[])?;
+        } else if !already_reseeded {
+            self.mix_fresh_entropy()?;
+        }
         self.buf.zeroize();
         xor_dual_stream(&mut self.keccak, &mut self.chacha, &mut self.buf);
         self.pos = 0;
+        self.bytes_since_reseed = self
+            .bytes_since_reseed
+            .saturating_add(FAST_DRBG_BUF_BYTES as u64);
+        Ok(())
     }
 }
 
@@ -407,11 +422,11 @@ impl<E: EntropySource> CtaiRng for CtaiFastDrbg<E> {
             return Ok(());
         }
 
-        let req_len = dest.len() as u64;
         let cur_epoch = current_fork_epoch();
-        let next_total = self.bytes_since_reseed.saturating_add(req_len);
-        if cur_epoch != self.fork_epoch || next_total > RESEED_INTERVAL_BYTES {
+        let mut reseeded = false;
+        if cur_epoch != self.fork_epoch {
             self.reseed_with_additional(&[])?;
+            reseeded = true;
         }
 
         let avail = FAST_DRBG_BUF_BYTES.saturating_sub(self.pos);
@@ -423,26 +438,41 @@ impl<E: EntropySource> CtaiRng for CtaiFastDrbg<E> {
                 src.zeroize();
             }
             self.pos = end;
-            self.bytes_since_reseed = self.bytes_since_reseed.saturating_add(req_len);
             return Ok(());
         }
 
         let _dit = DitGuard::enter();
-        let mut remaining = dest;
+        let (head, remaining) = dest.split_at_mut(avail);
         if avail > 0 {
-            let (head, tail) = remaining.split_at_mut(avail);
             if let Some(src) = self.buf.get_mut(self.pos..FAST_DRBG_BUF_BYTES) {
                 head.copy_from_slice(src);
                 src.zeroize();
             }
             self.pos = FAST_DRBG_BUF_BYTES;
-            remaining = tail;
         }
 
         if remaining.len() >= FAST_DRBG_BUF_BYTES {
+            let rem_len = remaining.len() as u64;
+            let prep = if self.bytes_since_reseed.saturating_add(rem_len) > RESEED_INTERVAL_BYTES {
+                self.reseed_with_additional(&[])
+            } else if !reseeded {
+                self.mix_fresh_entropy()
+            } else {
+                Ok(())
+            };
+            if let Err(e) = prep {
+                head.zeroize();
+                remaining.zeroize();
+                return Err(e);
+            }
             xor_dual_stream(&mut self.keccak, &mut self.chacha, remaining);
+            self.bytes_since_reseed = self.bytes_since_reseed.saturating_add(rem_len);
         } else if !remaining.is_empty() {
-            self.refill_buf();
+            if let Err(e) = self.refill_buf(reseeded) {
+                head.zeroize();
+                remaining.zeroize();
+                return Err(e);
+            }
             let take = remaining.len();
             if let Some(src) = self.buf.get_mut(..take) {
                 remaining.copy_from_slice(src);
@@ -451,35 +481,35 @@ impl<E: EntropySource> CtaiRng for CtaiFastDrbg<E> {
             self.pos = take;
         }
 
-        self.bytes_since_reseed = self.bytes_since_reseed.saturating_add(req_len);
         Ok(())
     }
 }
 
-/// Stack fast-path threshold for `xor_dual_stream` (`256 B` covers all nonces/seeds with 0 allocs).
-const STACK_STREAM_MAX: usize = 256;
-
+/// Streams `Keccak1600-SpongePRNG ⊕ ChaCha20-FKE` into `dest` using fixed stack chunks
+/// (zero heap allocations) while keeping both underlying keystreams disjoint from `dest`.
 fn xor_dual_stream(keccak: &mut Keccak1600SpongePrng, chacha: &mut ChaCha20Fke, dest: &mut [u8]) {
-    if dest.len() <= STACK_STREAM_MAX {
-        let mut g1 = Zeroizing::new([0u8; STACK_STREAM_MAX]);
-        let mut g2 = Zeroizing::new([0u8; STACK_STREAM_MAX]);
-        let len = dest.len();
-        if let (Some(g1_s), Some(g2_s)) = (g1.get_mut(..len), g2.get_mut(..len)) {
-            keccak.squeeze_xor_and_forget(g1_s);
-            chacha.generate_and_erase(g2_s);
-            for ((dst, &b1), &b2) in dest.iter_mut().zip(g1_s.iter()).zip(g2_s.iter()) {
+    let nonce = [0u8; 12];
+    let mut cipher = ChaCha20::new(&chacha.key.into(), &nonce.into());
+    let mut next_key = Zeroizing::new([0u8; 32]);
+    cipher.apply_keystream(&mut *next_key);
+
+    let mut g2 = Zeroizing::new([0u8; SPONGE_RATE]);
+    for chunk in dest.chunks_mut(SPONGE_RATE) {
+        if let Some(g2_slice) = g2.get_mut(..chunk.len()) {
+            g2_slice.fill(0);
+            cipher.apply_keystream(g2_slice);
+            for ((dst, &b1), &b2) in chunk
+                .iter_mut()
+                .zip(keccak.state.iter())
+                .zip(g2_slice.iter())
+            {
                 *dst = b1 ^ b2;
             }
-        }
-    } else {
-        let mut g1_buf = Zeroizing::new(vec![0u8; dest.len()]);
-        let mut g2_buf = Zeroizing::new(vec![0u8; dest.len()]);
-        keccak.squeeze_xor_and_forget(&mut g1_buf);
-        chacha.generate_and_erase(&mut g2_buf);
-        for ((dst, &b1), &b2) in dest.iter_mut().zip(g1_buf.iter()).zip(g2_buf.iter()) {
-            *dst = b1 ^ b2;
+            keccak.permute();
         }
     }
+    keccak.forget();
+    chacha.key.copy_from_slice(&*next_key);
 }
 
 fn sha512_len_prefixed(domain: &[u8], key_part: &[u8], data: &[u8]) -> Zeroizing<[u8; 64]> {
@@ -489,8 +519,9 @@ fn sha512_len_prefixed(domain: &[u8], key_part: &[u8], data: &[u8]) -> Zeroizing
     hasher.update(key_part);
     hasher.update(len_bytes);
     hasher.update(data);
-    let digest = hasher.finalize();
+    let mut digest = hasher.finalize();
     let mut out = Zeroizing::new([0u8; 64]);
     out.copy_from_slice(&digest);
+    digest.zeroize();
     out
 }

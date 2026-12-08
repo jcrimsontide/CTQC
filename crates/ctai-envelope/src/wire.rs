@@ -37,6 +37,8 @@ pub const FLAG_SESSION_KEY_PHASE: u16 = 0x0001;
 pub const FLAG_SESSION_HANDSHAKE: u16 = 0x0002;
 /// `0x05 = SessionChannel` flag bit 2 (`0x0004`): async Triple-Hedge PQ PCS rekey control frame.
 pub const FLAG_SESSION_REKEY: u16 = 0x0004;
+/// `0x05 = SessionChannel` flag bit 3 (`0x0008`): responder 1-RTT handshake confirmation flight.
+pub const FLAG_SESSION_HANDSHAKE_ACK: u16 = 0x0008;
 
 /// Critical TLV tag threshold: unknown tags `>= 0x8000` MUST be rejected (`SPEC.md` §2.6).
 pub const CRITICAL_TLV_THRESHOLD: u16 = 0x8000;
@@ -80,7 +82,10 @@ impl EnvelopeType {
             Self::Signed => FLAG_DETACHED_SIG,
             Self::StreamChunk | Self::MerkleBatchSigned => 0x0000,
             Self::SessionChannel => {
-                FLAG_SESSION_KEY_PHASE | FLAG_SESSION_HANDSHAKE | FLAG_SESSION_REKEY
+                FLAG_SESSION_KEY_PHASE
+                    | FLAG_SESSION_HANDSHAKE
+                    | FLAG_SESSION_REKEY
+                    | FLAG_SESSION_HANDSHAKE_ACK
             }
         }
     }

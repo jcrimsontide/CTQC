@@ -7,7 +7,7 @@
 //! - `ML-DSA-65` signs/verifies `M'` with `mldsa_ctx = Label`; `Ed25519` signs/verifies `M'` directly.
 
 use alloc::vec::Vec;
-use zeroize::ZeroizeOnDrop;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use ctai_primitives::CtaiError;
 use ctai_primitives::hash::sha512;
@@ -70,10 +70,13 @@ impl Rfc10073PreparedKey {
         ctx: &[u8],
         mldsa_rand: &[u8; MLDSA_SIGN_RAND_BYTES],
     ) -> Result<Vec<u8>, CtaiError> {
-        let composite = self.sign_deterministic_unverified(message, ctx, mldsa_rand)?;
-        verify_after_sign(&composite, |s| {
+        let mut composite = self.sign_deterministic_unverified(message, ctx, mldsa_rand)?;
+        if let Err(e) = verify_after_sign(&composite, |s| {
             Rfc10073MlDsa65Ed25519::verify(&self.pk_wire, message, ctx, s)
-        })?;
+        }) {
+            composite.zeroize();
+            return Err(e);
+        }
         Ok(composite)
     }
 

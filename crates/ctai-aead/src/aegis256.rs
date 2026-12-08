@@ -1,9 +1,11 @@
 //! Finalized RFC 10032 `AEGIS-256` + `TurboSHAKE256 CTX-384` committing AEAD
 //! (`#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`).
 //!
-//! Uses `aes::hazmat::cipher_round_par` to execute all 6 AES state-update rounds in parallel
-//! via hardware AES-NI (`x86_64`), ARMv8 Crypto (`aarch64`), or constant-time bit-sliced
-//! software (`fixslice`) on embedded/WASM targets — with zero `unsafe` code.
+//! Dispatches at runtime to the isolated AES-NI kernel in `ctai_primitives::simd_accel`
+//! on `x86_64` (unless `portable-scalar` is enabled), with `aes::hazmat::cipher_round_par`
+//! fallback for ARMv8 Crypto (`aarch64`), constant-time bit-sliced software (`fixslice`) on
+//! embedded/WASM targets, and `portable-scalar` builds — keeping `ctai-aead` strictly
+//! `#![forbid(unsafe_code)]`.
 //!
 //! For CTQC `0x0114` (`CTAI-Sovereign-Stream-AEGIS`), raw `AEGIS-256` tags are NEVER exposed on
 //! the wire: [`Aegis256Ctx384Session`] transforms the 32-byte `AEGIS-256` tag through a
@@ -27,6 +29,29 @@ pub const AEGIS256_RAW_TAG256_BYTES: usize = 32;
 pub const AEGIS256_CTX384_TAG_BYTES: usize = 48;
 
 const DOM_AEGIS_CTX: &[u8] = b"CTAI-AEGIS-CTX-v1";
+
+/// RFC 10032 §4.1 exclusive byte-length limit (`< 2^61` bytes so bit lengths never overflow `u64`).
+const AEGIS256_MAX_BYTES_EXCLUSIVE: u64 = 1u64 << 61;
+
+#[inline]
+fn checked_ad_parts_len(ad_parts: &[&[u8]]) -> Result<usize, CtaiError> {
+    let ad_len = ad_parts
+        .iter()
+        .try_fold(0usize, |acc, p| acc.checked_add(p.len()))
+        .ok_or(CtaiError::MalformedHeader)?;
+    if (ad_len as u64) >= AEGIS256_MAX_BYTES_EXCLUSIVE {
+        return Err(CtaiError::MalformedHeader);
+    }
+    Ok(ad_len)
+}
+
+#[inline]
+fn check_aegis_byte_limit(len_bytes: u64) -> Result<(), CtaiError> {
+    if len_bytes >= AEGIS256_MAX_BYTES_EXCLUSIVE {
+        return Err(CtaiError::MalformedHeader);
+    }
+    Ok(())
+}
 
 /// RFC 10032 §2 Fibonacci constant `C0`.
 const C0: [u8; 16] = [
@@ -78,7 +103,7 @@ impl Aegis256State {
     /// RFC 10032 §4.3 `Update(M)`: executes all 6 `AESRound` steps in parallel via `cipher_round_par`.
     #[inline]
     pub fn update(&mut self, m: &[u8; 16]) {
-        let s0_xor_m = xor16(&self.s[0], m);
+        let mut s0_xor_m = xor16(&self.s[0], m);
         let z = Block::default();
         let mut blocks = Block8::from([
             Block::from(self.s[5]),
@@ -90,7 +115,7 @@ impl Aegis256State {
             z,
             z,
         ]);
-        let rks = Block8::from([
+        let mut rks = Block8::from([
             Block::from(s0_xor_m),
             Block::from(self.s[1]),
             Block::from(self.s[2]),
@@ -103,6 +128,13 @@ impl Aegis256State {
         cipher_round_par(&mut blocks, &rks);
         for (dst, src) in self.s.iter_mut().zip(blocks.iter()) {
             dst.copy_from_slice(src.as_slice());
+        }
+        s0_xor_m.zeroize();
+        for blk in blocks.iter_mut() {
+            blk.as_mut_slice().zeroize();
+        }
+        for rk in rks.iter_mut() {
+            rk.as_mut_slice().zeroize();
         }
     }
 
@@ -119,8 +151,8 @@ impl Aegis256State {
         n0.copy_from_slice(n0_s);
         n1.copy_from_slice(n1_s);
 
-        let k0n0 = xor16(&k0, &n0);
-        let k1n1 = xor16(&k1, &n1);
+        let mut k0n0 = xor16(&k0, &n0);
+        let mut k1n1 = xor16(&k1, &n1);
         let mut st = Self {
             s: [k0n0, k1n1, C1, C0, xor16(&k0, &C0), xor16(&k1, &C1)],
         };
@@ -132,6 +164,8 @@ impl Aegis256State {
         }
         k0.zeroize();
         k1.zeroize();
+        k0n0.zeroize();
+        k1n1.zeroize();
         st
     }
 
@@ -142,13 +176,12 @@ impl Aegis256State {
     }
 
     /// Absorbs multi-part associated data as zero-padded 16-byte blocks (streaming, zero alloc).
-    pub fn absorb_ad_parts(&mut self, ad_parts: &[&[u8]]) -> u64 {
-        let mut total_bytes = 0u64;
+    pub fn absorb_ad_parts(&mut self, ad_parts: &[&[u8]]) -> Result<u64, CtaiError> {
+        let total_len = checked_ad_parts_len(ad_parts)?;
         let mut partial = [0u8; 16];
         let mut pos = 0usize;
 
         for &part in ad_parts {
-            total_bytes = total_bytes.saturating_add(part.len() as u64);
             let mut rem = part;
             if pos != 0 {
                 let take = (16 - pos).min(rem.len());
@@ -181,7 +214,8 @@ impl Aegis256State {
             }
             self.update(&partial);
         }
-        total_bytes
+        partial.zeroize();
+        Ok(total_len as u64)
     }
 
     /// Encrypts `buffer` in-place (RFC 10032 §4.6).
@@ -230,26 +264,41 @@ impl Aegis256State {
     }
 
     /// RFC 10032 §4.9 `Finalize(|ad|, |msg|)` returning `(tag128, tag256)`.
-    pub fn finalize_tags(&mut self, ad_len_bytes: u64, msg_len_bytes: u64) -> ([u8; 16], [u8; 32]) {
-        let ad_bits = ad_len_bytes.wrapping_mul(8);
-        let msg_bits = msg_len_bytes.wrapping_mul(8);
+    ///
+    /// Enforces RFC 10032 §4.1 length bounds (`ad_len_bytes < 2^61` and `msg_len_bytes < 2^61`).
+    pub fn finalize_tags(
+        &mut self,
+        ad_len_bytes: u64,
+        msg_len_bytes: u64,
+    ) -> Result<([u8; 16], [u8; 32]), CtaiError> {
+        check_aegis_byte_limit(ad_len_bytes)?;
+        check_aegis_byte_limit(msg_len_bytes)?;
+        let ad_bits = ad_len_bytes
+            .checked_mul(8)
+            .ok_or(CtaiError::MalformedHeader)?;
+        let msg_bits = msg_len_bytes
+            .checked_mul(8)
+            .ok_or(CtaiError::MalformedHeader)?;
         let mut len_blk = [0u8; 16];
         let (lo, hi) = len_blk.split_at_mut(8);
         lo.copy_from_slice(&ad_bits.to_le_bytes());
         hi.copy_from_slice(&msg_bits.to_le_bytes());
 
-        let t = xor16(&self.s[3], &len_blk);
+        let mut t = xor16(&self.s[3], &len_blk);
         for _ in 0..7 {
             self.update(&t);
         }
-        let t0 = xor16(&xor16(&self.s[0], &self.s[1]), &self.s[2]);
-        let t1 = xor16(&xor16(&self.s[3], &self.s[4]), &self.s[5]);
+        t.zeroize();
+        let mut t0 = xor16(&xor16(&self.s[0], &self.s[1]), &self.s[2]);
+        let mut t1 = xor16(&xor16(&self.s[3], &self.s[4]), &self.s[5]);
         let tag128 = xor16(&t0, &t1);
         let mut tag256 = [0u8; 32];
         let (a, b) = tag256.split_at_mut(16);
         a.copy_from_slice(&t0);
         b.copy_from_slice(&t1);
-        (tag128, tag256)
+        t0.zeroize();
+        t1.zeroize();
+        Ok((tag128, tag256))
     }
 }
 
@@ -257,22 +306,26 @@ impl Aegis256State {
 ///
 /// Exposed for RFC 10032 Appendix A.3 KAT verification; CTQC wire suites MUST always use
 /// [`Aegis256Ctx384Session`] (`CTX-384` committing tags).
+#[doc(hidden)]
 pub fn raw_aegis256_encrypt_in_place(
     key: &[u8; AEGIS256_KEY_BYTES],
     nonce: &[u8; AEGIS256_NONCE_BYTES],
     ad: &[u8],
     buffer: &mut [u8],
-) -> ([u8; 16], [u8; 32]) {
+) -> Result<([u8; 16], [u8; 32]), CtaiError> {
+    let _ = checked_ad_parts_len(&[ad])?;
+    check_aegis_byte_limit(buffer.len() as u64)?;
     if let Some(tags) = aegis256_encrypt_hw(key, nonce, &[ad], buffer) {
-        return tags;
+        return Ok(tags);
     }
     let mut st = Aegis256State::init(key, nonce);
-    let ad_bytes = st.absorb_ad_parts(&[ad]);
+    let ad_bytes = st.absorb_ad_parts(&[ad])?;
     st.encrypt_in_place(buffer);
     st.finalize_tags(ad_bytes, buffer.len() as u64)
 }
 
 /// Raw RFC 10032 `AEGIS-256` detached in-place decryption verifying 256-bit tag in constant time.
+#[doc(hidden)]
 pub fn raw_aegis256_decrypt_in_place_256(
     key: &[u8; AEGIS256_KEY_BYTES],
     nonce: &[u8; AEGIS256_NONCE_BYTES],
@@ -280,14 +333,34 @@ pub fn raw_aegis256_decrypt_in_place_256(
     buffer: &mut [u8],
     tag256: &[u8; 32],
 ) -> Result<(), CtaiError> {
-    let (_, expected) = if let Some(tags) = aegis256_decrypt_hw(key, nonce, &[ad], buffer) {
+    if checked_ad_parts_len(&[ad]).is_err() || check_aegis_byte_limit(buffer.len() as u64).is_err()
+    {
+        buffer.zeroize();
+        return Err(CtaiError::MalformedHeader);
+    }
+    let (mut tag128, expected) = if let Some(tags) = aegis256_decrypt_hw(key, nonce, &[ad], buffer)
+    {
         tags
     } else {
         let mut st = Aegis256State::init(key, nonce);
-        let ad_bytes = st.absorb_ad_parts(&[ad]);
+        let ad_bytes = match st.absorb_ad_parts(&[ad]) {
+            Ok(n) => n,
+            Err(e) => {
+                buffer.zeroize();
+                return Err(e);
+            }
+        };
         st.decrypt_in_place(buffer);
-        st.finalize_tags(ad_bytes, buffer.len() as u64)
+        match st.finalize_tags(ad_bytes, buffer.len() as u64) {
+            Ok(tags) => tags,
+            Err(e) => {
+                buffer.zeroize();
+                return Err(e);
+            }
+        }
     };
+    tag128.zeroize();
+    let expected = Zeroizing::new(expected);
     if bool::from(expected.ct_eq(tag256)) {
         Ok(())
     } else {
@@ -326,7 +399,7 @@ impl Aegis256Ctx384Session {
         ad_parts: &[&[u8]],
         raw_tag256: &[u8; AEGIS256_RAW_TAG256_BYTES],
     ) -> Result<[u8; AEGIS256_CTX384_TAG_BYTES], CtaiError> {
-        let ad_len: usize = ad_parts.iter().map(|p| p.len()).sum();
+        let ad_len = checked_ad_parts_len(ad_parts)?;
         let mut h = self.ctx_state.hasher();
         h.update(&self.suite_id_be);
         h.update(nonce);
@@ -348,15 +421,18 @@ impl Aegis256Ctx384Session {
         buffer: &mut [u8],
     ) -> Result<[u8; AEGIS256_CTX384_TAG_BYTES], CtaiError> {
         let _dit = DitGuard::enter();
-        let (_, raw_tag256) =
+        let _ = checked_ad_parts_len(ad_parts)?;
+        check_aegis_byte_limit(buffer.len() as u64)?;
+        let (mut tag128, raw_tag256) =
             if let Some(tags) = aegis256_encrypt_hw(&self.key, nonce, ad_parts, buffer) {
                 tags
             } else {
                 let mut st = Aegis256State::init(&self.key, nonce);
-                let ad_bytes = st.absorb_ad_parts(ad_parts);
+                let ad_bytes = st.absorb_ad_parts(ad_parts)?;
                 st.encrypt_in_place(buffer);
-                st.finalize_tags(ad_bytes, buffer.len() as u64)
+                st.finalize_tags(ad_bytes, buffer.len() as u64)?
             };
+        tag128.zeroize();
         let raw_tag256 = Zeroizing::new(raw_tag256);
         self.compute_ctx384(nonce, ad_parts, &raw_tag256)
     }
@@ -370,17 +446,42 @@ impl Aegis256Ctx384Session {
         ctx_tag: &[u8; AEGIS256_CTX384_TAG_BYTES],
     ) -> Result<(), CtaiError> {
         let _dit = DitGuard::enter();
-        let (_, raw_tag256) =
+        if checked_ad_parts_len(ad_parts).is_err()
+            || check_aegis_byte_limit(buffer.len() as u64).is_err()
+        {
+            buffer.zeroize();
+            return Err(CtaiError::MalformedHeader);
+        }
+        let (mut tag128, raw_tag256) =
             if let Some(tags) = aegis256_decrypt_hw(&self.key, nonce, ad_parts, buffer) {
                 tags
             } else {
                 let mut st = Aegis256State::init(&self.key, nonce);
-                let ad_bytes = st.absorb_ad_parts(ad_parts);
+                let ad_bytes = match st.absorb_ad_parts(ad_parts) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        buffer.zeroize();
+                        return Err(e);
+                    }
+                };
                 st.decrypt_in_place(buffer);
-                st.finalize_tags(ad_bytes, buffer.len() as u64)
+                match st.finalize_tags(ad_bytes, buffer.len() as u64) {
+                    Ok(tags) => tags,
+                    Err(e) => {
+                        buffer.zeroize();
+                        return Err(e);
+                    }
+                }
             };
+        tag128.zeroize();
         let raw_tag256 = Zeroizing::new(raw_tag256);
-        let expected_ctx = Zeroizing::new(self.compute_ctx384(nonce, ad_parts, &raw_tag256)?);
+        let expected_ctx = match self.compute_ctx384(nonce, ad_parts, &raw_tag256) {
+            Ok(ctx) => Zeroizing::new(ctx),
+            Err(e) => {
+                buffer.zeroize();
+                return Err(e);
+            }
+        };
         if bool::from(expected_ctx.ct_eq(ctx_tag)) {
             Ok(())
         } else {

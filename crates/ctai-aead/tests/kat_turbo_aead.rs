@@ -65,7 +65,7 @@ fn official_rfc10032_aegis256_update_and_test_vectors() -> Result<(), CtaiError>
 
     // Appendix A.3.2 Test Vector 1 (empty AD, 16-byte zero msg)
     let mut tv1 = [0u8; 16];
-    let (t128, t256) = raw_aegis256_encrypt_in_place(&key, &nonce, &[], &mut tv1);
+    let (t128, t256) = raw_aegis256_encrypt_in_place(&key, &nonce, &[], &mut tv1)?;
     assert_eq!(tv1, hex16("754fc3d8c973246dcc6d741412a4b236"));
     assert_eq!(t128, hex16("3fe91994768b332ed7f570a19ec5896e"));
     assert_eq!(
@@ -77,7 +77,7 @@ fn official_rfc10032_aegis256_update_and_test_vectors() -> Result<(), CtaiError>
 
     // Appendix A.3.3 Test Vector 2 (empty AD, empty msg)
     let mut tv2: [u8; 0] = [];
-    let (t128, t256) = raw_aegis256_encrypt_in_place(&key, &nonce, &[], &mut tv2);
+    let (t128, t256) = raw_aegis256_encrypt_in_place(&key, &nonce, &[], &mut tv2)?;
     assert_eq!(t128, hex16("e3def978a0f054afd1e761d7553afba3"));
     assert_eq!(
         t256,
@@ -88,7 +88,7 @@ fn official_rfc10032_aegis256_update_and_test_vectors() -> Result<(), CtaiError>
     let ad3 = hex_to_bytes("0001020304050607");
     let msg3 = hex_to_bytes("000102030405060708090a0b0c0d0e0f 101112131415161718191a1b1c1d1e1f");
     let mut tv3 = msg3.clone();
-    let (t128, t256) = raw_aegis256_encrypt_in_place(&key, &nonce, &ad3, &mut tv3);
+    let (t128, t256) = raw_aegis256_encrypt_in_place(&key, &nonce, &ad3, &mut tv3)?;
     assert_eq!(
         tv3,
         hex_to_bytes("f373079ed84b2709faee373584585d60 accd191db310ef5d8b11833df9dec711")
@@ -104,7 +104,7 @@ fn official_rfc10032_aegis256_update_and_test_vectors() -> Result<(), CtaiError>
     // Appendix A.3.5 Test Vector 4 (8 B AD, 14 B partial block msg)
     let msg4 = hex_to_bytes("000102030405060708090a0b0c0d");
     let mut tv4 = msg4.clone();
-    let (t128, t256) = raw_aegis256_encrypt_in_place(&key, &nonce, &ad3, &mut tv4);
+    let (t128, t256) = raw_aegis256_encrypt_in_place(&key, &nonce, &ad3, &mut tv4)?;
     assert_eq!(tv4, hex_to_bytes("f373079ed84b2709faee37358458"));
     assert_eq!(t128, hex16("c60b9c2d33ceb058f96e6dd03c215652"));
     assert_eq!(
@@ -123,7 +123,7 @@ fn official_rfc10032_aegis256_update_and_test_vectors() -> Result<(), CtaiError>
         "101112131415161718191a1b1c1d1e1f 202122232425262728292a2b2c2d2e2f 3031323334353637",
     );
     let mut tv5 = msg5.clone();
-    let (t128, t256) = raw_aegis256_encrypt_in_place(&key, &nonce, &ad5, &mut tv5);
+    let (t128, t256) = raw_aegis256_encrypt_in_place(&key, &nonce, &ad5, &mut tv5)?;
     assert_eq!(
         tv5,
         hex_to_bytes(
@@ -226,5 +226,97 @@ fn turbo_suites_0112_0113_0114_roundtrip_inplace_and_cmt4_rejection() -> Result<
     check_turbo_suite::<CtaiSovereignTurboMrae>()?;
     check_turbo_suite::<CtaiSovereignTurboSwMrae>()?;
     check_turbo_suite::<CtaiSovereignStreamAegis>()?;
+    Ok(())
+}
+
+#[test]
+fn aegis256_enforces_rfc10032_length_bounds() -> Result<(), CtaiError> {
+    let key = [0x11u8; 32];
+    let nonce = [0x22u8; 32];
+    let limit = 1u64 << 61;
+
+    let mut st_ad = Aegis256State::init(&key, &nonce);
+    assert_eq!(
+        st_ad.finalize_tags(limit, 0),
+        Err(CtaiError::MalformedHeader)
+    );
+    assert_eq!(
+        st_ad.finalize_tags(u64::MAX, 0),
+        Err(CtaiError::MalformedHeader)
+    );
+
+    let mut st_msg = Aegis256State::init(&key, &nonce);
+    assert_eq!(
+        st_msg.finalize_tags(0, limit),
+        Err(CtaiError::MalformedHeader)
+    );
+    assert_eq!(
+        st_msg.finalize_tags(0, u64::MAX),
+        Err(CtaiError::MalformedHeader)
+    );
+
+    let mut st_ok = Aegis256State::init(&key, &nonce);
+    let _ = st_ok.finalize_tags(limit - 1, limit - 1)?;
+    Ok(())
+}
+
+#[test]
+fn aead_session_multipart_aad_equivalence_and_zeroize_on_error() -> Result<(), CtaiError> {
+    fn check_multipart<S: Suite>() -> Result<(), CtaiError> {
+        let key = [0x63u8; 32];
+        let nonce = vec![0x4Au8; S::AEAD_NONCE_BYTES];
+        let session = AeadSession::<S>::new(&key)?;
+        let pt = vec![0xD5u8; 192];
+
+        // Multi-part AAD spanning both stack (<= 256 B) and heap (> 256 B) paths
+        let p1 = b"prefix-header-";
+        let p2 = vec![0x7Eu8; 300];
+        let p3 = b"-suffix-tail";
+        let parts: [&[u8]; 3] = [p1, &p2, p3];
+
+        let mut flat = Vec::with_capacity(p1.len() + p2.len() + p3.len());
+        flat.extend_from_slice(p1);
+        flat.extend_from_slice(&p2);
+        flat.extend_from_slice(p3);
+
+        let mut buf_multi = pt.clone();
+        let mut tag_multi = [0u8; 80];
+        let tlen = session.seal_in_place_parts(&nonce, &parts, &mut buf_multi, &mut tag_multi)?;
+        let tag_slice = tag_multi.get(..tlen).ok_or(CtaiError::InvalidKeyLength)?;
+
+        let mut buf_flat = pt.clone();
+        let mut tag_flat = [0u8; 80];
+        let tlen_flat =
+            session.seal_in_place_parts(&nonce, &[&flat], &mut buf_flat, &mut tag_flat)?;
+        assert_eq!(tlen, tlen_flat);
+        assert_eq!(buf_multi, buf_flat);
+        assert_eq!(tag_slice, tag_flat.get(..tlen_flat).unwrap_or(&[]));
+
+        // Open with multi-part AAD succeeds
+        let mut open_buf = buf_multi.clone();
+        session.open_in_place_parts(&nonce, &parts, &mut open_buf, tag_slice)?;
+        assert_eq!(open_buf, pt);
+
+        // Open with bad nonce length wipes buffer
+        let mut bad_nonce_buf = buf_multi.clone();
+        assert_eq!(
+            session.open_in_place_parts(&[0u8; 4], &parts, &mut bad_nonce_buf, tag_slice),
+            Err(CtaiError::InvalidKeyLength)
+        );
+        assert!(bad_nonce_buf.iter().all(|&b| b == 0));
+
+        // Open with empty AAD parts list mismatches and wipes buffer
+        let mut empty_aad_buf = buf_multi;
+        assert_eq!(
+            session.open_in_place_parts(&nonce, &[], &mut empty_aad_buf, tag_slice),
+            Err(CtaiError::AuthenticationFailed)
+        );
+        assert!(empty_aad_buf.iter().all(|&b| b == 0));
+        Ok(())
+    }
+
+    check_multipart::<CtaiSovereignTurboMrae>()?;
+    check_multipart::<CtaiSovereignTurboSwMrae>()?;
+    check_multipart::<CtaiSovereignStreamAegis>()?;
     Ok(())
 }

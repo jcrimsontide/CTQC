@@ -350,17 +350,19 @@ pub fn sign_message_prepared<S: CompositeSigSuite, R: CtaiRng>(
     }
 
     let epoch = sk.key_epoch();
-    let comp_sigs: Vec<(AlgId, Vec<u8>)> = match &sk.inner {
+    let mut comp_sigs: Vec<(AlgId, Vec<u8>)> = match &sk.inner {
         PreparedSigInner::Rfc10073(key) => {
             let mut mldsa_rand = Zeroizing::new([0u8; MLDSA_SIGN_RAND_BYTES]);
             rng.fill_bytes(&mut *mldsa_rand)?;
             let rfc_ctx = build_rfc10073_scoped_ctx(domain, epoch, ctx);
-            let raw_sig = key.sign_deterministic_unverified(message, &rfc_ctx, &mldsa_rand)?;
+            let mut raw_sig = key.sign_deterministic_unverified(message, &rfc_ctx, &mldsa_rand)?;
             let (sig_m, sig_e) = raw_sig.split_at(3309);
-            alloc::vec![
+            let parts = alloc::vec![
                 (AlgId::MlDsa65, sig_m.to_vec()),
                 (AlgId::Ed25519, sig_e.to_vec()),
-            ]
+            ];
+            raw_sig.zeroize();
+            parts
         }
         PreparedSigInner::Cnsa2(key) => {
             let mut mldsa_rand = Zeroizing::new([0u8; MLDSA_SIGN_RAND_BYTES]);
@@ -381,10 +383,17 @@ pub fn sign_message_prepared<S: CompositeSigSuite, R: CtaiRng>(
         }
     };
 
-    let bundle = serialize_composite_sig(S::ID, epoch, &comp_sigs);
+    let mut bundle = serialize_composite_sig(S::ID, epoch, &comp_sigs);
+    for (_, sig) in comp_sigs.iter_mut() {
+        sig.zeroize();
+    }
 
     // Single authoritative recomputed-M' verify-after-sign across the entire composite bundle
-    verify_after_sign(&bundle, |b| verify_message(&sk.vk, domain, ctx, message, b))?;
+    if let Err(e) = verify_after_sign(&bundle, |b| verify_message(&sk.vk, domain, ctx, message, b))
+    {
+        bundle.zeroize();
+        return Err(e);
+    }
     Ok(bundle)
 }
 
@@ -406,7 +415,7 @@ pub fn sign_message<S: CompositeSigSuite, R: CtaiRng>(
     }
 
     let epoch = seed.key_epoch();
-    let comp_sigs: Vec<(AlgId, Vec<u8>)> = match S::ID {
+    let mut comp_sigs: Vec<(AlgId, Vec<u8>)> = match S::ID {
         SuiteId::CtaiInteropXWing => {
             let mut mldsa_seed = Zeroizing::new([0u8; MLDSA_SEED_BYTES]);
             let mut ed_seed = Zeroizing::new([0u8; ED25519_SEED_BYTES]);
@@ -428,7 +437,7 @@ pub fn sign_message<S: CompositeSigSuite, R: CtaiRng>(
             rng.fill_bytes(&mut *mldsa_rand)?;
 
             let rfc_ctx = build_rfc10073_scoped_ctx(domain, epoch, ctx);
-            let raw_sig = Rfc10073MlDsa65Ed25519::sign_deterministic_unverified(
+            let mut raw_sig = Rfc10073MlDsa65Ed25519::sign_deterministic_unverified(
                 &mldsa_seed,
                 &ed_seed,
                 message,
@@ -440,10 +449,12 @@ pub fn sign_message<S: CompositeSigSuite, R: CtaiRng>(
             mldsa_rand.zeroize();
 
             let (sig_m, sig_e) = raw_sig.split_at(3309);
-            alloc::vec![
+            let parts = alloc::vec![
                 (AlgId::MlDsa65, sig_m.to_vec()),
                 (AlgId::Ed25519, sig_e.to_vec()),
-            ]
+            ];
+            raw_sig.zeroize();
+            parts
         }
         SuiteId::Cnsa2Strict => {
             let mut mldsa_seed = Zeroizing::new([0u8; MLDSA_SEED_BYTES]);
@@ -488,10 +499,16 @@ pub fn sign_message<S: CompositeSigSuite, R: CtaiRng>(
         }
     };
 
-    let bundle = serialize_composite_sig(S::ID, epoch, &comp_sigs);
+    let mut bundle = serialize_composite_sig(S::ID, epoch, &comp_sigs);
+    for (_, sig) in comp_sigs.iter_mut() {
+        sig.zeroize();
+    }
 
     // Mandatory recomputed-M' verify-after-sign across the entire composite bundle
-    verify_after_sign(&bundle, |b| verify_message(vk, domain, ctx, message, b))?;
+    if let Err(e) = verify_after_sign(&bundle, |b| verify_message(vk, domain, ctx, message, b)) {
+        bundle.zeroize();
+        return Err(e);
+    }
     Ok(bundle)
 }
 

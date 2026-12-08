@@ -8,7 +8,7 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use ctai_aead::{open_detached, seal_detached, wrap_dek};
+use ctai_aead::{AeadSession, open_detached, seal_detached, wrap_dek};
 use ctai_combiners::{decapsulate, derive_multirecip_kek, encapsulate, keygen_from_seed};
 use ctai_envelope::wire::{EnvelopeType, build_a_canon, write_header};
 use ctai_envelope::{RecipientMode, open_multi_recipient, seal_multi_recipient};
@@ -16,10 +16,12 @@ use ctai_primitives::drbg::{CtaiDrbg, EntropySource};
 use ctai_primitives::hash::sha3_512;
 use ctai_primitives::kem::dh_kem::{X448DhKem, X25519DhKem};
 use ctai_primitives::kem::frodokem::{
-    FRODO1344_MU_BYTES, FRODO1344_SALT_BYTES, FRODO1344_SEED_BYTES, FrodoKem1344Shake,
+    FRODO1344_MU_BYTES, FRODO1344_SALT_BYTES, FRODO1344_SEED_BYTES, Frodo1344ExpandedKey,
+    FrodoKem1344Shake,
 };
 use ctai_primitives::{
-    CtaiError, CtaiSovereignMaxFrodo, CtaiSovereignMaxHqc, DecapsulationSeed, MinimumPolicy, Suite,
+    CtaiError, CtaiSovereignMaxFrodo, CtaiSovereignMaxHqc, CtaiSovereignStreamAegis,
+    CtaiSovereignTurboMrae, CtaiSovereignTurboSwMrae, DecapsulationSeed, MinimumPolicy, Suite,
     SuiteId, ct_eq,
 };
 
@@ -68,19 +70,26 @@ where
         }
     }
 
-    // Crop top 5% OS preemption/interrupt spikes per dudect methodology
-    s0.sort_by(f64::total_cmp);
-    s1.sort_by(f64::total_cmp);
-    let keep = (samples_per_class * 95) / 100;
-    let c0 = s0.get(..keep).unwrap_or(&s0);
-    let c1 = s1.get(..keep).unwrap_or(&s1);
+    // Compute a pooled 95th-percentile cropping threshold across both classes combined
+    // (Reparaz et al., CHES 2017) so OS preemption spikes are cropped symmetrically without
+    // hiding a genuine tail shift in one class.
+    let mut pooled = Vec::with_capacity(s0.len().saturating_add(s1.len()));
+    pooled.extend_from_slice(&s0);
+    pooled.extend_from_slice(&s1);
+    pooled.sort_by(f64::total_cmp);
+    let p95_idx = (pooled.len().saturating_mul(95) / 100).min(pooled.len().saturating_sub(1));
+    let cutoff = pooled.get(p95_idx).copied().unwrap_or(f64::INFINITY);
+    let c0: Vec<f64> = s0.iter().copied().filter(|&x| x <= cutoff).collect();
+    let c1: Vec<f64> = s1.iter().copied().filter(|&x| x <= cutoff).collect();
 
-    let (m0, v0) = mean_and_var(c0);
-    let (m1, v1) = mean_and_var(c1);
+    let (m0, v0) = mean_and_var(&c0);
+    let (m1, v1) = mean_and_var(&c1);
     let denom = (v0 / (c0.len() as f64) + v1 / (c1.len() as f64)).sqrt();
     let t_stat = if denom > 0.0 { (m0 - m1) / denom } else { 0.0 };
     println!(
-        "[dudect] {name}: mean0={m0:.1}ns mean1={m1:.1}ns |t|={:.3}",
+        "[dudect] {name}: mean0={m0:.1}ns mean1={m1:.1}ns n0={} n1={} |t|={:.3}",
+        c0.len(),
+        c1.len(),
         t_stat.abs()
     );
     t_stat.abs()
@@ -97,10 +106,12 @@ fn mean_and_var(xs: &[f64]) -> (f64, f64) {
 }
 
 #[test]
-fn dudect_ct_eq_and_dh_kem_implicit_rejection() {
+fn dudect_ct_eq_and_dh_kem_implicit_rejection() -> Result<(), CtaiError> {
     let a = [0xAAu8; 64];
     let mut b_diff_first = a;
     b_diff_first[0] ^= 0x01;
+    assert!(ct_eq(&a, &a));
+    assert!(!ct_eq(&a, &b_diff_first));
 
     let t_cteq = dudect_welch_t(
         "ct_eq(64B equal vs diff@0)",
@@ -121,10 +132,17 @@ fn dudect_ct_eq_and_dh_kem_implicit_rejection() {
     let sk25519 = [0x33u8; 32];
     let rej_seed = [0x77u8; 32];
     let pk25519 = X25519DhKem::public_key_from_seed(&sk25519);
-    let valid_ct = X25519DhKem::encapsulate_deterministic(&pk25519, &[0x44u8; 32])
-        .map(|(ct, _)| ct)
-        .unwrap_or([0u8; 32]);
+    let (valid_ct, expected_ss25519) =
+        X25519DhKem::encapsulate_deterministic(&pk25519, &[0x44u8; 32])?;
     let low_order_ct = [0u8; 32];
+    assert_eq!(
+        X25519DhKem::decapsulate(&sk25519, &rej_seed, &valid_ct),
+        expected_ss25519
+    );
+    assert_ne!(
+        X25519DhKem::decapsulate(&sk25519, &rej_seed, &low_order_ct),
+        expected_ss25519
+    );
 
     let t_x25519 = dudect_welch_t(
         "X25519 DH-KEM decap (valid vs low-order implicit reject)",
@@ -152,10 +170,17 @@ fn dudect_ct_eq_and_dh_kem_implicit_rejection() {
     // X448 DH-KEM valid ciphertext vs all-zero low-order implicit rejection
     let sk448 = [0x55u8; 56];
     let pk448 = X448DhKem::public_key_from_seed(&sk448);
-    let valid_ct448 = X448DhKem::encapsulate_deterministic(&pk448, &[0x66u8; 56])
-        .map(|(ct, _)| ct)
-        .unwrap_or([0u8; 56]);
+    let (valid_ct448, expected_ss448) =
+        X448DhKem::encapsulate_deterministic(&pk448, &[0x66u8; 56])?;
     let low_order_ct448 = [0u8; 56];
+    assert_eq!(
+        X448DhKem::decapsulate(&sk448, &rej_seed, &valid_ct448),
+        expected_ss448
+    );
+    assert_ne!(
+        X448DhKem::decapsulate(&sk448, &rej_seed, &low_order_ct448),
+        expected_ss448
+    );
 
     let t_x448 = dudect_welch_t(
         "X448 DH-KEM decap (valid vs low-order implicit reject)",
@@ -179,6 +204,7 @@ fn dudect_ct_eq_and_dh_kem_implicit_rejection() {
         t_x448 < T_THRESHOLD,
         "X448 DH-KEM timing leak detected: |t|={t_x448:.3} >= {T_THRESHOLD}"
     );
+    Ok(())
 }
 
 #[test]
@@ -186,11 +212,19 @@ fn dudect_kem_combiner_0101_and_rtc_cmt4_unconditional_verify() -> Result<(), Ct
     let mut rng = CtaiDrbg::new_from_entropy(DetEntropy(11))?;
     let sk = DecapsulationSeed::<CtaiSovereignMaxHqc>::from_seed([0x21u8; 64], 1);
     let ek = keygen_from_seed(&sk)?;
-    let (valid_ct, _) = encapsulate(&ek, &mut rng)?;
+    let (valid_ct, expected_ss) = encapsulate(&ek, &mut rng)?;
     let mut tampered_ct = valid_ct.clone();
     if let Some(last) = tampered_ct.last_mut() {
         *last ^= 0xFF;
     }
+    assert_eq!(
+        decapsulate(&sk, &ek, &valid_ct)?.as_bytes(),
+        expected_ss.as_bytes()
+    );
+    assert_ne!(
+        decapsulate(&sk, &ek, &tampered_ct)?.as_bytes(),
+        expected_ss.as_bytes()
+    );
 
     let t_kem = dudect_welch_t(
         "0x0101 CTAI-KEM-COMB-v1 decap (valid vs implicit-reject)",
@@ -229,6 +263,18 @@ fn dudect_kem_combiner_0101_and_rtc_cmt4_unconditional_verify() -> Result<(), Ct
     if let Some(b) = bad_p.last_mut() {
         *b ^= 0x01;
     }
+    assert_eq!(
+        open_detached::<CtaiSovereignMaxHqc>(&k, &n12, aad, &ct1, &tag1)?.as_slice(),
+        pt.as_slice()
+    );
+    assert_eq!(
+        open_detached::<CtaiSovereignMaxHqc>(&k, &n12, aad, &ct1, &bad_tbase),
+        Err(CtaiError::AuthenticationFailed)
+    );
+    assert_eq!(
+        open_detached::<CtaiSovereignMaxHqc>(&k, &n12, aad, &ct1, &bad_p),
+        Err(CtaiError::AuthenticationFailed)
+    );
 
     let t_rtc_gcm = dudect_welch_t(
         "0x0101 RtC-384 open (bad T_base vs bad P)",
@@ -268,6 +314,18 @@ fn dudect_kem_combiner_0101_and_rtc_cmt4_unconditional_verify() -> Result<(), Ct
     if let Some(b) = bad_p2.last_mut() {
         *b ^= 0x01;
     }
+    assert_eq!(
+        open_detached::<CtaiSovereignMaxFrodo>(&k, &n24, aad, &ct2, &tag2)?.as_slice(),
+        pt.as_slice()
+    );
+    assert_eq!(
+        open_detached::<CtaiSovereignMaxFrodo>(&k, &n24, aad, &ct2, &bad_siv),
+        Err(CtaiError::AuthenticationFailed)
+    );
+    assert_eq!(
+        open_detached::<CtaiSovereignMaxFrodo>(&k, &n24, aad, &ct2, &bad_p2),
+        Err(CtaiError::AuthenticationFailed)
+    );
 
     let t_rtc_xsiv = dudect_welch_t(
         "0x0102 XChaCha20-SIV + RtC-384 open (bad SIV vs bad P)",
@@ -305,14 +363,23 @@ fn dudect_frodokem1344_decap_valid_vs_implicit_reject() -> Result<(), CtaiError>
     let pk = FrodoKem1344Shake::public_key_from_seed(&seed);
     let mu = [0x19u8; FRODO1344_MU_BYTES];
     let salt = [0x7Au8; FRODO1344_SALT_BYTES];
-    let (valid_ct, _) = FrodoKem1344Shake::encapsulate_deterministic(&pk, &mu, &salt)?;
+    let (valid_ct, expected_ss) = FrodoKem1344Shake::encapsulate_deterministic(&pk, &mu, &salt)?;
     let mut tampered_ct = valid_ct.clone();
     if let Some(b) = tampered_ct.get_mut(0) {
         *b ^= 0x80;
     }
 
+    assert_eq!(
+        FrodoKem1344Shake::decapsulate_from_seed(&seed, &valid_ct)?,
+        expected_ss
+    );
+    assert_ne!(
+        FrodoKem1344Shake::decapsulate_from_seed(&seed, &tampered_ct)?,
+        expected_ss
+    );
+
     let t_frodo = dudect_welch_t(
-        "FrodoKEM-1344-SHAKE decap (valid vs implicit-reject)",
+        "FrodoKEM-1344-SHAKE decap (seed-only, valid vs implicit-reject)",
         300,
         || {
             let _ = black_box(FrodoKem1344Shake::decapsulate_from_seed(
@@ -329,8 +396,51 @@ fn dudect_frodokem1344_decap_valid_vs_implicit_reject() -> Result<(), CtaiError>
     );
     assert!(
         t_frodo < T_THRESHOLD,
-        "FrodoKEM-1344-SHAKE timing leak detected: |t|={t_frodo:.3} >= {T_THRESHOLD}"
+        "FrodoKEM-1344-SHAKE seed-only timing leak detected: |t|={t_frodo:.3} >= {T_THRESHOLD}"
     );
+
+    // Pre-expanded Frodo1344ExpandedKey (uncached Matrix A): valid vs FO implicit-reject
+    let expanded_uncached = Frodo1344ExpandedKey::from_seed(&seed);
+    assert!(!expanded_uncached.has_cached_matrix_a());
+    assert_eq!(expanded_uncached.decapsulate(&valid_ct)?, expected_ss);
+    assert_ne!(expanded_uncached.decapsulate(&tampered_ct)?, expected_ss);
+
+    let t_frodo_exp = dudect_welch_t(
+        "Frodo1344ExpandedKey decap (uncached, valid vs FO implicit-reject)",
+        300,
+        || {
+            let _ = black_box(expanded_uncached.decapsulate(black_box(&valid_ct)));
+        },
+        || {
+            let _ = black_box(expanded_uncached.decapsulate(black_box(&tampered_ct)));
+        },
+    );
+    assert!(
+        t_frodo_exp < T_THRESHOLD,
+        "Frodo1344ExpandedKey uncached timing leak detected: |t|={t_frodo_exp:.3} >= {T_THRESHOLD}"
+    );
+
+    // Pre-expanded Frodo1344ExpandedKey with ISO/IEC 18033-2 §9.4 cached Matrix A (3.45 MiB)
+    let expanded_cached = Frodo1344ExpandedKey::from_seed(&seed).with_cached_matrix_a();
+    assert!(expanded_cached.has_cached_matrix_a());
+    assert_eq!(expanded_cached.decapsulate(&valid_ct)?, expected_ss);
+    assert_ne!(expanded_cached.decapsulate(&tampered_ct)?, expected_ss);
+
+    let t_frodo_cached = dudect_welch_t(
+        "Frodo1344ExpandedKey decap (cached Matrix A, valid vs FO implicit-reject)",
+        300,
+        || {
+            let _ = black_box(expanded_cached.decapsulate(black_box(&valid_ct)));
+        },
+        || {
+            let _ = black_box(expanded_cached.decapsulate(black_box(&tampered_ct)));
+        },
+    );
+    assert!(
+        t_frodo_cached < T_THRESHOLD,
+        "Frodo1344ExpandedKey cached Matrix A timing leak detected: |t|={t_frodo_cached:.3} >= {T_THRESHOLD}"
+    );
+
     Ok(())
 }
 
@@ -504,11 +614,6 @@ fn dudect_multirecip_0101_anonymous_forged_zero_dek_payload() -> Result<(), Ctai
 
 #[test]
 fn dudect_v03_turbo_aead_0112_0113_0114_unconditional_verify() -> Result<(), CtaiError> {
-    use ctai_aead::AeadSession;
-    use ctai_primitives::{
-        CtaiSovereignStreamAegis, CtaiSovereignTurboMrae, CtaiSovereignTurboSwMrae,
-    };
-
     let k = [0x88u8; 32];
     let aad = b"dudect-v03-turbo-aead";
     let pt = [0x33u8; 256];
@@ -525,6 +630,19 @@ fn dudect_v03_turbo_aead_0112_0113_0114_unconditional_verify() -> Result<(), Cta
     if let Some(b) = bad_p.last_mut() {
         *b ^= 0x01;
     }
+    assert_eq!(
+        s112.open_detached(&n12, aad, &ct112, &tag112)?.as_slice(),
+        pt.as_slice()
+    );
+    assert_eq!(
+        s112.open_detached(&n12, aad, &ct112, &bad_tb),
+        Err(CtaiError::AuthenticationFailed)
+    );
+    assert_eq!(
+        s112.open_detached(&n12, aad, &ct112, &bad_p),
+        Err(CtaiError::AuthenticationFailed)
+    );
+
     let t112 = dudect_welch_t(
         "0x0112 Turbo-MRAE RtC-384 open (bad T_base vs bad P)",
         2000,
@@ -562,6 +680,19 @@ fn dudect_v03_turbo_aead_0112_0113_0114_unconditional_verify() -> Result<(), Cta
     if let Some(b) = bad_p113.last_mut() {
         *b ^= 0x01;
     }
+    assert_eq!(
+        s113.open_detached(&n24, aad, &ct113, &tag113)?.as_slice(),
+        pt.as_slice()
+    );
+    assert_eq!(
+        s113.open_detached(&n24, aad, &ct113, &bad_siv),
+        Err(CtaiError::AuthenticationFailed)
+    );
+    assert_eq!(
+        s113.open_detached(&n24, aad, &ct113, &bad_p113),
+        Err(CtaiError::AuthenticationFailed)
+    );
+
     let t113 = dudect_welch_t(
         "0x0113 Turbo-SW-MRAE RtC-384 open (bad SIV vs bad P)",
         2000,
@@ -599,6 +730,19 @@ fn dudect_v03_turbo_aead_0112_0113_0114_unconditional_verify() -> Result<(), Cta
     if let Some(b) = bad_tag114.last_mut() {
         *b ^= 0x01;
     }
+    assert_eq!(
+        s114.open_detached(&n32, aad, &ct114, &tag114)?.as_slice(),
+        pt.as_slice()
+    );
+    assert_eq!(
+        s114.open_detached(&n32, aad, &bad_ct114, &tag114),
+        Err(CtaiError::AuthenticationFailed)
+    );
+    assert_eq!(
+        s114.open_detached(&n32, aad, &ct114, &bad_tag114),
+        Err(CtaiError::AuthenticationFailed)
+    );
+
     let t114 = dudect_welch_t(
         "0x0114 AEGIS-256 + CTX-384 open (bad CT vs bad CTX tag)",
         2000,
@@ -622,6 +766,185 @@ fn dudect_v03_turbo_aead_0112_0113_0114_unconditional_verify() -> Result<(), Cta
     assert!(
         t114 < T_THRESHOLD,
         "0x0114 AEGIS-256 + CTX-384 timing oracle: |t|={t114:.3} >= {T_THRESHOLD}"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn dudect_v03_aead_open_in_place_detached_0112_0113_0114() -> Result<(), CtaiError> {
+    let k = [0x99u8; 32];
+    let aad = b"dudect-v03-session-in-place";
+    let pt = [0x5Au8; 256];
+
+    // 0x0112 AeadSession::open_in_place_detached (bad T_base vs bad P)
+    let s112 = AeadSession::<CtaiSovereignTurboMrae>::new(&k)?;
+    let n12 = [0x12u8; 12];
+    let mut ct112 = pt;
+    let mut tag112 = [0u8; CtaiSovereignTurboMrae::WIRE_TAG_BYTES];
+    s112.seal_in_place_detached(&n12, aad, &mut ct112, &mut tag112)?;
+    let mut bad_tb = tag112;
+    bad_tb[0] ^= 0x01;
+    let mut bad_p = tag112;
+    if let Some(b) = bad_p.last_mut() {
+        *b ^= 0x01;
+    }
+
+    let mut check_buf = ct112;
+    s112.open_in_place_detached(&n12, aad, &mut check_buf, &tag112)?;
+    assert_eq!(check_buf, pt);
+    check_buf = ct112;
+    assert_eq!(
+        s112.open_in_place_detached(&n12, aad, &mut check_buf, &bad_tb),
+        Err(CtaiError::AuthenticationFailed)
+    );
+    assert_eq!(check_buf, [0u8; 256]);
+    check_buf = ct112;
+    assert_eq!(
+        s112.open_in_place_detached(&n12, aad, &mut check_buf, &bad_p),
+        Err(CtaiError::AuthenticationFailed)
+    );
+    assert_eq!(check_buf, [0u8; 256]);
+
+    let mut scratch0 = [0u8; 256];
+    let mut scratch1 = [0u8; 256];
+    let t112_ip = dudect_welch_t(
+        "0x0112 AeadSession::open_in_place_detached (bad T_base vs bad P)",
+        2000,
+        || {
+            scratch0.copy_from_slice(&ct112);
+            let _ = black_box(s112.open_in_place_detached(
+                black_box(&n12),
+                aad,
+                black_box(&mut scratch0),
+                black_box(&bad_tb),
+            ));
+        },
+        || {
+            scratch1.copy_from_slice(&ct112);
+            let _ = black_box(s112.open_in_place_detached(
+                black_box(&n12),
+                aad,
+                black_box(&mut scratch1),
+                black_box(&bad_p),
+            ));
+        },
+    );
+    assert!(
+        t112_ip < T_THRESHOLD,
+        "0x0112 open_in_place_detached timing oracle: |t|={t112_ip:.3} >= {T_THRESHOLD}"
+    );
+
+    // 0x0113 AeadSession::open_in_place_detached (bad SIV vs bad P)
+    let s113 = AeadSession::<CtaiSovereignTurboSwMrae>::new(&k)?;
+    let n24 = [0x23u8; 24];
+    let mut ct113 = pt;
+    let mut tag113 = [0u8; CtaiSovereignTurboSwMrae::WIRE_TAG_BYTES];
+    s113.seal_in_place_detached(&n24, aad, &mut ct113, &mut tag113)?;
+    let mut bad_siv = tag113;
+    bad_siv[0] ^= 0x01;
+    let mut bad_p113 = tag113;
+    if let Some(b) = bad_p113.last_mut() {
+        *b ^= 0x01;
+    }
+
+    check_buf = ct113;
+    s113.open_in_place_detached(&n24, aad, &mut check_buf, &tag113)?;
+    assert_eq!(check_buf, pt);
+    check_buf = ct113;
+    assert_eq!(
+        s113.open_in_place_detached(&n24, aad, &mut check_buf, &bad_siv),
+        Err(CtaiError::AuthenticationFailed)
+    );
+    assert_eq!(check_buf, [0u8; 256]);
+    check_buf = ct113;
+    assert_eq!(
+        s113.open_in_place_detached(&n24, aad, &mut check_buf, &bad_p113),
+        Err(CtaiError::AuthenticationFailed)
+    );
+    assert_eq!(check_buf, [0u8; 256]);
+
+    let t113_ip = dudect_welch_t(
+        "0x0113 AeadSession::open_in_place_detached (bad SIV vs bad P)",
+        2000,
+        || {
+            scratch0.copy_from_slice(&ct113);
+            let _ = black_box(s113.open_in_place_detached(
+                black_box(&n24),
+                aad,
+                black_box(&mut scratch0),
+                black_box(&bad_siv),
+            ));
+        },
+        || {
+            scratch1.copy_from_slice(&ct113);
+            let _ = black_box(s113.open_in_place_detached(
+                black_box(&n24),
+                aad,
+                black_box(&mut scratch1),
+                black_box(&bad_p113),
+            ));
+        },
+    );
+    assert!(
+        t113_ip < T_THRESHOLD,
+        "0x0113 open_in_place_detached timing oracle: |t|={t113_ip:.3} >= {T_THRESHOLD}"
+    );
+
+    // 0x0114 AeadSession::open_in_place_detached (bad CT vs bad CTX-384 tag)
+    let s114 = AeadSession::<CtaiSovereignStreamAegis>::new(&k)?;
+    let n32 = [0x45u8; 32];
+    let mut ct114 = pt;
+    let mut tag114 = [0u8; CtaiSovereignStreamAegis::WIRE_TAG_BYTES];
+    s114.seal_in_place_detached(&n32, aad, &mut ct114, &mut tag114)?;
+    let mut bad_ct114 = ct114;
+    bad_ct114[0] ^= 0x01;
+    let mut bad_tag114 = tag114;
+    if let Some(b) = bad_tag114.last_mut() {
+        *b ^= 0x01;
+    }
+
+    check_buf = ct114;
+    s114.open_in_place_detached(&n32, aad, &mut check_buf, &tag114)?;
+    assert_eq!(check_buf, pt);
+    check_buf = bad_ct114;
+    assert_eq!(
+        s114.open_in_place_detached(&n32, aad, &mut check_buf, &tag114),
+        Err(CtaiError::AuthenticationFailed)
+    );
+    assert_eq!(check_buf, [0u8; 256]);
+    check_buf = ct114;
+    assert_eq!(
+        s114.open_in_place_detached(&n32, aad, &mut check_buf, &bad_tag114),
+        Err(CtaiError::AuthenticationFailed)
+    );
+    assert_eq!(check_buf, [0u8; 256]);
+
+    let t114_ip = dudect_welch_t(
+        "0x0114 AeadSession::open_in_place_detached (bad CT vs bad CTX-384 tag)",
+        2000,
+        || {
+            scratch0.copy_from_slice(&bad_ct114);
+            let _ = black_box(s114.open_in_place_detached(
+                black_box(&n32),
+                aad,
+                black_box(&mut scratch0),
+                black_box(&tag114),
+            ));
+        },
+        || {
+            scratch1.copy_from_slice(&ct114);
+            let _ = black_box(s114.open_in_place_detached(
+                black_box(&n32),
+                aad,
+                black_box(&mut scratch1),
+                black_box(&bad_tag114),
+            ));
+        },
+    );
+    assert!(
+        t114_ip < T_THRESHOLD,
+        "0x0114 open_in_place_detached timing oracle: |t|={t114_ip:.3} >= {T_THRESHOLD}"
     );
 
     Ok(())

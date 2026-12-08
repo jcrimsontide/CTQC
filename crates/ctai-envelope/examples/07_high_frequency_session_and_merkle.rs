@@ -32,14 +32,16 @@ fn main() -> Result<(), CtaiError> {
     let policy_mrae = MinimumPolicy::sovereign_max(1);
     let aad = b"ctqc:example07:hft-session";
 
-    let (mut client, handshake) =
+    let (pending_client, client_hello) =
         SessionChannel::<CtaiSovereignTurboMrae>::initiate(&mut rng, &bob_ek, aad, &policy_mrae)?;
-    let mut server = SessionChannel::<CtaiSovereignTurboMrae>::accept_expanded(
+    let (mut server, server_finish) = SessionChannel::<CtaiSovereignTurboMrae>::accept_expanded(
+        &mut rng,
         &bob_dk,
-        &handshake,
+        &client_hello,
         aad,
         &policy_mrae,
     )?;
+    let mut client = pending_client.finish(&server_finish)?;
 
     let mut wire_buf = [0u8; 512];
     let mut pt_buf = [0u8; 256];
@@ -52,14 +54,15 @@ fn main() -> Result<(), CtaiError> {
     }
 
     // Async Triple-Hedge PQ PCS rekey with zero hot-path stall
-    let (pending, rekey_wire) = client.initiate_pq_rekey(&mut rng, &bob_ek)?;
-    server.apply_pq_rekey_expanded(&bob_dk, &rekey_wire)?;
+    let (pending, rekey_wire) = client.initiate_pq_rekey(&mut rng, &bob_ek, &policy_mrae)?;
+    server.apply_pq_rekey_expanded(&bob_dk, &rekey_wire, &policy_mrae)?;
     client.activate_pq_rekey(pending)?;
     let reply = server.seal_frame(b"post-pcs-ack")?;
     assert_eq!(client.open_frame(&reply)?.as_slice(), b"post-pcs-ack");
     println!(
-        "[0x05 SessionChannel 0x0112] 1-RTT handshake ({} B), zero-alloc frames + async PQ PCS rekey epoch={} OK",
-        handshake.len(),
+        "[0x05 SessionChannel 0x0112] 1-RTT 2-flight handshake ({} B / {} B), zero-alloc frames + authenticated PQ PCS rekey epoch={} OK",
+        client_hello.len(),
+        server_finish.len(),
         server.pq_rekey_epoch()
     );
 
@@ -73,18 +76,20 @@ fn main() -> Result<(), CtaiError> {
     let aegis_ek = keygen_from_seed(&aegis_sk)?;
     let policy_hft = MinimumPolicy::sovereign_stream_hft(1);
 
-    let (mut hft_c, hft_hs) = SessionChannel::<CtaiSovereignStreamAegis>::initiate(
+    let (hft_pending, hft_hello) = SessionChannel::<CtaiSovereignStreamAegis>::initiate(
         &mut rng,
         &aegis_ek,
         aad,
         &policy_hft,
     )?;
-    let mut hft_s = SessionChannel::<CtaiSovereignStreamAegis>::accept_expanded(
+    let (mut hft_s, hft_finish) = SessionChannel::<CtaiSovereignStreamAegis>::accept_expanded(
+        &mut rng,
         &aegis_dk,
-        &hft_hs,
+        &hft_hello,
         aad,
         &policy_hft,
     )?;
+    let mut hft_c = hft_pending.finish(&hft_finish)?;
     let hft_frame = hft_c.seal_frame(b"ultra-low-latency-aegis256-ctx384")?;
     assert_eq!(
         hft_s.open_frame(&hft_frame)?.as_slice(),

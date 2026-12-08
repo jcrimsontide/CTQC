@@ -123,7 +123,7 @@ impl<S: Suite> AeadSession<S> {
         plaintext: &[u8],
     ) -> Result<(Vec<u8>, Vec<u8>), CtaiError> {
         let mut combined = Vec::with_capacity(plaintext.len().saturating_add(S::WIRE_TAG_BYTES));
-        self.seal_parts_into(nonce, &[a_canon], Some(a_canon), plaintext, &mut combined)?;
+        self.seal_parts_into(nonce, &[a_canon], plaintext, &mut combined)?;
         let tag_split = combined
             .len()
             .checked_sub(S::WIRE_TAG_BYTES)
@@ -153,7 +153,7 @@ impl<S: Suite> AeadSession<S> {
             &ext_len_be,
             ext_aad,
         ];
-        self.seal_parts_into(nonce, &parts, None, plaintext, out_buf)
+        self.seal_parts_into(nonce, &parts, plaintext, out_buf)
     }
 
     /// Decrypts and verifies `ciphertext || wire_tag` against caller-supplied `a_canon`.
@@ -164,7 +164,7 @@ impl<S: Suite> AeadSession<S> {
         ciphertext: &[u8],
         wire_tag: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, CtaiError> {
-        self.open_parts(nonce, &[a_canon], Some(a_canon), ciphertext, wire_tag)
+        self.open_parts(nonce, &[a_canon], ciphertext, wire_tag)
     }
 
     /// Decrypts and verifies `ciphertext || wire_tag` under canonical envelope AAD
@@ -186,7 +186,7 @@ impl<S: Suite> AeadSession<S> {
             &ext_len_be,
             ext_aad,
         ];
-        self.open_parts(nonce, &parts, None, ciphertext, wire_tag)
+        self.open_parts(nonce, &parts, ciphertext, wire_tag)
     }
 
     /// Encrypts `buffer` in-place with zero heap allocations, writing `S::WIRE_TAG_BYTES` into `tag_out`.
@@ -197,7 +197,7 @@ impl<S: Suite> AeadSession<S> {
         buffer: &mut [u8],
         tag_out: &mut [u8],
     ) -> Result<usize, CtaiError> {
-        self.seal_in_place_parts(nonce, &[a_canon], Some(a_canon), buffer, tag_out)
+        self.seal_in_place_parts(nonce, &[a_canon], buffer, tag_out)
     }
 
     /// Encrypts `buffer` in-place over multi-part AAD with zero heap allocations, writing `S::WIRE_TAG_BYTES` into `tag_out`.
@@ -205,7 +205,6 @@ impl<S: Suite> AeadSession<S> {
         &self,
         nonce: &[u8],
         aad_parts: &[&[u8]],
-        flat_aad: Option<&[u8]>,
         buffer: &mut [u8],
         tag_out: &mut [u8],
     ) -> Result<usize, CtaiError> {
@@ -221,7 +220,7 @@ impl<S: Suite> AeadSession<S> {
         match &self.cipher {
             SessionCipher::CnsaAesGcm(cipher) => {
                 let n12: [u8; 12] = nonce.try_into().map_err(|_| CtaiError::InvalidKeyLength)?;
-                let tag = with_contiguous_aad(aad_parts, flat_aad, |aad| {
+                let tag = with_contiguous_aad(aad_parts, |aad| {
                     cipher
                         .encrypt_inout_detached((&n12).into(), aad, buffer.into())
                         .map_err(|_| CtaiError::AuthenticationFailed)
@@ -230,7 +229,7 @@ impl<S: Suite> AeadSession<S> {
             }
             SessionCipher::AesGcmSiv { cipher, rtc } => {
                 let n12: [u8; 12] = nonce.try_into().map_err(|_| CtaiError::InvalidKeyLength)?;
-                let tag = with_contiguous_aad(aad_parts, flat_aad, |aad| {
+                let tag = with_contiguous_aad(aad_parts, |aad| {
                     cipher
                         .encrypt_inout_detached((&n12).into(), aad, buffer.into())
                         .map_err(|_| CtaiError::AuthenticationFailed)
@@ -252,7 +251,7 @@ impl<S: Suite> AeadSession<S> {
             SessionCipher::XChaChaSiv { siv, rtc } => {
                 let n24: [u8; XCHACHA_SIV_NONCE_BYTES] =
                     nonce.try_into().map_err(|_| CtaiError::InvalidKeyLength)?;
-                let t_base = siv.seal_in_place_parts(&n24, aad_parts, buffer);
+                let t_base = siv.seal_in_place_parts(&n24, aad_parts, buffer)?;
                 let mut p_buf = Zeroizing::new([0u8; MAX_CMT4_TAG_BYTES]);
                 let p = compute_rtc_parts(
                     rtc,
@@ -269,7 +268,7 @@ impl<S: Suite> AeadSession<S> {
             }
             SessionCipher::XChaChaPoly1305 { cipher, rtc } => {
                 let n24: [u8; 24] = nonce.try_into().map_err(|_| CtaiError::InvalidKeyLength)?;
-                let tag = with_contiguous_aad(aad_parts, flat_aad, |aad| {
+                let tag = with_contiguous_aad(aad_parts, |aad| {
                     cipher
                         .encrypt_inout_detached((&n24).into(), aad, buffer.into())
                         .map_err(|_| CtaiError::AuthenticationFailed)
@@ -290,7 +289,7 @@ impl<S: Suite> AeadSession<S> {
             }
             SessionCipher::TurboAesGcmSiv { cipher, rtc } => {
                 let n12: [u8; 12] = nonce.try_into().map_err(|_| CtaiError::InvalidKeyLength)?;
-                let tag = with_contiguous_aad(aad_parts, flat_aad, |aad| {
+                let tag = with_contiguous_aad(aad_parts, |aad| {
                     cipher
                         .encrypt_inout_detached((&n12).into(), aad, buffer.into())
                         .map_err(|_| CtaiError::AuthenticationFailed)
@@ -338,7 +337,7 @@ impl<S: Suite> AeadSession<S> {
     }
 
     /// Decrypts and authenticates `buffer` in-place with zero heap allocations, unconditionally
-    /// wiping `buffer` on any authentication failure.
+    /// wiping `buffer` on any error or authentication failure.
     pub fn open_in_place_detached(
         &self,
         nonce: &[u8],
@@ -346,26 +345,37 @@ impl<S: Suite> AeadSession<S> {
         buffer: &mut [u8],
         wire_tag: &[u8],
     ) -> Result<(), CtaiError> {
-        self.open_in_place_parts(nonce, &[a_canon], Some(a_canon), buffer, wire_tag)
+        self.open_in_place_parts(nonce, &[a_canon], buffer, wire_tag)
     }
 
     /// Decrypts and authenticates `buffer` in-place over multi-part AAD with zero heap allocations,
-    /// unconditionally wiping `buffer` on any authentication failure.
+    /// unconditionally wiping `buffer` on any error or authentication failure.
     pub fn open_in_place_parts(
         &self,
         nonce: &[u8],
         aad_parts: &[&[u8]],
-        flat_aad: Option<&[u8]>,
         buffer: &mut [u8],
         wire_tag: &[u8],
     ) -> Result<(), CtaiError> {
         let _dit = DitGuard::enter();
-        if nonce.len() != S::AEAD_NONCE_BYTES {
+        let res = self.open_in_place_parts_inner(nonce, aad_parts, buffer, wire_tag);
+        if res.is_err() {
             buffer.zeroize();
+        }
+        res
+    }
+
+    fn open_in_place_parts_inner(
+        &self,
+        nonce: &[u8],
+        aad_parts: &[&[u8]],
+        buffer: &mut [u8],
+        wire_tag: &[u8],
+    ) -> Result<(), CtaiError> {
+        if nonce.len() != S::AEAD_NONCE_BYTES {
             return Err(CtaiError::InvalidKeyLength);
         }
         if wire_tag.len() != S::WIRE_TAG_BYTES {
-            buffer.zeroize();
             return Err(CtaiError::AuthenticationFailed);
         }
         let cmt4_bytes = S::CMT4_BITS / 8;
@@ -376,11 +386,11 @@ impl<S: Suite> AeadSession<S> {
                 let tag16: [u8; 16] = wire_tag
                     .try_into()
                     .map_err(|_| CtaiError::AuthenticationFailed)?;
-                with_contiguous_aad(aad_parts, flat_aad, |aad| {
-                    cipher
+                with_contiguous_aad(aad_parts, |aad| {
+                    Ok(cipher
                         .decrypt_inout_detached((&n12).into(), aad, buffer.into(), (&tag16).into())
-                        .is_ok()
-                })
+                        .is_ok())
+                })?
             }
             SessionCipher::AesGcmSiv { cipher, rtc } => {
                 let n12: [u8; 12] = nonce.try_into().map_err(|_| CtaiError::InvalidKeyLength)?;
@@ -402,15 +412,18 @@ impl<S: Suite> AeadSession<S> {
                 let p_ok = p_wire.ct_eq(p_expected);
                 let effective_tag = blind_tag_on_p_mismatch(&t_base, p_expected, p_ok);
 
-                let base_res = with_contiguous_aad(aad_parts, flat_aad, |aad| {
-                    cipher.decrypt_inout_detached(
-                        (&n12).into(),
-                        aad,
-                        buffer.into(),
-                        (&*effective_tag).into(),
-                    )
-                });
-                let base_ok = Choice::from(u8::from(base_res.is_ok()));
+                let base_ok = with_contiguous_aad(aad_parts, |aad| {
+                    Ok(Choice::from(u8::from(
+                        cipher
+                            .decrypt_inout_detached(
+                                (&n12).into(),
+                                aad,
+                                buffer.into(),
+                                (&*effective_tag).into(),
+                            )
+                            .is_ok(),
+                    )))
+                })?;
                 bool::from(p_ok & base_ok)
             }
             SessionCipher::XChaChaSiv { siv, rtc } => {
@@ -432,7 +445,7 @@ impl<S: Suite> AeadSession<S> {
                     &mut p_buf,
                 )?;
                 let p_ok = p_wire.ct_eq(p_expected);
-                let base_ok = siv.open_in_place_choice_parts(&n24, aad_parts, buffer, &t_base);
+                let base_ok = siv.open_in_place_choice_parts(&n24, aad_parts, buffer, &t_base)?;
                 bool::from(p_ok & base_ok)
             }
             SessionCipher::XChaChaPoly1305 { cipher, rtc } => {
@@ -455,15 +468,18 @@ impl<S: Suite> AeadSession<S> {
                 let p_ok = p_wire.ct_eq(p_expected);
                 let effective_tag = blind_tag_on_p_mismatch(&t_base, p_expected, p_ok);
 
-                let base_res = with_contiguous_aad(aad_parts, flat_aad, |aad| {
-                    cipher.decrypt_inout_detached(
-                        (&n24).into(),
-                        aad,
-                        buffer.into(),
-                        (&*effective_tag).into(),
-                    )
-                });
-                let base_ok = Choice::from(u8::from(base_res.is_ok()));
+                let base_ok = with_contiguous_aad(aad_parts, |aad| {
+                    Ok(Choice::from(u8::from(
+                        cipher
+                            .decrypt_inout_detached(
+                                (&n24).into(),
+                                aad,
+                                buffer.into(),
+                                (&*effective_tag).into(),
+                            )
+                            .is_ok(),
+                    )))
+                })?;
                 bool::from(p_ok & base_ok)
             }
             SessionCipher::TurboAesGcmSiv { cipher, rtc } => {
@@ -486,15 +502,18 @@ impl<S: Suite> AeadSession<S> {
                 let p_ok = p_wire.ct_eq(p_expected);
                 let effective_tag = blind_tag_on_p_mismatch(&t_base, p_expected, p_ok);
 
-                let base_res = with_contiguous_aad(aad_parts, flat_aad, |aad| {
-                    cipher.decrypt_inout_detached(
-                        (&n12).into(),
-                        aad,
-                        buffer.into(),
-                        (&*effective_tag).into(),
-                    )
-                });
-                let base_ok = Choice::from(u8::from(base_res.is_ok()));
+                let base_ok = with_contiguous_aad(aad_parts, |aad| {
+                    Ok(Choice::from(u8::from(
+                        cipher
+                            .decrypt_inout_detached(
+                                (&n12).into(),
+                                aad,
+                                buffer.into(),
+                                (&*effective_tag).into(),
+                            )
+                            .is_ok(),
+                    )))
+                })?;
                 bool::from(p_ok & base_ok)
             }
             SessionCipher::TurboXChaChaSiv { siv, rtc } => {
@@ -525,16 +544,14 @@ impl<S: Suite> AeadSession<S> {
                 let tag48: [u8; AEGIS256_CTX384_TAG_BYTES] = wire_tag
                     .try_into()
                     .map_err(|_| CtaiError::AuthenticationFailed)?;
-                aegis
-                    .open_in_place_parts(&n32, aad_parts, buffer, &tag48)
-                    .is_ok()
+                aegis.open_in_place_parts(&n32, aad_parts, buffer, &tag48)?;
+                return Ok(());
             }
         };
 
         if ok {
             Ok(())
         } else {
-            buffer.zeroize();
             Err(CtaiError::AuthenticationFailed)
         }
     }
@@ -543,7 +560,6 @@ impl<S: Suite> AeadSession<S> {
         &self,
         nonce: &[u8],
         aad_parts: &[&[u8]],
-        flat_aad: Option<&[u8]>,
         plaintext: &[u8],
         out_buf: &mut Vec<u8>,
     ) -> Result<(), CtaiError> {
@@ -553,6 +569,24 @@ impl<S: Suite> AeadSession<S> {
         }
 
         let orig_len = out_buf.len();
+        let res = self.seal_parts_into_inner(nonce, aad_parts, plaintext, out_buf, orig_len);
+        if res.is_err() {
+            if let Some(dirty) = out_buf.get_mut(orig_len..) {
+                dirty.zeroize();
+            }
+            out_buf.truncate(orig_len);
+        }
+        res
+    }
+
+    fn seal_parts_into_inner(
+        &self,
+        nonce: &[u8],
+        aad_parts: &[&[u8]],
+        plaintext: &[u8],
+        out_buf: &mut Vec<u8>,
+        orig_len: usize,
+    ) -> Result<(), CtaiError> {
         let cmt4_bytes = S::CMT4_BITS / 8;
 
         match &self.cipher {
@@ -562,24 +596,13 @@ impl<S: Suite> AeadSession<S> {
                 let ct_slice = out_buf
                     .get_mut(orig_len..)
                     .ok_or(CtaiError::AuthenticationFailed)?;
-                let tag_res = with_contiguous_aad(aad_parts, flat_aad, |aad| {
+                let tag = with_contiguous_aad(aad_parts, |aad| {
                     cipher
                         .encrypt_inout_detached((&n12).into(), aad, ct_slice.into())
                         .map_err(|_| CtaiError::AuthenticationFailed)
-                });
-                match tag_res {
-                    Ok(tag) => {
-                        out_buf.extend_from_slice(tag.as_slice());
-                        Ok(())
-                    }
-                    Err(e) => {
-                        if let Some(dirty) = out_buf.get_mut(orig_len..) {
-                            dirty.zeroize();
-                        }
-                        out_buf.truncate(orig_len);
-                        Err(e)
-                    }
-                }
+                })?;
+                out_buf.extend_from_slice(tag.as_slice());
+                Ok(())
             }
             SessionCipher::AesGcmSiv { cipher, rtc } => {
                 let n12: [u8; 12] = nonce.try_into().map_err(|_| CtaiError::InvalidKeyLength)?;
@@ -587,21 +610,11 @@ impl<S: Suite> AeadSession<S> {
                 let ct_slice = out_buf
                     .get_mut(orig_len..)
                     .ok_or(CtaiError::AuthenticationFailed)?;
-                let tag_res = with_contiguous_aad(aad_parts, flat_aad, |aad| {
+                let tag = with_contiguous_aad(aad_parts, |aad| {
                     cipher
                         .encrypt_inout_detached((&n12).into(), aad, ct_slice.into())
                         .map_err(|_| CtaiError::AuthenticationFailed)
-                });
-                let tag = match tag_res {
-                    Ok(t) => t,
-                    Err(e) => {
-                        if let Some(dirty) = out_buf.get_mut(orig_len..) {
-                            dirty.zeroize();
-                        }
-                        out_buf.truncate(orig_len);
-                        return Err(e);
-                    }
-                };
+                })?;
                 let mut p_buf = Zeroizing::new([0u8; MAX_CMT4_TAG_BYTES]);
                 let p = compute_rtc_parts(
                     rtc,
@@ -619,7 +632,7 @@ impl<S: Suite> AeadSession<S> {
             SessionCipher::XChaChaSiv { siv, rtc } => {
                 let n24: [u8; XCHACHA_SIV_NONCE_BYTES] =
                     nonce.try_into().map_err(|_| CtaiError::InvalidKeyLength)?;
-                let t_base = siv.seal_into_parts(&n24, aad_parts, plaintext, out_buf);
+                let t_base = siv.seal_into_parts(&n24, aad_parts, plaintext, out_buf)?;
                 let mut p_buf = Zeroizing::new([0u8; MAX_CMT4_TAG_BYTES]);
                 let p = compute_rtc_parts(
                     rtc,
@@ -640,21 +653,11 @@ impl<S: Suite> AeadSession<S> {
                 let ct_slice = out_buf
                     .get_mut(orig_len..)
                     .ok_or(CtaiError::AuthenticationFailed)?;
-                let tag_res = with_contiguous_aad(aad_parts, flat_aad, |aad| {
+                let tag = with_contiguous_aad(aad_parts, |aad| {
                     cipher
                         .encrypt_inout_detached((&n24).into(), aad, ct_slice.into())
                         .map_err(|_| CtaiError::AuthenticationFailed)
-                });
-                let tag = match tag_res {
-                    Ok(t) => t,
-                    Err(e) => {
-                        if let Some(dirty) = out_buf.get_mut(orig_len..) {
-                            dirty.zeroize();
-                        }
-                        out_buf.truncate(orig_len);
-                        return Err(e);
-                    }
-                };
+                })?;
                 let mut p_buf = Zeroizing::new([0u8; MAX_CMT4_TAG_BYTES]);
                 let p = compute_rtc_parts(
                     rtc,
@@ -675,21 +678,11 @@ impl<S: Suite> AeadSession<S> {
                 let ct_slice = out_buf
                     .get_mut(orig_len..)
                     .ok_or(CtaiError::AuthenticationFailed)?;
-                let tag_res = with_contiguous_aad(aad_parts, flat_aad, |aad| {
+                let tag = with_contiguous_aad(aad_parts, |aad| {
                     cipher
                         .encrypt_inout_detached((&n12).into(), aad, ct_slice.into())
                         .map_err(|_| CtaiError::AuthenticationFailed)
-                });
-                let tag = match tag_res {
-                    Ok(t) => t,
-                    Err(e) => {
-                        if let Some(dirty) = out_buf.get_mut(orig_len..) {
-                            dirty.zeroize();
-                        }
-                        out_buf.truncate(orig_len);
-                        return Err(e);
-                    }
-                };
+                })?;
                 let mut p_buf = Zeroizing::new([0u8; MAX_CMT4_TAG_BYTES]);
                 let p = compute_turbo_rtc_parts(
                     rtc,
@@ -729,16 +722,7 @@ impl<S: Suite> AeadSession<S> {
                 let ct_slice = out_buf
                     .get_mut(orig_len..)
                     .ok_or(CtaiError::AuthenticationFailed)?;
-                let ctx_tag = match aegis.seal_in_place_parts(&n32, aad_parts, ct_slice) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        if let Some(dirty) = out_buf.get_mut(orig_len..) {
-                            dirty.zeroize();
-                        }
-                        out_buf.truncate(orig_len);
-                        return Err(e);
-                    }
-                };
+                let ctx_tag = aegis.seal_in_place_parts(&n32, aad_parts, ct_slice)?;
                 out_buf.extend_from_slice(&ctx_tag);
                 Ok(())
             }
@@ -749,7 +733,6 @@ impl<S: Suite> AeadSession<S> {
         &self,
         nonce: &[u8],
         aad_parts: &[&[u8]],
-        flat_aad: Option<&[u8]>,
         ciphertext: &[u8],
         wire_tag: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, CtaiError> {
@@ -769,17 +752,17 @@ impl<S: Suite> AeadSession<S> {
                     .try_into()
                     .map_err(|_| CtaiError::AuthenticationFailed)?;
                 let mut buf = Zeroizing::new(ciphertext.to_vec());
-                let res = with_contiguous_aad(aad_parts, flat_aad, |aad| {
-                    cipher
+                let ok = with_contiguous_aad(aad_parts, |aad| {
+                    Ok(cipher
                         .decrypt_inout_detached(
                             (&n12).into(),
                             aad,
                             buf.as_mut_slice().into(),
                             (&tag16).into(),
                         )
-                        .map_err(|_| CtaiError::AuthenticationFailed)
-                });
-                if res.is_err() {
+                        .is_ok())
+                })?;
+                if !ok {
                     buf.zeroize();
                     return Err(CtaiError::AuthenticationFailed);
                 }
@@ -806,17 +789,18 @@ impl<S: Suite> AeadSession<S> {
                 let effective_tag = blind_tag_on_p_mismatch(&t_base, p_expected, p_ok);
 
                 let mut buf = Zeroizing::new(ciphertext.to_vec());
-                let base_res = with_contiguous_aad(aad_parts, flat_aad, |aad| {
-                    cipher
-                        .decrypt_inout_detached(
-                            (&n12).into(),
-                            aad,
-                            buf.as_mut_slice().into(),
-                            (&*effective_tag).into(),
-                        )
-                        .map_err(|_| CtaiError::AuthenticationFailed)
-                });
-                let base_ok = Choice::from(u8::from(base_res.is_ok()));
+                let base_ok = with_contiguous_aad(aad_parts, |aad| {
+                    Ok(Choice::from(u8::from(
+                        cipher
+                            .decrypt_inout_detached(
+                                (&n12).into(),
+                                aad,
+                                buf.as_mut_slice().into(),
+                                (&*effective_tag).into(),
+                            )
+                            .is_ok(),
+                    )))
+                })?;
                 if bool::from(p_ok & base_ok) {
                     Ok(buf)
                 } else {
@@ -845,7 +829,7 @@ impl<S: Suite> AeadSession<S> {
                 let p_ok = p_wire.ct_eq(p_expected);
 
                 let (mut plaintext, base_ok) =
-                    siv.open_detached_choice_parts(&n24, aad_parts, ciphertext, &t_base);
+                    siv.open_detached_choice_parts(&n24, aad_parts, ciphertext, &t_base)?;
 
                 if bool::from(p_ok & base_ok) {
                     Ok(plaintext)
@@ -875,17 +859,18 @@ impl<S: Suite> AeadSession<S> {
                 let effective_tag = blind_tag_on_p_mismatch(&t_base, p_expected, p_ok);
 
                 let mut buf = Zeroizing::new(ciphertext.to_vec());
-                let base_res = with_contiguous_aad(aad_parts, flat_aad, |aad| {
-                    cipher
-                        .decrypt_inout_detached(
-                            (&n24).into(),
-                            aad,
-                            buf.as_mut_slice().into(),
-                            (&*effective_tag).into(),
-                        )
-                        .map_err(|_| CtaiError::AuthenticationFailed)
-                });
-                let base_ok = Choice::from(u8::from(base_res.is_ok()));
+                let base_ok = with_contiguous_aad(aad_parts, |aad| {
+                    Ok(Choice::from(u8::from(
+                        cipher
+                            .decrypt_inout_detached(
+                                (&n24).into(),
+                                aad,
+                                buf.as_mut_slice().into(),
+                                (&*effective_tag).into(),
+                            )
+                            .is_ok(),
+                    )))
+                })?;
                 if bool::from(p_ok & base_ok) {
                     Ok(buf)
                 } else {
@@ -914,17 +899,18 @@ impl<S: Suite> AeadSession<S> {
                 let effective_tag = blind_tag_on_p_mismatch(&t_base, p_expected, p_ok);
 
                 let mut buf = Zeroizing::new(ciphertext.to_vec());
-                let base_res = with_contiguous_aad(aad_parts, flat_aad, |aad| {
-                    cipher
-                        .decrypt_inout_detached(
-                            (&n12).into(),
-                            aad,
-                            buf.as_mut_slice().into(),
-                            (&*effective_tag).into(),
-                        )
-                        .map_err(|_| CtaiError::AuthenticationFailed)
-                });
-                let base_ok = Choice::from(u8::from(base_res.is_ok()));
+                let base_ok = with_contiguous_aad(aad_parts, |aad| {
+                    Ok(Choice::from(u8::from(
+                        cipher
+                            .decrypt_inout_detached(
+                                (&n12).into(),
+                                aad,
+                                buf.as_mut_slice().into(),
+                                (&*effective_tag).into(),
+                            )
+                            .is_ok(),
+                    )))
+                })?;
                 if bool::from(p_ok & base_ok) {
                     Ok(buf)
                 } else {
@@ -985,7 +971,10 @@ fn compute_turbo_rtc_parts<'a>(
     out_buf: &'a mut [u8; MAX_CMT4_TAG_BYTES],
 ) -> Result<&'a [u8], CtaiError> {
     let nonce_len_u16 = u16::try_from(nonce.len()).map_err(|_| CtaiError::InvalidKeyLength)?;
-    let aad_len: usize = aad_parts.iter().map(|p| p.len()).sum();
+    let aad_len: usize = aad_parts
+        .iter()
+        .try_fold(0usize, |acc, p| acc.checked_add(p.len()))
+        .ok_or(CtaiError::MalformedHeader)?;
     let dst = out_buf
         .get_mut(..cmt4_bytes)
         .ok_or(CtaiError::InvalidKeyLength)?;
@@ -1013,7 +1002,10 @@ fn compute_rtc_parts<'a>(
     out_buf: &'a mut [u8; MAX_CMT4_TAG_BYTES],
 ) -> Result<&'a [u8], CtaiError> {
     let nonce_len_u16 = u16::try_from(nonce.len()).map_err(|_| CtaiError::InvalidKeyLength)?;
-    let aad_len: usize = aad_parts.iter().map(|p| p.len()).sum();
+    let aad_len: usize = aad_parts
+        .iter()
+        .try_fold(0usize, |acc, p| acc.checked_add(p.len()))
+        .ok_or(CtaiError::MalformedHeader)?;
     let dst = out_buf
         .get_mut(..cmt4_bytes)
         .ok_or(CtaiError::InvalidKeyLength)?;
@@ -1033,24 +1025,29 @@ fn compute_rtc_parts<'a>(
 
 fn with_contiguous_aad<R>(
     aad_parts: &[&[u8]],
-    flat_aad: Option<&[u8]>,
-    f: impl FnOnce(&[u8]) -> R,
-) -> R {
-    if let Some(aad) = flat_aad {
-        return f(aad);
+    f: impl FnOnce(&[u8]) -> Result<R, CtaiError>,
+) -> Result<R, CtaiError> {
+    if let [single] = aad_parts {
+        return f(single);
     }
-    let total_len: usize = aad_parts.iter().map(|p| p.len()).sum();
+    let total_len: usize = aad_parts
+        .iter()
+        .try_fold(0usize, |acc, p| acc.checked_add(p.len()))
+        .ok_or(CtaiError::MalformedHeader)?;
     if total_len <= STACK_AAD_MAX_BYTES {
         let mut stack_buf = [0u8; STACK_AAD_MAX_BYTES];
         let mut pos = 0usize;
         for part in aad_parts {
-            let end = pos.saturating_add(part.len());
-            if let Some(dst) = stack_buf.get_mut(pos..end) {
-                dst.copy_from_slice(part);
-            }
+            let end = pos
+                .checked_add(part.len())
+                .ok_or(CtaiError::MalformedHeader)?;
+            let dst = stack_buf
+                .get_mut(pos..end)
+                .ok_or(CtaiError::MalformedHeader)?;
+            dst.copy_from_slice(part);
             pos = end;
         }
-        let slice = stack_buf.get(..pos).unwrap_or(&[]);
+        let slice = stack_buf.get(..pos).ok_or(CtaiError::MalformedHeader)?;
         f(slice)
     } else {
         let mut vec_buf = Vec::with_capacity(total_len);

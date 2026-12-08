@@ -9,7 +9,7 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use zeroize::ZeroizeOnDrop;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::CtaiError;
 use crate::sig::fault_guard::verify_after_sign;
@@ -58,9 +58,14 @@ impl SlhDsaShake256sPreparedKey {
         ctx: &[u8],
         opt_rand: Option<&[u8; 32]>,
     ) -> Result<Vec<u8>, CtaiError> {
-        let sig_vec = self.sign_deterministic_unverified(message, ctx, opt_rand)?;
+        let mut sig_vec = self.sign_deterministic_unverified(message, ctx, opt_rand)?;
         let vk = self.verifying_key_bytes();
-        verify_after_sign(&sig_vec, |s| verify_fast(PARAMS_256S, vk, message, ctx, s))?;
+        if let Err(e) =
+            verify_after_sign(&sig_vec, |s| verify_fast(PARAMS_256S, vk, message, ctx, s))
+        {
+            sig_vec.zeroize();
+            return Err(e);
+        }
         Ok(sig_vec)
     }
 
@@ -110,9 +115,14 @@ impl SlhDsaShake256fPreparedKey {
         ctx: &[u8],
         opt_rand: Option<&[u8; 32]>,
     ) -> Result<Vec<u8>, CtaiError> {
-        let sig_vec = self.sign_deterministic_unverified(message, ctx, opt_rand)?;
+        let mut sig_vec = self.sign_deterministic_unverified(message, ctx, opt_rand)?;
         let vk = self.verifying_key_bytes();
-        verify_after_sign(&sig_vec, |s| verify_fast(PARAMS_256F, vk, message, ctx, s))?;
+        if let Err(e) =
+            verify_after_sign(&sig_vec, |s| verify_fast(PARAMS_256F, vk, message, ctx, s))
+        {
+            sig_vec.zeroize();
+            return Err(e);
+        }
         Ok(sig_vec)
     }
 

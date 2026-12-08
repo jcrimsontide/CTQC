@@ -99,6 +99,9 @@ pub fn seal_multi_recipient<S: EnvelopeSuite, R: CtaiRng>(
     {
         return Err(CtaiError::KeyEpochExpired);
     }
+    for ek in recipients {
+        policy.check_suite::<S>(ek.key_epoch(), true)?;
+    }
     let prepared = match sender_sk {
         Some(sk) => Some(PreparedSigningKey::from_seed(sk)?),
         None => None,
