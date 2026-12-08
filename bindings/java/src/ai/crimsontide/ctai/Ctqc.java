@@ -519,7 +519,8 @@ public final class Ctqc {
 
     /**
      * Expands a 64-byte KEM private seed into a reusable {@link ExpandedKemKey} with pre-expanded
-     * public Matrix A cached in native memory ({@code 3.45 MiB} for {@link Suite#SOVEREIGN_MAX_FRODO}).
+     * public Matrix A cached in native memory ({@code 3.45 MiB} for FrodoKEM suites where
+     * {@link Suite#usesFrodoKem()} is {@code true}).
      */
     public ExpandedKemKey expandKemKeyCachedMatrixA(Suite suite, byte[] skSeed, int epoch) {
         return nativeBindings.expandKemKey(suite, skSeed, epoch, true);
@@ -527,7 +528,8 @@ public final class Ctqc {
 
     /**
      * Expands a {@link KemKeypair} into a reusable {@link ExpandedKemKey} with pre-expanded
-     * public Matrix A cached in native memory ({@code 3.45 MiB} for {@link Suite#SOVEREIGN_MAX_FRODO}).
+     * public Matrix A cached in native memory ({@code 3.45 MiB} for FrodoKEM suites where
+     * {@link Suite#usesFrodoKem()} is {@code true}).
      */
     public ExpandedKemKey expandKemKeyCachedMatrixA(Suite suite, KemKeypair keypair) {
         Objects.requireNonNull(keypair, "keypair");

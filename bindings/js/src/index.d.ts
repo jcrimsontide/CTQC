@@ -178,7 +178,7 @@ export interface ExpandKemKeyOptions {
   seed: Uint8Array;
   suite?: SuiteId;
   epoch?: number;
-  /** Pre-expands and caches public `FrodoKEM-1344` Matrix A (`3.45 MiB`) on `0x0102`. */
+  /** Pre-expands and caches public `FrodoKEM-1344` Matrix A (`3.45 MiB`) on `0x0102`, `0x0112`, `0x0113`, and `0x0114`. */
   cacheMatrixA?: boolean;
 }
 
@@ -215,6 +215,17 @@ export interface SealPreparedOptions {
   minEpoch?: number;
   requireSenderSignature?: boolean;
   recipientEk: Uint8Array;
+  plaintext: ByteInput;
+  aad?: ByteInput | null;
+}
+
+export interface MultiSealPreparedOptions {
+  senderKey: PreparedSigKey;
+  policy?: PolicyPreset;
+  minEpoch?: number;
+  requireSenderSignature?: boolean;
+  recipientEks: ReadonlyArray<Uint8Array>;
+  mode?: RecipientModeValue;
   plaintext: ByteInput;
   aad?: ByteInput | null;
 }
@@ -303,6 +314,7 @@ export interface CtaiClient {
   open(options: OpenOptions): Uint8Array;
   openExpanded(options: OpenExpandedOptions): Uint8Array;
   multiSeal(options: MultiSealOptions): Uint8Array;
+  multiSealPrepared(options: MultiSealPreparedOptions): Uint8Array;
   multiOpen(options: MultiOpenOptions): Uint8Array;
   multiOpenExpanded(options: MultiOpenExpandedOptions): Uint8Array;
   sign(options: SignOptions): Uint8Array;

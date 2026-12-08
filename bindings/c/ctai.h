@@ -456,6 +456,27 @@ int32_t ctai_sign_prepared(
     CtaiBuffer *out_envelope
 );
 
+/**
+ * Zero-allocation caller-buffer streaming chunk seal.
+ *
+ * Writes sealed wire bytes directly into `out_buf[0..out_cap]` and stores the
+ * written byte length into `*out_len`.
+ *
+ * Required-Size Probe Contract:
+ *   - If `out_cap` is smaller than required (including probing with
+ *     `out_buf == NULL, out_cap == 0`), stores the exact required wire byte
+ *     length into `*out_len`, leaves stream state unchanged, and returns
+ *     `CTAI_ERR_BUFFER_TOO_SMALL`.
+ *
+ * Disjointness Contract:
+ *   - `out_len` MUST be non-`NULL`.
+ *   - `plaintext` (`[plaintext .. plaintext + plaintext_len)`), `out_buf`
+ *     (`[out_buf .. out_buf + out_cap)`), and `out_len`
+ *     (`[out_len .. out_len + sizeof(size_t))`) MUST NOT overlap in memory and
+ *     MUST NOT wrap the address space. Overlapping or wrapping ranges are
+ *     rejected with `CTAI_ERR_INVALID_ARGUMENT` before writing to `*out_len`
+ *     or mutating stream state.
+ */
 int32_t ctai_stream_sealer_seal_chunk_into(
     CtaiStreamSealer *sealer,
     const uint8_t *plaintext,
@@ -466,6 +487,28 @@ int32_t ctai_stream_sealer_seal_chunk_into(
     size_t *out_len
 );
 
+/**
+ * Zero-allocation caller-buffer streaming chunk open.
+ *
+ * Authenticates and decrypts the next sequential chunk directly into
+ * `out_buf[0..out_cap]` and stores the written plaintext byte length into
+ * `*out_len`.
+ *
+ * Required-Size Probe Contract:
+ *   - If `out_cap` is smaller than required (including probing with
+ *     `out_buf == NULL, out_cap == 0`), stores the exact required plaintext
+ *     byte length into `*out_len`, leaves stream state unchanged, and returns
+ *     `CTAI_ERR_BUFFER_TOO_SMALL`.
+ *
+ * Disjointness Contract:
+ *   - `out_len` MUST be non-`NULL`.
+ *   - `chunk` (`[chunk .. chunk + chunk_len)`), `out_buf`
+ *     (`[out_buf .. out_buf + out_cap)`), and `out_len`
+ *     (`[out_len .. out_len + sizeof(size_t))`) MUST NOT overlap in memory and
+ *     MUST NOT wrap the address space. Overlapping or wrapping ranges are
+ *     rejected with `CTAI_ERR_INVALID_ARGUMENT` before writing to `*out_len`
+ *     or mutating stream state.
+ */
 int32_t ctai_stream_opener_open_chunk_into(
     CtaiStreamOpener *opener,
     const uint8_t *chunk,

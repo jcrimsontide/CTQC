@@ -6,8 +6,10 @@ import array
 import ctypes
 import gc
 import os
+import struct
 import threading
 import unittest
+import weakref
 from pathlib import Path
 from unittest import mock
 
@@ -67,6 +69,7 @@ from ctqc._ffi import (
     CtaiPolicy,
     CtaiPreparedSigKeyHandle,
     _WipeableCBuffer,
+    _copy_noncontiguous_memoryview,
     get_lib,
     load_library,
     to_c_bytes,
@@ -96,6 +99,10 @@ class TestMetadataAndDiscovery(unittest.TestCase):
         self.assertEqual(PolicyPreset.INTEROP_XWING, 2)
         self.assertEqual(PolicyPreset.CNSA2_STRICT_OPT_IN, 3)
         self.assertEqual(PolicyPreset.SOVEREIGN_BALANCED_NON_MRAE, 4)
+        self.assertEqual(PolicyPreset.SOVEREIGN_STREAM_HFT, 5)
+        self.assertEqual(Suite.SOVEREIGN_TURBO_MRAE, 0x0112)
+        self.assertEqual(Suite.SOVEREIGN_TURBO_SW_MRAE, 0x0113)
+        self.assertEqual(Suite.SOVEREIGN_STREAM_AEGIS, 0x0114)
         for symbol in ctai.__all__:
             self.assertTrue(hasattr(ctai, symbol), f"Missing exported symbol {symbol}")
         self.assertTrue(issubclass(AuthenticationFailedError, CtaiError))
@@ -873,6 +880,89 @@ class TestHeaderErrorsAndKeypairZeroization(unittest.TestCase):
             self.assertEqual(ctypes.string_at(u16_ptr, u16_len), array.array("H", [0x1122, 0x5566]).tobytes())
         self.assertEqual(bytes(u16_ka.buf), b"\x00" * u16_len)
 
+    def test_keygen_sk_seed_has_no_lingering_export_locks(self) -> None:
+        was_enabled = gc.isenabled()
+        gc.collect()
+        gc.disable()
+        try:
+            kem_kp = kem_keygen(suite=Suite.INTEROP_XWING, key_epoch=1)
+            sig_kp = sig_keygen(suite=Suite.INTEROP_XWING, key_epoch=1)
+            self.assertEqual(len(kem_kp.sk_seed), SEED_BYTES)
+            self.assertEqual(len(sig_kp.sk_seed), SEED_BYTES)
+
+            # Resizing and clearing sk_seed without cyclic GC must not raise BufferError
+            kem_kp.sk_seed.extend(b"")
+            kem_kp.sk_seed.extend(b"\x00")
+            kem_kp.sk_seed.clear()
+            self.assertEqual(len(kem_kp.sk_seed), 0)
+
+            sig_kp.sk_seed.extend(b"")
+            sig_kp.sk_seed.extend(b"\x00")
+            sig_kp.sk_seed.clear()
+            self.assertEqual(len(sig_kp.sk_seed), 0)
+        finally:
+            if was_enabled:
+                gc.enable()
+
+    def test_to_c_bytes_creates_zero_cyclic_references(self) -> None:
+        was_enabled = gc.isenabled()
+        gc.collect()
+        gc.disable()
+        try:
+            # Pin the 64-byte array class so CPython's dynamic type cache is excluded from counts.
+            _pinned_array_type = ctypes.c_uint8 * SEED_BYTES
+            gc.collect()
+
+            mutable_cases = [
+                ("bytearray", bytearray(b"S" * SEED_BYTES)),
+                ("contiguous-memoryview", memoryview(bytearray(b"C" * SEED_BYTES))),
+                ("strided-memoryview", memoryview(bytearray(b"N" * (SEED_BYTES * 2)))[::2]),
+            ]
+            for label, buf_input in mutable_cases:
+                with self.subTest(input_kind=label):
+                    with CArgScope() as scope:
+                        ptr, length, keepalive = to_c_bytes(buf_input, name=label)
+                        scope.track(keepalive)
+                        self.assertIsInstance(keepalive, _WipeableCBuffer)
+                        self.assertEqual(length, SEED_BYTES)
+                        self.assertIsNone(keepalive.buf._objects)
+                        self.assertIsNone(ptr._objects)
+                        buf_weakref = weakref.ref(keepalive.buf)
+                        del ptr, keepalive
+
+                    # Scope exit must release the C buffer immediately without cyclic GC
+                    self.assertIsNone(buf_weakref())
+                    self.assertEqual(gc.collect(), 0)
+            del _pinned_array_type
+        finally:
+            if was_enabled:
+                gc.enable()
+
+    def test_copy_noncontiguous_memoryview_wipes_partial_buffer_on_error(self) -> None:
+        u16_arr = array.array("H", [0x1122, 0x3344, 0x5566, 0x7788])
+        u16_strided = memoryview(u16_arr)[::2]
+        real_pack_into = struct.pack_into
+        captured_buf: list[object] = []
+        calls = 0
+
+        def failing_pack_into(fmt: str, buffer: object, offset: int, *values: object) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                captured_buf.append(buffer)
+                real_pack_into(fmt, buffer, offset, *values)
+                # Confirm sensitive data was actually written before the failure
+                self.assertTrue(any(b != 0 for b in bytes(buffer)))  # type: ignore[arg-type]
+                return
+            raise RuntimeError("injected pack_into failure")
+
+        with mock.patch("ctqc._ffi.struct.pack_into", side_effect=failing_pack_into):
+            with self.assertRaisesRegex(RuntimeError, "injected pack_into failure"):
+                _copy_noncontiguous_memoryview(u16_strided)
+
+        self.assertEqual(len(captured_buf), 1)
+        self.assertEqual(bytes(captured_buf[0]), b"\x00" * u16_strided.nbytes)  # type: ignore[arg-type]
+
 
 class TestCachedKeyHandles(unittest.TestCase):
     def test_status_buffer_too_small_and_ffi_signatures(self) -> None:
@@ -1249,6 +1339,45 @@ class TestExpandedAndCallerBufferStreaming(unittest.TestCase):
                     aad=aad,
                 )
 
+    def test_stream_opener_from_expanded_frees_native_handle_on_post_init_errors(self) -> None:
+        suite = Suite.INTEROP_XWING
+        pol = Policy.interop_xwing(min_key_epoch=1)
+        recip = kem_keygen(suite=suite, key_epoch=1)
+        lib = get_lib()
+        real_free = lib.ctai_stream_opener_free
+
+        with ExpandedKemKey.from_keypair(recip) as exp:
+            # 1. Exception raised by _release_handle() after native opener allocation succeeds
+            free_calls = 0
+
+            def counting_free(handle: object) -> None:
+                nonlocal free_calls
+                free_calls += 1
+                real_free(handle)
+
+            real_release = exp._release_handle
+
+            def failing_release() -> None:
+                real_release()
+                raise RuntimeError("injected _release_handle failure")
+
+            with mock.patch.object(lib, "ctai_stream_opener_free", side_effect=counting_free), \
+                 mock.patch.object(exp, "_release_handle", side_effect=failing_release):
+                with self.assertRaisesRegex(RuntimeError, "injected _release_handle failure"):
+                    StreamOpener.from_expanded(exp, pol, aad=b"err-path-release")
+            self.assertEqual(free_calls, 1)
+
+            # 2. Exception raised by cls.__new__(cls) after native opener allocation succeeds
+            class FailingNewStreamOpener(StreamOpener):
+                def __new__(cls, *args: object, **kwargs: object) -> StreamOpener:
+                    raise RuntimeError("injected __new__ failure")
+
+            free_calls = 0
+            with mock.patch.object(lib, "ctai_stream_opener_free", side_effect=counting_free):
+                with self.assertRaisesRegex(RuntimeError, "injected __new__ failure"):
+                    FailingNewStreamOpener.from_expanded(exp, pol, aad=b"err-path-new")
+            self.assertEqual(free_calls, 1)
+
     def test_seal_chunk_into_and_open_chunk_into_bytearray_memoryview_and_buffer_too_small(self) -> None:
         suite = Suite.INTEROP_XWING
         pol = Policy.interop_xwing(min_key_epoch=1)
@@ -1574,6 +1703,174 @@ class TestBatchOperations(unittest.TestCase):
                 verify_batch(b"", [att_ok], suite=suite, policy=pol)
             with self.assertRaises(TypeError):
                 verify_batch(alice.vk, att_ok, suite=suite, policy=pol)  # type: ignore[arg-type]
+
+
+class TestTurboAndStreamAegisSuites(unittest.TestCase):
+    def test_turbo_mrae_suites_roundtrip_policy_and_cached_matrix_a(self) -> None:
+        turbo_cases = [
+            (Suite.SOVEREIGN_TURBO_MRAE, "0x0112"),
+            (Suite.SOVEREIGN_TURBO_SW_MRAE, "0x0113"),
+        ]
+        for suite, label in turbo_cases:
+            with self.subTest(suite=label):
+                pol_sig = Policy.sovereign_max(min_key_epoch=2, require_sender_signature=True)
+                pol_stream = Policy.sovereign_max(min_key_epoch=2)
+
+                with kem_keygen(suite=suite, key_epoch=2) as bob, \
+                     kem_keygen(suite=suite, key_epoch=2) as charlie, \
+                     sig_keygen(suite=suite, key_epoch=2) as alice:
+                    pt = f"turbo-mrae-{label}-payload".encode("utf-8")
+                    aad = f"aad-{label}".encode("utf-8")
+
+                    # 0x01 SingleRecip with StE + open_envelope and open_expanded(cache_matrix_a=True)
+                    env = seal(
+                        bob.ek,
+                        pt,
+                        aad=aad,
+                        suite=suite,
+                        policy=pol_sig,
+                        sender_sk_seed=alice.sk_seed,
+                        sender_epoch=2,
+                    )
+                    hdr = inspect_header(env)
+                    self.assertEqual(hdr.suite_id, suite)
+                    self.assertEqual(hdr.envelope_type, EnvelopeType.SINGLE_RECIP)
+                    self.assertEqual(hdr.flags, FLAG_ATTACHED_SIG)
+                    self.assertEqual(hdr.key_epoch, 2)
+
+                    self.assertEqual(
+                        open_envelope(
+                            bob.sk_seed,
+                            env,
+                            aad=aad,
+                            recipient_epoch=2,
+                            suite=suite,
+                            policy=pol_sig,
+                            expected_sender_vk=alice.vk,
+                        ),
+                        pt,
+                    )
+
+                    with ExpandedKemKey.from_keypair(bob, cache_matrix_a=True) as bob_exp, \
+                         PreparedSigKey.from_keypair(alice) as alice_prep:
+                        self.assertTrue(bob_exp.cache_matrix_a)
+                        self.assertEqual(
+                            open_expanded(
+                                bob_exp,
+                                env,
+                                aad=aad,
+                                policy=pol_sig,
+                                expected_sender_vk=alice.vk,
+                            ),
+                            pt,
+                        )
+
+                        # 0x02 MultiRecip via prepared signing key + expanded KEM key
+                        menv = multi_seal_prepared(
+                            alice_prep,
+                            [bob.ek, charlie.ek],
+                            pt,
+                            aad=aad,
+                            recipient_mode=RecipientMode.ANONYMOUS,
+                            policy=pol_sig,
+                        )
+                        self.assertEqual(
+                            multi_open_expanded(
+                                bob_exp,
+                                menv,
+                                aad=aad,
+                                policy=pol_sig,
+                                expected_sender_vk=alice.vk,
+                            ),
+                            pt,
+                        )
+
+                        # 0x03 Signed via prepared signing key
+                        sig_env = sign_prepared(alice_prep, pt, aad=aad, policy=pol_stream)
+                        self.assertEqual(
+                            verify(alice.vk, sig_env, aad=aad, suite=suite, policy=pol_stream),
+                            pt,
+                        )
+
+                        # 0x04 StreamChunk via StreamOpener.from_expanded with cache_matrix_a=True
+                        with StreamSealer(bob.ek, aad=aad, suite=suite, policy=pol_stream) as sealer:
+                            c0 = sealer.seal_chunk(b"turbo-part-0|", is_final=False)
+                            c1 = sealer.seal_chunk(b"turbo-part-1", is_final=True)
+                        with StreamOpener.from_expanded(bob_exp, pol_stream, aad=aad) as opener:
+                            out = opener.open_chunk(c0) + opener.open_chunk(c1)
+                            opener.finish()
+                        self.assertEqual(out, b"turbo-part-0|turbo-part-1")
+
+    def test_sovereign_stream_aegis_policy_gating_and_expanded_cached_matrix_a(self) -> None:
+        suite = Suite.SOVEREIGN_STREAM_AEGIS
+        strict_pol = Policy.sovereign_max(min_key_epoch=1)
+        hft_pol = Policy.sovereign_stream_hft(min_key_epoch=1)
+        hft_sig_pol = Policy.sovereign_stream_hft(min_key_epoch=1, require_sender_signature=True)
+
+        with kem_keygen(suite=suite, key_epoch=1) as bob, \
+             sig_keygen(suite=suite, key_epoch=1) as alice:
+            aad = b"hft:aegis-stream"
+            pt = b"ultra-low-latency-aegis-payload"
+
+            # 0x0114 MUST be rejected by Policy.sovereign_max (non-MRAE) across seal & streaming
+            with self.assertRaises(PolicyViolationError):
+                seal(bob.ek, pt, aad=aad, suite=suite, policy=strict_pol)
+            with self.assertRaises(PolicyViolationError):
+                StreamSealer(bob.ek, aad=aad, suite=suite, policy=strict_pol)
+            with self.assertRaises(PolicyViolationError):
+                StreamOpener(bob.sk_seed, aad=aad, recipient_epoch=1, suite=suite, policy=strict_pol)
+
+            # Accepted by Policy.sovereign_stream_hft for single-recipient StE and streaming
+            env = seal(
+                bob.ek,
+                pt,
+                aad=aad,
+                suite=suite,
+                policy=hft_sig_pol,
+                sender_sk_seed=alice.sk_seed,
+                sender_epoch=1,
+            )
+            hdr = inspect_header(env)
+            self.assertEqual(hdr.suite_id, suite)
+            self.assertEqual(hdr.envelope_type, EnvelopeType.SINGLE_RECIP)
+            self.assertEqual(hdr.flags, FLAG_ATTACHED_SIG)
+
+            # Opening under Policy.sovereign_max must still be rejected
+            with self.assertRaises(PolicyViolationError):
+                open_envelope(
+                    bob.sk_seed,
+                    env,
+                    aad=aad,
+                    recipient_epoch=1,
+                    suite=suite,
+                    policy=Policy.sovereign_max(min_key_epoch=1, require_sender_signature=True),
+                    expected_sender_vk=alice.vk,
+                )
+
+            with ExpandedKemKey.from_keypair(bob, cache_matrix_a=True) as bob_exp:
+                self.assertTrue(bob_exp.cache_matrix_a)
+                self.assertEqual(
+                    open_expanded(
+                        bob_exp,
+                        env,
+                        aad=aad,
+                        policy=hft_sig_pol,
+                        expected_sender_vk=alice.vk,
+                    ),
+                    pt,
+                )
+
+                # StreamOpener.from_expanded rejects Policy.sovereign_max and accepts Policy.sovereign_stream_hft
+                with self.assertRaises(PolicyViolationError):
+                    StreamOpener.from_expanded(bob_exp, strict_pol, aad=aad)
+
+                with StreamSealer(bob.ek, aad=aad, suite=suite, policy=hft_pol) as sealer:
+                    c0 = sealer.seal_chunk(b"aegis-frame-0|", is_final=False)
+                    c1 = sealer.seal_chunk(b"aegis-frame-1", is_final=True)
+                with StreamOpener.from_expanded(bob_exp, hft_pol, aad=aad) as opener:
+                    out = opener.open_chunk(c0) + opener.open_chunk(c1)
+                    opener.finish()
+                self.assertEqual(out, b"aegis-frame-0|aegis-frame-1")
 
 
 if __name__ == "__main__":

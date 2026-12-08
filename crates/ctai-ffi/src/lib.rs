@@ -137,10 +137,10 @@ mod boundary {
             }
         } else if len == 0 {
             Ok(&[])
-        } else if len > isize::MAX as usize {
+        } else if len > isize::MAX as usize || (ptr as usize).checked_add(len).is_none() {
             Err(CTAI_ERR_INVALID_ARGUMENT)
         } else {
-            // SAFETY: `ptr` is non-null and caller guarantees `len` readable bytes for `'a`.
+            // SAFETY: `ptr` is non-null, does not wrap the address space, and caller guarantees `len` readable bytes for `'a`.
             Ok(unsafe { core::slice::from_raw_parts(ptr, len) })
         }
     }
@@ -799,12 +799,49 @@ mod boundary {
             }
         } else if len == 0 {
             Ok(&mut [])
-        } else if len > isize::MAX as usize {
+        } else if len > isize::MAX as usize || (ptr as usize).checked_add(len).is_none() {
             Err(CTAI_ERR_INVALID_ARGUMENT)
         } else {
-            // SAFETY: `ptr` is non-null and caller guarantees `len` writable bytes for `'a`.
+            // SAFETY: `ptr` is non-null, does not wrap the address space, and caller guarantees `len` writable bytes for `'a`.
             Ok(unsafe { core::slice::from_raw_parts_mut(ptr, len) })
         }
+    }
+
+    fn ranges_overlap(a_start: usize, a_len: usize, b_start: usize, b_len: usize) -> bool {
+        if a_len == 0 || b_len == 0 {
+            return false;
+        }
+        let Some(a_end) = a_start.checked_add(a_len) else {
+            return true;
+        };
+        let Some(b_end) = b_start.checked_add(b_len) else {
+            return true;
+        };
+        a_start < b_end && b_start < a_end
+    }
+
+    fn check_into_disjoint(
+        in_ptr: *const u8,
+        in_len: usize,
+        out_ptr: *mut u8,
+        out_cap: usize,
+        out_len_slot: *mut usize,
+    ) -> Result<(), i32> {
+        if in_len > 0 && in_ptr.is_null() {
+            return Err(CTAI_ERR_NULL_POINTER);
+        }
+        if out_cap > 0 && out_ptr.is_null() {
+            return Err(CTAI_ERR_NULL_POINTER);
+        }
+        let len_size = core::mem::size_of::<usize>();
+        if (out_len_slot as usize).checked_add(len_size).is_none()
+            || ranges_overlap(in_ptr as usize, in_len, out_ptr as usize, out_cap)
+            || ranges_overlap(in_ptr as usize, in_len, out_len_slot as usize, len_size)
+            || ranges_overlap(out_ptr as usize, out_cap, out_len_slot as usize, len_size)
+        {
+            return Err(CTAI_ERR_INVALID_ARGUMENT);
+        }
+        Ok(())
     }
 
     /// Expands a 64-byte KEM private seed once into a reusable, thread-safe `CtaiExpandedKemKey`.
@@ -1133,7 +1170,8 @@ mod boundary {
     /// length into `*out_len`, leaves stream state unchanged, and returns `CTAI_ERR_BUFFER_TOO_SMALL`.
     ///
     /// # Safety
-    /// `sealer` and `out_len` must be non-null; `out_buf` must be writable for `out_cap` bytes.
+    /// `sealer` and `out_len` must be non-null; `plaintext`, `out_buf`, and `out_len` must point
+    /// to valid, mutually disjoint, non-wrapping memory ranges for their declared lengths.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn ctai_stream_sealer_seal_chunk_into(
         sealer: *mut CtaiStreamSealer,
@@ -1148,14 +1186,15 @@ mod boundary {
             if out_len.is_null() {
                 return Err(CTAI_ERR_NULL_POINTER);
             }
-            // SAFETY: `out_len` validated non-null.
+            check_into_disjoint(plaintext, plaintext_len, out_buf, out_cap, out_len)?;
+            // SAFETY: `out_len` validated non-null and disjoint from `plaintext` and `out_buf`.
             unsafe {
                 *out_len = 0;
             }
             if sealer.is_null() {
                 return Err(CTAI_ERR_NULL_POINTER);
             }
-            // SAFETY: Pointers and bounds validated before slice creation.
+            // SAFETY: Pointers, disjointness, and bounds validated before slice creation.
             unsafe {
                 let pt = read_bytes(plaintext, plaintext_len)?;
                 let dst = read_mut_bytes(out_buf, out_cap)?;
@@ -1181,7 +1220,8 @@ mod boundary {
     /// byte length into `*out_len`, leaves stream state unchanged, and returns `CTAI_ERR_BUFFER_TOO_SMALL`.
     ///
     /// # Safety
-    /// `opener` and `out_len` must be non-null; `out_buf` must be writable for `out_cap` bytes.
+    /// `opener` and `out_len` must be non-null; `chunk`, `out_buf`, and `out_len` must point
+    /// to valid, mutually disjoint, non-wrapping memory ranges for their declared lengths.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn ctai_stream_opener_open_chunk_into(
         opener: *mut CtaiStreamOpener,
@@ -1195,14 +1235,15 @@ mod boundary {
             if out_len.is_null() {
                 return Err(CTAI_ERR_NULL_POINTER);
             }
-            // SAFETY: `out_len` validated non-null.
+            check_into_disjoint(chunk, chunk_len, out_buf, out_cap, out_len)?;
+            // SAFETY: `out_len` validated non-null and disjoint from `chunk` and `out_buf`.
             unsafe {
                 *out_len = 0;
             }
             if opener.is_null() {
                 return Err(CTAI_ERR_NULL_POINTER);
             }
-            // SAFETY: Pointers and bounds validated before slice creation.
+            // SAFETY: Pointers, disjointness, and bounds validated before slice creation.
             unsafe {
                 let chunk_bytes = read_bytes(chunk, chunk_len)?;
                 let dst = read_mut_bytes(out_buf, out_cap)?;
@@ -1265,7 +1306,9 @@ mod boundary {
                 }
                 let pol = read_policy(policy)?;
                 let exp_vk = read_opt_bytes(expected_sender_vk_opt, expected_sender_vk_len)?;
+                let key = &*recipient_key.cast::<ExpandedKemState>();
                 if count == 0 {
+                    let _ = dispatch_open_batch_expanded(key, &pol, exp_vk, &[], &[])?;
                     return Ok(());
                 }
                 if envelopes.is_null() || out_plaintexts.is_null() || out_statuses.is_null() {
@@ -1284,7 +1327,6 @@ mod boundary {
                         aad_slices.push(read_bytes(s.ptr, s.len)?);
                     }
                 }
-                let key = &*recipient_key.cast::<ExpandedKemState>();
                 let results =
                     dispatch_open_batch_expanded(key, &pol, exp_vk, &env_slices, &aad_slices)?;
                 let out_bufs = core::slice::from_raw_parts_mut(out_plaintexts, count);
@@ -1346,6 +1388,7 @@ mod boundary {
                 }
                 let vk = read_required_bytes(sender_vk, sender_vk_len)?;
                 if count == 0 {
+                    let _ = dispatch_verify_batch(suite_id, &pol, vk, &[], None, &[])?;
                     return Ok(());
                 }
                 if envelopes.is_null() || out_statuses.is_null() {

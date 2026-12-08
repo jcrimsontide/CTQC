@@ -10,10 +10,10 @@ use ctai_combiners::{
     parse_verifying_key, sig_keygen_from_seed,
 };
 use ctai_envelope::{
-    EnvelopeSuite, RecipientMode, open_envelope, open_envelope_expanded, open_multi_recipient,
-    open_multi_recipient_expanded, seal_envelope, seal_envelope_prepared, seal_multi_recipient,
-    seal_multi_recipient_prepared, sign_envelope, sign_envelope_prepared, verify_signed_envelope,
-    wire,
+    EnvelopeSuite, RecipientMode, open_envelope, open_envelope_expanded,
+    open_envelope_expanded_serial, open_multi_recipient, open_multi_recipient_expanded,
+    seal_envelope, seal_envelope_prepared, seal_multi_recipient, seal_multi_recipient_prepared,
+    sign_envelope, sign_envelope_prepared, verify_signed_envelope, wire,
 };
 use ctai_primitives::drbg::{CtaiFastDrbg, CtaiRng, OsEntropy};
 use ctai_primitives::{
@@ -27,8 +27,9 @@ use zeroize::Zeroizing;
 use crate::keys::{ExpandedKemState, ExpandedKemVariant, PreparedSigState, PreparedSigVariant};
 use crate::stream::{OpenerState, SealerState, StreamSuiteExt};
 use crate::types::{
-    CTAI_ERR_INVALID_ARGUMENT, CTAI_OK, CTAI_SUITE_CNSA2_STRICT, CTAI_SUITE_INTEROP_XWING,
-    CTAI_SUITE_SOVEREIGN_BALANCED, CTAI_SUITE_SOVEREIGN_MAX_FRODO, CTAI_SUITE_SOVEREIGN_MAX_HQC,
+    CTAI_ERR_INVALID_ARGUMENT, CTAI_ERR_KEY_EPOCH_EXPIRED, CTAI_ERR_POLICY_VIOLATION, CTAI_OK,
+    CTAI_SUITE_CNSA2_STRICT, CTAI_SUITE_INTEROP_XWING, CTAI_SUITE_SOVEREIGN_BALANCED,
+    CTAI_SUITE_SOVEREIGN_MAX_FRODO, CTAI_SUITE_SOVEREIGN_MAX_HQC,
     CTAI_SUITE_SOVEREIGN_STREAM_AEGIS, CTAI_SUITE_SOVEREIGN_TURBO_MRAE,
     CTAI_SUITE_SOVEREIGN_TURBO_SW_MRAE, CtaiHeaderInfo, status_from_error,
 };
@@ -694,16 +695,29 @@ fn open_batch_typed<S: EnvelopeSuite + Sync>(
         Some(bytes) => Some(parse_verifying_key::<S>(bytes).map_err(status_from_error)?),
         None => None,
     };
+    policy
+        .check_suite::<S>(dk.key_epoch(), false)
+        .map_err(status_from_error)?;
+    if let Some(ref vk) = expected_vk
+        && vk.key_epoch() < policy.min_key_epoch
+    {
+        return Err(CTAI_ERR_KEY_EPOCH_EXPIRED);
+    }
+    if policy.require_sender_signature && expected_vk.is_none() {
+        return Err(CTAI_ERR_POLICY_VIOLATION);
+    }
+
     let count = envelopes.len();
-    if count <= 1 {
-        let mut out = Vec::with_capacity(count);
-        for (&env, &aad) in envelopes.iter().zip(aads.iter()) {
-            out.push(
-                open_envelope_expanded(dk, expected_vk.as_ref(), env, aad, policy)
-                    .map_err(status_from_error),
-            );
-        }
-        return Ok(out);
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    if count == 1 {
+        let env = envelopes.first().copied().unwrap_or(&[]);
+        let aad = aads.first().copied().unwrap_or(&[]);
+        return Ok(vec![
+            open_envelope_expanded_serial(dk, expected_vk.as_ref(), env, aad, policy)
+                .map_err(status_from_error),
+        ]);
     }
 
     let workers = std::thread::available_parallelism()
@@ -712,29 +726,35 @@ fn open_batch_typed<S: EnvelopeSuite + Sync>(
     let next_idx = AtomicUsize::new(0);
     let slots: Vec<BatchOpenSlot> = (0..count).map(|_| std::sync::Mutex::new(None)).collect();
 
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            let ni = &next_idx;
-            let sl = &slots;
-            let vk_ref = expected_vk.as_ref();
-            scope.spawn(move || {
-                loop {
-                    let i = ni.fetch_add(1, Ordering::Relaxed);
-                    if i >= count {
-                        break;
-                    }
-                    let env = envelopes.get(i).copied().unwrap_or(&[]);
-                    let aad = aads.get(i).copied().unwrap_or(&[]);
-                    let res = open_envelope_expanded(dk, vk_ref, env, aad, policy)
-                        .map_err(status_from_error);
-                    if let Some(m) = sl.get(i)
-                        && let Ok(mut g) = m.lock()
-                    {
-                        *g = Some(res);
-                    }
-                }
-            });
+    let ni = &next_idx;
+    let sl = &slots;
+    let vk_ref = expected_vk.as_ref();
+    let run_worker = || loop {
+        let i = ni.fetch_add(1, Ordering::Relaxed);
+        if i >= count {
+            break;
         }
+        let env = envelopes.get(i).copied().unwrap_or(&[]);
+        let aad = aads.get(i).copied().unwrap_or(&[]);
+        let res =
+            open_envelope_expanded_serial(dk, vk_ref, env, aad, policy).map_err(status_from_error);
+        if let Some(m) = sl.get(i)
+            && let Ok(mut g) = m.lock()
+        {
+            *g = Some(res);
+        }
+    };
+
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, run_worker)
+                .is_err()
+            {
+                break;
+            }
+        }
+        run_worker();
     });
 
     let mut out = Vec::with_capacity(count);
@@ -792,20 +812,23 @@ fn verify_batch_typed<S: EnvelopeSuite + Sync>(
     aads: &[&[u8]],
 ) -> Result<Vec<i32>, i32> {
     let vk = parse_verifying_key::<S>(sender_vk).map_err(status_from_error)?;
+    policy
+        .check_suite::<S>(vk.key_epoch(), false)
+        .map_err(status_from_error)?;
+
     let count = envelopes.len();
-    if count <= 1 {
-        let mut out = Vec::with_capacity(count);
-        for i in 0..count {
-            let env = envelopes.get(i).copied().unwrap_or(&[]);
-            let aad = aads.get(i).copied().unwrap_or(&[]);
-            let det = detached_msgs_opt.and_then(|s| s.get(i).copied()).flatten();
-            let status = match verify_signed_envelope(&vk, env, det, aad, policy) {
-                Ok(_) => CTAI_OK,
-                Err(e) => status_from_error(e),
-            };
-            out.push(status);
-        }
-        return Ok(out);
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    if count == 1 {
+        let env = envelopes.first().copied().unwrap_or(&[]);
+        let aad = aads.first().copied().unwrap_or(&[]);
+        let det = detached_msgs_opt.and_then(|s| s.first().copied()).flatten();
+        let status = match verify_signed_envelope(&vk, env, det, aad, policy) {
+            Ok(_) => CTAI_OK,
+            Err(e) => status_from_error(e),
+        };
+        return Ok(vec![status]);
     }
 
     let workers = std::thread::available_parallelism()
@@ -816,30 +839,36 @@ fn verify_batch_typed<S: EnvelopeSuite + Sync>(
         .map(|_| std::sync::atomic::AtomicI32::new(CTAI_ERR_INVALID_ARGUMENT))
         .collect();
 
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            let ni = &next_idx;
-            let sl = &slots;
-            let vk_ref = &vk;
-            scope.spawn(move || {
-                loop {
-                    let i = ni.fetch_add(1, Ordering::Relaxed);
-                    if i >= count {
-                        break;
-                    }
-                    let env = envelopes.get(i).copied().unwrap_or(&[]);
-                    let aad = aads.get(i).copied().unwrap_or(&[]);
-                    let det = detached_msgs_opt.and_then(|s| s.get(i).copied()).flatten();
-                    let status = match verify_signed_envelope(vk_ref, env, det, aad, policy) {
-                        Ok(_) => CTAI_OK,
-                        Err(e) => status_from_error(e),
-                    };
-                    if let Some(cell) = sl.get(i) {
-                        cell.store(status, Ordering::Relaxed);
-                    }
-                }
-            });
+    let ni = &next_idx;
+    let sl = &slots;
+    let vk_ref = &vk;
+    let run_worker = || loop {
+        let i = ni.fetch_add(1, Ordering::Relaxed);
+        if i >= count {
+            break;
         }
+        let env = envelopes.get(i).copied().unwrap_or(&[]);
+        let aad = aads.get(i).copied().unwrap_or(&[]);
+        let det = detached_msgs_opt.and_then(|s| s.get(i).copied()).flatten();
+        let status = match verify_signed_envelope(vk_ref, env, det, aad, policy) {
+            Ok(_) => CTAI_OK,
+            Err(e) => status_from_error(e),
+        };
+        if let Some(cell) = sl.get(i) {
+            cell.store(status, Ordering::Relaxed);
+        }
+    };
+
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, run_worker)
+                .is_err()
+            {
+                break;
+            }
+        }
+        run_worker();
     });
 
     Ok(slots.into_iter().map(|c| c.into_inner()).collect())

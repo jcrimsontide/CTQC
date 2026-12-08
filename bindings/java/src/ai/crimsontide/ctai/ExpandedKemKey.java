@@ -42,7 +42,7 @@ public final class ExpandedKemKey implements AutoCloseable {
             throw new IllegalArgumentException("Native CtaiExpandedKemKey handle must not be null");
         }
         this.epoch = epoch;
-        this.cachedMatrixA = cachedMatrixA && suite == Suite.SOVEREIGN_MAX_FRODO;
+        this.cachedMatrixA = cachedMatrixA && suite.usesFrodoKem();
         this.handle = handle;
         this.cleanable = CtaiCleaners.CLEANER.register(this, new ExpandedKemCleaner(nativeBindings, handle));
     }
@@ -64,8 +64,8 @@ public final class ExpandedKemKey implements AutoCloseable {
 
     /**
      * Returns {@code true} if this key pre-cached the FrodoKEM-1344 public Matrix A
-     * (applies to {@link Suite#SOVEREIGN_MAX_FRODO} when expanded via
-     * {@link Ctqc#expandKemKeyCachedMatrixA}).
+     * (applies to FrodoKEM suites where {@link Suite#usesFrodoKem()} is {@code true}
+     * when expanded via {@link Ctqc#expandKemKeyCachedMatrixA}).
      */
     public boolean hasCachedMatrixA() {
         return cachedMatrixA;

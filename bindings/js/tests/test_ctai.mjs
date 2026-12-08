@@ -1179,14 +1179,19 @@ describe('CTQC WebAssembly SDK', async () => {
       'ctai_wasm_scratch_zeroize must wipe all 65,536 bytes',
     );
 
-    // Amortized CtaiFastDrbg: 5 consecutive keygens should only seed the thread-local DRBG once (2 entropy reads total)
+    // Amortized CtaiFastDrbg: 5 consecutive keygens (320 B < 4 KiB buffer) seed once (2 reads)
+    // and perform 1 fresh-entropy refill mix on the first 4 KiB buffer fill (3 reads total, 0 on keys 2..5).
     const callsBefore = randomCalls;
     const seedPtr = exp.ctai_wasm_alloc(64) >>> 0;
     const slots = exp.ctai_wasm_alloc(12) >>> 0;
     let ekPtr = 0;
     let ekLen = 0;
+    let callsAfterFirst = 0;
     for (let i = 0; i < 5; i += 1) {
       assert.equal(exp.ctai_wasm_kem_keygen(Suite.INTEROP_XWING, 1, seedPtr, slots, slots + 4), Status.OK);
+      if (i === 0) {
+        callsAfterFirst = randomCalls;
+      }
       const dv = new DataView(rawMem.buffer);
       const p = dv.getUint32(slots, true);
       const l = dv.getUint32(slots + 4, true);
@@ -1197,7 +1202,8 @@ describe('CTQC WebAssembly SDK', async () => {
         exp.ctai_wasm_dealloc_zeroize(p, l);
       }
     }
-    assert.equal(randomCalls - callsBefore, 2, 'CtaiFastDrbg should amortize host CSPRNG across calls');
+    assert.equal(randomCalls - callsBefore, 3, 'CtaiFastDrbg should amortize host CSPRNG across 4 KiB buffer');
+    assert.equal(randomCalls, callsAfterFirst, 'Subsequent draws within 4 KiB buffer must make 0 host CSPRNG calls');
 
     // Create sealer & test BUFFER_TOO_SMALL + scratch _into roundtrip
     const sealerH = exp.ctai_wasm_stream_sealer_new(
@@ -1429,5 +1435,568 @@ describe('CTQC WebAssembly SDK', async () => {
       opener.close();
       bob.zeroize();
     }
+  });
+
+  it('supports 0x0112, 0x0113, and 0x0114 with policy enforcement and cached Matrix A', () => {
+    const cases = [
+      { suite: Suite.SOVEREIGN_TURBO_MRAE, policy: Policy.SOVEREIGN_MAX, name: '0x0112' },
+      { suite: Suite.SOVEREIGN_TURBO_SW_MRAE, policy: Policy.SOVEREIGN_MAX, name: '0x0113' },
+      { suite: Suite.SOVEREIGN_STREAM_AEGIS, policy: Policy.SOVEREIGN_STREAM_HFT, name: '0x0114' },
+    ];
+
+    for (const { suite, policy, name } of cases) {
+      const bob = ctai.kemKeygen({ suite, epoch: 3 });
+      const alice = ctai.sigKeygen({ suite, epoch: 3 });
+      const pt = encoder.encode(`hft-payload-${name}`);
+      const aad = `hft-aad-${name}`;
+
+      try {
+        // Policy.SOVEREIGN_MAX must reject non-MRAE 0x0114 on seal and streaming
+        if (suite === Suite.SOVEREIGN_STREAM_AEGIS) {
+          assertCtaiStatus(
+            () =>
+              ctai.seal({
+                suite,
+                policy: Policy.SOVEREIGN_MAX,
+                minEpoch: 3,
+                recipientEk: bob.ek,
+                plaintext: pt,
+                aad,
+              }),
+            Status.POLICY_VIOLATION,
+            'SOVEREIGN_MAX rejects 0x0114 seal',
+          );
+          assertCtaiStatus(
+            () =>
+              ctai.createStreamSealer({
+                suite,
+                policy: Policy.SOVEREIGN_MAX,
+                minEpoch: 3,
+                recipientEk: bob.ek,
+                aad,
+              }),
+            Status.POLICY_VIOLATION,
+            'SOVEREIGN_MAX rejects 0x0114 createStreamSealer',
+          );
+        }
+
+        // Expand with cached FrodoKEM-1344 Matrix A
+        const bobCached = ctai.expandKemKey({
+          seed: bob.seed,
+          suite,
+          epoch: 3,
+          cacheMatrixA: true,
+        });
+        const alicePrepared = ctai.prepareSigKey(alice);
+
+        try {
+          const env = ctai.sealPrepared({
+            senderKey: alicePrepared,
+            policy,
+            minEpoch: 3,
+            requireSenderSignature: true,
+            recipientEk: bob.ek,
+            plaintext: pt,
+            aad,
+          });
+          const hdr = ctai.inspectHeader(env);
+          assert.equal(hdr.suite, suite);
+          assert.equal(hdr.envelopeType, EnvelopeType.SINGLE_RECIP);
+          assert.equal(hdr.flags, EnvelopeFlags.ATTACHED_SIG);
+
+          assert.deepEqual(
+            ctai.openExpanded({
+              recipientKey: bobCached,
+              policy,
+              minEpoch: 3,
+              requireSenderSignature: true,
+              expectedSenderVk: alice.vk,
+              envelope: env,
+              aad,
+            }),
+            pt,
+          );
+
+          if (suite === Suite.SOVEREIGN_STREAM_AEGIS) {
+            assertCtaiStatus(
+              () =>
+                ctai.openExpanded({
+                  recipientKey: bobCached,
+                  policy: Policy.SOVEREIGN_MAX,
+                  minEpoch: 3,
+                  requireSenderSignature: true,
+                  expectedSenderVk: alice.vk,
+                  envelope: env,
+                  aad,
+                }),
+              Status.POLICY_VIOLATION,
+              'SOVEREIGN_MAX rejects opening 0x0114 envelope',
+            );
+          }
+
+          // Streaming roundtrip using cached Matrix A opener handle
+          const sealer = ctai.createStreamSealer({
+            suite,
+            policy,
+            minEpoch: 3,
+            recipientEk: bob.ek,
+            aad,
+          });
+          const c0 = sealer.sealChunk('frame-0|', false);
+          const c1 = sealer.sealChunk('frame-1', true);
+          sealer.close();
+
+          const opener = ctai.streamOpenerNewExpanded({
+            recipientKey: bobCached,
+            policy,
+            minEpoch: 3,
+            aad,
+          });
+          assert.equal(
+            decoder.decode(opener.openChunk(c0)) + decoder.decode(opener.openChunk(c1)),
+            'frame-0|frame-1',
+          );
+          opener.finish();
+          opener.close();
+        } finally {
+          bobCached.close();
+          alicePrepared.close();
+        }
+      } finally {
+        bob.zeroize();
+        alice.zeroize();
+      }
+    }
+  });
+
+  it('supports multiSealPrepared in ROUTING_HINT and ANONYMOUS modes and enforces errors', () => {
+    for (const { suite, policy, name } of [
+      { suite: Suite.SOVEREIGN_MAX_FRODO, policy: Policy.SOVEREIGN_MAX, name: '0x0102' },
+      { suite: Suite.SOVEREIGN_TURBO_MRAE, policy: Policy.SOVEREIGN_MAX, name: '0x0112' },
+      { suite: Suite.INTEROP_XWING, policy: Policy.INTEROP_XWING, name: '0x0201' },
+    ]) {
+      const alice = ctai.kemKeygen({ suite, epoch: 4 });
+      const bob = ctai.kemKeygen({ suite, epoch: 4 });
+      const eve = ctai.kemKeygen({ suite, epoch: 4 });
+      const sender = ctai.sigKeygen({ suite, epoch: 4 });
+      const senderPrepared = ctai.prepareSigKey(sender);
+      const bobExpanded = ctai.expandKemKey({
+        seed: bob.seed,
+        suite,
+        epoch: 4,
+        cacheMatrixA: true,
+      });
+
+      const payload = encoder.encode(`multi-prepared-${name}`);
+      const aad = `multi-prepared-aad-${name}`;
+
+      try {
+        for (const mode of [RecipientMode.ROUTING_HINT, RecipientMode.ANONYMOUS]) {
+          const env = ctai.multiSealPrepared({
+            senderKey: senderPrepared,
+            policy,
+            minEpoch: 4,
+            requireSenderSignature: true,
+            recipientEks: [alice.ek, bob.ek],
+            mode,
+            plaintext: payload,
+            aad,
+          });
+
+          const hdr = ctai.inspectHeader(env);
+          assert.equal(hdr.suite, suite);
+          assert.equal(hdr.envelopeType, EnvelopeType.MULTI_RECIP);
+          assert.equal(hdr.flags, EnvelopeFlags.ATTACHED_SIG);
+          assert.equal(hdr.keyEpoch, 4);
+
+          assert.deepEqual(
+            ctai.multiOpen({
+              suite,
+              policy,
+              minEpoch: 4,
+              requireSenderSignature: true,
+              recipientSeed: alice.seed,
+              recipientEpoch: 4,
+              expectedSenderVk: sender.vk,
+              envelope: env,
+              aad,
+            }),
+            payload,
+          );
+          assert.deepEqual(
+            ctai.multiOpenExpanded({
+              recipientKey: bobExpanded,
+              policy,
+              minEpoch: 4,
+              requireSenderSignature: true,
+              expectedSenderVk: sender.vk,
+              envelope: env,
+              aad,
+            }),
+            payload,
+          );
+          assertCtaiStatus(
+            () =>
+              ctai.multiOpen({
+                suite,
+                policy,
+                minEpoch: 4,
+                requireSenderSignature: true,
+                recipientSeed: eve.seed,
+                recipientEpoch: 4,
+                expectedSenderVk: sender.vk,
+                envelope: env,
+                aad,
+              }),
+            Status.AUTHENTICATION_FAILED,
+            `${name} mode=${mode} outsider rejected`,
+          );
+        }
+      } finally {
+        senderPrepared.close();
+        bobExpanded.close();
+        alice.zeroize();
+        bob.zeroize();
+        eve.zeroize();
+        sender.zeroize();
+      }
+
+      assertCtaiStatus(
+        () =>
+          ctai.multiSealPrepared({
+            senderKey: senderPrepared,
+            policy,
+            minEpoch: 4,
+            recipientEks: [alice.ek],
+            plaintext: payload,
+          }),
+        Status.INVALID_ARGUMENT,
+        `${name} closed PreparedSigKey rejected in multiSealPrepared`,
+      );
+    }
+
+    // 0x0301 CNSA-2.0-Strict rejects multiSealPrepared with POLICY_VIOLATION
+    const cnsaBob = ctai.kemKeygen({ suite: Suite.CNSA2_STRICT, epoch: 1 });
+    const cnsaSender = ctai.sigKeygen({ suite: Suite.CNSA2_STRICT, epoch: 1 });
+    const cnsaPrepared = ctai.prepareSigKey(cnsaSender);
+    try {
+      assertCtaiStatus(
+        () =>
+          ctai.multiSealPrepared({
+            senderKey: cnsaPrepared,
+            policy: Policy.CNSA2_STRICT_OPT_IN,
+            minEpoch: 1,
+            requireSenderSignature: true,
+            recipientEks: [cnsaBob.ek],
+            mode: RecipientMode.ROUTING_HINT,
+            plaintext: 'forbidden',
+          }),
+        Status.POLICY_VIOLATION,
+        'CNSA2_STRICT forbids multiSealPrepared',
+      );
+    } finally {
+      cnsaPrepared.close();
+      cnsaBob.zeroize();
+      cnsaSender.zeroize();
+    }
+  });
+
+  it('frees WASM output buffer and zeroizes JS seed on error paths in kemKeygen and sigKeygen', async () => {
+    const wasmUrl = new URL('../../../target/wasm32-unknown-unknown/release/ctai_wasm.wasm', import.meta.url);
+    const wasmBytes = await readFile(wasmUrl);
+
+    /** @type {Array<[number, number]>} */
+    let freeBufCalls = [];
+    /** @type {[number, number] | null} */
+    let lastAllocatedOut = null;
+
+    const origInstantiate = WebAssembly.instantiate;
+    WebAssembly.instantiate = async function spyInstantiate(src, importObj) {
+      const result = await origInstantiate.call(this, src, importObj);
+      const rawExports = result.instance.exports;
+      const wrappedExports = {
+        ...rawExports,
+        ctai_wasm_kem_keygen: (suite, epoch, seedPtr, ptrSlot, lenSlot) => {
+          const rc = rawExports.ctai_wasm_kem_keygen(suite, epoch, seedPtr, ptrSlot, lenSlot);
+          if (rc === Status.OK) {
+            const dv = new DataView(rawExports.memory.buffer);
+            lastAllocatedOut = [dv.getUint32(ptrSlot, true), dv.getUint32(lenSlot, true)];
+          }
+          return rc;
+        },
+        ctai_wasm_sig_keygen: (suite, epoch, seedPtr, ptrSlot, lenSlot) => {
+          const rc = rawExports.ctai_wasm_sig_keygen(suite, epoch, seedPtr, ptrSlot, lenSlot);
+          if (rc === Status.OK) {
+            const dv = new DataView(rawExports.memory.buffer);
+            lastAllocatedOut = [dv.getUint32(ptrSlot, true), dv.getUint32(lenSlot, true)];
+          }
+          return rc;
+        },
+        ctai_wasm_free_buf: (ptr, len) => {
+          freeBufCalls.push([ptr >>> 0, len >>> 0]);
+          return rawExports.ctai_wasm_free_buf(ptr, len);
+        },
+      };
+      return {
+        module: result.module,
+        instance: Object.create(WebAssembly.Instance.prototype, {
+          exports: { value: wrappedExports, enumerable: true },
+        }),
+      };
+    };
+
+    let spyClient;
+    try {
+      spyClient = await initCtai(wasmBytes);
+    } finally {
+      WebAssembly.instantiate = origInstantiate;
+    }
+
+    const origSlice = Uint8Array.prototype.slice;
+
+    for (const method of ['kemKeygen', 'sigKeygen']) {
+      // Case 1: readSeed64 throws -> WASM EK/VK output buffer must still be freed via ctai_wasm_free_buf
+      freeBufCalls = [];
+      lastAllocatedOut = null;
+      let sliceCalls = 0;
+      Uint8Array.prototype.slice = function failFirstSlice(...args) {
+        sliceCalls += 1;
+        if (sliceCalls === 1) {
+          throw new Error('simulated readSeed64 OOM');
+        }
+        return origSlice.apply(this, args);
+      };
+      try {
+        assert.throws(
+          () => spyClient[method]({ suite: Suite.INTEROP_XWING, epoch: 1 }),
+          /simulated readSeed64 OOM/,
+        );
+      } finally {
+        Uint8Array.prototype.slice = origSlice;
+      }
+      assert.ok(lastAllocatedOut !== null && lastAllocatedOut[0] !== 0 && lastAllocatedOut[1] > 0);
+      assert.deepEqual(
+        freeBufCalls,
+        [lastAllocatedOut],
+        `${method}: readSeed64 throw must free WASM output buffer once via ctai_wasm_free_buf`,
+      );
+
+      // Case 2: takeOutBuffer throws after readSeed64 -> seed must be zeroized AND WASM buffer freed
+      freeBufCalls = [];
+      lastAllocatedOut = null;
+      sliceCalls = 0;
+      /** @type {Uint8Array | null} */
+      let capturedSeed = null;
+      Uint8Array.prototype.slice = function failSecondSlice(...args) {
+        sliceCalls += 1;
+        if (sliceCalls === 1) {
+          const out = origSlice.apply(this, args);
+          capturedSeed = out;
+          return out;
+        }
+        if (sliceCalls === 2) {
+          throw new Error('simulated takeOutBuffer OOM');
+        }
+        return origSlice.apply(this, args);
+      };
+      try {
+        assert.throws(
+          () => spyClient[method]({ suite: Suite.INTEROP_XWING, epoch: 1 }),
+          /simulated takeOutBuffer OOM/,
+        );
+      } finally {
+        Uint8Array.prototype.slice = origSlice;
+      }
+      assert.ok(capturedSeed instanceof Uint8Array && capturedSeed.byteLength === SEED_BYTES);
+      assert.ok(
+        capturedSeed.every((b) => b === 0),
+        `${method}: takeOutBuffer throw after readSeed64 must zeroize JS seed`,
+      );
+      assert.ok(lastAllocatedOut !== null && lastAllocatedOut[0] !== 0 && lastAllocatedOut[1] > 0);
+      assert.deepEqual(
+        freeBufCalls,
+        [lastAllocatedOut],
+        `${method}: takeOutBuffer throw must free WASM output buffer once via ctai_wasm_free_buf`,
+      );
+    }
+  });
+
+  it('handles wasm32 reentrant sig_key_free during host RNG and preserves *_into input bytes on overlap', async () => {
+    const wasmUrl = new URL('../../../target/wasm32-unknown-unknown/release/ctai_wasm.wasm', import.meta.url);
+    const wasmBytes = await readFile(wasmUrl);
+
+    let rawMem = null;
+    /** @type {(() => void) | null} */
+    let onRandomHook = null;
+    const { instance } = await WebAssembly.instantiate(wasmBytes, {
+      env: {
+        ctai_get_random(ptr, len) {
+          const view = new Uint8Array(rawMem.buffer, ptr >>> 0, len >>> 0);
+          globalThis.crypto.getRandomValues(view);
+          if (onRandomHook !== null) {
+            const hook = onRandomHook;
+            onRandomHook = null;
+            hook();
+          }
+          return Status.OK;
+        },
+      },
+    });
+    const exp = instance.exports;
+    rawMem = exp.memory;
+
+    // 1. Reentrant ctai_wasm_sig_key_free inside env.ctai_get_random during ctai_wasm_sign_prepared
+    // Prepare a deterministic 64-byte signing seed (no host RNG call yet) so sign_prepared triggers
+    // the first DRBG seed call while holding the cloned Arc<PreparedSigState>.
+    const seedPtr = exp.ctai_wasm_alloc(64) >>> 0;
+    const slots = exp.ctai_wasm_alloc(16) >>> 0;
+    const msgBytes = encoder.encode('reentrant-sign-check');
+    const msgPtr = exp.ctai_wasm_alloc(msgBytes.byteLength) >>> 0;
+    new Uint8Array(rawMem.buffer, seedPtr, 64).fill(0x42);
+    new Uint8Array(rawMem.buffer, msgPtr, msgBytes.byteLength).set(msgBytes);
+
+    assert.equal(exp.ctai_wasm_sig_key_prepare(Suite.INTEROP_XWING, seedPtr, 1, slots), Status.OK);
+    const sigHandle = new DataView(rawMem.buffer).getUint32(slots, true);
+    assert.ok(sigHandle > 0);
+
+    let hookRan = false;
+    onRandomHook = () => {
+      hookRan = true;
+      exp.ctai_wasm_sig_key_free(sigHandle);
+    };
+    const rcSign = exp.ctai_wasm_sign_prepared(
+      sigHandle,
+      Policy.INTEROP_XWING,
+      1,
+      0,
+      msgPtr,
+      msgBytes.byteLength,
+      0,
+      0,
+      0,
+      slots + 4,
+      slots + 8,
+    );
+    assert.equal(hookRan, true, 'env.ctai_get_random reentrant hook must have executed');
+    assert.equal(rcSign, Status.OK, 'in-flight sign_prepared must succeed despite reentrant free');
+
+    const dv = new DataView(rawMem.buffer);
+    const envPtr = dv.getUint32(slots + 4, true);
+    const envLen = dv.getUint32(slots + 8, true);
+    assert.ok(envPtr > 0 && envLen > 0);
+    exp.ctai_wasm_free_buf(envPtr, envLen);
+
+    // Subsequent call with freed sigHandle must fail closed (proving reentrant free actually removed it)
+    const rcStale = exp.ctai_wasm_sign_prepared(
+      sigHandle,
+      Policy.INTEROP_XWING,
+      1,
+      0,
+      msgPtr,
+      msgBytes.byteLength,
+      0,
+      0,
+      0,
+      slots + 4,
+      slots + 8,
+    );
+    assert.equal(rcStale, Status.INVALID_ARGUMENT);
+
+    // 2. Reentrant ctai_wasm_stream_sealer_free inside env.ctai_get_random during seal_chunk
+    // exercises the wasm32 deferred-free queue without failing or leaking the handle.
+    // Suite 0x0103 draws fresh 24 B nonces per chunk, refilling the 4 KiB DRBG buffer after ~170 chunks.
+    const kemSeedPtr = exp.ctai_wasm_alloc(64) >>> 0;
+    assert.equal(exp.ctai_wasm_kem_keygen(Suite.SOVEREIGN_BALANCED, 1, kemSeedPtr, slots, slots + 4), Status.OK);
+    const ekPtr = new DataView(rawMem.buffer).getUint32(slots, true);
+    const ekLen = new DataView(rawMem.buffer).getUint32(slots + 4, true);
+
+    const sealerH = exp.ctai_wasm_stream_sealer_new(
+      Suite.SOVEREIGN_BALANCED,
+      Policy.SOVEREIGN_BALANCED_NON_MRAE,
+      1,
+      0,
+      ekPtr,
+      ekLen,
+      0,
+      0,
+      slots + 8,
+    ) >>> 0;
+    assert.ok(sealerH > 0);
+
+    let sealerHookRan = false;
+    onRandomHook = () => {
+      sealerHookRan = true;
+      exp.ctai_wasm_stream_sealer_free(sealerH);
+    };
+    for (let i = 0; i < 200 && !sealerHookRan; i += 1) {
+      const rcChunk = exp.ctai_wasm_stream_sealer_seal_chunk(
+        sealerH,
+        0,
+        0,
+        0,
+        slots + 4,
+        slots + 8,
+      );
+      assert.equal(rcChunk, Status.OK, 'in-flight seal_chunk must succeed despite reentrant deferred free');
+      const cPtr = new DataView(rawMem.buffer).getUint32(slots + 4, true);
+      const cLen = new DataView(rawMem.buffer).getUint32(slots + 8, true);
+      assert.ok(cPtr > 0 && cLen > 0);
+      exp.ctai_wasm_free_buf(cPtr, cLen);
+    }
+    assert.equal(sealerHookRan, true, 'non-MRAE stream sealer must trigger DRBG refill via env.ctai_get_random');
+
+    // Deferred free must have drained so sealerH is now invalid
+    const rcAfterDeferredFree = exp.ctai_wasm_stream_sealer_seal_chunk(
+      sealerH,
+      msgPtr,
+      msgBytes.byteLength,
+      1,
+      slots + 4,
+      slots + 8,
+    );
+    assert.equal(rcAfterDeferredFree, Status.STREAM_STATE_VIOLATION);
+    exp.ctai_wasm_free_buf(ekPtr, ekLen);
+    exp.ctai_wasm_dealloc_zeroize(kemSeedPtr, 64);
+
+    // 3. Overlapping out_len_slot and input bytes on *_into must return INVALID_ARGUMENT without clobbering input
+    const scratchPtr = exp.ctai_wasm_scratch_ptr() >>> 0;
+    const inBuf = scratchPtr + 64;
+    const outBuf = scratchPtr + 256;
+    new Uint8Array(rawMem.buffer, inBuf, 32).fill(0xab);
+    new Uint8Array(rawMem.buffer, outBuf, 256).fill(0xcd);
+
+    const rcSealOv = exp.ctai_wasm_stream_sealer_seal_chunk_into(
+      0,
+      inBuf,
+      32,
+      0,
+      outBuf,
+      256,
+      inBuf,
+    );
+    assert.equal(rcSealOv, Status.INVALID_ARGUMENT);
+    assert.ok(
+      new Uint8Array(rawMem.buffer, inBuf, 32).every((b) => b === 0xab),
+      'seal_chunk_into overlap must not clobber input bytes',
+    );
+
+    const rcOpenOv = exp.ctai_wasm_stream_opener_open_chunk_into(
+      0,
+      inBuf,
+      32,
+      outBuf,
+      256,
+      inBuf,
+    );
+    assert.equal(rcOpenOv, Status.INVALID_ARGUMENT);
+    assert.ok(
+      new Uint8Array(rawMem.buffer, inBuf, 32).every((b) => b === 0xab),
+      'open_chunk_into overlap must not clobber input bytes',
+    );
+
+    exp.ctai_wasm_scratch_zeroize();
+    exp.ctai_wasm_dealloc_zeroize(msgPtr, msgBytes.byteLength);
+    exp.ctai_wasm_dealloc_zeroize(slots, 16);
+    exp.ctai_wasm_dealloc_zeroize(seedPtr, 64);
   });
 });

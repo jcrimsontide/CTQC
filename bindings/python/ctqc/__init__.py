@@ -690,10 +690,12 @@ def _keygen_common(
     out_buf = CtaiBuffer()
     c_fn = getattr(lib, c_fn_name)
     try:
+        # Pass the ctypes array directly to the POINTER(c_uint8) parameter to avoid
+        # ctypes.cast self-cycles that would keep sk_seed's PEP 3118 export lock alive.
         status = c_fn(
             suite_u16,
             epoch_u32,
-            ctypes.cast(sk_arr, ctypes.POINTER(ctypes.c_uint8)),
+            sk_arr,
             ctypes.byref(out_buf),
         )
         if status != CTAI_OK:
@@ -1284,29 +1286,37 @@ class StreamOpener:
             )
         lib = get_lib()
         c_policy = _to_c_policy(policy)
-        key_handle = expanded_key._acquire_handle()
+        owned_handle: Optional[Any] = None
         try:
-            with CArgScope() as scope:
-                aad_ptr, aad_len, aad_keepalive = to_c_bytes(aad, name="aad", allow_none=True)
-                scope.track(aad_keepalive)
-                out_handle = ctypes.POINTER(CtaiStreamOpenerHandle)()
-                status = lib.ctai_stream_opener_new_expanded(
-                    key_handle,
-                    ctypes.byref(c_policy),
-                    aad_ptr,
-                    aad_len,
-                    ctypes.byref(out_handle),
-                )
-                _check_status(lib, status)
-        finally:
-            expanded_key._release_handle()
+            key_handle = expanded_key._acquire_handle()
+            try:
+                with CArgScope() as scope:
+                    aad_ptr, aad_len, aad_keepalive = to_c_bytes(aad, name="aad", allow_none=True)
+                    scope.track(aad_keepalive)
+                    out_handle = ctypes.POINTER(CtaiStreamOpenerHandle)()
+                    status = lib.ctai_stream_opener_new_expanded(
+                        key_handle,
+                        ctypes.byref(c_policy),
+                        aad_ptr,
+                        aad_len,
+                        ctypes.byref(out_handle),
+                    )
+                    _check_status(lib, status)
+                    owned_handle = out_handle
+            finally:
+                expanded_key._release_handle()
 
-        instance = cls.__new__(cls)
-        instance._handle = out_handle
-        instance._lock = threading.Lock()
-        instance._lib = lib
-        instance._free_fn = lib.ctai_stream_opener_free
-        return instance
+            instance = cls.__new__(cls)
+            instance._lock = threading.Lock()
+            instance._lib = lib
+            instance._free_fn = lib.ctai_stream_opener_free
+            instance._handle = owned_handle
+            owned_handle = None
+            return instance
+        except BaseException:
+            if owned_handle:
+                lib.ctai_stream_opener_free(owned_handle)
+            raise
 
     def open_chunk(self, chunk: BufferLike) -> bytes:
         """Authenticate and decrypt the next sequential stream chunk."""

@@ -56,7 +56,7 @@ public final class CtaiTest {
 
         run("version, status messages, and explicit Path loading", () -> testVersionStatusAndLoading(ctai));
         run("thread-safe Ctqc.load() and classpath META-INF/native extraction", () -> testConcurrentLoadAndClasspathExtraction(ctai));
-        run("all 5 suites 0x01 SingleRecip StE, tampered AAD, unsigned downgrade, empty slices", () -> testAllSuitesSingleRecip(ctai));
+        run("all 8 suites 0x01 SingleRecip StE, tampered AAD, unsigned downgrade, empty slices", () -> testAllSuitesSingleRecip(ctai));
         run("direct KemKeypair/SigKeypair overloads, closed rejection, and concurrent seed/close", () -> testKeypairDirectOverloadsAndCloseRace(ctai));
         run("policy anti-downgrade, negative epochs, unsigned epochs, and multiSeal bounds", () -> testPolicyAndExpiredEpoch(ctai));
         run("0x02 MultiRecip RoutingHint & Anonymous + outsider rejection + 0x0301 forbidden", () -> testMultiRecipient(ctai));
@@ -64,12 +64,14 @@ public final class CtaiTest {
         run("0x04 StreamChunk sequential, premature finish, reorder/replay, tamper, post-final", () -> testStreaming(ctai));
         run("inspectHeader malformed input and boundary validation", () -> testHeaderAndInputValidation(ctai));
         run("AutoCloseable seed zeroization, Cleaner fallback, and stream handle lifecycle", () -> testAutoCloseableZeroizationAndCleaners(ctai));
-        run("critical(true) inspectHeader zero-copy across small, large, and malformed envelopes", () -> testCriticalInspectHeader(ctai));
+        run("inspectHeader off-heap scratch path across small, large, and malformed envelopes", () -> testInspectHeaderScratchPath(ctai));
         run("ExpandedKemKey (standard + cached Matrix A 0x0102) & PreparedSigKey single/multi/sign", () -> testExpandedAndPreparedKeys(ctai));
         run("ExpandedKemKey & PreparedSigKey lifecycle, Cleaners, and concurrent reader/close race", () -> testCachedKeyLifecycleAndConcurrency(ctai));
         run("streamOpenerNewExpanded (closing ExpandedKemKey before chunk 0) & policy guards", () -> testStreamOpenerExpanded(ctai));
-        run("sealChunkInto & openChunkInto (critical fast-path, >64 KiB off-heap, aliasing, BUFFER_TOO_SMALL)", () -> testStreamChunkInto(ctai));
+        run("sealChunkInto & openChunkInto (scratch fast-path, >64 KiB spill, aliasing, requiredLength)", () -> testStreamChunkInto(ctai));
         run("openBatchExpanded & verifyBatch (mixed valid/tampered, attached/detached, edge cases)", () -> testBatchOperations(ctai));
+        run("0x0112/0x0113/0x0114 suites, SOVEREIGN_STREAM_HFT policy, and FrodoKEM cached Matrix A", () -> testTurboAndAegisSuitesAndMatrixACache(ctai));
+        run("virtual-thread streaming, scratch isolation, and BUFFER_TOO_SMALL retry", () -> testVirtualThreadStreaming(ctai));
 
         System.out.println("ALL " + passed + " TEST SUITES PASSED.");
     }
@@ -268,6 +270,9 @@ public final class CtaiTest {
                 new SuiteCase(Suite.SOVEREIGN_MAX_FRODO, Policy.Preset.SOVEREIGN_MAX, "0x0102"),
                 new SuiteCase(Suite.SOVEREIGN_MAX_HQC, Policy.Preset.SOVEREIGN_MAX_NON_LATTICE, "0x0101"),
                 new SuiteCase(Suite.SOVEREIGN_BALANCED, Policy.Preset.SOVEREIGN_BALANCED_NON_MRAE, "0x0103"),
+                new SuiteCase(Suite.SOVEREIGN_TURBO_MRAE, Policy.Preset.SOVEREIGN_MAX, "0x0112"),
+                new SuiteCase(Suite.SOVEREIGN_TURBO_SW_MRAE, Policy.Preset.SOVEREIGN_MAX, "0x0113"),
+                new SuiteCase(Suite.SOVEREIGN_STREAM_AEGIS, Policy.Preset.SOVEREIGN_STREAM_HFT, "0x0114"),
                 new SuiteCase(Suite.INTEROP_XWING, Policy.Preset.INTEROP_XWING, "0x0201"),
                 new SuiteCase(Suite.CNSA2_STRICT, Policy.Preset.CNSA2_STRICT_OPT_IN, "0x0301")
         );
@@ -787,7 +792,7 @@ public final class CtaiTest {
         return seedRef;
     }
 
-    private static void testCriticalInspectHeader(Ctqc ctai) {
+    private static void testInspectHeaderScratchPath(Ctqc ctai) {
         // Verify BUFFER_TOO_SMALL status enum and constant wiring
         assertEquals(-12, Status.BUFFER_TOO_SMALL.code(), "Status.BUFFER_TOO_SMALL code");
         assertEquals(-12, CtaiException.ERR_BUFFER_TOO_SMALL, "CtaiException.ERR_BUFFER_TOO_SMALL code");
@@ -795,7 +800,7 @@ public final class CtaiTest {
         String btsMsg = ctai.statusMessage(CtaiException.ERR_BUFFER_TOO_SMALL);
         assertTrue(btsMsg != null && !btsMsg.isBlank(), "statusMessage(-12) non-blank");
 
-        // Large envelope (> 64 KiB) inspected directly on heap with critical(true)
+        // Large envelope (> 64 KiB) spills cleanly from thread-local scratch to confined overflow arena
         byte[] largePt = new byte[96 * 1024];
         for (int i = 0; i < largePt.length; i++) {
             largePt[i] = (byte) (i * 31 + 7);
@@ -812,17 +817,17 @@ public final class CtaiTest {
             assertTrue(largeEnv.length > 96 * 1024, "large envelope exceeds 96 KiB");
             for (int i = 0; i < 64; i++) {
                 HeaderInfo hdr = ctai.inspectHeader(largeEnv);
-                assertEquals(Suite.SOVEREIGN_MAX_FRODO, hdr.suite(), "critical inspectHeader suite");
-                assertEquals(EnvelopeType.SINGLE_RECIP, hdr.envelopeType(), "critical inspectHeader type");
-                assertEquals(HeaderInfo.FLAG_ATTACHED_SIG, hdr.flags(), "critical inspectHeader flags");
-                assertEquals(7, hdr.keyEpoch(), "critical inspectHeader epoch");
+                assertEquals(Suite.SOVEREIGN_MAX_FRODO, hdr.suite(), "inspectHeader suite");
+                assertEquals(EnvelopeType.SINGLE_RECIP, hdr.envelopeType(), "inspectHeader type");
+                assertEquals(HeaderInfo.FLAG_ATTACHED_SIG, hdr.flags(), "inspectHeader flags");
+                assertEquals(7, hdr.keyEpoch(), "inspectHeader epoch");
             }
         }
 
         // Empty and truncated arrays must still fail cleanly with ERR_MALFORMED_HEADER
-        assertCtaiStatus(CtaiException.ERR_MALFORMED_HEADER, "critical inspectHeader empty",
+        assertCtaiStatus(CtaiException.ERR_MALFORMED_HEADER, "inspectHeader empty",
                 () -> ctai.inspectHeader(new byte[0]));
-        assertCtaiStatus(CtaiException.ERR_MALFORMED_HEADER, "critical inspectHeader 15 bytes",
+        assertCtaiStatus(CtaiException.ERR_MALFORMED_HEADER, "inspectHeader 15 bytes",
                 () -> ctai.inspectHeader(new byte[15]));
         assertThrows(NullPointerException.class, "inspectHeader null throws NPE",
                 () -> ctai.inspectHeader(null));
@@ -1145,36 +1150,47 @@ public final class CtaiTest {
             byte[] chunk3;
 
             try (StreamSealer sealer = ctai.createStreamSealer(Suite.INTEROP_XWING, pol, recip.ek(), aad)) {
-                // Undersized buffer on chunk 0 -> BUFFER_TOO_SMALL (-12), state preserved
-                assertCtaiStatus(CtaiException.ERR_BUFFER_TOO_SMALL,
-                        "sealChunkInto undersized outBuf on chunk 0",
-                        () -> sealer.sealChunkInto(ptSmall0, false, new byte[8]));
+                // Undersized buffer on chunk 0 -> BUFFER_TOO_SMALL (-12) with exact requiredLength(), state preserved
+                long required0;
+                try {
+                    sealer.sealChunkInto(ptSmall0, false, new byte[8]);
+                    throw new AssertionError("Expected BUFFER_TOO_SMALL on chunk 0");
+                } catch (CtaiException ex) {
+                    assertEquals(CtaiException.ERR_BUFFER_TOO_SMALL, ex.statusCode(), "chunk 0 undersized status");
+                    required0 = ex.requiredLength();
+                    assertTrue(required0 > ptSmall0.length, "chunk 0 requiredLength() > plaintext length");
+                }
 
-                // Retry with sufficient buffer -> succeeds cleanly (critical(true) heap fast-path)
+                // Retry with exact requiredLength() -> succeeds cleanly via scratch fast-path
+                byte[] exactBuf0 = new byte[Math.toIntExact(required0)];
+                int n0 = sealer.sealChunkInto(ptSmall0, false, exactBuf0);
+                assertEquals(required0, (long) n0, "chunk 0 sealed length matches requiredLength()");
+                chunk0 = exactBuf0;
+
+                // Empty 0-byte chunk -> scratch fast-path
                 byte[] sealBuf = new byte[4096];
-                int n0 = sealer.sealChunkInto(ptSmall0, false, sealBuf);
-                assertTrue(n0 > ptSmall0.length, "chunk 0 sealed length > plaintext length");
-                chunk0 = Arrays.copyOf(sealBuf, n0);
-
-                // Empty 0-byte chunk -> critical(true) path
                 int n1 = sealer.sealChunkInto(ptEmpty, false, sealBuf);
                 assertTrue(n1 > 0, "empty chunk still writes authenticated frame");
                 chunk1 = Arrays.copyOf(sealBuf, n1);
 
-                // Large (> 64 KiB) chunk -> undersized check then off-heap fallback path
-                assertCtaiStatus(CtaiException.ERR_BUFFER_TOO_SMALL,
-                        "sealChunkInto undersized outBuf on >64 KiB chunk",
-                        () -> sealer.sealChunkInto(ptLarge, false, new byte[ptLarge.length]));
-                byte[] largeOut = new byte[ptLarge.length + 4096];
+                // Large (> 64 KiB) chunk -> undersized check reports exact requiredLength(), then spill path succeeds
+                long requiredLarge;
+                try {
+                    sealer.sealChunkInto(ptLarge, false, new byte[ptLarge.length]);
+                    throw new AssertionError("Expected BUFFER_TOO_SMALL on >64 KiB chunk");
+                } catch (CtaiException ex) {
+                    assertEquals(CtaiException.ERR_BUFFER_TOO_SMALL, ex.statusCode(), ">64 KiB undersized status");
+                    requiredLarge = ex.requiredLength();
+                    assertTrue(requiredLarge > ptLarge.length, ">64 KiB requiredLength() > plaintext length");
+                }
+                byte[] largeOut = new byte[Math.toIntExact(requiredLarge)];
                 int n2 = sealer.sealChunkInto(ptLarge, false, largeOut);
-                assertTrue(n2 > ptLarge.length, "large chunk sealed length");
-                chunk2 = Arrays.copyOf(largeOut, n2);
+                assertEquals(requiredLarge, (long) n2, "large chunk sealed length matches requiredLength()");
+                chunk2 = largeOut;
 
                 // Aliased in-place buffer (plaintext == outBuf) must be handled safely without UB
                 byte[] aliased = new byte[4096];
                 System.arraycopy(ptFinal, 0, aliased, 0, ptFinal.length);
-                // Note: pass slice of exact ptFinal? Wait: aliased array has length 4096, so sealing
-                // aliased[0..4096) into aliased fails BUFFER_TOO_SMALL safely (no UB); then seal ptFinal normally.
                 assertCtaiStatus(CtaiException.ERR_BUFFER_TOO_SMALL,
                         "sealChunkInto aliased array undersized fails cleanly without UB",
                         () -> sealer.sealChunkInto(aliased, true, aliased));
@@ -1184,25 +1200,38 @@ public final class CtaiTest {
 
             // Open all 4 chunks using openChunkInto
             try (StreamOpener opener = ctai.streamOpenerNewExpanded(recipExp, pol, aad)) {
-                // Undersized buffer on chunk 0 -> BUFFER_TOO_SMALL (-12), state preserved
-                assertCtaiStatus(CtaiException.ERR_BUFFER_TOO_SMALL,
-                        "openChunkInto undersized outBuf on chunk 0",
-                        () -> opener.openChunkInto(chunk0, new byte[4]));
+                // Undersized buffer on chunk 0 -> BUFFER_TOO_SMALL (-12) with exact requiredLength(), state preserved
+                long reqPt0;
+                try {
+                    opener.openChunkInto(chunk0, new byte[4]);
+                    throw new AssertionError("Expected BUFFER_TOO_SMALL on openChunkInto chunk 0");
+                } catch (CtaiException ex) {
+                    assertEquals(CtaiException.ERR_BUFFER_TOO_SMALL, ex.statusCode(), "openChunkInto chunk 0 status");
+                    reqPt0 = ex.requiredLength();
+                    assertEquals((long) ptSmall0.length, reqPt0, "openChunkInto chunk 0 requiredLength()");
+                }
 
-                // Retry chunk 0 -> critical(true) path
-                byte[] openBuf = new byte[4096];
-                int p0Len = opener.openChunkInto(chunk0, openBuf);
-                assertArrayEquals(ptSmall0, Arrays.copyOf(openBuf, p0Len), "openChunkInto chunk 0");
+                // Retry chunk 0 with exact requiredLength() -> succeeds cleanly
+                byte[] exactPt0 = new byte[Math.toIntExact(reqPt0)];
+                int p0Len = opener.openChunkInto(chunk0, exactPt0);
+                assertEquals(ptSmall0.length, p0Len, "openChunkInto chunk 0 written length");
+                assertArrayEquals(ptSmall0, exactPt0, "openChunkInto chunk 0");
 
                 // Empty chunk -> succeeds even with 0-byte outBuf!
                 int p1Len = opener.openChunkInto(chunk1, new byte[0]);
                 assertEquals(0, p1Len, "openChunkInto empty chunk with 0-byte outBuf");
 
-                // Large (> 64 KiB) chunk -> undersized check then off-heap fallback path
-                assertCtaiStatus(CtaiException.ERR_BUFFER_TOO_SMALL,
-                        "openChunkInto undersized outBuf on >64 KiB chunk",
-                        () -> opener.openChunkInto(chunk2, new byte[ptLarge.length - 1]));
-                byte[] largePtOut = new byte[ptLarge.length];
+                // Large (> 64 KiB) chunk -> undersized check reports exact requiredLength(), then spill path succeeds
+                long reqPtLarge;
+                try {
+                    opener.openChunkInto(chunk2, new byte[ptLarge.length - 1]);
+                    throw new AssertionError("Expected BUFFER_TOO_SMALL on openChunkInto >64 KiB chunk");
+                } catch (CtaiException ex) {
+                    assertEquals(CtaiException.ERR_BUFFER_TOO_SMALL, ex.statusCode(), "openChunkInto >64 KiB status");
+                    reqPtLarge = ex.requiredLength();
+                    assertEquals((long) ptLarge.length, reqPtLarge, "openChunkInto >64 KiB requiredLength()");
+                }
+                byte[] largePtOut = new byte[Math.toIntExact(reqPtLarge)];
                 int p2Len = opener.openChunkInto(chunk2, largePtOut);
                 assertEquals(ptLarge.length, p2Len, "openChunkInto large chunk length");
                 assertArrayEquals(ptLarge, largePtOut, "openChunkInto large chunk bytes");
@@ -1227,12 +1256,13 @@ public final class CtaiTest {
                     () -> closedOpener.openChunkInto(chunk0, new byte[4096]));
         }
 
-        // 0x0102 FrodoKEM cached Matrix A + 0-byte outBuf BUFFER_TOO_SMALL diagnostic check
+        // 0x0102 FrodoKEM cached Matrix A + 0-byte outBuf BUFFER_TOO_SMALL diagnostic & requiredLength() check
         Policy frodoPol = Policy.sovereignMax(1, false);
         try (KemKeypair frodoRecip = ctai.kemKeygen(Suite.SOVEREIGN_MAX_FRODO, 1);
              ExpandedKemKey frodoExp = ctai.expandKemKeyCachedMatrixA(Suite.SOVEREIGN_MAX_FRODO, frodoRecip)) {
             byte[] frodoChunk0;
             try (StreamSealer sealer = ctai.createStreamSealer(Suite.SOVEREIGN_MAX_FRODO, frodoPol, frodoRecip.ek(), aad)) {
+                long requiredLen;
                 try {
                     sealer.sealChunkInto(ptSmall0, true, new byte[0]);
                     throw new AssertionError("Expected BUFFER_TOO_SMALL on 0-byte outBuf");
@@ -1240,10 +1270,13 @@ public final class CtaiTest {
                     assertEquals(CtaiException.ERR_BUFFER_TOO_SMALL, ex.statusCode(), "0-byte outBuf status");
                     assertEquals(Status.BUFFER_TOO_SMALL, ex.status().orElseThrow(), "0-byte outBuf Status enum");
                     assertTrue(ex.getMessage().contains("required="), "BUFFER_TOO_SMALL message includes required length");
+                    requiredLen = ex.requiredLength();
+                    assertTrue(requiredLen > ptSmall0.length, "0-byte outBuf requiredLength() populated");
                 }
-                byte[] buf = new byte[32 * 1024];
+                byte[] buf = new byte[Math.toIntExact(requiredLen)];
                 int n = sealer.sealChunkInto(ptSmall0, true, buf);
-                frodoChunk0 = Arrays.copyOf(buf, n);
+                assertEquals(requiredLen, (long) n, "0x0102 sealChunkInto exact requiredLength() match");
+                frodoChunk0 = buf;
             }
             try (StreamOpener opener = ctai.streamOpenerNewExpanded(frodoExp, frodoPol, aad)) {
                 byte[] out = new byte[256];
@@ -1251,6 +1284,19 @@ public final class CtaiTest {
                 assertArrayEquals(ptSmall0, Arrays.copyOf(out, n), "0x0102 openChunkInto roundtrip");
                 opener.finish();
             }
+        }
+
+        // Non-BUFFER_TOO_SMALL exceptions report requiredLength() == -1L
+        assertEquals(-1L, new CtaiException(CtaiException.ERR_POLICY_VIOLATION, "rejected").requiredLength(),
+                "2-arg CtaiException default requiredLength");
+        assertEquals(-1L, new CtaiException(CtaiException.ERR_MALFORMED_HEADER, "bad", "op").requiredLength(),
+                "3-arg CtaiException default requiredLength");
+        try {
+            ctai.inspectHeader(new byte[0]);
+            throw new AssertionError("Expected ERR_MALFORMED_HEADER");
+        } catch (CtaiException ex) {
+            assertEquals(CtaiException.ERR_MALFORMED_HEADER, ex.statusCode(), "malformed header status");
+            assertEquals(-1L, ex.requiredLength(), "non-BUFFER_TOO_SMALL native exception requiredLength == -1L");
         }
     }
 
@@ -1377,6 +1423,233 @@ public final class CtaiTest {
             // Global error on invalid senderVk
             assertCtaiStatus(CtaiException.ERR_MALFORMED_HEADER, "verifyBatch invalid senderVk",
                     () -> ctai.verifyBatch(suite, unsignedPol, new byte[4], List.of(s0), List.of(aad0)));
+        }
+    }
+
+    private static void testTurboAndAegisSuitesAndMatrixACache(Ctqc ctai) {
+        // 1. Verify Suite.usesFrodoKem() classification across all 8 suites
+        assertTrue(Suite.SOVEREIGN_MAX_FRODO.usesFrodoKem(), "0x0102 uses FrodoKEM");
+        assertTrue(Suite.SOVEREIGN_TURBO_MRAE.usesFrodoKem(), "0x0112 uses FrodoKEM");
+        assertTrue(Suite.SOVEREIGN_TURBO_SW_MRAE.usesFrodoKem(), "0x0113 uses FrodoKEM");
+        assertTrue(Suite.SOVEREIGN_STREAM_AEGIS.usesFrodoKem(), "0x0114 uses FrodoKEM");
+        assertTrue(!Suite.SOVEREIGN_MAX_HQC.usesFrodoKem(), "0x0101 does not use FrodoKEM");
+        assertTrue(!Suite.SOVEREIGN_BALANCED.usesFrodoKem(), "0x0103 does not use FrodoKEM");
+        assertTrue(!Suite.INTEROP_XWING.usesFrodoKem(), "0x0201 does not use FrodoKEM");
+        assertTrue(!Suite.CNSA2_STRICT.usesFrodoKem(), "0x0301 does not use FrodoKEM");
+
+        byte[] pt = "turbo-and-aegis-payload".getBytes(StandardCharsets.UTF_8);
+        byte[] aad = "suite:turbo:aad".getBytes(StandardCharsets.UTF_8);
+
+        // 2. 0x0112 (SOVEREIGN_TURBO_MRAE) & 0x0113 (SOVEREIGN_TURBO_SW_MRAE):
+        //    accepted under Policy.SOVEREIGN_MAX and report hasCachedMatrixA() == true when cached
+        Policy sovMaxUnsigned = Policy.sovereignMax(1, false);
+        Policy sovMaxSte = Policy.sovereignMax(1, true);
+        for (Suite suite : List.of(Suite.SOVEREIGN_TURBO_MRAE, Suite.SOVEREIGN_TURBO_SW_MRAE)) {
+            try (KemKeypair bob = ctai.kemKeygen(suite, 1);
+                 SigKeypair alice = ctai.sigKeygen(suite, 1);
+                 ExpandedKemKey bobStd = ctai.expandKemKey(suite, bob);
+                 ExpandedKemKey bobCached = ctai.expandKemKeyCachedMatrixA(suite, bob);
+                 PreparedSigKey alicePrep = ctai.prepareSigKey(suite, alice)) {
+
+                assertTrue(!bobStd.hasCachedMatrixA(), suite + " standard expanded hasCachedMatrixA=false");
+                assertTrue(bobCached.hasCachedMatrixA(), suite + " cached Matrix A hasCachedMatrixA=true");
+
+                byte[] env = ctai.sealPrepared(alicePrep, sovMaxSte, bob.ek(), pt, aad);
+                assertArrayEquals(pt, ctai.openExpanded(bobCached, sovMaxSte, alice.vk(), env, aad),
+                        suite + " openExpanded cached Matrix A");
+
+                // StreamChunk roundtrip with cached Matrix A opener
+                byte[] chunk0;
+                byte[] chunk1;
+                try (StreamSealer sealer = ctai.createStreamSealer(suite, sovMaxUnsigned, bob.ek(), aad)) {
+                    chunk0 = sealer.sealChunk("turbo-0|".getBytes(StandardCharsets.UTF_8), false);
+                    chunk1 = sealer.sealChunk("turbo-1".getBytes(StandardCharsets.UTF_8), true);
+                }
+                try (StreamOpener opener = ctai.streamOpenerNewExpanded(bobCached, sovMaxUnsigned, aad)) {
+                    String streamOut = new String(opener.openChunk(chunk0), StandardCharsets.UTF_8)
+                            + new String(opener.openChunk(chunk1), StandardCharsets.UTF_8);
+                    opener.finish();
+                    assertEquals("turbo-0|turbo-1", streamOut, suite + " streaming roundtrip");
+                }
+            }
+        }
+
+        // 3. 0x0114 (SOVEREIGN_STREAM_AEGIS):
+        //    rejected under Policy.SOVEREIGN_MAX, accepted under Policy.SOVEREIGN_STREAM_HFT,
+        //    and reports hasCachedMatrixA() == true when expanded with Matrix A cache
+        assertEquals(1, Policy.SOVEREIGN_STREAM_HFT.minKeyEpoch(), "Policy.SOVEREIGN_STREAM_HFT minKeyEpoch is 1");
+        Policy hftUnsigned = Policy.sovereignStreamHft(1, false);
+        Policy hftSte = Policy.sovereignStreamHft(1, true);
+        try (KemKeypair bob = ctai.kemKeygen(Suite.SOVEREIGN_STREAM_AEGIS, 1);
+             SigKeypair alice = ctai.sigKeygen(Suite.SOVEREIGN_STREAM_AEGIS, 1);
+             ExpandedKemKey bobStd = ctai.expandKemKey(Suite.SOVEREIGN_STREAM_AEGIS, bob);
+             ExpandedKemKey bobCached = ctai.expandKemKeyCachedMatrixA(Suite.SOVEREIGN_STREAM_AEGIS, bob);
+             PreparedSigKey alicePrep = ctai.prepareSigKey(Suite.SOVEREIGN_STREAM_AEGIS, alice)) {
+
+            assertTrue(!bobStd.hasCachedMatrixA(), "0x0114 standard expanded hasCachedMatrixA=false");
+            assertTrue(bobCached.hasCachedMatrixA(), "0x0114 cached Matrix A hasCachedMatrixA=true");
+
+            // Rejected under default Policy.SOVEREIGN_MAX (non-MRAE stream suite requires explicit opt-in)
+            assertCtaiStatus(CtaiException.ERR_POLICY_VIOLATION,
+                    "0x0114 seal rejected under Policy.SOVEREIGN_MAX",
+                    () -> ctai.seal(Suite.SOVEREIGN_STREAM_AEGIS, Policy.SOVEREIGN_MAX, bob.ek(), pt, aad));
+            assertCtaiStatus(CtaiException.ERR_POLICY_VIOLATION,
+                    "0x0114 createStreamSealer rejected under Policy.SOVEREIGN_MAX",
+                    () -> ctai.createStreamSealer(Suite.SOVEREIGN_STREAM_AEGIS, Policy.SOVEREIGN_MAX, bob.ek(), aad));
+            assertCtaiStatus(CtaiException.ERR_POLICY_VIOLATION,
+                    "0x0114 streamOpenerNewExpanded rejected under Policy.SOVEREIGN_MAX",
+                    () -> ctai.streamOpenerNewExpanded(bobCached, Policy.SOVEREIGN_MAX, aad));
+
+            // Accepted under Policy.SOVEREIGN_STREAM_HFT (SingleRecip StE + streaming chunkInto)
+            byte[] env = ctai.sealPrepared(alicePrep, hftSte, bob.ek(), pt, aad);
+            assertArrayEquals(pt, ctai.openExpanded(bobCached, hftSte, alice.vk(), env, aad),
+                    "0x0114 openExpanded under SOVEREIGN_STREAM_HFT");
+            assertCtaiStatus(CtaiException.ERR_POLICY_VIOLATION,
+                    "0x0114 openExpanded rejected under Policy.SOVEREIGN_MAX",
+                    () -> ctai.openExpanded(bobCached, Policy.SOVEREIGN_MAX, alice.vk(), env, aad));
+
+            byte[] c0;
+            byte[] c1;
+            try (StreamSealer sealer = ctai.createStreamSealer(Suite.SOVEREIGN_STREAM_AEGIS, hftUnsigned, bob.ek(), aad)) {
+                byte[] outBuf = new byte[32 * 1024];
+                int n0 = sealer.sealChunkInto("aegis-hft-0|".getBytes(StandardCharsets.UTF_8), false, outBuf);
+                c0 = Arrays.copyOf(outBuf, n0);
+                int n1 = sealer.sealChunkInto("aegis-hft-1-eof".getBytes(StandardCharsets.UTF_8), true, outBuf);
+                c1 = Arrays.copyOf(outBuf, n1);
+            }
+            try (StreamOpener opener = ctai.streamOpenerNewExpanded(bobCached, hftUnsigned, aad)) {
+                byte[] ptBuf = new byte[1024];
+                int p0 = opener.openChunkInto(c0, ptBuf);
+                String part0 = new String(ptBuf, 0, p0, StandardCharsets.UTF_8);
+                int p1 = opener.openChunkInto(c1, ptBuf);
+                String part1 = new String(ptBuf, 0, p1, StandardCharsets.UTF_8);
+                opener.finish();
+                assertEquals("aegis-hft-0|aegis-hft-1-eof", part0 + part1, "0x0114 streaming chunkInto roundtrip");
+            }
+        }
+        // 4. Non-FrodoKEM suites always report hasCachedMatrixA() == false even when requested
+        for (Suite nonFrodo : List.of(
+                Suite.SOVEREIGN_MAX_HQC,
+                Suite.SOVEREIGN_BALANCED,
+                Suite.INTEROP_XWING,
+                Suite.CNSA2_STRICT)) {
+            try (KemKeypair kp = ctai.kemKeygen(nonFrodo, 1);
+                 ExpandedKemKey exp = ctai.expandKemKeyCachedMatrixA(nonFrodo, kp)) {
+                assertTrue(!exp.hasCachedMatrixA(), nonFrodo + " must report hasCachedMatrixA=false");
+            }
+        }
+    }
+
+    private static void testVirtualThreadStreaming(Ctqc ctai) {
+        int workerCount = 12;
+        byte[] aad = "virtual:stream:aad".getBytes(StandardCharsets.UTF_8);
+        byte[] largePayload = new byte[72 * 1024];
+        for (int i = 0; i < largePayload.length; i++) {
+            largePayload[i] = (byte) ((i * 29 + 11) & 0xFF);
+        }
+
+        try (KemKeypair frodoRecip = ctai.kemKeygen(Suite.SOVEREIGN_MAX_FRODO, 1);
+             ExpandedKemKey frodoExp = ctai.expandKemKeyCachedMatrixA(Suite.SOVEREIGN_MAX_FRODO, frodoRecip);
+             KemKeypair aegisRecip = ctai.kemKeygen(Suite.SOVEREIGN_STREAM_AEGIS, 1);
+             ExpandedKemKey aegisExp = ctai.expandKemKeyCachedMatrixA(Suite.SOVEREIGN_STREAM_AEGIS, aegisRecip);
+             SigKeypair signer = ctai.sigKeygen(Suite.INTEROP_XWING, 1);
+             PreparedSigKey prepSigner = ctai.prepareSigKey(Suite.INTEROP_XWING, signer)) {
+
+            List<Thread> threads = new ArrayList<>(workerCount);
+            Throwable[] errors = new Throwable[workerCount];
+            CountDownLatch startGate = new CountDownLatch(1);
+
+            for (int i = 0; i < workerCount; i++) {
+                final int id = i;
+                final boolean useAegis = (id % 2 == 1);
+                Thread vt = Thread.ofVirtual().name("ctai-vt-stream-" + id).unstarted(() -> {
+                    try {
+                        startGate.await();
+                        assertTrue(Thread.currentThread().isVirtual(), "worker must run on a virtual thread");
+
+                        Suite suite = useAegis ? Suite.SOVEREIGN_STREAM_AEGIS : Suite.SOVEREIGN_MAX_FRODO;
+                        Policy pol = useAegis ? Policy.SOVEREIGN_STREAM_HFT : Policy.SOVEREIGN_MAX;
+                        byte[] ek = useAegis ? aegisRecip.ek() : frodoRecip.ek();
+                        ExpandedKemKey expKey = useAegis ? aegisExp : frodoExp;
+
+                        byte[] smallPt = ("vt-chunk-0-" + id).getBytes(StandardCharsets.UTF_8);
+                        byte[] finalPt = ("vt-chunk-2-eof-" + id).getBytes(StandardCharsets.UTF_8);
+
+                        byte[] c0;
+                        byte[] c1;
+                        byte[] c2;
+                        try (StreamSealer sealer = ctai.createStreamSealer(suite, pol, ek, aad)) {
+                            // Query exact buffer size via requiredLength() on virtual thread
+                            long req0;
+                            try {
+                                sealer.sealChunkInto(smallPt, false, new byte[0]);
+                                throw new AssertionError("Expected BUFFER_TOO_SMALL on virtual thread");
+                            } catch (CtaiException ex) {
+                                assertEquals(CtaiException.ERR_BUFFER_TOO_SMALL, ex.statusCode(), "vt BUFFER_TOO_SMALL");
+                                req0 = ex.requiredLength();
+                            }
+                            c0 = new byte[Math.toIntExact(req0)];
+                            int n0 = sealer.sealChunkInto(smallPt, false, c0);
+                            assertEquals(req0, (long) n0, "vt chunk 0 exact length");
+
+                            // Exercise >64 KiB overflow path on virtual thread
+                            c1 = sealer.sealChunk(largePayload, false);
+
+                            byte[] buf2 = new byte[4096];
+                            int n2 = sealer.sealChunkInto(finalPt, true, buf2);
+                            c2 = Arrays.copyOf(buf2, n2);
+                        }
+
+                        HeaderInfo hdr = ctai.inspectHeader(c0);
+                        assertEquals(suite, hdr.suite(), "vt inspectHeader suite");
+                        assertEquals(EnvelopeType.STREAM_CHUNK, hdr.envelopeType(), "vt inspectHeader type");
+
+                        try (StreamOpener opener = ctai.streamOpenerNewExpanded(expKey, pol, aad)) {
+                            byte[] out0 = new byte[smallPt.length];
+                            int p0 = opener.openChunkInto(c0, out0);
+                            assertEquals(smallPt.length, p0, "vt openChunkInto chunk 0 len");
+                            assertArrayEquals(smallPt, out0, "vt openChunkInto chunk 0 bytes");
+
+                            byte[] out1 = new byte[largePayload.length];
+                            int p1 = opener.openChunkInto(c1, out1);
+                            assertEquals(largePayload.length, p1, "vt openChunkInto large chunk len");
+                            assertArrayEquals(largePayload, out1, "vt openChunkInto large chunk bytes");
+
+                            byte[] out2 = opener.openChunk(c2);
+                            assertArrayEquals(finalPt, out2, "vt openChunk final bytes");
+                            opener.finish();
+                        }
+
+                        // Exercise sign & signPrepared on virtual thread
+                        byte[] rawSigEnv = ctai.sign(Suite.INTEROP_XWING, Policy.INTEROP_XWING, signer, smallPt, aad, false);
+                        assertArrayEquals(smallPt, ctai.verify(Suite.INTEROP_XWING, Policy.INTEROP_XWING, signer.vk(), rawSigEnv, aad),
+                                "vt sign/verify");
+                        byte[] sigEnv = ctai.signPrepared(prepSigner, Policy.INTEROP_XWING, smallPt, aad, false);
+                        assertArrayEquals(smallPt, ctai.verify(Suite.INTEROP_XWING, Policy.INTEROP_XWING, signer.vk(), sigEnv, aad),
+                                "vt signPrepared/verify");
+                    } catch (Throwable t) {
+                        errors[id] = t;
+                    }
+                });
+                threads.add(vt);
+                vt.start();
+            }
+
+            startGate.countDown();
+            for (Thread vt : threads) {
+                try {
+                    vt.join(TimeUnit.SECONDS.toMillis(30));
+                    assertTrue(!vt.isAlive(), "virtual thread timed out: " + vt.getName());
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError("Interrupted while waiting for virtual threads", e);
+                }
+            }
+            for (int i = 0; i < workerCount; i++) {
+                if (errors[i] != null) {
+                    throw new AssertionError("Virtual thread worker " + i + " failed", errors[i]);
+                }
+            }
         }
     }
 

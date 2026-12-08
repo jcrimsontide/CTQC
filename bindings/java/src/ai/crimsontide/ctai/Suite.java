@@ -47,6 +47,17 @@ public enum Suite {
         return Short.toUnsignedInt(id);
     }
 
+    /**
+     * Returns {@code true} if this suite includes FrodoKEM-1344-SHAKE (and therefore supports
+     * pre-caching the public Matrix A via {@link Ctqc#expandKemKeyCachedMatrixA}).
+     */
+    public boolean usesFrodoKem() {
+        return switch (this) {
+            case SOVEREIGN_MAX_FRODO, SOVEREIGN_TURBO_MRAE, SOVEREIGN_TURBO_SW_MRAE, SOVEREIGN_STREAM_AEGIS -> true;
+            case SOVEREIGN_MAX_HQC, SOVEREIGN_BALANCED, INTEROP_XWING, CNSA2_STRICT -> false;
+        };
+    }
+
     /** Resolves a {@link Suite} from its 16-bit numeric identifier. */
     public static Suite fromId(int id) {
         for (Suite suite : values()) {

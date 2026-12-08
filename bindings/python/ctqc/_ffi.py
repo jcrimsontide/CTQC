@@ -203,21 +203,26 @@ class CArgScope:
 def _copy_noncontiguous_memoryview(view: memoryview) -> Any:
     length = view.nbytes
     buf = (ctypes.c_uint8 * length)()
-    if view.ndim == 1 and view.format == "B":
-        dst = memoryview(buf).cast("B")
-        try:
-            dst[:] = view
-        finally:
-            dst.release()
-        return buf
+    try:
+        if view.ndim == 1 and view.format == "B":
+            dst = memoryview(buf).cast("B")
+            try:
+                dst[:] = view
+            finally:
+                dst.release()
+            return buf
 
-    fmt = view.format
-    itemsize = view.itemsize
-    pos = 0
-    for coords in itertools.product(*(range(s) for s in view.shape)):
-        struct.pack_into(fmt, buf, pos, view[coords])
-        pos += itemsize
-    return buf
+        fmt = view.format
+        itemsize = view.itemsize
+        pos = 0
+        for coords in itertools.product(*(range(s) for s in view.shape)):
+            struct.pack_into(fmt, buf, pos, view[coords])
+            pos += itemsize
+        return buf
+    except BaseException:
+        if length > 0:
+            ctypes.memset(ctypes.addressof(buf), 0, length)
+        raise
 
 _LIB_LOCK = threading.Lock()
 _CACHED_LIB: Optional[ctypes.CDLL] = None
@@ -686,8 +691,11 @@ def to_c_bytes(
                 return EMPTY_SENTINEL_PTR, 0, _EMPTY_SENTINEL
             return None, 0, None
         buf = (ctypes.c_uint8 * length).from_buffer_copy(data)
-        ptr = ctypes.cast(buf, ctypes.POINTER(ctypes.c_uint8))
-        return ptr, length, _WipeableCBuffer(buf, length)
+        keepalive = _WipeableCBuffer(buf, length)
+        # Cast from the raw integer address so ctypes.cast does not attach a self-referential
+        # _objects dict cycle to buf or an intermediate c_void_p.
+        ptr = ctypes.cast(ctypes.addressof(buf), ctypes.POINTER(ctypes.c_uint8))
+        return ptr, length, keepalive
 
     if isinstance(data, bytes):
         # Subclass of bytes
@@ -704,8 +712,9 @@ def to_c_bytes(
             buf = (ctypes.c_uint8 * length).from_buffer_copy(data)
         else:
             buf = _copy_noncontiguous_memoryview(data)
-        ptr = ctypes.cast(buf, ctypes.POINTER(ctypes.c_uint8))
-        return ptr, length, _WipeableCBuffer(buf, length)
+        keepalive = _WipeableCBuffer(buf, length)
+        ptr = ctypes.cast(ctypes.addressof(buf), ctypes.POINTER(ctypes.c_uint8))
+        return ptr, length, keepalive
 
     raise TypeError(
         f"{name} must be bytes, bytearray, or memoryview, got {type(data).__name__}"

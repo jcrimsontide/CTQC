@@ -6,11 +6,11 @@ Zero-dependency WebAssembly (`wasm32-unknown-unknown`) ESM + TypeScript bindings
 
 - **Zero npm runtime dependencies** & zero external WASM build tools (`wasm-bindgen`/`wasm-pack` not required — compiles straight to `wasm32-unknown-unknown`).
 - **Full `CTAI-PQ-ENV v1` parity**:
-  - Keygen (`kemKeygen`, `sigKeygen`) across all 5 suites (`0x0101..0x0301`).
-  - `0x01 SingleRecip` Sign-then-Encrypt (`seal` / `open`).
-  - `0x02 MultiRecip` Broadcast (`multiSeal` / `multiOpen` in `RoutingHint` & `Anonymous` modes).
-  - `0x03 Signed` Attached & Detached Containers (`sign` / `verify`).
-  - `0x04 StreamChunk` Stateful Streaming AEAD (`createStreamSealer` / `createStreamOpener`).
+  - Keygen (`kemKeygen`, `sigKeygen`) and cached handles (`expandKemKey`, `prepareSigKey`) across all 8 suites (`0x0101..0x0301`).
+  - `0x01 SingleRecip` Sign-then-Encrypt (`seal`, `sealPrepared`, `open`, `openExpanded`).
+  - `0x02 MultiRecip` Broadcast (`multiSeal`, `multiSealPrepared`, `multiOpen`, `multiOpenExpanded` in `RoutingHint` & `Anonymous` modes).
+  - `0x03 Signed` Attached & Detached Containers (`sign`, `signPrepared`, `verify`).
+  - `0x04 StreamChunk` Stateful Streaming AEAD (`createStreamSealer`, `createStreamOpener`, `streamOpenerNewExpanded`).
   - Cleartext header metadata inspection (`inspectHeader`).
 - **CSPRNG & Zeroization**: Host CSPRNG bridge (`env.ctai_get_random`) uses `globalThis.crypto.getRandomValues` chunked at `<= 64 KiB`; every WASM heap allocation containing seeds, plaintexts, or envelopes (as well as temporary UTF-8 string buffers encoded for `plaintext`/`message`) is cryptographically zeroized before deallocation in `finally {}` blocks. Use `kp.zeroize()` or `zeroize(bytes)` to wipe JS-side private seeds and plaintext buffers when finished.
 
@@ -122,5 +122,8 @@ try {
 | `Suite.SOVEREIGN_MAX_HQC` | `0x0101` | `Policy.SOVEREIGN_MAX_NON_LATTICE` | Non-lattice PQ hedge (`ML-KEM-1024 + HQC-256 + X448`, `AES-256-GCM-SIV + RtC-384`) |
 | `Suite.SOVEREIGN_MAX_FRODO` / `Suite.DEFAULT` | `0x0102` | `Policy.SOVEREIGN_MAX` | Interim default (`ML-KEM-1024 + FrodoKEM-1344 + X448`, `XChaCha20-SIV + RtC-384`) |
 | `Suite.SOVEREIGN_BALANCED` | `0x0103` | `Policy.SOVEREIGN_BALANCED_NON_MRAE` | Opt-in non-MRAE high-throughput suite |
+| `Suite.SOVEREIGN_TURBO_MRAE` | `0x0112` | `Policy.SOVEREIGN_MAX` | High-frequency Turbo MRAE (`AES-256-GCM-SIV + TurboSHAKE256 RtC-384`, Matrix A cacheable) |
+| `Suite.SOVEREIGN_TURBO_SW_MRAE` | `0x0113` | `Policy.SOVEREIGN_MAX` | Pure-software Turbo MRAE (`XChaCha20-TurboSIV + TurboSHAKE256 RtC-384`, Matrix A cacheable) |
+| `Suite.SOVEREIGN_STREAM_AEGIS` | `0x0114` | `Policy.SOVEREIGN_STREAM_HFT` | Opt-in non-MRAE HFT streaming suite (`AEGIS-256 + TurboSHAKE256 CTX-384`, Matrix A cacheable) |
 | `Suite.INTEROP_XWING` | `0x0201` | `Policy.INTEROP_XWING` | IETF X-Wing + RFC 10073 `ML-DSA-65 + Ed25519` |
 | `Suite.CNSA2_STRICT` | `0x0301` | `Policy.CNSA2_STRICT_OPT_IN` | Opt-in DoD/NSS CNSA 2.0 (`MultiRecip` forbidden) |

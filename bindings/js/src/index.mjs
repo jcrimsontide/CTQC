@@ -434,6 +434,9 @@ export async function initCtai(source) {
 
   const wasmAlloc = exports.ctai_wasm_alloc;
   const wasmDeallocZeroize = exports.ctai_wasm_dealloc_zeroize;
+  const wasmFreeBuf = typeof exports.ctai_wasm_free_buf === 'function'
+    ? exports.ctai_wasm_free_buf
+    : wasmDeallocZeroize;
   const wasmScratchPtr = exports.ctai_wasm_scratch_ptr;
   const wasmScratchLen = exports.ctai_wasm_scratch_len;
   const wasmScratchZeroize = exports.ctai_wasm_scratch_zeroize;
@@ -470,6 +473,12 @@ export async function initCtai(source) {
   function freeRaw(ptr, len) {
     if (ptr !== 0 && len > 0) {
       wasmDeallocZeroize(ptr >>> 0, len >>> 0);
+    }
+  }
+
+  function freeOutBuf(ptr, len) {
+    if (ptr !== 0 && len > 0) {
+      wasmFreeBuf(ptr >>> 0, len >>> 0);
     }
   }
 
@@ -531,10 +540,22 @@ export async function initCtai(source) {
         const outPtr = dv.getUint32(pair.ptrSlot, true);
         const outLen = dv.getUint32(pair.lenSlot, true);
         if (outPtr !== 0 && outLen > 0) {
+          dv.setUint32(pair.ptrSlot, 0, true);
+          dv.setUint32(pair.lenSlot, 0, true);
           outAllocs.push([outPtr, outLen]);
           return new Uint8Array(memory.buffer, outPtr, outLen).slice();
         }
         return new Uint8Array(0);
+      },
+      freeOutPair(pair) {
+        const dv = new DataView(memory.buffer);
+        const outPtr = dv.getUint32(pair.ptrSlot, true);
+        const outLen = dv.getUint32(pair.lenSlot, true);
+        if (outPtr !== 0 && outLen > 0) {
+          dv.setUint32(pair.ptrSlot, 0, true);
+          dv.setUint32(pair.lenSlot, 0, true);
+          freeOutBuf(outPtr, outLen);
+        }
       },
       readU32(ptr) {
         return new DataView(memory.buffer).getUint32(ptr, true);
@@ -561,7 +582,7 @@ export async function initCtai(source) {
       }
       for (let i = outAllocs.length - 1; i >= 0; i -= 1) {
         const [p, l] = outAllocs[i];
-        freeRaw(p, l);
+        freeOutBuf(p, l);
       }
       for (let i = tempAllocs.length - 1; i >= 0; i -= 1) {
         const [p, l] = tempAllocs[i];
@@ -952,16 +973,27 @@ export async function initCtai(source) {
         if (rc !== Status.OK) {
           throw new CtaiError(rc);
         }
-        const seed = s.readSeed64(seedPtr);
-        return {
-          seed,
-          ek: s.takeOutBuffer(ekPair),
-          suite,
-          epoch,
-          zeroize() {
-            zeroize(seed);
-          },
-        };
+        /** @type {Uint8Array | null} */
+        let seed = null;
+        try {
+          seed = s.readSeed64(seedPtr);
+          const ek = s.takeOutBuffer(ekPair);
+          return {
+            seed,
+            ek,
+            suite,
+            epoch,
+            zeroize() {
+              zeroize(seed);
+            },
+          };
+        } catch (err) {
+          if (seed !== null) {
+            seed.fill(0);
+          }
+          s.freeOutPair(ekPair);
+          throw err;
+        }
       });
     },
 
@@ -985,16 +1017,27 @@ export async function initCtai(source) {
         if (rc !== Status.OK) {
           throw new CtaiError(rc);
         }
-        const seed = s.readSeed64(seedPtr);
-        return {
-          seed,
-          vk: s.takeOutBuffer(vkPair),
-          suite,
-          epoch,
-          zeroize() {
-            zeroize(seed);
-          },
-        };
+        /** @type {Uint8Array | null} */
+        let seed = null;
+        try {
+          seed = s.readSeed64(seedPtr);
+          const vk = s.takeOutBuffer(vkPair);
+          return {
+            seed,
+            vk,
+            suite,
+            epoch,
+            zeroize() {
+              zeroize(seed);
+            },
+          };
+        } catch (err) {
+          if (seed !== null) {
+            seed.fill(0);
+          }
+          s.freeOutPair(vkPair);
+          throw err;
+        }
       });
     },
 
@@ -1375,7 +1418,8 @@ export async function initCtai(source) {
 
     /**
      * Expands a 64-byte KEM private seed once into a reusable `ExpandedKemKey` handle,
-     * optionally caching public `FrodoKEM-1344` Matrix A (`cacheMatrixA: true` on `0x0102`).
+     * optionally caching public `FrodoKEM-1344` Matrix A (`cacheMatrixA: true` on `0x0102`,
+     * `0x0112`, `0x0113`, and `0x0114`).
      */
     expandKemKey(options) {
       if (!options || typeof options !== 'object') {
@@ -1597,6 +1641,54 @@ export async function initCtai(source) {
           reqSig,
           ekMem.ptr,
           ekMem.len,
+          ptMem.ptr,
+          ptMem.len,
+          aadMem.ptr,
+          aadMem.len,
+          outPair.ptrSlot,
+          outPair.lenSlot,
+        );
+        if (rc !== Status.OK) {
+          throw new CtaiError(rc);
+        }
+        return s.takeOutBuffer(outPair);
+      });
+    },
+
+    /**
+     * Seals a signed (`StE`) `0x02 MultiRecip` broadcast envelope (`RoutingHint` or `Anonymous`)
+     * using a cached `PreparedSigKey`.
+     */
+    multiSealPrepared(options) {
+      if (!options || typeof options !== 'object') {
+        throw new CtaiError(
+          Status.INVALID_ARGUMENT,
+          'multiSealPrepared(options) requires an options object',
+        );
+      }
+      const sigHandle = requireSigKeyHandle(options.senderKey, 'senderKey');
+      const policy = assertPolicy(options.policy ?? Policy.SOVEREIGN_MAX);
+      const minEpoch = assertU32(options.minEpoch ?? 1, 'minEpoch');
+      const reqSig = options.requireSenderSignature ? 1 : 0;
+      const mode = assertU32(options.mode ?? RecipientMode.ANONYMOUS, 'mode');
+      const packedEks = packRecipientEks(options.recipientEks);
+
+      return withScope((s) => {
+        const pt = s.toByteSlice(options.plaintext, 'plaintext');
+        const aad = s.toOptionalByteSlice(options.aad, 'aad');
+        const packedMem = s.allocBytes(packedEks);
+        const ptMem = s.allocBytes(pt);
+        const aadMem = s.allocBytes(aad);
+        const outPair = s.allocOutPair();
+
+        const rc = exports.ctai_wasm_multi_seal_prepared(
+          sigHandle,
+          policy,
+          minEpoch,
+          reqSig,
+          packedMem.ptr,
+          packedMem.len,
+          mode,
           ptMem.ptr,
           ptMem.len,
           aadMem.ptr,

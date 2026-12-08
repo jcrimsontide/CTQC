@@ -38,19 +38,27 @@ public final class CtaiException extends RuntimeException {
 
     private final int statusCode;
     private final String statusMessage;
+    private final long requiredLength;
 
     /** Creates a {@link CtaiException} with the C ABI status code and native message. */
     public CtaiException(int statusCode, String statusMessage) {
-        super(formatMessage(null, statusCode, statusMessage));
-        this.statusCode = statusCode;
-        this.statusMessage = statusMessage != null ? statusMessage : "";
+        this(statusCode, statusMessage, null, -1L);
     }
 
     /** Creates a {@link CtaiException} with an operation context label, C ABI status code, and native message. */
     public CtaiException(int statusCode, String statusMessage, String operation) {
+        this(statusCode, statusMessage, operation, -1L);
+    }
+
+    /**
+     * Creates a {@link CtaiException} with an operation context label, C ABI status code, native
+     * message, and optional required output buffer length ({@code -1L} when not applicable).
+     */
+    public CtaiException(int statusCode, String statusMessage, String operation, long requiredLength) {
         super(formatMessage(operation, statusCode, statusMessage));
         this.statusCode = statusCode;
         this.statusMessage = statusMessage != null ? statusMessage : "";
+        this.requiredLength = requiredLength;
     }
 
     private static String formatMessage(String operation, int statusCode, String statusMessage) {
@@ -69,6 +77,14 @@ public final class CtaiException extends RuntimeException {
     /** Returns the human-readable native description returned by {@code ctai_status_message}. */
     public String statusMessage() {
         return statusMessage;
+    }
+
+    /**
+     * Returns the exact required output buffer length in bytes when {@link #statusCode()} is
+     * {@link #ERR_BUFFER_TOO_SMALL}, or {@code -1L} when not applicable.
+     */
+    public long requiredLength() {
+        return requiredLength;
     }
 
     /** Returns the corresponding {@link Status} enum value if known. */
