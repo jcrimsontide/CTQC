@@ -189,6 +189,39 @@ fn ctai_drbg_os_entropy_and_hw_guard_lifecycle() {
 }
 
 #[test]
+fn ctai_fast_drbg_boundaries_request_cap_and_1mib_reseed() -> Result<(), CtaiError> {
+    use ctai_primitives::drbg::CtaiFastDrbg;
+
+    let mut d = CtaiFastDrbg::new_from_entropy(CountingEntropy::new())?;
+    let mut prev = [0u8; 24];
+    d.fill_bytes(&mut prev)?;
+    for _ in 0..300 {
+        let mut next = [0u8; 24];
+        d.fill_bytes(&mut next)?;
+        assert_ne!(next, prev);
+        assert_ne!(next, [0u8; 24]);
+        prev = next;
+    }
+
+    // Exercise spanning across the 4 KiB buffer boundary and >= 4 KiB direct generation
+    let mut span = vec![0u8; 4097];
+    d.fill_bytes(&mut span)?;
+    assert!(span.iter().any(|&b| b != 0));
+
+    // Reject oversized request > 64 KiB
+    let mut too_big = vec![0u8; MAX_REQUEST_BYTES + 1];
+    assert_eq!(d.fill_bytes(&mut too_big), Err(CtaiError::EntropyFailure));
+
+    // 1 MiB threshold triggers automatic reseed
+    let mut big = vec![0u8; 65_536];
+    for _ in 0..17 {
+        d.fill_bytes(&mut big)?;
+    }
+    assert!(d.reseed_count() >= 1);
+    Ok(())
+}
+
+#[test]
 fn chacha20_fke_reseed_decoupled_from_keccak_and_disjoint_xor() {
     use chacha20::ChaCha20;
     use chacha20::cipher::{KeyIvInit, StreamCipher};

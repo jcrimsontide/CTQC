@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use ctai_combiners::{SigDomain, sig_keygen_from_seed, sign_message, verify_message};
+use ctai_combiners::{PreparedSigningKey, SigDomain, sign_message_prepared, verify_message};
 use ctai_primitives::drbg::CtaiRng;
 use ctai_primitives::{CtaiError, MinimumPolicy, SigningSeed, VerifyingKey};
 
@@ -22,6 +22,21 @@ pub fn sign_envelope<S: EnvelopeSuite, R: CtaiRng>(
     policy: &MinimumPolicy,
 ) -> Result<Vec<u8>, CtaiError> {
     policy.check_suite::<S>(sender_sk.key_epoch(), false)?;
+    let prepared = PreparedSigningKey::from_seed(sender_sk)?;
+    sign_envelope_prepared(rng, &prepared, payload, aad, detached, policy)
+}
+
+/// Creates a `0x03 = Signed` envelope using a pre-expanded [`PreparedSigningKey<S>`],
+/// eliminating per-envelope signature keygen overhead.
+pub fn sign_envelope_prepared<S: EnvelopeSuite, R: CtaiRng>(
+    rng: &mut R,
+    sender_sk: &PreparedSigningKey<S>,
+    payload: &[u8],
+    aad: &[u8],
+    detached: bool,
+    policy: &MinimumPolicy,
+) -> Result<Vec<u8>, CtaiError> {
+    policy.check_suite::<S>(sender_sk.key_epoch(), false)?;
 
     let flags = if detached { FLAG_DETACHED_SIG } else { 0x0000 };
     let mut out = Vec::new();
@@ -35,15 +50,8 @@ pub fn sign_envelope<S: EnvelopeSuite, R: CtaiRng>(
     )?;
 
     let digest = compute_signed_env_digest(&out, payload, aad);
-    let vk = sig_keygen_from_seed(sender_sk)?;
-    let sig_bundle = sign_message(
-        sender_sk,
-        &vk,
-        SigDomain::SignedContainer,
-        &[],
-        &digest,
-        rng,
-    )?;
+    let sig_bundle =
+        sign_message_prepared(sender_sk, SigDomain::SignedContainer, &[], &digest, rng)?;
     let sig_len = u32::try_from(sig_bundle.len()).map_err(|_| CtaiError::MalformedHeader)?;
 
     if detached {

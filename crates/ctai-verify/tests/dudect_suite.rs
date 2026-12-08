@@ -501,3 +501,128 @@ fn dudect_multirecip_0101_anonymous_forged_zero_dek_payload() -> Result<(), Ctai
     );
     Ok(())
 }
+
+#[test]
+fn dudect_v03_turbo_aead_0112_0113_0114_unconditional_verify() -> Result<(), CtaiError> {
+    use ctai_aead::AeadSession;
+    use ctai_primitives::{
+        CtaiSovereignStreamAegis, CtaiSovereignTurboMrae, CtaiSovereignTurboSwMrae,
+    };
+
+    let k = [0x88u8; 32];
+    let aad = b"dudect-v03-turbo-aead";
+    let pt = [0x33u8; 256];
+
+    // 0x0112 AES-256-GCM-SIV + TurboSHAKE256 RtC-384 (bad T_base vs bad P)
+    let s112 = AeadSession::<CtaiSovereignTurboMrae>::new(&k)?;
+    let n12 = [0x11u8; 12];
+    let (ct112, tag112) = s112.seal_detached(&n12, aad, &pt)?;
+    let mut bad_tb = tag112.clone();
+    if let Some(b) = bad_tb.first_mut() {
+        *b ^= 0x01;
+    }
+    let mut bad_p = tag112.clone();
+    if let Some(b) = bad_p.last_mut() {
+        *b ^= 0x01;
+    }
+    let t112 = dudect_welch_t(
+        "0x0112 Turbo-MRAE RtC-384 open (bad T_base vs bad P)",
+        2000,
+        || {
+            let _ = black_box(s112.open_detached(
+                black_box(&n12),
+                aad,
+                black_box(&ct112),
+                black_box(&bad_tb),
+            ));
+        },
+        || {
+            let _ = black_box(s112.open_detached(
+                black_box(&n12),
+                aad,
+                black_box(&ct112),
+                black_box(&bad_p),
+            ));
+        },
+    );
+    assert!(
+        t112 < T_THRESHOLD,
+        "0x0112 Turbo-MRAE timing oracle: |t|={t112:.3} >= {T_THRESHOLD}"
+    );
+
+    // 0x0113 XChaCha20-TurboSIV + TurboSHAKE256 RtC-384 (bad SIV vs bad P)
+    let s113 = AeadSession::<CtaiSovereignTurboSwMrae>::new(&k)?;
+    let n24 = [0x22u8; 24];
+    let (ct113, tag113) = s113.seal_detached(&n24, aad, &pt)?;
+    let mut bad_siv = tag113.clone();
+    if let Some(b) = bad_siv.first_mut() {
+        *b ^= 0x01;
+    }
+    let mut bad_p113 = tag113.clone();
+    if let Some(b) = bad_p113.last_mut() {
+        *b ^= 0x01;
+    }
+    let t113 = dudect_welch_t(
+        "0x0113 Turbo-SW-MRAE RtC-384 open (bad SIV vs bad P)",
+        2000,
+        || {
+            let _ = black_box(s113.open_detached(
+                black_box(&n24),
+                aad,
+                black_box(&ct113),
+                black_box(&bad_siv),
+            ));
+        },
+        || {
+            let _ = black_box(s113.open_detached(
+                black_box(&n24),
+                aad,
+                black_box(&ct113),
+                black_box(&bad_p113),
+            ));
+        },
+    );
+    assert!(
+        t113 < T_THRESHOLD,
+        "0x0113 Turbo-SW-MRAE timing oracle: |t|={t113:.3} >= {T_THRESHOLD}"
+    );
+
+    // 0x0114 AEGIS-256 + TurboSHAKE256 CTX-384 (bad CT vs bad CTX tag)
+    let s114 = AeadSession::<CtaiSovereignStreamAegis>::new(&k)?;
+    let n32 = [0x44u8; 32];
+    let (ct114, tag114) = s114.seal_detached(&n32, aad, &pt)?;
+    let mut bad_ct114 = ct114.clone();
+    if let Some(b) = bad_ct114.first_mut() {
+        *b ^= 0x01;
+    }
+    let mut bad_tag114 = tag114.clone();
+    if let Some(b) = bad_tag114.last_mut() {
+        *b ^= 0x01;
+    }
+    let t114 = dudect_welch_t(
+        "0x0114 AEGIS-256 + CTX-384 open (bad CT vs bad CTX tag)",
+        2000,
+        || {
+            let _ = black_box(s114.open_detached(
+                black_box(&n32),
+                aad,
+                black_box(&bad_ct114),
+                black_box(&tag114),
+            ));
+        },
+        || {
+            let _ = black_box(s114.open_detached(
+                black_box(&n32),
+                aad,
+                black_box(&ct114),
+                black_box(&bad_tag114),
+            ));
+        },
+    );
+    assert!(
+        t114 < T_THRESHOLD,
+        "0x0114 AEGIS-256 + CTX-384 timing oracle: |t|={t114:.3} >= {T_THRESHOLD}"
+    );
+
+    Ok(())
+}

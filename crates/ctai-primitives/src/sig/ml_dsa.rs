@@ -5,7 +5,7 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::CtaiError;
 use crate::hw_guard::DitGuard;
@@ -27,6 +27,158 @@ pub const MLDSA65_SIG_BYTES: usize = 3309;
 pub const MLDSA87_VK_BYTES: usize = 2592;
 /// `ML-DSA-87` signature length (`4,627 B`).
 pub const MLDSA87_SIG_BYTES: usize = 4627;
+
+/// Pre-expanded `ML-DSA-87` signing key (`ZeroizeOnDrop`, zero per-sign KeyGen).
+///
+/// Deliberately omits `Clone` and `Debug` to prevent accidental secret duplication or logging.
+pub struct MlDsa87PreparedKey {
+    sk: Box<libcrux_ml_dsa::ml_dsa_87::MLDSA87SigningKey>,
+    vk: Vec<u8>,
+}
+
+impl Drop for MlDsa87PreparedKey {
+    fn drop(&mut self) {
+        self.sk.as_mut_slice().zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for MlDsa87PreparedKey {}
+
+impl MlDsa87PreparedKey {
+    /// Expands a `32`-byte FIPS 204 seed once into a reusable `ML-DSA-87` signing key.
+    pub fn from_seed(seed: &[u8; MLDSA_SEED_BYTES]) -> Self {
+        let _dit = DitGuard::enter();
+        #[cfg(feature = "portable-scalar")]
+        let mut kp = Box::new(libcrux_ml_dsa::ml_dsa_87::portable::generate_key_pair(
+            *seed,
+        ));
+        #[cfg(not(feature = "portable-scalar"))]
+        let mut kp = Box::new(libcrux_ml_dsa::ml_dsa_87::generate_key_pair(*seed));
+
+        let vk = kp.verification_key.as_slice().to_vec();
+        let sk = Box::new(kp.signing_key.clone());
+        kp.signing_key.as_mut_slice().zeroize();
+        Self { sk, vk }
+    }
+
+    /// Returns the cached `2,592`-byte `ML-DSA-87` verifying key.
+    #[inline]
+    pub fn verifying_key_bytes(&self) -> &[u8] {
+        &self.vk
+    }
+
+    /// Signs `(message, context)` with mandatory verify-after-sign before returning.
+    pub fn sign_deterministic(
+        &self,
+        message: &[u8],
+        context: &[u8],
+        randomness: &[u8; MLDSA_SIGN_RAND_BYTES],
+    ) -> Result<Vec<u8>, CtaiError> {
+        let sig_vec = self.sign_deterministic_unverified(message, context, randomness)?;
+        verify_after_sign(&sig_vec, |s| {
+            MlDsa87Sig::verify(&self.vk, message, context, s)
+        })?;
+        Ok(sig_vec)
+    }
+
+    /// Internal combiner hook: signs without component-local verify-after-sign so the composite
+    /// combiner runs a single authoritative recomputed-`M'` verify-after-sign across the bundle.
+    #[doc(hidden)]
+    pub fn sign_deterministic_unverified(
+        &self,
+        message: &[u8],
+        context: &[u8],
+        randomness: &[u8; MLDSA_SIGN_RAND_BYTES],
+    ) -> Result<Vec<u8>, CtaiError> {
+        let _dit = DitGuard::enter();
+        if context.len() > MLDSA_MAX_CONTEXT_BYTES {
+            return Err(CtaiError::InvalidKeyLength);
+        }
+        #[cfg(feature = "portable-scalar")]
+        let sig_res =
+            libcrux_ml_dsa::ml_dsa_87::portable::sign(&self.sk, message, context, *randomness);
+        #[cfg(not(feature = "portable-scalar"))]
+        let sig_res = libcrux_ml_dsa::ml_dsa_87::sign(&self.sk, message, context, *randomness);
+        let sig = sig_res.map_err(|_| CtaiError::FaultDetected)?;
+        Ok(sig.as_slice().to_vec())
+    }
+}
+
+/// Pre-expanded `ML-DSA-65` signing key (`ZeroizeOnDrop`, zero per-sign KeyGen).
+///
+/// Deliberately omits `Clone` and `Debug` to prevent accidental secret duplication or logging.
+pub struct MlDsa65PreparedKey {
+    sk: Box<libcrux_ml_dsa::ml_dsa_65::MLDSA65SigningKey>,
+    vk: Vec<u8>,
+}
+
+impl Drop for MlDsa65PreparedKey {
+    fn drop(&mut self) {
+        self.sk.as_mut_slice().zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for MlDsa65PreparedKey {}
+
+impl MlDsa65PreparedKey {
+    /// Expands a `32`-byte FIPS 204 seed once into a reusable `ML-DSA-65` signing key.
+    pub fn from_seed(seed: &[u8; MLDSA_SEED_BYTES]) -> Self {
+        let _dit = DitGuard::enter();
+        #[cfg(feature = "portable-scalar")]
+        let mut kp = Box::new(libcrux_ml_dsa::ml_dsa_65::portable::generate_key_pair(
+            *seed,
+        ));
+        #[cfg(not(feature = "portable-scalar"))]
+        let mut kp = Box::new(libcrux_ml_dsa::ml_dsa_65::generate_key_pair(*seed));
+
+        let vk = kp.verification_key.as_slice().to_vec();
+        let sk = Box::new(kp.signing_key.clone());
+        kp.signing_key.as_mut_slice().zeroize();
+        Self { sk, vk }
+    }
+
+    /// Returns the cached `1,952`-byte `ML-DSA-65` verifying key.
+    #[inline]
+    pub fn verifying_key_bytes(&self) -> &[u8] {
+        &self.vk
+    }
+
+    /// Signs `(message, context)` with mandatory verify-after-sign before returning.
+    pub fn sign_deterministic(
+        &self,
+        message: &[u8],
+        context: &[u8],
+        randomness: &[u8; MLDSA_SIGN_RAND_BYTES],
+    ) -> Result<Vec<u8>, CtaiError> {
+        let sig_vec = self.sign_deterministic_unverified(message, context, randomness)?;
+        verify_after_sign(&sig_vec, |s| {
+            MlDsa65Sig::verify(&self.vk, message, context, s)
+        })?;
+        Ok(sig_vec)
+    }
+
+    /// Internal combiner hook: signs without component-local verify-after-sign so the composite
+    /// combiner runs a single authoritative recomputed-`M'` verify-after-sign across the bundle.
+    #[doc(hidden)]
+    pub fn sign_deterministic_unverified(
+        &self,
+        message: &[u8],
+        context: &[u8],
+        randomness: &[u8; MLDSA_SIGN_RAND_BYTES],
+    ) -> Result<Vec<u8>, CtaiError> {
+        let _dit = DitGuard::enter();
+        if context.len() > MLDSA_MAX_CONTEXT_BYTES {
+            return Err(CtaiError::InvalidKeyLength);
+        }
+        #[cfg(feature = "portable-scalar")]
+        let sig_res =
+            libcrux_ml_dsa::ml_dsa_65::portable::sign(&self.sk, message, context, *randomness);
+        #[cfg(not(feature = "portable-scalar"))]
+        let sig_res = libcrux_ml_dsa::ml_dsa_65::sign(&self.sk, message, context, *randomness);
+        let sig = sig_res.map_err(|_| CtaiError::FaultDetected)?;
+        Ok(sig.as_slice().to_vec())
+    }
+}
 
 /// Sealed adapter for FIPS 204 `ML-DSA-87` (`libcrux-ml-dsa`).
 pub struct MlDsa87Sig;
@@ -55,38 +207,20 @@ impl MlDsa87Sig {
         context: &[u8],
         randomness: &[u8; MLDSA_SIGN_RAND_BYTES],
     ) -> Result<Vec<u8>, CtaiError> {
-        let _dit = DitGuard::enter();
-        if context.len() > MLDSA_MAX_CONTEXT_BYTES {
-            return Err(CtaiError::InvalidKeyLength);
-        }
+        let key = MlDsa87PreparedKey::from_seed(seed);
+        key.sign_deterministic(message, context, randomness)
+    }
 
-        #[cfg(feature = "portable-scalar")]
-        let mut kp = Box::new(libcrux_ml_dsa::ml_dsa_87::portable::generate_key_pair(
-            *seed,
-        ));
-        #[cfg(not(feature = "portable-scalar"))]
-        let mut kp = Box::new(libcrux_ml_dsa::ml_dsa_87::generate_key_pair(*seed));
-
-        #[cfg(feature = "portable-scalar")]
-        let sig_res = libcrux_ml_dsa::ml_dsa_87::portable::sign(
-            &kp.signing_key,
-            message,
-            context,
-            *randomness,
-        );
-        #[cfg(not(feature = "portable-scalar"))]
-        let sig_res =
-            libcrux_ml_dsa::ml_dsa_87::sign(&kp.signing_key, message, context, *randomness);
-
-        kp.signing_key.as_mut_slice().zeroize();
-        let sig = sig_res.map_err(|_| CtaiError::FaultDetected)?;
-        let sig_vec = sig.as_slice().to_vec();
-
-        verify_after_sign(&sig_vec, |s| {
-            Self::verify(kp.verification_key.as_slice(), message, context, s)
-        })?;
-
-        Ok(sig_vec)
+    /// Internal combiner hook: signs from `seed` without component-local verify-after-sign.
+    #[doc(hidden)]
+    pub fn sign_deterministic_unverified(
+        seed: &[u8; MLDSA_SEED_BYTES],
+        message: &[u8],
+        context: &[u8],
+        randomness: &[u8; MLDSA_SIGN_RAND_BYTES],
+    ) -> Result<Vec<u8>, CtaiError> {
+        let key = MlDsa87PreparedKey::from_seed(seed);
+        key.sign_deterministic_unverified(message, context, randomness)
     }
 
     /// Verifies an `ML-DSA-87` signature with native FIPS 204 `context` binding.
@@ -144,38 +278,20 @@ impl MlDsa65Sig {
         context: &[u8],
         randomness: &[u8; MLDSA_SIGN_RAND_BYTES],
     ) -> Result<Vec<u8>, CtaiError> {
-        let _dit = DitGuard::enter();
-        if context.len() > MLDSA_MAX_CONTEXT_BYTES {
-            return Err(CtaiError::InvalidKeyLength);
-        }
+        let key = MlDsa65PreparedKey::from_seed(seed);
+        key.sign_deterministic(message, context, randomness)
+    }
 
-        #[cfg(feature = "portable-scalar")]
-        let mut kp = Box::new(libcrux_ml_dsa::ml_dsa_65::portable::generate_key_pair(
-            *seed,
-        ));
-        #[cfg(not(feature = "portable-scalar"))]
-        let mut kp = Box::new(libcrux_ml_dsa::ml_dsa_65::generate_key_pair(*seed));
-
-        #[cfg(feature = "portable-scalar")]
-        let sig_res = libcrux_ml_dsa::ml_dsa_65::portable::sign(
-            &kp.signing_key,
-            message,
-            context,
-            *randomness,
-        );
-        #[cfg(not(feature = "portable-scalar"))]
-        let sig_res =
-            libcrux_ml_dsa::ml_dsa_65::sign(&kp.signing_key, message, context, *randomness);
-
-        kp.signing_key.as_mut_slice().zeroize();
-        let sig = sig_res.map_err(|_| CtaiError::FaultDetected)?;
-        let sig_vec = sig.as_slice().to_vec();
-
-        verify_after_sign(&sig_vec, |s| {
-            Self::verify(kp.verification_key.as_slice(), message, context, s)
-        })?;
-
-        Ok(sig_vec)
+    /// Internal combiner hook: signs from `seed` without component-local verify-after-sign.
+    #[doc(hidden)]
+    pub fn sign_deterministic_unverified(
+        seed: &[u8; MLDSA_SEED_BYTES],
+        message: &[u8],
+        context: &[u8],
+        randomness: &[u8; MLDSA_SIGN_RAND_BYTES],
+    ) -> Result<Vec<u8>, CtaiError> {
+        let key = MlDsa65PreparedKey::from_seed(seed);
+        key.sign_deterministic_unverified(message, context, randomness)
     }
 
     /// Verifies an `ML-DSA-65` signature with native FIPS 204 `context` binding.

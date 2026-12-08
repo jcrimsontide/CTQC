@@ -7,15 +7,17 @@
 //! - `ML-DSA-65` signs/verifies `M'` with `mldsa_ctx = Label`; `Ed25519` signs/verifies `M'` directly.
 
 use alloc::vec::Vec;
+use zeroize::ZeroizeOnDrop;
 
 use ctai_primitives::CtaiError;
 use ctai_primitives::hash::sha512;
 use ctai_primitives::sig::ed25519::{
-    ED25519_SEED_BYTES, ED25519_SIG_BYTES, ED25519_VK_BYTES, Ed25519Sig,
+    ED25519_SEED_BYTES, ED25519_SIG_BYTES, ED25519_VK_BYTES, Ed25519PreparedKey, Ed25519Sig,
 };
 use ctai_primitives::sig::fault_guard::verify_after_sign;
 use ctai_primitives::sig::ml_dsa::{
-    MLDSA_SEED_BYTES, MLDSA_SIGN_RAND_BYTES, MLDSA65_SIG_BYTES, MLDSA65_VK_BYTES, MlDsa65Sig,
+    MLDSA_SEED_BYTES, MLDSA_SIGN_RAND_BYTES, MLDSA65_SIG_BYTES, MLDSA65_VK_BYTES,
+    MlDsa65PreparedKey, MlDsa65Sig,
 };
 
 /// Fixed `RFC 10073` §2.2 ASCII prefix (`32 B`).
@@ -29,6 +31,75 @@ pub const RFC10073_PK_BYTES: usize = MLDSA65_VK_BYTES + ED25519_VK_BYTES;
 
 /// Composite signature byte length (`3,309 + 64 = 3,373 B`).
 pub const RFC10073_SIG_BYTES: usize = MLDSA65_SIG_BYTES + ED25519_SIG_BYTES;
+
+/// Pre-expanded `RFC 10073` `ML-DSA-65 + Ed25519` signing key (`ZeroizeOnDrop`).
+///
+/// Deliberately omits `Clone` and `Debug`.
+#[derive(ZeroizeOnDrop)]
+pub struct Rfc10073PreparedKey {
+    mldsa: MlDsa65PreparedKey,
+    ed: Ed25519PreparedKey,
+    #[zeroize(skip)]
+    pk_wire: Vec<u8>,
+}
+
+impl Rfc10073PreparedKey {
+    /// Expands component seeds once into a reusable `RFC 10073` composite signing key.
+    pub fn from_seeds(
+        mldsa_seed: &[u8; MLDSA_SEED_BYTES],
+        ed_seed: &[u8; ED25519_SEED_BYTES],
+    ) -> Self {
+        let mldsa = MlDsa65PreparedKey::from_seed(mldsa_seed);
+        let ed = Ed25519PreparedKey::from_seed(ed_seed);
+        let mut pk_wire = Vec::with_capacity(RFC10073_PK_BYTES);
+        pk_wire.extend_from_slice(mldsa.verifying_key_bytes());
+        pk_wire.extend_from_slice(ed.verifying_key_bytes());
+        Self { mldsa, ed, pk_wire }
+    }
+
+    /// Returns the cached `1,984`-byte composite public key (`mldsa65_pk || ed25519_pk`).
+    #[inline]
+    pub fn public_key_bytes(&self) -> &[u8] {
+        &self.pk_wire
+    }
+
+    /// Signs `(message, ctx)` per `RFC 10073` §3.2 with mandatory recomputed-`M'` verify-after-sign.
+    pub fn sign_deterministic(
+        &self,
+        message: &[u8],
+        ctx: &[u8],
+        mldsa_rand: &[u8; MLDSA_SIGN_RAND_BYTES],
+    ) -> Result<Vec<u8>, CtaiError> {
+        let composite = self.sign_deterministic_unverified(message, ctx, mldsa_rand)?;
+        verify_after_sign(&composite, |s| {
+            Rfc10073MlDsa65Ed25519::verify(&self.pk_wire, message, ctx, s)
+        })?;
+        Ok(composite)
+    }
+
+    /// Internal combiner hook: signs without local verify-after-sign when caller immediately runs
+    /// composite recomputed-`M'` verify-after-sign across the wire bundle.
+    #[doc(hidden)]
+    pub fn sign_deterministic_unverified(
+        &self,
+        message: &[u8],
+        ctx: &[u8],
+        mldsa_rand: &[u8; MLDSA_SIGN_RAND_BYTES],
+    ) -> Result<Vec<u8>, CtaiError> {
+        let m_prime = build_message_representative(message, ctx)?;
+        let mldsa_sig = self.mldsa.sign_deterministic_unverified(
+            &m_prime,
+            RFC10073_MLDSA65_ED25519_LABEL,
+            mldsa_rand,
+        )?;
+        let ed_sig = self.ed.sign_unverified(&m_prime);
+
+        let mut composite = Vec::with_capacity(RFC10073_SIG_BYTES);
+        composite.extend_from_slice(&mldsa_sig);
+        composite.extend_from_slice(&ed_sig);
+        Ok(composite)
+    }
+}
 
 /// Exact IETF `RFC 10073` `id-MLDSA65-Ed25519-SHA512` composite signature scheme.
 pub struct Rfc10073MlDsa65Ed25519;
@@ -55,22 +126,21 @@ impl Rfc10073MlDsa65Ed25519 {
         ctx: &[u8],
         mldsa_rand: &[u8; MLDSA_SIGN_RAND_BYTES],
     ) -> Result<Vec<u8>, CtaiError> {
-        let m_prime = build_message_representative(message, ctx)?;
-        let mldsa_sig = MlDsa65Sig::sign_deterministic(
-            mldsa_seed,
-            &m_prime,
-            RFC10073_MLDSA65_ED25519_LABEL,
-            mldsa_rand,
-        )?;
-        let ed_sig = Ed25519Sig::sign(ed_seed, &m_prime)?;
+        let key = Rfc10073PreparedKey::from_seeds(mldsa_seed, ed_seed);
+        key.sign_deterministic(message, ctx, mldsa_rand)
+    }
 
-        let mut composite = Vec::with_capacity(RFC10073_SIG_BYTES);
-        composite.extend_from_slice(&mldsa_sig);
-        composite.extend_from_slice(&ed_sig);
-
-        let pk = Self::public_key_from_seeds(mldsa_seed, ed_seed);
-        verify_after_sign(&composite, |s| Self::verify(&pk, message, ctx, s))?;
-        Ok(composite)
+    /// Internal combiner hook: signs without local verify-after-sign.
+    #[doc(hidden)]
+    pub fn sign_deterministic_unverified(
+        mldsa_seed: &[u8; MLDSA_SEED_BYTES],
+        ed_seed: &[u8; ED25519_SEED_BYTES],
+        message: &[u8],
+        ctx: &[u8],
+        mldsa_rand: &[u8; MLDSA_SIGN_RAND_BYTES],
+    ) -> Result<Vec<u8>, CtaiError> {
+        let key = Rfc10073PreparedKey::from_seeds(mldsa_seed, ed_seed);
+        key.sign_deterministic_unverified(message, ctx, mldsa_rand)
     }
 
     /// Verifies a `3,373`-byte `RFC 10073` composite signature against a `1,984`-byte public key.

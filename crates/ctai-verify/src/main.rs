@@ -10,19 +10,24 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use ctai_combiners::{
-    SigDomain, decapsulate, encapsulate, keygen_from_seed, sig_keygen_from_seed, sign_message,
+    ExpandedDecapsulationKey, PreparedSigningKey, SigDomain, decapsulate, decapsulate_expanded,
+    encapsulate, keygen_from_seed, sig_keygen_from_seed, sign_message, sign_message_prepared,
     verify_message,
 };
 use ctai_envelope::{
-    EnvelopeSuite, RecipientMode, StreamOpener, StreamSealer, open_envelope, open_multi_recipient,
-    seal_envelope, seal_multi_recipient, sign_envelope, verify_signed_envelope,
+    EnvelopeSuite, RecipientMode, SessionChannel, StreamOpener, StreamSealer, open_envelope,
+    open_envelope_expanded, open_multi_recipient, open_multi_recipient_expanded, seal_envelope,
+    seal_envelope_prepared, seal_multi_recipient, sign_envelope, sign_envelope_prepared,
+    sign_merkle_batch_prepared, verify_merkle_batch_header, verify_merkle_item_proof,
+    verify_signed_envelope,
 };
 use ctai_primitives::cnsa_drbg::CnsaCtrDrbg;
-use ctai_primitives::drbg::{CtaiDrbg, EntropySource};
+use ctai_primitives::drbg::{CtaiDrbg, CtaiFastDrbg, CtaiRng, EntropySource};
 use ctai_primitives::transcript::CtaiTranscript;
 use ctai_primitives::{
     Cnsa2Strict, CtaiError, CtaiInteropXWing, CtaiSovereignBalanced, CtaiSovereignMaxFrodo,
-    CtaiSovereignMaxHqc, DecapsulationSeed, MinimumPolicy, SigningSeed,
+    CtaiSovereignMaxHqc, CtaiSovereignStreamAegis, CtaiSovereignTurboMrae,
+    CtaiSovereignTurboSwMrae, DecapsulationSeed, MinimumPolicy, SigningSeed,
 };
 
 struct DeterministicEntropy(u8);
@@ -44,9 +49,12 @@ fn exercise_suite<S: EnvelopeSuite>(
     print_bench: bool,
 ) -> Result<(), CtaiError> {
     let mut rng = CtaiDrbg::new_from_entropy(DeterministicEntropy(seed))?;
+    let mut fast_rng = CtaiFastDrbg::new_from_entropy(DeterministicEntropy(seed.wrapping_add(7)))?;
     let sk = DecapsulationSeed::<S>::from_seed([seed; 64], 1);
+    let dk = ExpandedDecapsulationKey::from_seed(&sk)?;
     let ek = keygen_from_seed(&sk)?;
     let sig_sk = SigningSeed::<S>::from_seed([seed.wrapping_add(1); 64], 1);
+    let sig_prep = PreparedSigningKey::from_seed(&sig_sk)?;
     let sig_vk = sig_keygen_from_seed(&sig_sk)?;
 
     let payload = [0x5Au8; 1024];
@@ -58,29 +66,39 @@ fn exercise_suite<S: EnvelopeSuite>(
     if pt.as_slice() != payload.as_slice() {
         return Err(CtaiError::AuthenticationFailed);
     }
+    let env_prep =
+        seal_envelope_prepared(&mut fast_rng, &ek, Some(&sig_prep), &payload, aad, &policy)?;
+    let pt_exp = open_envelope_expanded(&dk, Some(&sig_vk), &env_prep, aad, &policy)?;
+    if pt_exp.as_slice() != payload.as_slice() {
+        return Err(CtaiError::AuthenticationFailed);
+    }
 
     let signed_att = sign_envelope(&mut rng, &sig_sk, &payload, aad, false, &policy)?;
     let signed_att_pt = verify_signed_envelope(&sig_vk, &signed_att, None, aad, &policy)?;
     if signed_att_pt.as_slice() != payload.as_slice() {
         return Err(CtaiError::AuthenticationFailed);
     }
-    let signed_det = sign_envelope(&mut rng, &sig_sk, &payload, aad, true, &policy)?;
+    let signed_det =
+        sign_envelope_prepared(&mut fast_rng, &sig_prep, &payload, aad, true, &policy)?;
     let signed_det_pt = verify_signed_envelope(&sig_vk, &signed_det, Some(&payload), aad, &policy)?;
     if !signed_det_pt.is_empty() {
         return Err(CtaiError::AuthenticationFailed);
     }
 
-    let mut sealer = StreamSealer::new(&mut rng, &ek, aad, &policy)?;
-    let c0 = sealer.seal_chunk(&mut rng, &payload, true)?;
-    let mut opener = StreamOpener::new(&sk, aad.to_vec(), policy)?;
-    let spt = opener.open_chunk(&c0)?;
+    let mut sealer = StreamSealer::new(&mut fast_rng, &ek, aad, &policy)?;
+    let c0 = sealer.seal_chunk(&mut fast_rng, &payload, false)?;
+    let c1 = sealer.seal_chunk(&mut fast_rng, &payload, true)?;
+    let mut opener = StreamOpener::new_expanded(&dk, aad.to_vec(), policy)?;
+    let spt0 = opener.open_chunk(&c0)?;
+    let spt1 = opener.open_chunk(&c1)?;
     opener.finish()?;
-    if spt.as_slice() != payload.as_slice() {
+    if spt0.as_slice() != payload.as_slice() || spt1.as_slice() != payload.as_slice() {
         return Err(CtaiError::AuthenticationFailed);
     }
 
     if S::ALLOWS_MULTI_RECIPIENT {
         let sk2 = DecapsulationSeed::<S>::from_seed([seed.wrapping_add(2); 64], 1);
+        let dk2 = ExpandedDecapsulationKey::from_seed(&sk2)?;
         let ek2 = keygen_from_seed(&sk2)?;
 
         let m_anon = seal_multi_recipient(
@@ -93,7 +111,7 @@ fn exercise_suite<S: EnvelopeSuite>(
             &policy,
         )?;
         let m_pt1 = open_multi_recipient(&sk, None, &m_anon, aad, &policy)?;
-        let m_pt2 = open_multi_recipient(&sk2, None, &m_anon, aad, &policy)?;
+        let m_pt2 = open_multi_recipient_expanded(&dk2, None, &m_anon, aad, &policy)?;
         if m_pt1.as_slice() != payload.as_slice() || m_pt2.as_slice() != payload.as_slice() {
             return Err(CtaiError::AuthenticationFailed);
         }
@@ -217,19 +235,71 @@ fn exercise_suite<S: EnvelopeSuite>(
     }
     let env_open_us = t6.elapsed().as_secs_f64() * 1e6 / (bench_iters as f64);
 
+    // Measure High-Frequency Expanded/Prepared & Steady-State Stream (1 KiB chunks)
+    let t7 = Instant::now();
+    for _ in 0..bench_iters {
+        let ss = decapsulate_expanded(black_box(&dk), black_box(&sample_ct))?;
+        black_box(ss);
+    }
+    let exp_dec_us = t7.elapsed().as_secs_f64() * 1e6 / (bench_iters as f64);
+
+    let t8 = Instant::now();
+    for _ in 0..bench_iters {
+        let p = open_envelope_expanded(black_box(&dk), None, black_box(&sample_env), aad, &policy)?;
+        black_box(p);
+    }
+    let exp_open_us = t8.elapsed().as_secs_f64() * 1e6 / (bench_iters as f64);
+
+    let t9 = Instant::now();
+    for _ in 0..sig_iters {
+        let sig = sign_message_prepared(
+            black_box(&sig_prep),
+            SigDomain::RawDetached,
+            b"bench",
+            black_box(&payload),
+            &mut fast_rng,
+        )?;
+        black_box(sig);
+    }
+    let prep_sign_ms = t9.elapsed().as_secs_f64() * 1e3 / (sig_iters as f64);
+
+    let stream_chunks = 500usize;
+    let mut b_sealer = StreamSealer::new(&mut fast_rng, &ek, aad, &policy)?;
+    let mut b_opener = StreamOpener::new_expanded(&dk, aad.to_vec(), policy)?;
+    let warm0 = b_sealer.seal_chunk(&mut fast_rng, &payload, false)?;
+    let _ = b_opener.open_chunk(&warm0)?;
+    let mut wire_chunks = Vec::with_capacity(stream_chunks);
+    let t10 = Instant::now();
+    for i in 0..stream_chunks {
+        let ch = b_sealer.seal_chunk(&mut fast_rng, black_box(&payload), i + 1 == stream_chunks)?;
+        wire_chunks.push(ch);
+    }
+    let stream_seal_us = t10.elapsed().as_secs_f64() * 1e6 / (stream_chunks as f64);
+    let t11 = Instant::now();
+    for ch in &wire_chunks {
+        let pt = b_opener.open_chunk(black_box(ch))?;
+        black_box(pt);
+    }
+    b_opener.finish()?;
+    let stream_open_us = t11.elapsed().as_secs_f64() * 1e6 / (stream_chunks as f64);
+
     println!(
-        "| `0x{:04X}` | `{}` | {:.1} us | {:.1} us | {:.1} us | {:.2} ms | {:.2} ms | {:.1} us | {:.1} us | {} B | {} B |",
+        "| `0x{:04X}` | `{}` | {:.1} us | {:.1} us | {:.1} us ({:.1} exp) | {:.2} ms ({:.2} prep) | {:.2} ms | {:.1} us | {:.1} us ({:.1} exp) | {:.2} / {:.2} us ({:.0}k/s) |",
         S::ID as u16,
         S::NAME,
         kem_kg_us,
         kem_enc_us,
         kem_dec_us,
+        exp_dec_us,
         sig_sign_ms,
+        prep_sign_ms,
         sig_ver_ms,
         env_seal_us,
         env_open_us,
-        sample_ct.len(),
-        sample_sig.len(),
+        exp_open_us,
+        stream_seal_us,
+        stream_open_us,
+        1e3 / stream_seal_us,
     );
     Ok(())
 }
@@ -249,10 +319,20 @@ fn run() -> Result<(), CtaiError> {
     black_box(prf);
 
     if bench {
+        let mut fast_rng = CtaiFastDrbg::new_from_entropy(DeterministicEntropy(99))?;
+        let mut nonce = [0u8; 24];
+        let drbg_iters = 100_000usize;
+        let t_drbg = Instant::now();
+        for _ in 0..drbg_iters {
+            fast_rng.fill_bytes(black_box(&mut nonce))?;
+            black_box(nonce);
+        }
+        let fast_drbg_ns = t_drbg.elapsed().as_secs_f64() * 1e9 / (drbg_iters as f64);
+        println!("CtaiFastDrbg 24B nonce draw: {fast_drbg_ns:.1} ns/op");
         println!(
-            "| SuiteId | Profile | KEM KeyGen | KEM Encap | KEM Decap | Sig Sign | Sig Verify | Env Seal (1KiB) | Env Open (1KiB) | KEM CT | Composite Sig |"
+            "| SuiteId | Profile | KEM KG | KEM Enc | KEM Dec (Exp) | Sig Sign (Prep) | Sig Ver | Env Seal | Env Open (Exp) | Stream 1KiB Seal/Open |"
         );
-        println!("|---|---|---|---|---|---|---|---|---|---|---|");
+        println!("|---|---|---|---|---|---|---|---|---|---|");
     }
 
     let sov_non_lat = MinimumPolicy::sovereign_max_non_lattice(1);
@@ -272,8 +352,167 @@ fn run() -> Result<(), CtaiError> {
     exercise_suite::<CtaiInteropXWing>(interop, 4, iters, bench)?;
     exercise_suite::<Cnsa2Strict>(cnsa, 5, iters, bench)?;
 
+    // Exercise & benchmark v0.3 Turbo suites, 0x05 SessionChannel, and 0x07 MerkleBatchSigned
+    let hft_pol = MinimumPolicy::sovereign_stream_hft(1);
+    exercise_v03_session::<CtaiSovereignMaxFrodo>(sov, 10, bench)?;
+    exercise_v03_session::<CtaiSovereignTurboMrae>(sov, 11, bench)?;
+    exercise_v03_session::<CtaiSovereignTurboSwMrae>(sov, 12, bench)?;
+    exercise_v03_session::<CtaiSovereignStreamAegis>(hft_pol, 13, bench)?;
+    exercise_v03_merkle(sov, bench)?;
+
+    if bench {
+        // Also benchmark 0x0102 with ISO/IEC 18033-2 §9.4 cached Matrix A (3.45 MiB)
+        let mut fast_rng = CtaiFastDrbg::new_from_entropy(DeterministicEntropy(77))?;
+        let sk = DecapsulationSeed::<CtaiSovereignMaxFrodo>::from_seed([0x22u8; 64], 1);
+        let dk_cached = ExpandedDecapsulationKey::from_seed(&sk)?.with_cached_frodo_matrix_a();
+        let ek = dk_cached.encapsulation_key();
+        let payload = [0x5Au8; 1024];
+        let aad = b"ctai-verify-harness-aad";
+        let env = seal_envelope(&mut fast_rng, ek, None, &payload, aad, &sov)?;
+        let t_c = Instant::now();
+        for _ in 0..iters {
+            let p =
+                open_envelope_expanded(black_box(&dk_cached), None, black_box(&env), aad, &sov)?;
+            black_box(p);
+        }
+        let cached_open_us = t_c.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+        println!("0x0102 Env Open (Expanded + Cached Matrix A 3.45 MiB): {cached_open_us:.1} us");
+    }
+
     if !bench {
-        println!("ctai-verify-harness: all 5 v0.1.1 suites verified OK");
+        println!(
+            "ctai-verify-harness: all v0.1.1 + v0.3 suites, 0x05 SessionChannel, and 0x07 MerkleBatchSigned verified OK"
+        );
+    }
+    Ok(())
+}
+
+fn exercise_v03_session<S: EnvelopeSuite>(
+    policy: MinimumPolicy,
+    seed_tag: u8,
+    print_bench: bool,
+) -> Result<(), CtaiError> {
+    let mut rng = CtaiFastDrbg::new_from_entropy(DeterministicEntropy(seed_tag))?;
+    let sk = DecapsulationSeed::<S>::from_seed([seed_tag; 64], 1);
+    let dk = ExpandedDecapsulationKey::from_seed(&sk)?;
+    let ek = dk.encapsulation_key();
+    let aad = b"ctqc:v03-session-bench";
+
+    let (mut client, hs) = SessionChannel::<S>::initiate(&mut rng, ek, aad, &policy)?;
+    let mut server = SessionChannel::<S>::accept_expanded(&dk, &hs, aad, &policy)?;
+
+    let mut wire = [0u8; 1536];
+    let mut pt_out = [0u8; 1024];
+    let payload_1k = [0xA5u8; 1024];
+    let payload_256 = [0x3Cu8; 256];
+
+    // Functional sanity + async PQ PCS rekey coverage
+    let wlen = client.seal_frame_into(&payload_1k, &mut wire)?;
+    let wslice = wire.get(..wlen).ok_or(CtaiError::MalformedHeader)?;
+    let plen = server.open_frame_into(wslice, &mut pt_out)?;
+    if pt_out.get(..plen) != Some(payload_1k.as_slice()) {
+        return Err(CtaiError::AuthenticationFailed);
+    }
+    let (pending, rekey_wire) = client.initiate_pq_rekey(&mut rng, ek)?;
+    server.apply_pq_rekey_expanded(&dk, &rekey_wire)?;
+    client.activate_pq_rekey(pending)?;
+    let wlen2 = client.seal_frame_into(&payload_256, &mut wire)?;
+    let wslice2 = wire.get(..wlen2).ok_or(CtaiError::MalformedHeader)?;
+    let plen2 = server.open_frame_into(wslice2, &mut pt_out)?;
+    if pt_out.get(..plen2) != Some(payload_256.as_slice()) {
+        return Err(CtaiError::AuthenticationFailed);
+    }
+
+    if !print_bench {
+        return Ok(());
+    }
+
+    let n_frames = 5_000usize;
+    let mut frames_1k: Vec<[u8; 1200]> = vec![[0u8; 1200]; n_frames];
+    let mut lens_1k = vec![0usize; n_frames];
+    let t_s1k = Instant::now();
+    for (buf, lslot) in frames_1k.iter_mut().zip(lens_1k.iter_mut()) {
+        *lslot = client.seal_frame_into(black_box(&payload_1k), buf)?;
+    }
+    let seal_1k_us = t_s1k.elapsed().as_secs_f64() * 1e6 / (n_frames as f64);
+
+    let t_o1k = Instant::now();
+    for (buf, &len) in frames_1k.iter().zip(lens_1k.iter()) {
+        let slice = buf.get(..len).ok_or(CtaiError::MalformedHeader)?;
+        let n = server.open_frame_into(black_box(slice), &mut pt_out)?;
+        black_box(n);
+    }
+    let open_1k_us = t_o1k.elapsed().as_secs_f64() * 1e6 / (n_frames as f64);
+
+    let mut frames_256: Vec<[u8; 400]> = vec![[0u8; 400]; n_frames];
+    let mut lens_256 = vec![0usize; n_frames];
+    let t_s256 = Instant::now();
+    for (buf, lslot) in frames_256.iter_mut().zip(lens_256.iter_mut()) {
+        *lslot = client.seal_frame_into(black_box(&payload_256), buf)?;
+    }
+    let seal_256_us = t_s256.elapsed().as_secs_f64() * 1e6 / (n_frames as f64);
+
+    let t_o256 = Instant::now();
+    for (buf, &len) in frames_256.iter().zip(lens_256.iter()) {
+        let slice = buf.get(..len).ok_or(CtaiError::MalformedHeader)?;
+        let n = server.open_frame_into(black_box(slice), &mut pt_out)?;
+        black_box(n);
+    }
+    let open_256_us = t_o256.elapsed().as_secs_f64() * 1e6 / (n_frames as f64);
+
+    println!(
+        "0x05 SessionChannel `0x{:04X}` ({}): 1KiB Seal/Open = {:.2} / {:.2} us ({:.0}k / {:.0}k msgs/s, {:.0} MB/s) | 256B = {:.2} / {:.2} us ({:.0}k msgs/s)",
+        S::ID as u16,
+        S::NAME,
+        seal_1k_us,
+        open_1k_us,
+        1e3 / seal_1k_us,
+        1e3 / open_1k_us,
+        1024.0 / seal_1k_us,
+        seal_256_us,
+        open_256_us,
+        1e3 / seal_256_us,
+    );
+    Ok(())
+}
+
+fn exercise_v03_merkle(policy: MinimumPolicy, print_bench: bool) -> Result<(), CtaiError> {
+    let mut rng = CtaiFastDrbg::new_from_entropy(DeterministicEntropy(88))?;
+    let sk = SigningSeed::<CtaiSovereignMaxFrodo>::from_seed([0x66u8; 64], 1);
+    let prep = PreparedSigningKey::from_seed(&sk)?;
+    let vk = sig_keygen_from_seed(&sk)?;
+    let aad = b"ctqc:merkle-bench";
+
+    let count = if print_bench { 4096usize } else { 16usize };
+    let owned: Vec<[u8; 64]> = (0..count).map(|i| [(i & 0xFF) as u8; 64]).collect();
+    let refs: Vec<&[u8]> = owned.iter().map(|a| a.as_slice()).collect();
+
+    let t_sign = Instant::now();
+    let batch = sign_merkle_batch_prepared(&mut rng, &prep, &refs, aad, &policy)?;
+    let batch_ms = t_sign.elapsed().as_secs_f64() * 1e3;
+
+    let t_ver_hdr = Instant::now();
+    let vroot = verify_merkle_batch_header(&vk, batch.header_wire(), aad, &policy)?;
+    let hdr_ver_ms = t_ver_hdr.elapsed().as_secs_f64() * 1e3;
+
+    let proofs: Vec<_> = (0..count)
+        .map(|i| batch.extract_proof(i))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let t_ver_items = Instant::now();
+    for (msg, proof) in refs.iter().zip(proofs.iter()) {
+        verify_merkle_item_proof(&vroot, black_box(msg), black_box(proof))?;
+    }
+    let item_ver_us = t_ver_items.elapsed().as_secs_f64() * 1e6 / (count as f64);
+
+    if print_bench {
+        let eff_sign_ops_s = (count as f64) / (batch_ms * 1e-3);
+        let eff_ver_ops_s = 1e6 / item_ver_us;
+        println!(
+            "0x07 MerkleBatchSigned `0x0102` (Dual-PQC ML-DSA-87 + SLH-DSA-256f, B={count}): Batch Sign = {batch_ms:.2} ms ({:.0}k msgs/s) | Header Ver = {hdr_ver_ms:.2} ms | Item Proof Ver = {item_ver_us:.2} us ({:.0}k verifies/s)",
+            eff_sign_ops_s / 1e3,
+            eff_ver_ops_s / 1e3,
+        );
     }
     Ok(())
 }

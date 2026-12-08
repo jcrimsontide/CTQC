@@ -31,6 +31,13 @@ pub const FLAG_DETACHED_SIG: u16 = 0x0001;
 /// `flags` bit 2 (`0x0004`): Sign-then-Encrypt (`StE`) inner sender signature (`0x01` & `0x02` ONLY).
 pub const FLAG_ATTACHED_SIG: u16 = 0x0004;
 
+/// `0x05 = SessionChannel` flag bit 0 (`0x0001`): QUIC-style 1-bit symmetric Key Phase bit.
+pub const FLAG_SESSION_KEY_PHASE: u16 = 0x0001;
+/// `0x05 = SessionChannel` flag bit 1 (`0x0002`): 1-RTT initial KEM handshake message.
+pub const FLAG_SESSION_HANDSHAKE: u16 = 0x0002;
+/// `0x05 = SessionChannel` flag bit 2 (`0x0004`): async Triple-Hedge PQ PCS rekey control frame.
+pub const FLAG_SESSION_REKEY: u16 = 0x0004;
+
 /// Critical TLV tag threshold: unknown tags `>= 0x8000` MUST be rejected (`SPEC.md` §2.6).
 pub const CRITICAL_TLV_THRESHOLD: u16 = 0x8000;
 
@@ -46,6 +53,10 @@ pub enum EnvelopeType {
     Signed = 0x03,
     /// Stateful streaming chunk envelope (`0x04`, `flags == 0x0000` only).
     StreamChunk = 0x04,
+    /// Bidirectional high-frequency PQ session channel (`0x05`, 1-RTT KEM + QUIC Key Phase + RFC 6479 replay window + async PQ PCS rekey).
+    SessionChannel = 0x05,
+    /// Blinded RFC 9162 Merkle-batched Dual-PQC signature envelope (`0x07`).
+    MerkleBatchSigned = 0x07,
 }
 
 impl EnvelopeType {
@@ -56,6 +67,8 @@ impl EnvelopeType {
             0x02 => Ok(Self::MultiRecip),
             0x03 => Ok(Self::Signed),
             0x04 => Ok(Self::StreamChunk),
+            0x05 => Ok(Self::SessionChannel),
+            0x07 => Ok(Self::MerkleBatchSigned),
             _ => Err(CtaiError::MalformedHeader),
         }
     }
@@ -65,7 +78,10 @@ impl EnvelopeType {
         match self {
             Self::SingleRecip | Self::MultiRecip => FLAG_ATTACHED_SIG,
             Self::Signed => FLAG_DETACHED_SIG,
-            Self::StreamChunk => 0x0000,
+            Self::StreamChunk | Self::MerkleBatchSigned => 0x0000,
+            Self::SessionChannel => {
+                FLAG_SESSION_KEY_PHASE | FLAG_SESSION_HANDSHAKE | FLAG_SESSION_REKEY
+            }
         }
     }
 }

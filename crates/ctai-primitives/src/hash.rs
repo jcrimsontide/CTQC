@@ -5,10 +5,12 @@
 //! (`SHA-384`, `SHA-512`, `HKDF-SHA-512` for `0x0201` RFC 10073 & `0x0301` CNSA 2.0).
 
 use hkdf::Hkdf;
+use keccak::Keccak;
 use libcrux_sha3::portable::incremental::{
     CShake, CShake256, Shake256Xof, Xof, left_encode, left_encode_byte, right_encode,
 };
 use sha2::{Digest, Sha384, Sha512};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::CtaiError;
 
@@ -151,6 +153,177 @@ impl Kmac256Hasher {
         self.state
             .absorb_final_cshake(right_encode(out_bits, &mut enc_buf));
         self.state.squeeze_cshake(out);
+    }
+}
+
+/// Pre-keyed `KMAC256(K, ·, L, S)` Keccak sponge state (`SP 800-185` §4.3.1).
+///
+/// Pre-absorbs both `bytepad(encode_string("KMAC") || encode_string(S), 136)` and
+/// `bytepad(encode_string(K), 136)` once so repeated per-packet MAC calls under the
+/// same `(K, S)` pay only a 200-byte stack copy instead of re-absorbing the key and
+/// customization string.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct Kmac256KeyedState {
+    lanes: [u64; 25],
+}
+
+impl Kmac256KeyedState {
+    /// Pre-computes the keyed `KMAC256` sponge state for `key` (`>= 32` bytes) and `customization`.
+    pub fn new(key: &[u8], customization: &[u8]) -> Result<Self, CtaiError> {
+        if key.len() < KMAC256_MIN_KEY_BYTES {
+            return Err(CtaiError::InvalidKeyLength);
+        }
+        let key_bits = key
+            .len()
+            .checked_mul(8)
+            .ok_or(CtaiError::InvalidKeyLength)?;
+        let cust_bits = customization
+            .len()
+            .checked_mul(8)
+            .ok_or(CtaiError::InvalidKeyLength)?;
+
+        let mut h = Kmac256FastHasher {
+            lanes: [0u64; 25],
+            pos: 0,
+        };
+        let mut enc_buf = [0u8; 9];
+
+        // 1. SP 800-185 bytepad(encode_string("KMAC") || encode_string(S), 136)
+        h.update(&left_encode_byte(KMAC256_RATE as u8));
+        h.update(left_encode(4 * 8, &mut enc_buf));
+        h.update(b"KMAC");
+        h.update(left_encode(cust_bits, &mut enc_buf));
+        h.update(customization);
+        h.pad_rate_boundary();
+
+        // 2. SP 800-185 bytepad(encode_string(K), 136)
+        h.update(&left_encode_byte(KMAC256_RATE as u8));
+        h.update(left_encode(key_bits, &mut enc_buf));
+        h.update(key);
+        h.pad_rate_boundary();
+
+        let lanes = h.lanes;
+        Ok(Self { lanes })
+    }
+
+    /// Starts a zero-allocation streaming MAC calculation from this pre-keyed state.
+    #[inline]
+    pub fn hasher(&self) -> Kmac256FastHasher {
+        Kmac256FastHasher {
+            lanes: self.lanes,
+            pos: 0,
+        }
+    }
+
+    /// Computes `KMAC256` over a sequence of message slices into `out` with zero heap allocation.
+    #[inline]
+    pub fn mac_parts(&self, parts: &[&[u8]], out: &mut [u8]) {
+        let mut h = self.hasher();
+        for part in parts {
+            h.update(part);
+        }
+        h.finalize(out);
+    }
+}
+
+/// Zero-allocation streaming `KMAC256` hasher forked from a [`Kmac256KeyedState`].
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct Kmac256FastHasher {
+    lanes: [u64; 25],
+    #[zeroize(skip)]
+    pos: usize,
+}
+
+impl Kmac256FastHasher {
+    #[inline]
+    fn permute(&mut self) {
+        Keccak::new().with_f1600(|f| f(&mut self.lanes));
+    }
+
+    #[inline]
+    fn pad_rate_boundary(&mut self) {
+        if self.pos != 0 {
+            self.permute();
+            self.pos = 0;
+        }
+    }
+
+    /// Absorbs `data` into the `KMAC256` sponge (`r = 136` bytes).
+    #[inline]
+    pub fn update(&mut self, mut data: &[u8]) {
+        // Fill any partial rate block first
+        if self.pos != 0 && !data.is_empty() {
+            let need = KMAC256_RATE.saturating_sub(self.pos);
+            let take = need.min(data.len());
+            let (head, rest) = data.split_at(take);
+            for &b in head {
+                if let Some(lane) = self.lanes.get_mut(self.pos >> 3) {
+                    *lane ^= u64::from(b) << ((self.pos & 7) << 3);
+                }
+                self.pos += 1;
+            }
+            data = rest;
+            if self.pos == KMAC256_RATE {
+                self.permute();
+                self.pos = 0;
+            }
+        }
+
+        // Fast full-block absorption (17 u64 lanes = 136 bytes per permutation)
+        while data.len() >= KMAC256_RATE {
+            let (block, rest) = data.split_at(KMAC256_RATE);
+            let (chunks, _) = block.as_chunks::<8>();
+            for (lane, chunk) in self.lanes.iter_mut().zip(chunks.iter()) {
+                *lane ^= u64::from_le_bytes(*chunk);
+            }
+            self.permute();
+            data = rest;
+        }
+
+        // Absorb trailing partial bytes
+        for &b in data {
+            if let Some(lane) = self.lanes.get_mut(self.pos >> 3) {
+                *lane ^= u64::from(b) << ((self.pos & 7) << 3);
+            }
+            self.pos += 1;
+        }
+    }
+
+    /// Appends `right_encode(out.len() * 8)`, applies cSHAKE domain padding `0x04..0x80`,
+    /// and squeezes `out.len()` MAC bytes.
+    #[inline]
+    pub fn finalize(mut self, out: &mut [u8]) {
+        let out_bits = out.len().saturating_mul(8);
+        let mut enc_buf = [0u8; 9];
+        self.update(right_encode(out_bits, &mut enc_buf));
+
+        // cSHAKE256 pad10*1 with domain byte 0x04 at self.pos and 0x80 at rate - 1 (135)
+        if let Some(lane) = self.lanes.get_mut(self.pos >> 3) {
+            *lane ^= 0x04u64 << ((self.pos & 7) << 3);
+        }
+        if let Some(last_rate_lane) = self.lanes.get_mut((KMAC256_RATE - 1) >> 3) {
+            *last_rate_lane ^= 0x80u64 << (((KMAC256_RATE - 1) & 7) << 3);
+        }
+
+        let mut remaining = out;
+        while !remaining.is_empty() {
+            self.permute();
+            let take = remaining.len().min(KMAC256_RATE);
+            let (dst, rest) = remaining.split_at_mut(take);
+            let (dst_chunks, dst_tail) = dst.as_chunks_mut::<8>();
+            for (chunk, &lane) in dst_chunks.iter_mut().zip(self.lanes.iter()) {
+                *chunk = lane.to_le_bytes();
+            }
+            if !dst_tail.is_empty()
+                && let Some(&lane) = self.lanes.get(dst_chunks.len())
+            {
+                let le = lane.to_le_bytes();
+                for (d, &s) in dst_tail.iter_mut().zip(le.iter()) {
+                    *d = s;
+                }
+            }
+            remaining = rest;
+        }
     }
 }
 

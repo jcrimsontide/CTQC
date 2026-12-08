@@ -7,30 +7,36 @@
 //! - **Stage 2 (QROM Collision-Resistant Outer Binding):**
 //!   `SS_master = SHAKE256("CTAI-KEM-BIND-v1" || S_xor || transcript, 64 B)`.
 
-use alloc::vec;
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use ctai_primitives::drbg::CtaiRng;
-use ctai_primitives::hash::{Kmac256Hasher, Shake256Hasher, hkdf_sha512, sha3_512, sha512};
+use ctai_primitives::hash::{
+    Kmac256Hasher, Kmac256KeyedState, Shake256Hasher, hkdf_sha512, sha3_512, sha512,
+};
 use ctai_primitives::kem::dh_kem::{X448DhKem, X25519DhKem};
 use ctai_primitives::kem::frodokem::{
-    FRODO1344_MU_BYTES, FRODO1344_SALT_BYTES, FRODO1344_SEED_BYTES, FrodoKem1344Shake,
+    FRODO1344_MU_BYTES, FRODO1344_SALT_BYTES, FRODO1344_SEED_BYTES, Frodo1344ExpandedKey,
+    FrodoKem1344Shake,
 };
 use ctai_primitives::kem::hqc256::{
-    HQC256_MSG_BYTES, HQC256_SALT_BYTES, HQC256_SEED_BYTES, Hqc256Kem,
+    HQC256_MSG_BYTES, HQC256_SALT_BYTES, HQC256_SEED_BYTES, Hqc256ExpandedKey, Hqc256Kem,
 };
 use ctai_primitives::kem::kem_sizes;
 use ctai_primitives::kem::ml_kem::{
-    MLKEM_ENCAP_RAND_BYTES, MLKEM_SEED_BYTES, MlKem768Kem, MlKem1024Kem,
+    MLKEM_ENCAP_RAND_BYTES, MLKEM_SEED_BYTES, MlKem768ExpandedKey, MlKem768Kem,
+    MlKem1024ExpandedKey, MlKem1024Kem,
 };
 use ctai_primitives::{
     AlgId, Cnsa2Strict, CtaiError, CtaiInteropXWing, CtaiSovereignBalanced, CtaiSovereignMaxFrodo,
-    CtaiSovereignMaxHqc, DecapsulationSeed, DitGuard, EncapsulationKey, Suite, SuiteId,
+    CtaiSovereignMaxHqc, CtaiSovereignStreamAegis, CtaiSovereignTurboMrae,
+    CtaiSovereignTurboSwMrae, DecapsulationSeed, DitGuard, EncapsulationKey, Suite, SuiteId,
 };
 
 use crate::xwing::{
-    XWING_CT_BYTES, XWING_ENCAP_RAND_BYTES, XWING_PK_BYTES, XWING_SEED_BYTES, XWingKem,
+    XWING_CT_BYTES, XWING_ENCAP_RAND_BYTES, XWING_PK_BYTES, XWING_SEED_BYTES, XWingExpandedKey,
+    XWingKem,
 };
 
 const SEED_EXP_DOMAIN: &[u8] = b"CTAI-SEED-EXP-v1";
@@ -38,20 +44,348 @@ const KEM_SPLIT_DOMAIN: &[u8] = b"CTAI-KEM-SPLIT-v1";
 const KEM_BIND_DOMAIN: &[u8] = b"CTAI-KEM-BIND-v1";
 const SUBKEY_DOMAIN: &[u8] = b"CTAI-SUBKEY-v1";
 const DEKWRAP_DOMAIN: &[u8] = b"CTAI-DEKWRAP-v1";
+const DUMMY_DEK_DOMAIN: &[u8] = b"CTAI-DUMMY-DEK-v1";
+
+#[derive(ZeroizeOnDrop)]
+enum ExpandedKemComp {
+    X25519([u8; 32]),
+    X448([u8; 56]),
+    MlKem768(MlKem768ExpandedKey),
+    MlKem1024(MlKem1024ExpandedKey),
+    Hqc256(Hqc256ExpandedKey),
+    Frodo1344(Frodo1344ExpandedKey),
+}
+
+impl ExpandedKemComp {
+    fn alg_id(&self) -> AlgId {
+        match self {
+            Self::X25519(_) => AlgId::X25519,
+            Self::X448(_) => AlgId::X448,
+            Self::MlKem768(_) => AlgId::MlKem768,
+            Self::MlKem1024(_) => AlgId::MlKem1024,
+            Self::Hqc256(_) => AlgId::Hqc256,
+            Self::Frodo1344(_) => AlgId::FrodoKem1344Shake,
+        }
+    }
+
+    fn decapsulate(&self, reject_seed: &[u8; 32], ct_bytes: &[u8]) -> Result<Vec<u8>, CtaiError> {
+        match self {
+            Self::X25519(s) => {
+                let ct: [u8; 32] = ct_bytes
+                    .try_into()
+                    .map_err(|_| CtaiError::InvalidKeyLength)?;
+                Ok(X25519DhKem::decapsulate(s, reject_seed, &ct).to_vec())
+            }
+            Self::X448(s) => {
+                let ct: [u8; 56] = ct_bytes
+                    .try_into()
+                    .map_err(|_| CtaiError::InvalidKeyLength)?;
+                Ok(X448DhKem::decapsulate(s, reject_seed, &ct).to_vec())
+            }
+            Self::MlKem768(k) => Ok(k.decapsulate(ct_bytes)?.to_vec()),
+            Self::MlKem1024(k) => Ok(k.decapsulate(ct_bytes)?.to_vec()),
+            Self::Hqc256(k) => Ok(k.decapsulate(ct_bytes)?.to_vec()),
+            Self::Frodo1344(k) => Ok(k.decapsulate(ct_bytes)?.to_vec()),
+        }
+    }
+}
+
+enum ExpandedKemInner {
+    XWing(Box<XWingExpandedKey>),
+    Cnsa2(MlKem1024ExpandedKey),
+    Hybrid {
+        reject_seed: [u8; 32],
+        comps: Vec<ExpandedKemComp>,
+    },
+}
+
+impl Drop for ExpandedKemInner {
+    fn drop(&mut self) {
+        if let Self::Hybrid { reject_seed, .. } = self {
+            reject_seed.zeroize();
+        }
+    }
+}
+
+impl ZeroizeOnDrop for ExpandedKemInner {}
+
+/// Pre-expanded suite-bound KEM decapsulation key (`ZeroizeOnDrop`).
+///
+/// Expands all suite component secret keys and caches the validated [`EncapsulationKey<S>`]
+/// once, eliminating redundant per-message KEM KeyGen during high-frequency decapsulation.
+/// Deliberately omits `Clone` and `Debug`.
+#[derive(ZeroizeOnDrop)]
+pub struct ExpandedDecapsulationKey<S: HybridKemSuite> {
+    inner: ExpandedKemInner,
+    dummy_dek_state: Kmac256KeyedState,
+    #[zeroize(skip)]
+    ek: EncapsulationKey<S>,
+}
+
+impl<S: HybridKemSuite> ExpandedDecapsulationKey<S> {
+    /// Expands `seed` once into a reusable decapsulation key and cached [`EncapsulationKey<S>`].
+    pub fn from_seed(seed: &DecapsulationSeed<S>) -> Result<Self, CtaiError> {
+        let _dit = DitGuard::enter();
+        let epoch = seed.key_epoch();
+        let dummy_dek_state = Kmac256KeyedState::new(seed.as_seed_bytes(), DUMMY_DEK_DOMAIN)?;
+
+        let (inner, comp_pks) = match S::ID {
+            SuiteId::CtaiInteropXWing => {
+                let mut xwing_sk = Zeroizing::new([0u8; XWING_SEED_BYTES]);
+                expand_seed(
+                    seed.as_seed_bytes(),
+                    S::ID,
+                    epoch,
+                    AlgId::MlKem768,
+                    0x00,
+                    &mut *xwing_sk,
+                )?;
+                let expanded = XWingExpandedKey::from_seed(&xwing_sk);
+                xwing_sk.zeroize();
+                let (pk_m, pk_x) = expanded.public_key_bytes().split_at(1184);
+                let pks = alloc::vec![
+                    (AlgId::X25519, pk_x.to_vec()),
+                    (AlgId::MlKem768, pk_m.to_vec()),
+                ];
+                (ExpandedKemInner::XWing(Box::new(expanded)), pks)
+            }
+            SuiteId::Cnsa2Strict => {
+                let expanded = MlKem1024ExpandedKey::from_seed(seed.as_seed_bytes());
+                let pks = alloc::vec![(AlgId::MlKem1024, expanded.public_key_bytes().to_vec())];
+                (ExpandedKemInner::Cnsa2(expanded), pks)
+            }
+            _ => {
+                let mut reject_seed = [0u8; 32];
+                expand_reject_seed(seed.as_seed_bytes(), S::ID, epoch, &mut reject_seed)?;
+                let mut comps = Vec::with_capacity(S::KEM_ALGS.len());
+                let mut pks = Vec::with_capacity(S::KEM_ALGS.len());
+
+                for &alg in S::KEM_ALGS {
+                    let (comp, pk) = expand_component(seed.as_seed_bytes(), S::ID, epoch, alg)?;
+                    comps.push(comp);
+                    pks.push((alg, pk));
+                }
+
+                (ExpandedKemInner::Hybrid { reject_seed, comps }, pks)
+            }
+        };
+
+        let ek = build_encapsulation_key::<S>(epoch, &comp_pks)?;
+        Ok(Self {
+            inner,
+            dummy_dek_state,
+            ek,
+        })
+    }
+
+    /// Returns the cached validated [`EncapsulationKey<S>`] matching this decapsulation key.
+    #[inline]
+    pub const fn encapsulation_key(&self) -> &EncapsulationKey<S> {
+        &self.ek
+    }
+
+    /// Returns the immutable key rotation epoch bound into this key.
+    #[inline]
+    pub const fn key_epoch(&self) -> u32 {
+        self.ek.key_epoch()
+    }
+
+    /// Pre-expands and caches the public `FrodoKEM-1344` matrix $A$ (`3.45 MiB`,
+    /// ISO/IEC 18033-2 §9.4) for suites containing `FrodoKEM-1344-SHAKE` (`0x0102`),
+    /// eliminating all 1,344 `SHAKE128` row expansions on every decapsulation.
+    ///
+    /// No-op for suites that do not use `FrodoKEM-1344-SHAKE`.
+    pub fn with_cached_frodo_matrix_a(mut self) -> Self {
+        if let ExpandedKemInner::Hybrid { comps, .. } = &mut self.inner {
+            for comp in comps.iter_mut() {
+                if let ExpandedKemComp::Frodo1344(frodo) = comp {
+                    frodo.cache_matrix_a();
+                }
+            }
+        }
+        self
+    }
+
+    /// Derives the per-recipient secret dummy DEK for constant-time `0x02 MultiRecip` open.
+    #[doc(hidden)]
+    pub fn derive_dummy_dek(&self, header_dig: &[u8; 64], aead_nonce: &[u8]) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        self.dummy_dek_state
+            .mac_parts(&[header_dig, aead_nonce], &mut out);
+        out
+    }
+}
+
+fn expand_component(
+    root_seed: &[u8; 64],
+    suite_id: SuiteId,
+    epoch: u32,
+    alg: AlgId,
+) -> Result<(ExpandedKemComp, Vec<u8>), CtaiError> {
+    match alg {
+        AlgId::X25519 => {
+            let mut s = [0u8; 32];
+            expand_seed(root_seed, suite_id, epoch, alg, 0x00, &mut s)?;
+            let pk = X25519DhKem::public_key_from_seed(&s).to_vec();
+            Ok((ExpandedKemComp::X25519(s), pk))
+        }
+        AlgId::X448 => {
+            let mut s = [0u8; 56];
+            expand_seed(root_seed, suite_id, epoch, alg, 0x00, &mut s)?;
+            let pk = X448DhKem::public_key_from_seed(&s).to_vec();
+            Ok((ExpandedKemComp::X448(s), pk))
+        }
+        AlgId::MlKem768 => {
+            let mut s = Zeroizing::new([0u8; MLKEM_SEED_BYTES]);
+            expand_seed(root_seed, suite_id, epoch, alg, 0x00, &mut *s)?;
+            let k = MlKem768ExpandedKey::from_seed(&s);
+            let pk = k.public_key_bytes().to_vec();
+            Ok((ExpandedKemComp::MlKem768(k), pk))
+        }
+        AlgId::MlKem1024 => {
+            let mut s = Zeroizing::new([0u8; MLKEM_SEED_BYTES]);
+            expand_seed(root_seed, suite_id, epoch, alg, 0x00, &mut *s)?;
+            let k = MlKem1024ExpandedKey::from_seed(&s);
+            let pk = k.public_key_bytes().to_vec();
+            Ok((ExpandedKemComp::MlKem1024(k), pk))
+        }
+        AlgId::Hqc256 => {
+            let mut s = Zeroizing::new([0u8; HQC256_SEED_BYTES]);
+            expand_seed(root_seed, suite_id, epoch, alg, 0x00, &mut *s)?;
+            let k = Hqc256ExpandedKey::from_seed(&s);
+            let pk = k.public_key_bytes().to_vec();
+            Ok((ExpandedKemComp::Hqc256(k), pk))
+        }
+        AlgId::FrodoKem1344Shake => {
+            let mut s = Zeroizing::new([0u8; FRODO1344_SEED_BYTES]);
+            expand_seed(root_seed, suite_id, epoch, alg, 0x00, &mut *s)?;
+            let k = Frodo1344ExpandedKey::from_seed(&s);
+            let pk = k.public_key_bytes().to_vec();
+            Ok((ExpandedKemComp::Frodo1344(k), pk))
+        }
+        _ => Err(CtaiError::MalformedHeader),
+    }
+}
+
+/// Decapsulates `ct_wire` directly using a pre-expanded [`ExpandedDecapsulationKey<S>`]
+/// with zero per-call KEM KeyGen overhead.
+pub fn decapsulate_expanded<S: HybridKemSuite>(
+    dk: &ExpandedDecapsulationKey<S>,
+    ct_wire: &[u8],
+) -> Result<SharedSecretMaster, CtaiError> {
+    let _dit = DitGuard::enter();
+    let epoch = dk.key_epoch();
+    let comp_cts = parse_composite_ct::<S>(ct_wire)?;
+
+    match &dk.inner {
+        ExpandedKemInner::XWing(xwing) => {
+            let ct_x = comp_cts.first().ok_or(CtaiError::InvalidKeyLength)?;
+            let ct_m = comp_cts.get(1).ok_or(CtaiError::InvalidKeyLength)?;
+            if ct_m.len() != 1088 || ct_x.len() != 32 {
+                return Err(CtaiError::InvalidKeyLength);
+            }
+            let mut xwing_ct = [0u8; XWING_CT_BYTES];
+            let (left, right) = xwing_ct.split_at_mut(1088);
+            left.copy_from_slice(ct_m);
+            right.copy_from_slice(ct_x);
+
+            let mut ss_xwing = Zeroizing::new(xwing.decapsulate(&xwing_ct)?);
+            let ct_refs = [(AlgId::X25519, *ct_x), (AlgId::MlKem768, *ct_m)];
+            let transcript =
+                build_transcript(S::ID, epoch, &ct_refs, dk.ek.component_pk_digests())?;
+            let ss_master = bind_xwing_ss(&ss_xwing, &transcript);
+            ss_xwing.zeroize();
+            Ok(ss_master)
+        }
+        ExpandedKemInner::Cnsa2(mlkem) => {
+            let ct_m = comp_cts.first().ok_or(CtaiError::InvalidKeyLength)?;
+            let ss_m = Zeroizing::new(mlkem.decapsulate(ct_m)?);
+            Ok(SharedSecretMaster::from_32(&ss_m))
+        }
+        ExpandedKemInner::Hybrid { reject_seed, comps } => {
+            let mut secrets: Vec<(AlgId, Zeroizing<Vec<u8>>)> = Vec::with_capacity(comps.len());
+            let mut ct_refs: Vec<(AlgId, &[u8])> = Vec::with_capacity(comps.len());
+
+            #[cfg(feature = "std")]
+            let ran_parallel =
+                if let ([c0, c1, c2], [ct0, ct1, ct2]) = (comps.as_slice(), comp_cts.as_slice()) {
+                    let (r01, r2) = std::thread::scope(|scope| {
+                        let h = scope.spawn(move || -> Result<(Vec<u8>, Vec<u8>), CtaiError> {
+                            let _dit = DitGuard::enter();
+                            let s0 = c0.decapsulate(reject_seed, ct0)?;
+                            let s1 = c1.decapsulate(reject_seed, ct1)?;
+                            Ok((s0, s1))
+                        });
+                        let s2 = c2.decapsulate(reject_seed, ct2);
+                        let res01 = h.join().unwrap_or(Err(CtaiError::FaultDetected));
+                        (res01, s2)
+                    });
+                    let (s0, s1) = r01?;
+                    let s2 = r2?;
+                    secrets.push((c0.alg_id(), Zeroizing::new(s0)));
+                    secrets.push((c1.alg_id(), Zeroizing::new(s1)));
+                    secrets.push((c2.alg_id(), Zeroizing::new(s2)));
+                    ct_refs.push((c0.alg_id(), *ct0));
+                    ct_refs.push((c1.alg_id(), *ct1));
+                    ct_refs.push((c2.alg_id(), *ct2));
+                    true
+                } else {
+                    false
+                };
+            #[cfg(not(feature = "std"))]
+            let ran_parallel = false;
+
+            if !ran_parallel {
+                for (comp, &ct_bytes) in comps.iter().zip(comp_cts.iter()) {
+                    let alg = comp.alg_id();
+                    let ss = comp.decapsulate(reject_seed, ct_bytes)?;
+                    secrets.push((alg, Zeroizing::new(ss)));
+                    ct_refs.push((alg, ct_bytes));
+                }
+            }
+
+            let transcript =
+                build_transcript(S::ID, epoch, &ct_refs, dk.ek.component_pk_digests())?;
+            let ss_master = combine_two_stage(&secrets, &transcript)?;
+
+            for (_, s) in secrets.iter_mut() {
+                s.zeroize();
+            }
+            Ok(ss_master)
+        }
+    }
+}
 
 /// Master combined shared secret (`64 B` for CTAI hybrid suites; `32 B` for `CNSA-2.0-Strict`).
 ///
-/// Deliberately omits `Clone` and `Debug` and zeroizes unconditionally on drop.
+/// Stored inline on the stack (zero heap allocations), deliberately omits `Clone` and `Debug`,
+/// and zeroizes unconditionally on drop.
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct SharedSecretMaster {
-    bytes: Vec<u8>,
+    bytes: [u8; 64],
+    len: u8,
 }
 
 impl SharedSecretMaster {
+    #[inline]
+    fn from_32(src: &[u8; 32]) -> Self {
+        let mut bytes = [0u8; 64];
+        let (head, _) = bytes.split_at_mut(32);
+        head.copy_from_slice(src);
+        Self { bytes, len: 32 }
+    }
+
+    #[inline]
+    const fn from_64(bytes: [u8; 64]) -> Self {
+        Self { bytes, len: 64 }
+    }
+
     /// Returns the raw master shared secret bytes (`64 B` hybrid or `32 B` CNSA 2.0).
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes
+        self.bytes
+            .get(..usize::from(self.len))
+            .unwrap_or(&self.bytes)
     }
 }
 
@@ -76,6 +410,15 @@ impl HybridKemSuite for CtaiInteropXWing {}
 
 impl sealed::Sealed for Cnsa2Strict {}
 impl HybridKemSuite for Cnsa2Strict {}
+
+impl sealed::Sealed for CtaiSovereignTurboMrae {}
+impl HybridKemSuite for CtaiSovereignTurboMrae {}
+
+impl sealed::Sealed for CtaiSovereignTurboSwMrae {}
+impl HybridKemSuite for CtaiSovereignTurboSwMrae {}
+
+impl sealed::Sealed for CtaiSovereignStreamAegis {}
+impl HybridKemSuite for CtaiSovereignStreamAegis {}
 
 /// Derives the canonical epoch-bound [`EncapsulationKey<S>`] from [`DecapsulationSeed<S>`].
 pub fn keygen_from_seed<S: HybridKemSuite>(
@@ -200,22 +543,53 @@ pub fn encapsulate<S: HybridKemSuite, R: CtaiRng>(
 
             let comp_cts = [(AlgId::MlKem1024, ct_m.as_slice())];
             let ct_wire = serialize_composite_ct(S::ID, &comp_cts);
-            Ok((
-                ct_wire,
-                SharedSecretMaster {
-                    bytes: ss_m.to_vec(),
-                },
-            ))
+            Ok((ct_wire, SharedSecretMaster::from_32(&ss_m)))
         }
         _ => {
             let mut cts_owned: Vec<(AlgId, Vec<u8>)> = Vec::with_capacity(S::KEM_ALGS.len());
             let mut secrets: Vec<(AlgId, Zeroizing<Vec<u8>>)> =
                 Vec::with_capacity(S::KEM_ALGS.len());
 
-            for (&alg, pk_bytes) in S::KEM_ALGS.iter().zip(comp_pks.iter()) {
-                let (ct, ss) = encapsulate_component(alg, pk_bytes, rng)?;
-                cts_owned.push((alg, ct));
-                secrets.push((alg, Zeroizing::new(ss)));
+            #[cfg(feature = "std")]
+            let ran_parallel =
+                if let ([a0, a1, a2], [pk0, pk1, pk2]) = (S::KEM_ALGS, comp_pks.as_slice()) {
+                    // Draw component randomness in exact canonical sequential order first
+                    let r0 = draw_encap_rand(*a0, rng)?;
+                    let r1 = draw_encap_rand(*a1, rng)?;
+                    let r2 = draw_encap_rand(*a2, rng)?;
+                    type EncapPair = ((Vec<u8>, Vec<u8>), (Vec<u8>, Vec<u8>));
+                    let (res01, res2) = std::thread::scope(|scope| {
+                        let h = scope.spawn(move || -> Result<EncapPair, CtaiError> {
+                            let _dit = DitGuard::enter();
+                            let e0 = encapsulate_component_with_rand(*a0, pk0, &r0)?;
+                            let e1 = encapsulate_component_with_rand(*a1, pk1, &r1)?;
+                            Ok((e0, e1))
+                        });
+                        let e2 = encapsulate_component_with_rand(*a2, pk2, &r2);
+                        let j01 = h.join().unwrap_or(Err(CtaiError::FaultDetected));
+                        (j01, e2)
+                    });
+                    let ((ct0, ss0), (ct1, ss1)) = res01?;
+                    let (ct2, ss2) = res2?;
+                    cts_owned.push((*a0, ct0));
+                    cts_owned.push((*a1, ct1));
+                    cts_owned.push((*a2, ct2));
+                    secrets.push((*a0, Zeroizing::new(ss0)));
+                    secrets.push((*a1, Zeroizing::new(ss1)));
+                    secrets.push((*a2, Zeroizing::new(ss2)));
+                    true
+                } else {
+                    false
+                };
+            #[cfg(not(feature = "std"))]
+            let ran_parallel = false;
+
+            if !ran_parallel {
+                for (&alg, pk_bytes) in S::KEM_ALGS.iter().zip(comp_pks.iter()) {
+                    let (ct, ss) = encapsulate_component(alg, pk_bytes, rng)?;
+                    cts_owned.push((alg, ct));
+                    secrets.push((alg, Zeroizing::new(ss)));
+                }
             }
 
             let ct_refs: Vec<(AlgId, &[u8])> =
@@ -284,9 +658,7 @@ pub fn decapsulate<S: HybridKemSuite>(
                 seed.as_seed_bytes(),
                 ct_m,
             )?);
-            Ok(SharedSecretMaster {
-                bytes: ss_m.to_vec(),
-            })
+            Ok(SharedSecretMaster::from_32(&ss_m))
         }
         _ => {
             let mut reject_seed = Zeroizing::new([0u8; 32]);
@@ -484,6 +856,93 @@ fn derive_component_pk(
             let pk = FrodoKem1344Shake::public_key_from_seed(&s);
             s.zeroize();
             Ok(pk)
+        }
+        _ => Err(CtaiError::MalformedHeader),
+    }
+}
+
+#[cfg(feature = "std")]
+#[derive(Zeroize, ZeroizeOnDrop)]
+enum EncapRand {
+    X25519([u8; 32]),
+    X448([u8; 56]),
+    MlKem([u8; MLKEM_ENCAP_RAND_BYTES]),
+    Hqc([u8; HQC256_MSG_BYTES], [u8; HQC256_SALT_BYTES]),
+    Frodo([u8; FRODO1344_MU_BYTES], [u8; FRODO1344_SALT_BYTES]),
+}
+
+#[cfg(feature = "std")]
+fn draw_encap_rand<R: CtaiRng>(alg: AlgId, rng: &mut R) -> Result<EncapRand, CtaiError> {
+    match alg {
+        AlgId::X25519 => {
+            let mut eph = [0u8; 32];
+            rng.fill_bytes(&mut eph)?;
+            Ok(EncapRand::X25519(eph))
+        }
+        AlgId::X448 => {
+            let mut eph = [0u8; 56];
+            rng.fill_bytes(&mut eph)?;
+            Ok(EncapRand::X448(eph))
+        }
+        AlgId::MlKem1024 | AlgId::MlKem768 => {
+            let mut r = [0u8; MLKEM_ENCAP_RAND_BYTES];
+            rng.fill_bytes(&mut r)?;
+            Ok(EncapRand::MlKem(r))
+        }
+        AlgId::Hqc256 => {
+            let mut msg = [0u8; HQC256_MSG_BYTES];
+            let mut salt = [0u8; HQC256_SALT_BYTES];
+            rng.fill_bytes(&mut msg)?;
+            rng.fill_bytes(&mut salt)?;
+            Ok(EncapRand::Hqc(msg, salt))
+        }
+        AlgId::FrodoKem1344Shake => {
+            let mut mu = [0u8; FRODO1344_MU_BYTES];
+            let mut salt = [0u8; FRODO1344_SALT_BYTES];
+            rng.fill_bytes(&mut mu)?;
+            rng.fill_bytes(&mut salt)?;
+            Ok(EncapRand::Frodo(mu, salt))
+        }
+        _ => Err(CtaiError::MalformedHeader),
+    }
+}
+
+#[cfg(feature = "std")]
+fn encapsulate_component_with_rand(
+    alg: AlgId,
+    pk_bytes: &[u8],
+    rand: &EncapRand,
+) -> Result<(Vec<u8>, Vec<u8>), CtaiError> {
+    match (alg, rand) {
+        (AlgId::X25519, EncapRand::X25519(eph)) => {
+            let pk: [u8; 32] = pk_bytes
+                .try_into()
+                .map_err(|_| CtaiError::InvalidKeyLength)?;
+            let (ct, ss) = X25519DhKem::encapsulate_deterministic(&pk, eph)?;
+            Ok((ct.to_vec(), ss.to_vec()))
+        }
+        (AlgId::X448, EncapRand::X448(eph)) => {
+            let pk: [u8; 56] = pk_bytes
+                .try_into()
+                .map_err(|_| CtaiError::InvalidKeyLength)?;
+            let (ct, ss) = X448DhKem::encapsulate_deterministic(&pk, eph)?;
+            Ok((ct.to_vec(), ss.to_vec()))
+        }
+        (AlgId::MlKem1024, EncapRand::MlKem(r)) => {
+            let (ct, ss) = MlKem1024Kem::encapsulate_deterministic(pk_bytes, r)?;
+            Ok((ct, ss.to_vec()))
+        }
+        (AlgId::MlKem768, EncapRand::MlKem(r)) => {
+            let (ct, ss) = MlKem768Kem::encapsulate_deterministic(pk_bytes, r)?;
+            Ok((ct, ss.to_vec()))
+        }
+        (AlgId::Hqc256, EncapRand::Hqc(msg, salt)) => {
+            let (ct, ss) = Hqc256Kem::encapsulate_deterministic(pk_bytes, msg, salt)?;
+            Ok((ct, ss.to_vec()))
+        }
+        (AlgId::FrodoKem1344Shake, EncapRand::Frodo(mu, salt)) => {
+            let (ct, ss) = FrodoKem1344Shake::encapsulate_deterministic(pk_bytes, mu, salt)?;
+            Ok((ct, ss.to_vec()))
         }
         _ => Err(CtaiError::MalformedHeader),
     }
@@ -760,11 +1219,11 @@ fn combine_two_stage(
     outer.update(KEM_BIND_DOMAIN);
     outer.update(&*s_xor);
     outer.update(transcript);
-    let mut ss_master = vec![0u8; 64];
+    let mut ss_master = [0u8; 64];
     outer.finalize_xof(&mut ss_master);
     s_xor.zeroize();
 
-    Ok(SharedSecretMaster { bytes: ss_master })
+    Ok(SharedSecretMaster::from_64(ss_master))
 }
 
 fn bind_xwing_ss(ss_xwing: &[u8; 32], transcript: &[u8]) -> SharedSecretMaster {
@@ -772,9 +1231,9 @@ fn bind_xwing_ss(ss_xwing: &[u8; 32], transcript: &[u8]) -> SharedSecretMaster {
     outer.update(KEM_BIND_DOMAIN);
     outer.update(ss_xwing);
     outer.update(transcript);
-    let mut ss_master = vec![0u8; 64];
+    let mut ss_master = [0u8; 64];
     outer.finalize_xof(&mut ss_master);
-    SharedSecretMaster { bytes: ss_master }
+    SharedSecretMaster::from_64(ss_master)
 }
 
 fn read_u16_be(cursor: &mut &[u8]) -> Result<u16, CtaiError> {

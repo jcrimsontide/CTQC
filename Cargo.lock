@@ -267,6 +267,7 @@ dependencies = [
 name = "ctai-aead"
 version = "0.2.0-alpha.1"
 dependencies = [
+ "aes",
  "aes-gcm",
  "aes-gcm-siv",
  "chacha20",

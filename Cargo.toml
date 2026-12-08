@@ -63,6 +63,8 @@ opt-level = 2
 overflow-checks = true
 
 # Preserve symbol tables (PDB / DWARF) in release builds for Gate 3 symbol-scoped disassembly
-# without altering full release optimization.
+# while enabling cross-crate thin LTO and single-CGU optimization for high-frequency performance.
 [profile.release]
 debug = 1
+lto = "thin"
+codegen-units = 1

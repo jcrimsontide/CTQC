@@ -3,7 +3,8 @@
 
 use ctai_primitives::CtaiError;
 use ctai_primitives::hash::{
-    Kmac256Hasher, Shake256Hasher, hkdf_sha512, kmac256, sha3_512, sha384, sha512, shake256,
+    Kmac256Hasher, Kmac256KeyedState, Shake256Hasher, hkdf_sha512, kmac256, sha3_512, sha384,
+    sha512, shake256,
 };
 use ctai_primitives::transcript::CtaiTranscript;
 
@@ -185,4 +186,43 @@ fn ctai_transcript_strobe256_domain_separation_framing_and_ratchet() {
     r1.challenge_bytes(b"k", &mut ch1);
     r2.challenge_bytes(b"k", &mut ch2);
     assert_ne!(ch1, ch2);
+}
+
+#[test]
+fn kmac256_keyed_state_matches_sp800_185_across_all_block_boundaries() -> Result<(), CtaiError> {
+    let key_lens = [32usize, 64, 130, 131, 132, 133, 134, 135, 136, 200];
+    let cust_lens = [0usize, 16, 124, 125, 126, 127, 128, 136, 200];
+    let msg_lens = [0usize, 1, 7, 8, 134, 135, 136, 137, 272, 1024];
+    let out_lens = [24usize, 32, 48, 64, 136, 200];
+
+    for &kl in &key_lens {
+        let key: Vec<u8> = (0..kl).map(|i| (i as u8).wrapping_mul(37)).collect();
+        for &cl in &cust_lens {
+            let cust: Vec<u8> = (0..cl).map(|i| (i as u8).wrapping_add(0x41)).collect();
+            let state = Kmac256KeyedState::new(&key, &cust)?;
+            for &ml in &msg_lens {
+                let msg: Vec<u8> = (0..ml).map(|i| (i as u8).wrapping_mul(13)).collect();
+                for &ol in &out_lens {
+                    let mut expected = vec![0u8; ol];
+                    kmac256(&key, &msg, &cust, &mut expected)?;
+
+                    let mut actual = vec![0u8; ol];
+                    // Split into 3 uneven parts to exercise partial + full + tail absorption
+                    let p1 = ml / 3;
+                    let p2 = (ml * 2) / 3;
+                    let s1 = msg.get(..p1).unwrap_or(&[]);
+                    let s2 = msg.get(p1..p2).unwrap_or(&[]);
+                    let s3 = msg.get(p2..).unwrap_or(&[]);
+                    state.mac_parts(&[s1, s2, s3], &mut actual);
+                    assert_eq!(actual, expected, "mismatch for k={kl} c={cl} m={ml} o={ol}");
+                }
+            }
+        }
+    }
+
+    assert!(matches!(
+        Kmac256KeyedState::new(&[0u8; 31], b"ctx"),
+        Err(CtaiError::InvalidKeyLength)
+    ));
+    Ok(())
 }

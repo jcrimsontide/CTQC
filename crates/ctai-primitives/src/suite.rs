@@ -77,6 +77,12 @@ pub enum SuiteId {
     CtaiInteropXWing = 0x0201,
     /// Opt-in DoD/NSS compliance: ML-KEM-1024 | ML-DSA-87 | AES-256-GCM (MultiRecip forbidden).
     Cnsa2Strict = 0x0301,
+    /// High-frequency Turbo MRAE (`0x0112`): X448 + ML-KEM-1024 + FrodoKEM-1344-SHAKE | ML-DSA-87 + SLH-DSA-SHAKE-256f | AES-256-GCM-SIV + TurboSHAKE256 RtC-384.
+    CtaiSovereignTurboMrae = 0x0112,
+    /// High-frequency pure-software Turbo MRAE (`0x0113`): X448 + ML-KEM-1024 + FrodoKEM-1344-SHAKE | ML-DSA-87 + SLH-DSA-SHAKE-256f | XChaCha20-TurboSIV + TurboSHAKE256 RtC-384.
+    CtaiSovereignTurboSwMrae = 0x0113,
+    /// Ultra-high-frequency streaming/session suite (`0x0114`, explicitly non-MRAE): X448 + ML-KEM-1024 + FrodoKEM-1344-SHAKE | ML-DSA-87 + SLH-DSA-SHAKE-256f | AEGIS-256 (RFC 10032) + TurboSHAKE256 CTX-384.
+    CtaiSovereignStreamAegis = 0x0114,
     /// Feature-gated archive hybrid (never standalone): X448 + ML-KEM-1024 + Classic McEliece 8192128f | RtC-512.
     #[cfg(feature = "legacy-mceliece-hybrid-only")]
     CtaiArchiveMcElieceHybrid = 0x0F01,
@@ -97,6 +103,9 @@ impl SuiteId {
             0x0103 => Ok(Self::CtaiSovereignBalanced),
             0x0201 => Ok(Self::CtaiInteropXWing),
             0x0301 => Ok(Self::Cnsa2Strict),
+            0x0112 => Ok(Self::CtaiSovereignTurboMrae),
+            0x0113 => Ok(Self::CtaiSovereignTurboSwMrae),
+            0x0114 => Ok(Self::CtaiSovereignStreamAegis),
             #[cfg(feature = "legacy-mceliece-hybrid-only")]
             0x0F01 => Ok(Self::CtaiArchiveMcElieceHybrid),
             _ => Err(CtaiError::MalformedHeader),
@@ -254,6 +263,80 @@ impl Suite for Cnsa2Strict {
     const WRAPPED_DEK_BYTES: usize = 0;
 }
 
+/// High-frequency Turbo MRAE sovereign profile (`0x0112`): `CTAI-Sovereign-Turbo-MRAE`.
+///
+/// Combines Triple-Hedge Cat 5 KEM (`X448 + ML-KEM-1024 + FrodoKEM-1344-SHAKE`) and Dual-PQC
+/// signatures (`ML-DSA-87 + SLH-DSA-SHAKE-256f`) with `AES-256-GCM-SIV` + RFC 9861
+/// `TurboSHAKE256 RtC-384` committing tags (`12 B` nonce, `64 B` wire tag).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CtaiSovereignTurboMrae;
+impl sealed::Sealed for CtaiSovereignTurboMrae {}
+impl Suite for CtaiSovereignTurboMrae {
+    const ID: SuiteId = SuiteId::CtaiSovereignTurboMrae;
+    const NAME: &'static str = "CTAI-Sovereign-Turbo-MRAE";
+    const KEM_ALGS: &'static [AlgId] = &[AlgId::X448, AlgId::MlKem1024, AlgId::FrodoKem1344Shake];
+    const SIG_ALGS: &'static [AlgId] = &[AlgId::MlDsa87, AlgId::SlhDsaShake256f];
+    const PQ_KEM_FAMILY_COUNT: u8 = 1;
+    const HAS_UNSTRUCTURED_OR_NON_LATTICE_PQ: bool = true;
+    const PQ_SIG_FAMILY_COUNT: u8 = 2;
+    const NIST_SECURITY_CATEGORY: u8 = 5;
+    const IS_MRAE: bool = true;
+    const CMT4_BITS: usize = 384;
+    const AEAD_NONCE_BYTES: usize = 12;
+    const WIRE_TAG_BYTES: usize = 64; // 16 B GCM-SIV T_base + 48 B TurboSHAKE256 RtC-384 P
+    const ALLOWS_MULTI_RECIPIENT: bool = true;
+    const WRAPPED_DEK_BYTES: usize = 56;
+}
+
+/// High-frequency 100% software Turbo MRAE sovereign profile (`0x0113`): `CTAI-Sovereign-Turbo-SW-MRAE`.
+///
+/// Combines Triple-Hedge Cat 5 KEM and Dual-PQC signatures with pure-software `XChaCha20` +
+/// RFC 9861 `TurboSHAKE256-SIV` + `TurboSHAKE256 RtC-384` (`24 B` nonce, `72 B` wire tag).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CtaiSovereignTurboSwMrae;
+impl sealed::Sealed for CtaiSovereignTurboSwMrae {}
+impl Suite for CtaiSovereignTurboSwMrae {
+    const ID: SuiteId = SuiteId::CtaiSovereignTurboSwMrae;
+    const NAME: &'static str = "CTAI-Sovereign-Turbo-SW-MRAE";
+    const KEM_ALGS: &'static [AlgId] = &[AlgId::X448, AlgId::MlKem1024, AlgId::FrodoKem1344Shake];
+    const SIG_ALGS: &'static [AlgId] = &[AlgId::MlDsa87, AlgId::SlhDsaShake256f];
+    const PQ_KEM_FAMILY_COUNT: u8 = 1;
+    const HAS_UNSTRUCTURED_OR_NON_LATTICE_PQ: bool = true;
+    const PQ_SIG_FAMILY_COUNT: u8 = 2;
+    const NIST_SECURITY_CATEGORY: u8 = 5;
+    const IS_MRAE: bool = true;
+    const CMT4_BITS: usize = 384;
+    const AEAD_NONCE_BYTES: usize = 24;
+    const WIRE_TAG_BYTES: usize = 72; // 24 B TurboSIV + 48 B TurboSHAKE256 RtC-384 P
+    const ALLOWS_MULTI_RECIPIENT: bool = true;
+    const WRAPPED_DEK_BYTES: usize = 56;
+}
+
+/// Ultra-high-frequency streaming/session sovereign profile (`0x0114`, explicitly non-MRAE):
+/// `CTAI-Sovereign-Stream-AEGIS`.
+///
+/// Pairs Triple-Hedge Cat 5 KEM and Dual-PQC signatures with finalized RFC 10032 `AEGIS-256`
+/// wrapped in `TurboSHAKE256 CTX-384` (`32 B` nonce, `48 B` committing tag defeating FROB).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CtaiSovereignStreamAegis;
+impl sealed::Sealed for CtaiSovereignStreamAegis {}
+impl Suite for CtaiSovereignStreamAegis {
+    const ID: SuiteId = SuiteId::CtaiSovereignStreamAegis;
+    const NAME: &'static str = "CTAI-Sovereign-Stream-AEGIS";
+    const KEM_ALGS: &'static [AlgId] = &[AlgId::X448, AlgId::MlKem1024, AlgId::FrodoKem1344Shake];
+    const SIG_ALGS: &'static [AlgId] = &[AlgId::MlDsa87, AlgId::SlhDsaShake256f];
+    const PQ_KEM_FAMILY_COUNT: u8 = 1;
+    const HAS_UNSTRUCTURED_OR_NON_LATTICE_PQ: bool = true;
+    const PQ_SIG_FAMILY_COUNT: u8 = 2;
+    const NIST_SECURITY_CATEGORY: u8 = 5;
+    const IS_MRAE: bool = false; // Nonce-respecting high-frequency streaming/session AEAD
+    const CMT4_BITS: usize = 384;
+    const AEAD_NONCE_BYTES: usize = 32;
+    const WIRE_TAG_BYTES: usize = 48; // 48 B TurboSHAKE256 CTX-384 tag replacing raw AEGIS tag
+    const ALLOWS_MULTI_RECIPIENT: bool = true;
+    const WRAPPED_DEK_BYTES: usize = 56;
+}
+
 /// Feature-gated archive hybrid (`0x0F01`): never standalone (`GIJS Aug 2026 / BSI Oct 2026`).
 #[cfg(feature = "legacy-mceliece-hybrid-only")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -353,6 +436,15 @@ impl MinimumPolicy {
             min_key_epoch,
             max_envelope_bytes: 64 * 1024 * 1024,
             max_stream_bytes: 1024 * 1024 * 1024,
+        }
+    }
+
+    /// Explicit opt-in high-frequency streaming/session policy permitting `0x0114` (`AEGIS-256 + CTX-384`)
+    /// while preserving full Category 5 Triple-Hedge PQ KEM, Dual-PQC signatures, and 384-bit `CMT-4`.
+    pub const fn sovereign_stream_hft(min_key_epoch: u32) -> Self {
+        Self {
+            require_mrae: false,
+            ..Self::sovereign_max(min_key_epoch)
         }
     }
 

@@ -3,11 +3,13 @@
 //! Combines `ML-KEM-768` (`pk=1184`, `ct=1088`) and `X25519` (`pk=32`, `ct=32`) using
 //! the normative `XWingLabel = "\.//^\"` (`0x5c2e2f2f5e5c`) and `SHA3-256`.
 
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use ctai_primitives::hash::{sha3_256, shake256};
 use ctai_primitives::kem::dh_kem::X25519DhKem;
-use ctai_primitives::kem::ml_kem::{MLKEM768_CT_BYTES, MLKEM768_PK_BYTES, MlKem768Kem};
+use ctai_primitives::kem::ml_kem::{
+    MLKEM768_CT_BYTES, MLKEM768_PK_BYTES, MlKem768ExpandedKey, MlKem768Kem,
+};
 use ctai_primitives::{CtaiError, DitGuard};
 
 /// `X-Wing` decapsulation seed length (`32 B`).
@@ -23,6 +25,74 @@ pub const XWING_SS_BYTES: usize = 32;
 
 /// Normative 6-byte `XWingLabel = "\.//^\"` (`0x5c2e2f2f5e5c`).
 pub const XWING_LABEL: [u8; 6] = [0x5c, 0x2e, 0x2f, 0x2f, 0x5e, 0x5c];
+
+/// Pre-expanded `X-Wing` decapsulation key (`ZeroizeOnDrop`, zero per-decap KeyGen).
+///
+/// Deliberately omits `Clone` and `Debug`.
+#[derive(ZeroizeOnDrop)]
+pub struct XWingExpandedKey {
+    mlkem: MlKem768ExpandedKey,
+    sk_x: [u8; 32],
+    #[zeroize(skip)]
+    pk_x: [u8; 32],
+    #[zeroize(skip)]
+    pk_wire: [u8; XWING_PK_BYTES],
+}
+
+impl XWingExpandedKey {
+    /// Expands a `32`-byte `X-Wing` seed once into a reusable decapsulation key.
+    pub fn from_seed(sk: &[u8; XWING_SEED_BYTES]) -> Self {
+        let _dit = DitGuard::enter();
+        let mut expanded = Zeroizing::new([0u8; 96]);
+        shake256(sk, &mut *expanded);
+
+        let (mlkem_slice, x_slice) = expanded.split_at(64);
+        let mut mlkem_seed = Zeroizing::new([0u8; 64]);
+        let mut sk_x = [0u8; 32];
+        mlkem_seed.copy_from_slice(mlkem_slice);
+        sk_x.copy_from_slice(x_slice);
+
+        let mlkem = MlKem768ExpandedKey::from_seed(&mlkem_seed);
+        let pk_x = X25519DhKem::public_key_from_seed(&sk_x);
+
+        let mut pk_wire = [0u8; XWING_PK_BYTES];
+        let (left, right) = pk_wire.split_at_mut(MLKEM768_PK_BYTES);
+        left.copy_from_slice(mlkem.public_key_bytes());
+        right.copy_from_slice(&pk_x);
+
+        Self {
+            mlkem,
+            sk_x,
+            pk_x,
+            pk_wire,
+        }
+    }
+
+    /// Returns the cached `1,216`-byte `X-Wing` public key (`pk_M || pk_X`).
+    #[inline]
+    pub const fn public_key_bytes(&self) -> &[u8; XWING_PK_BYTES] {
+        &self.pk_wire
+    }
+
+    /// Decapsulates `ct` (`1,120 B`) directly without rerunning `ML-KEM-768` or `X25519` KeyGen.
+    pub fn decapsulate(
+        &self,
+        ct: &[u8; XWING_CT_BYTES],
+    ) -> Result<[u8; XWING_SS_BYTES], CtaiError> {
+        let _dit = DitGuard::enter();
+        let (ct_m, ct_x_slice) = ct.split_at(MLKEM768_CT_BYTES);
+        let ct_x: [u8; 32] = ct_x_slice
+            .try_into()
+            .map_err(|_| CtaiError::InvalidKeyLength)?;
+
+        let mut ss_m = Zeroizing::new(self.mlkem.decapsulate(ct_m)?);
+        let mut ss_x = Zeroizing::new(X25519DhKem::raw_dh(&self.sk_x, &ct_x));
+        let ss = combine(&ss_m, &ss_x, &ct_x, &self.pk_x);
+        ss_m.zeroize();
+        ss_x.zeroize();
+        Ok(ss)
+    }
+}
 
 /// Exact IETF `draft-connolly-cfrg-xwing-kem-11` hybrid KEM.
 pub struct XWingKem;

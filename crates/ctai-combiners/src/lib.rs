@@ -4,6 +4,8 @@
 #![forbid(unsafe_code)]
 
 extern crate alloc;
+#[cfg(feature = "std")]
+extern crate std;
 
 pub mod kem_combiner;
 pub mod rfc10073;
@@ -11,13 +13,13 @@ pub mod sig_combiner;
 pub mod xwing;
 
 pub use kem_combiner::{
-    HybridKemSuite, SharedSecretMaster, decapsulate, derive_cnsa2_keys, derive_cnsa2_keys_raw,
-    derive_envelope_root_key, derive_multirecip_kek, encapsulate, keygen_from_seed,
-    parse_encapsulation_key,
+    ExpandedDecapsulationKey, HybridKemSuite, SharedSecretMaster, decapsulate,
+    decapsulate_expanded, derive_cnsa2_keys, derive_cnsa2_keys_raw, derive_envelope_root_key,
+    derive_multirecip_kek, encapsulate, keygen_from_seed, parse_encapsulation_key,
 };
-pub use rfc10073::Rfc10073MlDsa65Ed25519;
+pub use rfc10073::{Rfc10073MlDsa65Ed25519, Rfc10073PreparedKey};
 pub use sig_combiner::{
-    CompositeSigSuite, SigDomain, parse_verifying_key, sig_keygen_from_seed, sign_message,
-    verify_message,
+    CompositeSigSuite, PreparedSigningKey, SigDomain, parse_verifying_key, sig_keygen_from_seed,
+    sign_message, sign_message_prepared, verify_message,
 };
-pub use xwing::XWingKem;
+pub use xwing::{XWingExpandedKey, XWingKem};
