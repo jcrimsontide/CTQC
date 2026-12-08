@@ -1,0 +1,31 @@
+[package]
+name = "ctai-envelope"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Frozen canonical CTAI-PQ-ENV v1 wire envelope (SingleRecip, MultiRecip, Signed, StreamChunk) and misuse-resistant high-level API for CTQC"
+
+[lints]
+workspace = true
+
+[features]
+default = ["std"]
+std = ["ctai-primitives/std", "ctai-combiners/std", "ctai-aead/std"]
+portable-scalar = [
+    "ctai-primitives/portable-scalar",
+    "ctai-combiners/portable-scalar",
+    "ctai-aead/portable-scalar",
+]
+legacy-mceliece-hybrid-only = [
+    "ctai-primitives/legacy-mceliece-hybrid-only",
+    "ctai-aead/legacy-mceliece-hybrid-only",
+]
+
+[dependencies]
+ctai-aead = { version = "0.2.0-alpha.1", path = "../ctai-aead", default-features = false }
+ctai-combiners = { version = "0.2.0-alpha.1", path = "../ctai-combiners", default-features = false }
+ctai-primitives = { version = "0.2.0-alpha.1", path = "../ctai-primitives", default-features = false }
+subtle = { workspace = true }
+zeroize = { workspace = true }

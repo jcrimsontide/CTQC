@@ -1,0 +1,44 @@
+{
+  "name": "ctqc",
+  "version": "0.2.0-alpha.1",
+  "description": "Zero-dependency WebAssembly JavaScript/TypeScript SDK for CTQC (Node.js & Browsers)",
+  "type": "module",
+  "main": "./src/index.mjs",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.mjs",
+      "default": "./src/index.mjs"
+    }
+  },
+  "files": [
+    "src/",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test tests/test_ctai.mjs",
+    "example": "node examples/quickstart.mjs"
+  },
+  "engines": {
+    "node": ">=19.0.0"
+  },
+  "keywords": [
+    "post-quantum",
+    "cryptography",
+    "wasm",
+    "ml-kem",
+    "ml-dsa",
+    "slh-dsa",
+    "hqc",
+    "frodokem",
+    "x-wing",
+    "cnsa-2.0"
+  ],
+  "license": "Apache-2.0 OR MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jcrimsontide/CTQC.git",
+    "directory": "bindings/js"
+  }
+}

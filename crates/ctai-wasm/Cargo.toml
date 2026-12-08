@@ -1,0 +1,21 @@
+[package]
+name = "ctai-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-tool-dependency WebAssembly (wasm32-unknown-unknown) module for Node.js and Browsers backed by CTQC"
+
+[lib]
+name = "ctai_wasm"
+crate-type = ["cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+ctai-combiners = { version = "0.2.0-alpha.1", path = "../ctai-combiners", default-features = false }
+ctai-envelope = { version = "0.2.0-alpha.1", path = "../ctai-envelope", default-features = false }
+ctai-primitives = { version = "0.2.0-alpha.1", path = "../ctai-primitives", default-features = false }
+zeroize = { workspace = true }

@@ -1,0 +1,24 @@
+[package]
+name = "ctai-combiners"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CTQC Stage 2 #![no_std] hybrid KEM combiners (CTAI-KEM-COMB-v1, X-Wing) and composite signatures (CTAI-SIG-COMB-v1, RFC 10073)"
+
+[features]
+default = ["std"]
+std = ["ctai-primitives/std", "zeroize/std"]
+portable-scalar = ["ctai-primitives/portable-scalar"]
+
+[dependencies]
+ctai-primitives = { version = "0.2.0-alpha.1", path = "../ctai-primitives", default-features = false }
+subtle.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+ctai-primitives = { version = "0.2.0-alpha.1", path = "../ctai-primitives", features = ["deterministic-testing"] }
+
+[lints]
+workspace = true

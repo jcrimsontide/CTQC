@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ctqc"
+version = "0.2.0a1"
+description = "Zero-dependency Python bindings for CTQC (CTAI-PQ-ENV v1) via ctypes FFI"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "Apache-2.0 OR MIT" }
+authors = [
+    { name = "CrimsontideAI Limited" },
+]
+keywords = [
+    "post-quantum",
+    "cryptography",
+    "ml-kem",
+    "ml-dsa",
+    "slh-dsa",
+    "hqc",
+    "frodokem",
+    "x-wing",
+    "cnsa-2.0",
+    "ctypes",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security :: Cryptography",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/jcrimsontide/CTQC"
+Repository = "https://github.com/jcrimsontide/CTQC"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["ctqc*"]
+
+[tool.setuptools.package-data]
+ctqc = ["py.typed", "*.dll", "*.so", "*.dylib"]

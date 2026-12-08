@@ -1,0 +1,23 @@
+[package]
+name = "ctai-verify"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "6-gate assurance harness (disassembly binary, dudect CT suite, synthetic fault injection, negative abuse, benchmarks) for CTQC"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "ctai-verify-harness"
+path = "src/main.rs"
+
+[dependencies]
+ctai-aead = { version = "0.2.0-alpha.1", path = "../ctai-aead" }
+ctai-combiners = { version = "0.2.0-alpha.1", path = "../ctai-combiners" }
+ctai-envelope = { version = "0.2.0-alpha.1", path = "../ctai-envelope" }
+ctai-primitives = { version = "0.2.0-alpha.1", path = "../ctai-primitives" }
+zeroize = { workspace = true }

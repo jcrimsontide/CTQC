@@ -1,0 +1,68 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ctai-primitives",
+    "crates/ctai-combiners",
+    "crates/ctai-aead",
+    "crates/ctai-envelope",
+    "crates/ctai-verify",
+    "crates/ctai-ffi",
+    "crates/ctai-wasm",
+]
+
+[workspace.package]
+version = "0.2.0-alpha.1"
+edition = "2024"
+rust-version = "1.100.1"
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/jcrimsontide/CTQC"
+
+[workspace.dependencies]
+aes = { version = "0.9.4", default-features = false, features = ["zeroize"] }
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
+aes-gcm-siv = { version = "0.12.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
+chacha20 = { version = "0.10.2", default-features = false, features = ["cipher", "xchacha", "zeroize"] }
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "zeroize"] }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast", "zeroize"] }
+getrandom = { version = "0.4.4", default-features = false }
+hkdf = { version = "0.13.0", default-features = false }
+hqc-kem = { version = "0.1.0-rc.0", default-features = false, features = ["kgen", "ecap", "dcap"] }
+keccak = { version = "0.2.2", default-features = false }
+libc = { version = "0.2.191", default-features = false }
+libcrux-kmac = { version = "0.0.3", default-features = false }
+libcrux-ml-dsa = { version = "0.0.12", default-features = false, features = ["mldsa65", "mldsa87"] }
+libcrux-ml-kem = { version = "0.0.12", default-features = false, features = ["mlkem768", "mlkem1024"] }
+libcrux-sha3 = { version = "0.0.12", default-features = false }
+sha2 = { version = "0.11.3", default-features = false }
+slh-dsa = { version = "0.2.0", default-features = false, features = ["zeroize"] }
+subtle = { version = "2.6.1", default-features = false }
+windows-sys = { version = "0.101.0", default-features = false, features = ["Win32_System_Memory"] }
+x25519-dalek = { version = "3.0.0", default-features = false, features = ["precomputed-tables", "zeroize", "static_secrets"] }
+x448 = { version = "0.14.0-pre.12", default-features = false, features = ["static_secrets"] }
+zeroize = { version = "1.8.2", default-features = false, features = ["alloc", "derive"] }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+# Compile tests and external crypto dependencies at opt-level 2/3 while preserving
+# debug assertions and integer overflow checks so SLH-DSA-256s / FrodoKEM / HQC tests run fast.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.test]
+opt-level = 2
+overflow-checks = true
+
+# Preserve symbol tables (PDB / DWARF) in release builds for Gate 3 symbol-scoped disassembly
+# without altering full release optimization.
+[profile.release]
+debug = 1

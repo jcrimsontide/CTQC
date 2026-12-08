@@ -1,0 +1,46 @@
+[package]
+name = "ctai-primitives"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CTQC Stage 1 #![no_std] cryptographic core contracts, suites, key types, and primitive adapters"
+
+[features]
+default = ["std"]
+std = ["zeroize/std", "dep:getrandom", "dep:libc", "dep:windows-sys"]
+portable-scalar = []
+legacy-mceliece-hybrid-only = []
+deterministic-testing = []
+
+[dependencies]
+aes.workspace = true
+chacha20.workspace = true
+ed25519-dalek.workspace = true
+getrandom = { workspace = true, optional = true }
+hkdf.workspace = true
+hqc-kem.workspace = true
+keccak.workspace = true
+libcrux-kmac.workspace = true
+libcrux-ml-dsa.workspace = true
+libcrux-ml-kem.workspace = true
+libcrux-sha3.workspace = true
+sha2.workspace = true
+slh-dsa.workspace = true
+subtle.workspace = true
+x25519-dalek.workspace = true
+x448.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, optional = true }
+
+[dev-dependencies]
+ctai-primitives = { path = ".", features = ["deterministic-testing"] }
+
+[lints]
+workspace = true

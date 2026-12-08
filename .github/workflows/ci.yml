@@ -1,0 +1,311 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint-and-no-std:
+    name: Format, Strict Clippy, no_std & WASM Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain (rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+          targets: thumbv7em-none-eabihf, wasm32-unknown-unknown
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run strict workspace Clippy (default features)
+        run: >
+          cargo clippy --workspace --all-targets --locked --
+          -D warnings
+          -D clippy::unwrap_used
+          -D clippy::expect_used
+          -D clippy::panic
+          -D clippy::indexing_slicing
+
+      - name: Run strict Clippy (portable-scalar & legacy-mceliece feature matrix)
+        run: |
+          cargo clippy -p ctai-primitives -p ctai-combiners -p ctai-aead -p ctai-envelope --features portable-scalar --all-targets --locked -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::indexing_slicing
+          cargo clippy -p ctai-primitives -p ctai-aead --features legacy-mceliece-hybrid-only --all-targets --locked -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::indexing_slicing
+
+      - name: Run strict Clippy on ctai-wasm (wasm32-unknown-unknown)
+        run: >
+          cargo clippy -p ctai-wasm --target wasm32-unknown-unknown --locked --
+          -D warnings
+          -D clippy::unwrap_used
+          -D clippy::expect_used
+          -D clippy::panic
+          -D clippy::indexing_slicing
+
+      - name: Check #![no_std] embedded target (thumbv7em-none-eabihf)
+        run: >
+          cargo check
+          -p ctai-primitives
+          -p ctai-combiners
+          -p ctai-aead
+          -p ctai-envelope
+          --target thumbv7em-none-eabihf
+          --no-default-features
+          --locked
+
+  supply-chain-deny:
+    name: Supply-Chain, Advisories & License Policy (cargo-deny)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run cargo-deny (advisories, licenses, bans, sources)
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check advisories licenses bans sources
+
+  test-and-examples:
+    name: Workspace Tests and Release Examples
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.100.1"
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Run workspace tests (default features)
+        run: cargo test --workspace --locked -- --skip dudect_
+
+      - name: Run workspace tests (portable-scalar)
+        run: cargo test --workspace --features portable-scalar --locked -- --skip dudect_
+
+      - name: Run workspace tests (legacy-mceliece-hybrid-only)
+        run: cargo test --workspace --features legacy-mceliece-hybrid-only --locked -- --skip dudect_
+
+      - name: Build and run all 6 release Rust examples
+        run: |
+          for example in \
+            01_single_recipient \
+            02_multi_recipient_anonymous \
+            03_detached_signatures \
+            04_streaming_encryption \
+            05_interop_and_cnsa2 \
+            06_drbg_policy_and_fault_hardening
+          do
+            echo "::group::Running example ${example}"
+            cargo run --release -p ctai-envelope --example "${example}" --locked
+            echo "::endgroup::"
+          done
+
+  gates-verify:
+    name: Security Gates Verification (Gates 3 & 6)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.100.1"
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build release verification harness & C FFI shared library
+        run: |
+          cargo build --release -p ctai-verify --bin ctai-verify-harness --locked
+          cargo build --release -p ctai-ffi --locked
+
+      - name: Run release verification harness
+        run: cargo run --release -p ctai-verify --bin ctai-verify-harness --locked
+
+      - name: Gate 3 - Secret-path hardware division scan (harness & libctai_ffi.so)
+        run: |
+          python3 ci/check_no_secret_div.py --binary target/release/ctai-verify-harness --audit-all-crypto-deps
+          python3 ci/check_no_secret_div.py --binary target/release/libctai_ffi.so --audit-all-crypto-deps
+
+      - name: Gate 6 & Negative Abuse Suites (release)
+        run: cargo test --release -p ctai-verify --test fault_injection_suite --test negative_abuse_suite --locked
+
+  multi-language-bindings:
+    name: Multi-Language Bindings (C, Python, JS/WASM, Java 22–25, Cross-Interop)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain with wasm32 target
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.100.1"
+          targets: wasm32-unknown-unknown
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Setup Java 25 (Temurin)
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build native C ABI library (ctai-ffi) and WebAssembly module (ctai-wasm)
+        run: |
+          cargo build --release -p ctai-ffi --locked
+          cargo build --release -p ctai-wasm --target wasm32-unknown-unknown --locked
+
+      - name: Test C99 quickstart against libctai_ffi.so
+        run: |
+          gcc -std=c99 -Wall -Wextra -Werror -Ibindings/c bindings/c/examples/quickstart.c -Ltarget/release -lctai_ffi -Wl,-rpath,'$ORIGIN' -o target/release/ctai_c_quickstart
+          ./target/release/ctai_c_quickstart
+
+      - name: Test Python bindings and quickstart
+        env:
+          PYTHONPATH: ${{ github.workspace }}/bindings/python
+        run: |
+          python3 -m unittest discover -s bindings/python/tests -v
+          python3 bindings/python/examples/quickstart.py
+
+      - name: Test JavaScript/TypeScript WebAssembly SDK (Node.js 24)
+        run: |
+          node --test bindings/js/tests/test_ctai.mjs
+          node bindings/js/examples/quickstart.mjs
+
+      - name: Test Java 22–25 FFM bindings and quickstart (--release 22)
+        run: |
+          mkdir -p target/java-classes
+          javac --release 22 -Xlint:all -Werror -d target/java-classes bindings/java/src/ai/crimsontide/ctai/*.java bindings/java/examples/Quickstart.java bindings/java/tests/CtaiTest.java
+          java --enable-native-access=ALL-UNNAMED -cp target/java-classes CtaiTest
+          java --enable-native-access=ALL-UNNAMED -cp target/java-classes Quickstart
+
+      - name: Cross-Language Wire Interoperability (Python -> Node.js WASM -> Python -> Java FFM)
+        env:
+          PYTHONPATH: ${{ github.workspace }}/bindings/python
+        run: |
+          mkdir -p target/interop_ci
+          python3 -c "
+          import pathlib, ctqc as ctai
+          d = pathlib.Path('target/interop_ci')
+          pol = ctai.Policy.sovereign_max(1)
+          with ctai.kem_keygen(ctai.Suite.DEFAULT, 1) as bob, ctai.sig_keygen(ctai.Suite.DEFAULT, 1) as alice:
+              env = ctai.seal(bob.ek, b'CI interop payload', aad=b'ci:interop', sender_sk_seed=alice.sk_seed, sender_epoch=1, policy=pol)
+              (d / 'bob_seed.bin').write_bytes(bytes(bob.sk_seed))
+              (d / 'bob_ek.bin').write_bytes(bob.ek)
+              (d / 'alice_vk.bin').write_bytes(alice.vk)
+              (d / 'py_env.bin').write_bytes(env)
+          "
+          node --input-type=module -e "
+          import fs from 'node:fs';
+          import { initCtai, Suite, Policy } from './bindings/js/src/index.mjs';
+          const ctai = await initCtai();
+          const bobSeed = new Uint8Array(fs.readFileSync('target/interop_ci/bob_seed.bin'));
+          const bobEk = new Uint8Array(fs.readFileSync('target/interop_ci/bob_ek.bin'));
+          const aliceVk = new Uint8Array(fs.readFileSync('target/interop_ci/alice_vk.bin'));
+          const pyEnv = new Uint8Array(fs.readFileSync('target/interop_ci/py_env.bin'));
+          const aad = new TextEncoder().encode('ci:interop');
+          const pt = ctai.open({ suite: Suite.DEFAULT, policy: Policy.SOVEREIGN_MAX, minEpoch: 1, recipientSeed: bobSeed, recipientEpoch: 1, expectedSenderVk: aliceVk, envelope: pyEnv, aad });
+          if (new TextDecoder().decode(pt) !== 'CI interop payload') throw new Error('Python->JS mismatch');
+          const jsSender = ctai.sigKeygen({ suite: Suite.DEFAULT, epoch: 1 });
+          const jsEnv = ctai.seal({ suite: Suite.DEFAULT, policy: Policy.SOVEREIGN_MAX, minEpoch: 1, recipientEk: bobEk, senderSeed: jsSender.seed, senderEpoch: 1, plaintext: 'JS->Py->Java', aad });
+          fs.writeFileSync('target/interop_ci/js_vk.bin', jsSender.vk);
+          fs.writeFileSync('target/interop_ci/js_env.bin', jsEnv);
+          "
+          python3 -c "
+          import pathlib, ctqc as ctai
+          d = pathlib.Path('target/interop_ci')
+          pt = ctai.open_envelope((d / 'bob_seed.bin').read_bytes(), (d / 'js_env.bin').read_bytes(), expected_sender_vk=(d / 'js_vk.bin').read_bytes(), aad=b'ci:interop', policy=ctai.Policy.sovereign_max(1))
+          assert pt == b'JS->Py->Java', pt
+          "
+          cat > target/interop_ci/CiInterop.java << 'EOF'
+          import ai.crimsontide.ctai.*;
+          import java.nio.charset.StandardCharsets;
+          import java.nio.file.*;
+          public class CiInterop {
+            public static void main(String[] args) throws Exception {
+              Ctqc ctai = Ctqc.load();
+              byte[] bobSeed = Files.readAllBytes(Path.of("target/interop_ci/bob_seed.bin"));
+              byte[] pyPt = ctai.open(Suite.DEFAULT, Policy.SOVEREIGN_MAX, bobSeed, 1,
+                Files.readAllBytes(Path.of("target/interop_ci/alice_vk.bin")),
+                Files.readAllBytes(Path.of("target/interop_ci/py_env.bin")),
+                "ci:interop".getBytes(StandardCharsets.UTF_8));
+              byte[] jsPt = ctai.open(Suite.DEFAULT, Policy.SOVEREIGN_MAX, bobSeed, 1,
+                Files.readAllBytes(Path.of("target/interop_ci/js_vk.bin")),
+                Files.readAllBytes(Path.of("target/interop_ci/js_env.bin")),
+                "ci:interop".getBytes(StandardCharsets.UTF_8));
+              if (!new String(pyPt, StandardCharsets.UTF_8).equals("CI interop payload")) throw new AssertionError();
+              if (!new String(jsPt, StandardCharsets.UTF_8).equals("JS->Py->Java")) throw new AssertionError();
+              System.out.println("CI cross-language interop OK!");
+            }
+          }
+          EOF
+          javac --release 22 -cp target/java-classes -d target/interop_ci target/interop_ci/CiInterop.java
+          java --enable-native-access=ALL-UNNAMED -cp target/java-classes:target/interop_ci CiInterop
+
+  cross-platform-smoke:
+    name: Cross-Platform Build & FFI Smoke (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.100.1"
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Run workspace unit & FFI tests
+        run: cargo test --workspace --locked -- --skip dudect_
+
+      - name: Build release ctai-ffi library
+        run: cargo build --release -p ctai-ffi --locked

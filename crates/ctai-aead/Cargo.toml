@@ -1,0 +1,26 @@
+[package]
+name = "ctai-aead"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Bellare-Hoang RtC CMT-4 MRAE-preserving AEAD (AES-256-GCM-SIV, XChaCha20-SIV, XChaCha20-Poly1305) and CNSA-2.0-Strict AES-256-GCM for CTQC"
+
+[lints]
+workspace = true
+
+[features]
+default = ["std"]
+std = ["ctai-primitives/std"]
+portable-scalar = ["ctai-primitives/portable-scalar"]
+legacy-mceliece-hybrid-only = ["ctai-primitives/legacy-mceliece-hybrid-only"]
+
+[dependencies]
+aes-gcm = { workspace = true }
+aes-gcm-siv = { workspace = true }
+chacha20 = { workspace = true }
+chacha20poly1305 = { workspace = true }
+ctai-primitives = { version = "0.2.0-alpha.1", path = "../ctai-primitives", default-features = false }
+subtle = { workspace = true }
+zeroize = { workspace = true }

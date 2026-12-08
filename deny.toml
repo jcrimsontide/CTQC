@@ -1,0 +1,39 @@
+# cargo-deny v2 policy for CTQC (supply-chain, license, and banned-crate gates)
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+ignore = []
+
+[licenses]
+version = 2
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+highlight = "all"
+deny = [
+    { name = "oqs", wrappers = [] },
+    { name = "oqs-sys", wrappers = [] },
+    { name = "openssl", wrappers = [] },
+    { name = "openssl-sys", wrappers = [] },
+    { name = "tiny-keccak", wrappers = [] },
+    { name = "memsec", wrappers = [] },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

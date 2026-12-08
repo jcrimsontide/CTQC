@@ -1,0 +1,584 @@
+//! Frozen `AlgId` (`u16be`), `SuiteId` (`u16be`), sealed `Suite` markers, and `MinimumPolicy`.
+//!
+//! All numeric wire codepoints match `SPEC.md` v1.0.0 §2.1 verbatim.
+
+use crate::error::CtaiError;
+
+/// Frozen 16-bit big-endian component algorithm identifiers (`SPEC.md` §2.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u16)]
+pub enum AlgId {
+    /// RFC 7748 + RFC 9180 DH-KEM over Curve25519 (`pk=32`, `ct=32`, `ss=32`).
+    X25519 = 0x0001,
+    /// RFC 7748 + RFC 9180 DH-KEM over Curve448 (`pk=56`, `ct=56`, `ss=56`).
+    X448 = 0x0002,
+    /// NIST FIPS 203 ML-KEM-768 (`pk=1184`, `ct=1088`, `ss=32`).
+    MlKem768 = 0x0010,
+    /// NIST FIPS 203 ML-KEM-1024 (`pk=1568`, `ct=1568`, `ss=32`).
+    MlKem1024 = 0x0011,
+    /// NIST IR 8545 / FIPS 207 HQC-256 (`pk=7237`, `ct=14421`, `ss=32`).
+    Hqc256 = 0x0020,
+    /// ISO/IEC 18033-2 Amd 2 FrodoKEM-1344-SHAKE (`pk=21520`, `ct=21696`, `ss=32`).
+    FrodoKem1344Shake = 0x0021,
+    /// Classic McEliece 8192128f — gated strictly to opt-in hybrid archive mode (`GIJS 2026`).
+    #[cfg(feature = "legacy-mceliece-hybrid-only")]
+    ClassicMcEliece8192128f = 0x0022,
+    /// RFC 8032 Ed25519 (`pk=32`, `sig=64`).
+    Ed25519 = 0x0101,
+    /// NIST FIPS 204 ML-DSA-65 (`pk=1952`, `sig=3309`).
+    MlDsa65 = 0x0110,
+    /// NIST FIPS 204 ML-DSA-87 (`pk=2592`, `sig=4627`).
+    MlDsa87 = 0x0111,
+    /// NIST FIPS 205 SLH-DSA-SHAKE-256s (`pk=64`, `sig=29792`).
+    SlhDsaShake256s = 0x0120,
+    /// NIST FIPS 205 SLH-DSA-SHAKE-256f (`pk=64`, `sig=49856`).
+    SlhDsaShake256f = 0x0121,
+}
+
+impl AlgId {
+    /// Returns the big-endian wire encoding of this algorithm identifier.
+    #[inline]
+    pub const fn to_be_bytes(self) -> [u8; 2] {
+        (self as u16).to_be_bytes()
+    }
+
+    /// Parses a wire `u16` into a known `AlgId`, rejecting unknown or disabled codepoints.
+    pub const fn from_u16(raw: u16) -> Result<Self, CtaiError> {
+        match raw {
+            0x0001 => Ok(Self::X25519),
+            0x0002 => Ok(Self::X448),
+            0x0010 => Ok(Self::MlKem768),
+            0x0011 => Ok(Self::MlKem1024),
+            0x0020 => Ok(Self::Hqc256),
+            0x0021 => Ok(Self::FrodoKem1344Shake),
+            #[cfg(feature = "legacy-mceliece-hybrid-only")]
+            0x0022 => Ok(Self::ClassicMcEliece8192128f),
+            0x0101 => Ok(Self::Ed25519),
+            0x0110 => Ok(Self::MlDsa65),
+            0x0111 => Ok(Self::MlDsa87),
+            0x0120 => Ok(Self::SlhDsaShake256s),
+            0x0121 => Ok(Self::SlhDsaShake256f),
+            _ => Err(CtaiError::MalformedHeader),
+        }
+    }
+}
+
+/// Frozen 16-bit big-endian suite identifiers (`SPEC.md` §2.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u16)]
+pub enum SuiteId {
+    /// Non-lattice hedge profile (`0x0101`): X448 + ML-KEM-1024 + HQC-256 | ML-DSA-87 + SLH-DSA-SHAKE-256s | AES-256-GCM-SIV + RtC-384.
+    CtaiSovereignMaxHqc = 0x0101,
+    /// Tier-2 unaudited interim default (`0x0102`, pairing structured MLWE + unstructured plain LWE until finalized FIPS 207 `0x0111`): X448 + ML-KEM-1024 + FrodoKEM-1344-SHAKE | ML-DSA-87 + SLH-DSA-SHAKE-256f | XChaCha20-SIV + RtC-384.
+    CtaiSovereignMaxFrodo = 0x0102,
+    /// Interactive balanced (non-MRAE): X25519 + ML-KEM-1024 + HQC-256 | ML-DSA-87 + Ed25519 | XChaCha20-Poly1305 + RtC-384.
+    CtaiSovereignBalanced = 0x0103,
+    /// IETF interop: X-Wing (X25519 + ML-KEM-768) | RFC 10073 ML-DSA-65 + Ed25519 | AES-256-GCM-SIV + RtC-384.
+    CtaiInteropXWing = 0x0201,
+    /// Opt-in DoD/NSS compliance: ML-KEM-1024 | ML-DSA-87 | AES-256-GCM (MultiRecip forbidden).
+    Cnsa2Strict = 0x0301,
+    /// Feature-gated archive hybrid (never standalone): X448 + ML-KEM-1024 + Classic McEliece 8192128f | RtC-512.
+    #[cfg(feature = "legacy-mceliece-hybrid-only")]
+    CtaiArchiveMcElieceHybrid = 0x0F01,
+}
+
+impl SuiteId {
+    /// Returns the big-endian wire bytes of the suite identifier.
+    #[inline]
+    pub const fn to_be_bytes(self) -> [u8; 2] {
+        (self as u16).to_be_bytes()
+    }
+
+    /// Parses a wire `u16` into a supported `SuiteId` with zero fallback.
+    pub const fn from_u16(raw: u16) -> Result<Self, CtaiError> {
+        match raw {
+            0x0101 => Ok(Self::CtaiSovereignMaxHqc),
+            0x0102 => Ok(Self::CtaiSovereignMaxFrodo),
+            0x0103 => Ok(Self::CtaiSovereignBalanced),
+            0x0201 => Ok(Self::CtaiInteropXWing),
+            0x0301 => Ok(Self::Cnsa2Strict),
+            #[cfg(feature = "legacy-mceliece-hybrid-only")]
+            0x0F01 => Ok(Self::CtaiArchiveMcElieceHybrid),
+            _ => Err(CtaiError::MalformedHeader),
+        }
+    }
+}
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Compile-time cryptographic suite contract preventing cross-suite key or envelope confusion.
+pub trait Suite: sealed::Sealed + Copy + 'static {
+    /// Wire `SuiteId` codepoint.
+    const ID: SuiteId;
+    /// Human-readable canonical suite name.
+    const NAME: &'static str;
+    /// Ordered KEM component algorithms for this suite.
+    const KEM_ALGS: &'static [AlgId];
+    /// Ordered signature component algorithms for this suite.
+    const SIG_ALGS: &'static [AlgId];
+    /// Number of distinct post-quantum KEM mathematical families (`2` for non-lattice PQ hedge; `1` for MLWE + plain LWE or single-PQ suites).
+    const PQ_KEM_FAMILY_COUNT: u8;
+    /// Whether this suite includes an unstructured plain-LWE or non-lattice post-quantum KEM hedge.
+    const HAS_UNSTRUCTURED_OR_NON_LATTICE_PQ: bool;
+    /// Number of distinct post-quantum signature families (`2` for dual-PQC; `1` for single-PQ).
+    const PQ_SIG_FAMILY_COUNT: u8;
+    /// Minimum NIST post-quantum security category (`3` or `5`).
+    const NIST_SECURITY_CATEGORY: u8;
+    /// Whether this suite's AEAD satisfies formal Misuse-Resistant AE (MRAE) privacy.
+    const IS_MRAE: bool;
+    /// Chosen-key `CMT-4` commitment tag length in bits (`0` for `CNSA-2.0-Strict`).
+    const CMT4_BITS: usize;
+    /// AEAD nonce size in bytes (`12` for GCM/GCM-SIV; `24` for XChaCha20).
+    const AEAD_NONCE_BYTES: usize;
+    /// Total wire tag length in bytes (`T_base || P`, or `16` for raw GCM).
+    const WIRE_TAG_BYTES: usize;
+    /// Whether `MultiRecip (0x02)` envelopes are permitted (`false` for `CNSA-2.0-Strict`).
+    const ALLOWS_MULTI_RECIPIENT: bool;
+    /// Per-recipient wrapped DEK length in bytes (`0` when `ALLOWS_MULTI_RECIPIENT == false`).
+    const WRAPPED_DEK_BYTES: usize;
+}
+
+/// Non-lattice hedge sovereign profile (`0x0101`): `CTAI-Sovereign-Max-HQC`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CtaiSovereignMaxHqc;
+impl sealed::Sealed for CtaiSovereignMaxHqc {}
+impl Suite for CtaiSovereignMaxHqc {
+    const ID: SuiteId = SuiteId::CtaiSovereignMaxHqc;
+    const NAME: &'static str = "CTAI-Sovereign-Max-HQC";
+    const KEM_ALGS: &'static [AlgId] = &[AlgId::X448, AlgId::MlKem1024, AlgId::Hqc256];
+    const SIG_ALGS: &'static [AlgId] = &[AlgId::MlDsa87, AlgId::SlhDsaShake256s];
+    const PQ_KEM_FAMILY_COUNT: u8 = 2;
+    const HAS_UNSTRUCTURED_OR_NON_LATTICE_PQ: bool = true;
+    const PQ_SIG_FAMILY_COUNT: u8 = 2;
+    const NIST_SECURITY_CATEGORY: u8 = 5;
+    const IS_MRAE: bool = true;
+    const CMT4_BITS: usize = 384;
+    const AEAD_NONCE_BYTES: usize = 12;
+    const WIRE_TAG_BYTES: usize = 64; // 16 B GCM-SIV T_base + 48 B RtC-384 P
+    const ALLOWS_MULTI_RECIPIENT: bool = true;
+    const WRAPPED_DEK_BYTES: usize = 56; // 32 B DEK + 24 B XChaCha20-SIV tag
+}
+
+/// Tier-2 unaudited interim default profile (`0x0102`): `CTAI-Sovereign-Max-Frodo`.
+///
+/// Pairs structured MLWE (`ML-KEM-1024`) with unstructured plain LWE (`FrodoKEM-1344-SHAKE`),
+/// `SLH-DSA-256f`, `X448`, and `XChaCha20-SIV`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CtaiSovereignMaxFrodo;
+impl sealed::Sealed for CtaiSovereignMaxFrodo {}
+impl Suite for CtaiSovereignMaxFrodo {
+    const ID: SuiteId = SuiteId::CtaiSovereignMaxFrodo;
+    const NAME: &'static str = "CTAI-Sovereign-Max-Frodo";
+    const KEM_ALGS: &'static [AlgId] = &[AlgId::X448, AlgId::MlKem1024, AlgId::FrodoKem1344Shake];
+    const SIG_ALGS: &'static [AlgId] = &[AlgId::MlDsa87, AlgId::SlhDsaShake256f];
+    const PQ_KEM_FAMILY_COUNT: u8 = 1;
+    const HAS_UNSTRUCTURED_OR_NON_LATTICE_PQ: bool = true;
+    const PQ_SIG_FAMILY_COUNT: u8 = 2;
+    const NIST_SECURITY_CATEGORY: u8 = 5;
+    const IS_MRAE: bool = true;
+    const CMT4_BITS: usize = 384;
+    const AEAD_NONCE_BYTES: usize = 24;
+    const WIRE_TAG_BYTES: usize = 72; // 24 B XChaCha20-SIV SIV + 48 B RtC-384 P
+    const ALLOWS_MULTI_RECIPIENT: bool = true;
+    const WRAPPED_DEK_BYTES: usize = 56; // 32 B DEK + 24 B XChaCha20-SIV tag
+}
+
+/// Tier-2 unaudited interim default sovereign cryptographic suite (`0x0102`) until finalized FIPS 207 (`0x0111`).
+///
+/// Explicitly pairs structured MLWE (`ML-KEM-1024`) with unstructured plain LWE (`FrodoKEM-1344-SHAKE`),
+/// `SLH-DSA-256f`, `X448`, and `XChaCha20-SIV`.
+pub type DefaultSovereignSuite = CtaiSovereignMaxFrodo;
+
+/// High-throughput interactive profile (`0x0103`, explicitly non-MRAE): `CTAI-Sovereign-Balanced`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CtaiSovereignBalanced;
+impl sealed::Sealed for CtaiSovereignBalanced {}
+impl Suite for CtaiSovereignBalanced {
+    const ID: SuiteId = SuiteId::CtaiSovereignBalanced;
+    const NAME: &'static str = "CTAI-Sovereign-Balanced";
+    const KEM_ALGS: &'static [AlgId] = &[AlgId::X25519, AlgId::MlKem1024, AlgId::Hqc256];
+    const SIG_ALGS: &'static [AlgId] = &[AlgId::MlDsa87, AlgId::Ed25519];
+    const PQ_KEM_FAMILY_COUNT: u8 = 2;
+    const HAS_UNSTRUCTURED_OR_NON_LATTICE_PQ: bool = true;
+    const PQ_SIG_FAMILY_COUNT: u8 = 1;
+    const NIST_SECURITY_CATEGORY: u8 = 5;
+    const IS_MRAE: bool = false;
+    const CMT4_BITS: usize = 384;
+    const AEAD_NONCE_BYTES: usize = 24;
+    const WIRE_TAG_BYTES: usize = 64; // 16 B Poly1305 T_base + 48 B RtC-384 P
+    const ALLOWS_MULTI_RECIPIENT: bool = true;
+    const WRAPPED_DEK_BYTES: usize = 56; // 32 B DEK + 24 B XChaCha20-SIV tag
+}
+
+/// IETF interop profile (`0x0201`): `X-Wing` + exact `RFC 10073` `ML-DSA-65 + Ed25519`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CtaiInteropXWing;
+impl sealed::Sealed for CtaiInteropXWing {}
+impl Suite for CtaiInteropXWing {
+    const ID: SuiteId = SuiteId::CtaiInteropXWing;
+    const NAME: &'static str = "CTAI-Interop-XWing";
+    const KEM_ALGS: &'static [AlgId] = &[AlgId::X25519, AlgId::MlKem768];
+    const SIG_ALGS: &'static [AlgId] = &[AlgId::MlDsa65, AlgId::Ed25519];
+    const PQ_KEM_FAMILY_COUNT: u8 = 1;
+    const HAS_UNSTRUCTURED_OR_NON_LATTICE_PQ: bool = false;
+    const PQ_SIG_FAMILY_COUNT: u8 = 1;
+    const NIST_SECURITY_CATEGORY: u8 = 3;
+    const IS_MRAE: bool = true;
+    const CMT4_BITS: usize = 384;
+    const AEAD_NONCE_BYTES: usize = 12;
+    const WIRE_TAG_BYTES: usize = 64; // 16 B GCM-SIV T_base + 48 B RtC-384 P
+    const ALLOWS_MULTI_RECIPIENT: bool = true;
+    const WRAPPED_DEK_BYTES: usize = 56; // 32 B DEK + 24 B XChaCha20-SIV tag
+}
+
+/// Opt-in DoD/NSS regulatory compliance profile (`0x0301`): `CNSA-2.0-Strict`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cnsa2Strict;
+impl sealed::Sealed for Cnsa2Strict {}
+impl Suite for Cnsa2Strict {
+    const ID: SuiteId = SuiteId::Cnsa2Strict;
+    const NAME: &'static str = "CNSA-2.0-Strict";
+    const KEM_ALGS: &'static [AlgId] = &[AlgId::MlKem1024];
+    const SIG_ALGS: &'static [AlgId] = &[AlgId::MlDsa87];
+    const PQ_KEM_FAMILY_COUNT: u8 = 1;
+    const HAS_UNSTRUCTURED_OR_NON_LATTICE_PQ: bool = false;
+    const PQ_SIG_FAMILY_COUNT: u8 = 1;
+    const NIST_SECURITY_CATEGORY: u8 = 5;
+    const IS_MRAE: bool = false;
+    const CMT4_BITS: usize = 0;
+    const AEAD_NONCE_BYTES: usize = 12;
+    const WIRE_TAG_BYTES: usize = 16; // Raw SP 800-38D AES-256-GCM tag
+    const ALLOWS_MULTI_RECIPIENT: bool = false; // Blocks Invisible Salamanders
+    const WRAPPED_DEK_BYTES: usize = 0;
+}
+
+/// Feature-gated archive hybrid (`0x0F01`): never standalone (`GIJS Aug 2026 / BSI Oct 2026`).
+#[cfg(feature = "legacy-mceliece-hybrid-only")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CtaiArchiveMcElieceHybrid;
+#[cfg(feature = "legacy-mceliece-hybrid-only")]
+impl sealed::Sealed for CtaiArchiveMcElieceHybrid {}
+#[cfg(feature = "legacy-mceliece-hybrid-only")]
+impl Suite for CtaiArchiveMcElieceHybrid {
+    const ID: SuiteId = SuiteId::CtaiArchiveMcElieceHybrid;
+    const NAME: &'static str = "CTAI-Archive-McEliece-Hybrid";
+    const KEM_ALGS: &'static [AlgId] = &[
+        AlgId::X448,
+        AlgId::MlKem1024,
+        AlgId::ClassicMcEliece8192128f,
+    ];
+    const SIG_ALGS: &'static [AlgId] = &[AlgId::MlDsa87, AlgId::SlhDsaShake256s];
+    const PQ_KEM_FAMILY_COUNT: u8 = 2;
+    const HAS_UNSTRUCTURED_OR_NON_LATTICE_PQ: bool = true;
+    const PQ_SIG_FAMILY_COUNT: u8 = 2;
+    const NIST_SECURITY_CATEGORY: u8 = 5;
+    const IS_MRAE: bool = true;
+    const CMT4_BITS: usize = 512;
+    const AEAD_NONCE_BYTES: usize = 12;
+    const WIRE_TAG_BYTES: usize = 80; // 16 B GCM-SIV T_base + 64 B RtC-512 P
+    const ALLOWS_MULTI_RECIPIENT: bool = true;
+    const WRAPPED_DEK_BYTES: usize = 56; // 32 B DEK + 24 B XChaCha20-SIV tag
+}
+
+/// Symmetric security policy enforced on BOTH seal and open operations (`SPEC.md` §5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MinimumPolicy {
+    /// Minimum number of distinct post-quantum KEM mathematical families (`1` allows `0x0102` interim; `2` requires non-lattice PQ).
+    pub min_pq_kem_families: u8,
+    /// Require an unstructured plain-LWE or non-lattice post-quantum KEM hedge (blocks `0x0201` and `0x0301`).
+    pub require_unstructured_or_non_lattice_pq: bool,
+    /// Minimum number of distinct post-quantum signature mathematical families (`2` for dual-PQC).
+    pub min_pq_sig_families: u8,
+    /// Minimum NIST post-quantum security category (`5` by default; `3` for `0x0201` interop).
+    pub min_nist_security_category: u8,
+    /// Minimum chosen-key `CMT-4` commitment tag width in bits (`384` by default).
+    pub require_cmt4_min_bits: usize,
+    /// Require formal Misuse-Resistant AE (blocks `0x0103` and `0x0301` by default).
+    pub require_mrae: bool,
+    /// Require a verified attached signature against an explicit trusted `VerifyingKey`.
+    pub require_sender_signature: bool,
+    /// Minimum accepted key rotation epoch (checked against BOTH wire epoch AND bound key epoch).
+    pub min_key_epoch: u32,
+    /// Hard upper bound on envelope allocation size (default `64 MiB`).
+    pub max_envelope_bytes: usize,
+    /// Hard upper bound on aggregate streaming plaintext bytes (default `1 GiB`).
+    pub max_stream_bytes: u64,
+}
+
+impl MinimumPolicy {
+    /// Interim `CTAI-Sovereign-Max` default policy (accepts `0x0102` and `0x0101`; rejects `0x0201`, `0x0103`, `0x0301`).
+    pub const fn sovereign_max(min_key_epoch: u32) -> Self {
+        Self {
+            min_pq_kem_families: 1,
+            require_unstructured_or_non_lattice_pq: true,
+            min_pq_sig_families: 2,
+            min_nist_security_category: 5,
+            require_cmt4_min_bits: 384,
+            require_mrae: true,
+            require_sender_signature: false,
+            min_key_epoch,
+            max_envelope_bytes: 64 * 1024 * 1024,
+            max_stream_bytes: 1024 * 1024 * 1024,
+        }
+    }
+
+    /// Strict non-lattice PQ diversity policy (accepts `0x0101` / `0x0F01`; rejects `0x0102` structured+unstructured LWE).
+    pub const fn sovereign_max_non_lattice(min_key_epoch: u32) -> Self {
+        Self {
+            min_pq_kem_families: 2,
+            require_unstructured_or_non_lattice_pq: true,
+            min_pq_sig_families: 2,
+            min_nist_security_category: 5,
+            require_cmt4_min_bits: 384,
+            require_mrae: true,
+            require_sender_signature: false,
+            min_key_epoch,
+            max_envelope_bytes: 64 * 1024 * 1024,
+            max_stream_bytes: 1024 * 1024 * 1024,
+        }
+    }
+
+    /// Explicit IETF interop policy permitting `CTAI-Interop-XWing (0x0201)` (Category 3, single-PQ family, MRAE + CMT-4).
+    pub const fn interop_xwing(min_key_epoch: u32) -> Self {
+        Self {
+            min_pq_kem_families: 1,
+            require_unstructured_or_non_lattice_pq: false,
+            min_pq_sig_families: 1,
+            min_nist_security_category: 3,
+            require_cmt4_min_bits: 384,
+            require_mrae: true,
+            require_sender_signature: false,
+            min_key_epoch,
+            max_envelope_bytes: 64 * 1024 * 1024,
+            max_stream_bytes: 1024 * 1024 * 1024,
+        }
+    }
+
+    /// Explicit opt-in DoD/NSS compliance policy permitting `CNSA-2.0-Strict (0x0301)`.
+    pub const fn cnsa2_strict_opt_in(min_key_epoch: u32) -> Self {
+        Self {
+            min_pq_kem_families: 1,
+            require_unstructured_or_non_lattice_pq: false,
+            min_pq_sig_families: 1,
+            min_nist_security_category: 5,
+            require_cmt4_min_bits: 0,
+            require_mrae: false,
+            require_sender_signature: false,
+            min_key_epoch,
+            max_envelope_bytes: 64 * 1024 * 1024,
+            max_stream_bytes: 1024 * 1024 * 1024,
+        }
+    }
+
+    /// Validates whether `S` and `key_epoch` satisfy this policy (zero silent downgrade).
+    pub const fn check_suite<S: Suite>(
+        &self,
+        key_epoch: u32,
+        is_multi_recipient: bool,
+    ) -> Result<(), CtaiError> {
+        if key_epoch < self.min_key_epoch {
+            return Err(CtaiError::KeyEpochExpired);
+        }
+        if is_multi_recipient && !S::ALLOWS_MULTI_RECIPIENT {
+            return Err(CtaiError::PolicyViolation);
+        }
+        if S::PQ_KEM_FAMILY_COUNT < self.min_pq_kem_families {
+            return Err(CtaiError::PolicyViolation);
+        }
+        if self.require_unstructured_or_non_lattice_pq && !S::HAS_UNSTRUCTURED_OR_NON_LATTICE_PQ {
+            return Err(CtaiError::PolicyViolation);
+        }
+        if S::PQ_SIG_FAMILY_COUNT < self.min_pq_sig_families {
+            return Err(CtaiError::PolicyViolation);
+        }
+        if S::NIST_SECURITY_CATEGORY < self.min_nist_security_category {
+            return Err(CtaiError::PolicyViolation);
+        }
+        if self.require_mrae && !S::IS_MRAE {
+            return Err(CtaiError::PolicyViolation);
+        }
+        if S::CMT4_BITS < self.require_cmt4_min_bits {
+            return Err(CtaiError::PolicyViolation);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sovereign_default_accepts_hqc_and_frodo_but_rejects_cnsa_and_balanced() {
+        let pol = MinimumPolicy::sovereign_max(1);
+        assert_eq!(DefaultSovereignSuite::ID, SuiteId::CtaiSovereignMaxFrodo);
+        assert_eq!(pol.check_suite::<CtaiSovereignMaxHqc>(1, true), Ok(()));
+        assert_eq!(pol.check_suite::<CtaiSovereignMaxFrodo>(2, true), Ok(()));
+        assert_eq!(
+            pol.check_suite::<CtaiInteropXWing>(1, false),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            pol.check_suite::<CtaiSovereignBalanced>(1, false),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            pol.check_suite::<Cnsa2Strict>(1, false),
+            Err(CtaiError::PolicyViolation)
+        );
+    }
+
+    #[test]
+    fn sovereign_max_non_lattice_accepts_hqc_and_rejects_frodo() {
+        let pol = MinimumPolicy::sovereign_max_non_lattice(1);
+        assert_eq!(pol.check_suite::<CtaiSovereignMaxHqc>(1, true), Ok(()));
+        assert_eq!(
+            pol.check_suite::<CtaiSovereignMaxFrodo>(1, true),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            pol.check_suite::<CtaiInteropXWing>(1, false),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            pol.check_suite::<CtaiSovereignBalanced>(1, false),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            pol.check_suite::<Cnsa2Strict>(1, false),
+            Err(CtaiError::PolicyViolation)
+        );
+    }
+
+    #[test]
+    fn interop_xwing_accepts_xwing_and_rejects_cnsa_and_balanced() {
+        let pol = MinimumPolicy::interop_xwing(1);
+        assert_eq!(pol.check_suite::<CtaiInteropXWing>(1, true), Ok(()));
+        assert_eq!(pol.check_suite::<CtaiSovereignMaxFrodo>(1, true), Ok(()));
+        assert_eq!(pol.check_suite::<CtaiSovereignMaxHqc>(1, true), Ok(()));
+        assert_eq!(
+            pol.check_suite::<CtaiSovereignBalanced>(1, false),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            pol.check_suite::<Cnsa2Strict>(1, false),
+            Err(CtaiError::PolicyViolation)
+        );
+    }
+
+    #[test]
+    fn granular_policy_fields_enforce_each_dimension_independently() {
+        let base = MinimumPolicy::cnsa2_strict_opt_in(1);
+
+        // 1. min_pq_kem_families = 2 rejects 0x0102 (1 PQ KEM family) while accepting 0x0101 (2)
+        let kem_fam_pol = MinimumPolicy {
+            min_pq_kem_families: 2,
+            ..base
+        };
+        assert_eq!(
+            kem_fam_pol.check_suite::<CtaiSovereignMaxFrodo>(1, false),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            kem_fam_pol.check_suite::<CtaiSovereignMaxHqc>(1, false),
+            Ok(())
+        );
+
+        // 2. require_unstructured_or_non_lattice_pq = true rejects 0x0201/0x0301 while accepting 0x0102
+        let unstruct_pol = MinimumPolicy {
+            require_unstructured_or_non_lattice_pq: true,
+            min_nist_security_category: 3,
+            ..base
+        };
+        assert_eq!(
+            unstruct_pol.check_suite::<CtaiInteropXWing>(1, false),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            unstruct_pol.check_suite::<Cnsa2Strict>(1, false),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            unstruct_pol.check_suite::<CtaiSovereignMaxFrodo>(1, false),
+            Ok(())
+        );
+
+        // 3. min_pq_sig_families = 2 rejects 0x0103 (1 PQ sig + Ed25519) even when MRAE is not required
+        let sig_fam_pol = MinimumPolicy {
+            min_pq_sig_families: 2,
+            ..base
+        };
+        assert_eq!(
+            sig_fam_pol.check_suite::<CtaiSovereignBalanced>(1, false),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            sig_fam_pol.check_suite::<CtaiSovereignMaxFrodo>(1, false),
+            Ok(())
+        );
+
+        // 4. min_nist_security_category = 5 rejects Cat-3 0x0201 even when MRAE/CMT4 match
+        let cat5_pol = MinimumPolicy {
+            min_nist_security_category: 5,
+            ..MinimumPolicy::interop_xwing(1)
+        };
+        assert_eq!(
+            cat5_pol.check_suite::<CtaiInteropXWing>(1, false),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            cat5_pol.check_suite::<CtaiSovereignMaxFrodo>(1, false),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn cnsa2_strict_always_forbids_multi_recipient_even_under_opt_in_policy() {
+        let pol = MinimumPolicy::cnsa2_strict_opt_in(1);
+        assert_eq!(pol.check_suite::<Cnsa2Strict>(1, false), Ok(()));
+        assert_eq!(
+            pol.check_suite::<Cnsa2Strict>(1, true),
+            Err(CtaiError::PolicyViolation)
+        );
+    }
+
+    #[test]
+    fn expired_key_epoch_is_rejected() {
+        let pol = MinimumPolicy::sovereign_max(10);
+        assert_eq!(
+            pol.check_suite::<CtaiSovereignMaxHqc>(9, false),
+            Err(CtaiError::KeyEpochExpired)
+        );
+        assert_eq!(pol.check_suite::<CtaiSovereignMaxHqc>(10, false), Ok(()));
+    }
+
+    #[test]
+    fn unknown_wire_ids_fail_closed() {
+        assert_eq!(SuiteId::from_u16(0x9999), Err(CtaiError::MalformedHeader));
+        assert_eq!(AlgId::from_u16(0xFFFF), Err(CtaiError::MalformedHeader));
+        assert_eq!(SuiteId::from_u16(0x0101), Ok(SuiteId::CtaiSovereignMaxHqc));
+    }
+
+    #[cfg(feature = "legacy-mceliece-hybrid-only")]
+    #[test]
+    fn mceliece_archive_suite_requires_512bit_cmt4_and_hybrid_bundle() {
+        let pol = MinimumPolicy::sovereign_max(1);
+        let non_lat = MinimumPolicy::sovereign_max_non_lattice(1);
+        assert_eq!(
+            SuiteId::from_u16(0x0F01),
+            Ok(SuiteId::CtaiArchiveMcElieceHybrid)
+        );
+        assert_eq!(CtaiArchiveMcElieceHybrid::CMT4_BITS, 512);
+        assert_eq!(CtaiArchiveMcElieceHybrid::KEM_ALGS.len(), 3);
+        assert_eq!(
+            pol.check_suite::<CtaiArchiveMcElieceHybrid>(1, true),
+            Ok(())
+        );
+        assert_eq!(
+            non_lat.check_suite::<CtaiArchiveMcElieceHybrid>(1, true),
+            Ok(())
+        );
+    }
+}

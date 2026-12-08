@@ -1,0 +1,21 @@
+[package]
+name = "ctai-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Stable C ABI shared/static library for CTQC (C, C++, Python, Java FFM, Go, C#)"
+
+[lib]
+name = "ctai_ffi"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+ctai-combiners = { version = "0.2.0-alpha.1", path = "../ctai-combiners" }
+ctai-envelope = { version = "0.2.0-alpha.1", path = "../ctai-envelope" }
+ctai-primitives = { version = "0.2.0-alpha.1", path = "../ctai-primitives" }
+zeroize = { workspace = true }

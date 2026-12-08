@@ -1,0 +1,24 @@
+/target/
+**/*.rs.bk
+*.pdb
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+*.class
+*.o
+*.obj
+.DS_Store
+bindings/js/node_modules/
+.env
+.env.*
+!.env.example
+# Large downloaded third-party PDFs/books remain local research artifacts
+research/papers/*.pdf
+research/papers/split/*.pdf
+research/books/*.pdf
+research/books/excerpts/*.pdf
+research/books/galbraith/*.pdf
+research/rfcs/*.txt

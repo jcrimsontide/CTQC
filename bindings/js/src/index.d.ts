@@ -1,0 +1,232 @@
+/** Fixed private seed size in bytes for both KEM and signature seeds. */
+export const SEED_BYTES: 64;
+
+/** Frozen CTAI-PQ-ENV v1 cryptographic suite identifiers (`0x0101..0x0301`). */
+export declare const Suite: Readonly<{
+  readonly SOVEREIGN_MAX_HQC: 0x0101;
+  readonly SOVEREIGN_MAX_FRODO: 0x0102;
+  readonly SOVEREIGN_BALANCED: 0x0103;
+  readonly INTEROP_XWING: 0x0201;
+  readonly CNSA2_STRICT: 0x0301;
+  readonly DEFAULT: 0x0102;
+}>;
+
+export type SuiteId = (typeof Suite)[keyof typeof Suite];
+
+/** Symmetric security policy presets enforced on both seal and open. */
+export declare const Policy: Readonly<{
+  readonly SOVEREIGN_MAX: 0;
+  readonly SOVEREIGN_MAX_NON_LATTICE: 1;
+  readonly INTEROP_XWING: 2;
+  readonly CNSA2_STRICT_OPT_IN: 3;
+  readonly SOVEREIGN_BALANCED_NON_MRAE: 4;
+}>;
+
+export type PolicyPreset = (typeof Policy)[keyof typeof Policy];
+
+/** Recipient slot identification mode for `0x02 MultiRecip` envelopes. */
+export declare const RecipientMode: Readonly<{
+  readonly ROUTING_HINT: 0;
+  readonly ANONYMOUS: 1;
+}>;
+
+export type RecipientModeValue = (typeof RecipientMode)[keyof typeof RecipientMode];
+
+/** Wire envelope type identifiers (`0x01..0x04`). */
+export declare const EnvelopeType: Readonly<{
+  readonly SINGLE_RECIP: 0x01;
+  readonly MULTI_RECIP: 0x02;
+  readonly SIGNED: 0x03;
+  readonly STREAM_CHUNK: 0x04;
+}>;
+
+export type EnvelopeTypeCode = (typeof EnvelopeType)[keyof typeof EnvelopeType];
+
+/** Wire header flags (`CTAI-PQ-ENV v1`). */
+export declare const EnvelopeFlags: Readonly<{
+  readonly NONE: 0x0000;
+  readonly DETACHED_SIG: 0x0001;
+  readonly ATTACHED_SIG: 0x0004;
+}>;
+
+/** Status codes matching `bindings/c/ctai.h` and Rust `CtaiError`. */
+export declare const Status: Readonly<{
+  readonly OK: 0;
+  readonly AUTHENTICATION_FAILED: -1;
+  readonly POLICY_VIOLATION: -2;
+  readonly KEY_EPOCH_EXPIRED: -3;
+  readonly MALFORMED_HEADER: -4;
+  readonly INVALID_KEY_LENGTH: -5;
+  readonly STREAM_STATE_VIOLATION: -6;
+  readonly ENTROPY_FAILURE: -7;
+  readonly FAULT_DETECTED: -8;
+  readonly NULL_POINTER: -9;
+  readonly INVALID_ARGUMENT: -10;
+  readonly INTERNAL_PANIC: -11;
+}>;
+
+export type StatusCode = (typeof Status)[keyof typeof Status];
+
+export type ByteInput = Uint8Array | ArrayBuffer | string;
+
+export declare function statusMessage(code: number): string;
+
+/** Cryptographically overwrites a `Uint8Array` buffer with zeros in-place. */
+export declare function zeroize(bytes: Uint8Array): void;
+
+export declare class CtaiError extends Error {
+  readonly code: number;
+  readonly statusName: string;
+  constructor(code: number, message?: string);
+}
+
+export interface KeygenOptions {
+  suite?: SuiteId;
+  epoch?: number;
+}
+
+export interface KemKeypair {
+  seed: Uint8Array;
+  ek: Uint8Array;
+  suite: SuiteId;
+  epoch: number;
+  zeroize(): void;
+}
+
+export interface SigKeypair {
+  seed: Uint8Array;
+  vk: Uint8Array;
+  suite: SuiteId;
+  epoch: number;
+  zeroize(): void;
+}
+
+export interface PolicyOptions {
+  suite?: SuiteId;
+  policy?: PolicyPreset;
+  minEpoch?: number;
+}
+
+export interface SealOptions extends PolicyOptions {
+  recipientEk: Uint8Array;
+  plaintext: ByteInput;
+  aad?: ByteInput | null;
+  senderSeed?: Uint8Array | null;
+  senderEpoch?: number;
+  requireSenderSignature?: boolean;
+}
+
+export interface OpenOptions extends PolicyOptions {
+  recipientSeed: Uint8Array;
+  recipientEpoch?: number;
+  envelope: Uint8Array;
+  aad?: ByteInput | null;
+  expectedSenderVk?: Uint8Array | null;
+  requireSenderSignature?: boolean;
+}
+
+export interface MultiSealOptions extends PolicyOptions {
+  recipientEks: ReadonlyArray<Uint8Array>;
+  mode?: RecipientModeValue;
+  plaintext: ByteInput;
+  aad?: ByteInput | null;
+  senderSeed?: Uint8Array | null;
+  senderEpoch?: number;
+  requireSenderSignature?: boolean;
+}
+
+export interface MultiOpenOptions extends OpenOptions {}
+
+export interface SignOptions extends PolicyOptions {
+  senderSeed: Uint8Array;
+  senderEpoch?: number;
+  message: ByteInput;
+  aad?: ByteInput | null;
+  detached?: boolean;
+}
+
+export interface VerifyOptions extends PolicyOptions {
+  senderVk: Uint8Array;
+  envelope: Uint8Array;
+  detachedMessage?: ByteInput | null;
+  aad?: ByteInput | null;
+}
+
+export interface StreamSealerOptions extends PolicyOptions {
+  recipientEk: Uint8Array;
+  aad?: ByteInput | null;
+  /** Must be `false` or omitted (`0x04 StreamChunk` has no sender signature; `true` fails closed with `POLICY_VIOLATION`). */
+  requireSenderSignature?: boolean;
+}
+
+export interface StreamOpenerOptions extends PolicyOptions {
+  recipientSeed: Uint8Array;
+  recipientEpoch?: number;
+  aad?: ByteInput | null;
+  /** Must be `false` or omitted (`0x04 StreamChunk` has no sender signature; `true` fails closed with `POLICY_VIOLATION`). */
+  requireSenderSignature?: boolean;
+}
+
+export interface HeaderInfo {
+  suite: SuiteId;
+  envelopeType: EnvelopeTypeCode;
+  flags: number;
+  keyEpoch: number;
+}
+
+/**
+ * Conditional `[Symbol.dispose]()` support when `Symbol.dispose` (`ESNext.Disposable`)
+ * is enabled in the consumer's TypeScript `lib`, while staying compatible with standard
+ * `ES2022` / `DOM` `lib` configs.
+ */
+type MaybeDisposable = SymbolConstructor extends { readonly dispose: infer S }
+  ? { [K in S & symbol]: () => void }
+  : unknown;
+
+/**
+ * Stateful `0x04 StreamChunk` sealer.
+ *
+ * Also implements `[Symbol.dispose]()` (or `Symbol.for('Symbol.dispose')` fallback)
+ * at runtime for Explicit Resource Management (`using`).
+ */
+export type StreamSealer = {
+  sealChunk(plaintext: ByteInput, isFinal?: boolean): Uint8Array;
+  close(): void;
+} & MaybeDisposable;
+
+/**
+ * Stateful `0x04 StreamChunk` opener.
+ *
+ * Also implements `[Symbol.dispose]()` (or `Symbol.for('Symbol.dispose')` fallback)
+ * at runtime for Explicit Resource Management (`using`).
+ */
+export type StreamOpener = {
+  openChunk(chunk: Uint8Array): Uint8Array;
+  finish(): void;
+  close(): void;
+} & MaybeDisposable;
+
+export interface CtaiClient {
+  readonly version: string;
+  kemKeygen(options?: KeygenOptions): KemKeypair;
+  sigKeygen(options?: KeygenOptions): SigKeypair;
+  seal(options: SealOptions): Uint8Array;
+  open(options: OpenOptions): Uint8Array;
+  multiSeal(options: MultiSealOptions): Uint8Array;
+  multiOpen(options: MultiOpenOptions): Uint8Array;
+  sign(options: SignOptions): Uint8Array;
+  verify(options: VerifyOptions): Uint8Array;
+  createStreamSealer(options: StreamSealerOptions): StreamSealer;
+  createStreamOpener(options: StreamOpenerOptions): StreamOpener;
+  inspectHeader(envelope: Uint8Array): HeaderInfo;
+}
+
+export type WasmSource = Uint8Array | ArrayBuffer | ArrayBufferView | URL | string;
+
+/**
+ * Loads and instantiates the `ctai_wasm` WebAssembly module and returns a CTAI SDK instance.
+ *
+ * In Node.js, `source` may be omitted (auto-resolves `CTAI_WASM_PATH` or the workspace release
+ * `ctai_wasm.wasm`). In browsers, pass a `URL`, path string, `ArrayBuffer`, or `Uint8Array`.
+ */
+export declare function initCtai(source?: WasmSource): Promise<CtaiClient>;

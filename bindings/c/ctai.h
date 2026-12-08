@@ -1,0 +1,349 @@
+/**
+ * @file ctai.h
+ * @brief Stable C99/C++17 Foreign Function Interface for CTQC (0.2.0-alpha.1).
+ *
+ * Anti-monoculture post-quantum encryption in pure, memory-safe Rust —
+ * built with love in Kingston, Jamaica by CrimsontideAI Limited.
+ *
+ * Dual-licensed under Apache-2.0 OR MIT.
+ *
+ * Memory & Zeroization Contract:
+ *   - Every function returning heap-allocated bytes fills a `CtaiBuffer`
+ *     (`ptr`, `len`, `cap`). Callers MUST release every non-empty buffer via
+ *     `ctai_buffer_free(&buf)`, which cryptographically zeroizes `[0..cap]`
+ *     before deallocating.
+ *   - Required key pointers (`recipient_ek`, `sender_vk`, `recipient_eks` and
+ *     each `CtaiByteSlice.ptr` inside `recipient_eks`, as well as 64-byte
+ *     `*_sk_seed` / `out_sk_seed` pointers) MUST be non-`NULL`; passing `NULL`
+ *     (even with `len == 0`) returns `CTAI_ERR_NULL_POINTER` (`-9`).
+ *   - Passing `(NULL, 0)` for data/payload slice arguments (`plaintext`, `aad`,
+ *     `message`, `envelope`, `chunk`) is valid and treated as `&[]`.
+ *     Passing `(NULL, >0)` returns `CTAI_ERR_NULL_POINTER`.
+ *   - For `*_opt` slice parameters (`expected_sender_vk_opt`,
+ *     `detached_msg_opt`): `(NULL, 0)` means `None` / absent, whereas
+ *     `(non_null_ptr, 0)` means `Some(&[])` (e.g. verifying a detached
+ *     signature over an empty 0-byte message). Passing `(NULL, >0)` returns
+ *     `CTAI_ERR_NULL_POINTER`.
+ *   - For `sender_sk_seed_opt`: `NULL` means `None` (unsigned); non-`NULL`
+ *     must point to 64 readable bytes.
+ *   - No Rust panic can ever unwind across this ABI; every entry point catches
+ *     panics and returns `CTAI_ERR_INTERNAL_PANIC`.
+ */
+
+#ifndef CTQC_H
+#define CTQC_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* --------------------------------------------------------------------------
+ * Suite Identifiers (CTAI-PQ-ENV v1)
+ * -------------------------------------------------------------------------- */
+
+/** 0x0101: X448 + ML-KEM-1024 + HQC-256 | ML-DSA-87 + SLH-DSA-256s | AES-256-GCM-SIV + RtC-384 */
+#define CTAI_SUITE_SOVEREIGN_MAX_HQC      ((uint16_t)0x0101u)
+/** 0x0102 (Interim Default): X448 + ML-KEM-1024 + FrodoKEM-1344-SHAKE | ML-DSA-87 + SLH-DSA-256f | XChaCha20-SIV + RtC-384 */
+#define CTAI_SUITE_SOVEREIGN_MAX_FRODO    ((uint16_t)0x0102u)
+/** 0x0103: X25519 + ML-KEM-1024 + HQC-256 | ML-DSA-87 + Ed25519 | XChaCha20-Poly1305 + RtC-384 (Explicitly Non-MRAE) */
+#define CTAI_SUITE_SOVEREIGN_BALANCED     ((uint16_t)0x0103u)
+/** 0x0201: IETF X-Wing (draft-11) | RFC 10073 ML-DSA-65 + Ed25519 | AES-256-GCM-SIV + RtC-384 */
+#define CTAI_SUITE_INTEROP_XWING          ((uint16_t)0x0201u)
+/** 0x0301 (Opt-In): NSA CNSA 2.0 Strict — ML-KEM-1024 | ML-DSA-87 | AES-256-GCM (MultiRecip forbidden) */
+#define CTAI_SUITE_CNSA2_STRICT           ((uint16_t)0x0301u)
+
+/** Default sovereign suite identifier (interim 0x0102). */
+#define CTAI_SUITE_DEFAULT                CTAI_SUITE_SOVEREIGN_MAX_FRODO
+
+/* --------------------------------------------------------------------------
+ * Policy Presets
+ * -------------------------------------------------------------------------- */
+
+/** Interim default sovereign policy: accepts 0x0102 and 0x0101; rejects 0x0201, 0x0103, 0x0301. */
+#define CTAI_POLICY_SOVEREIGN_MAX               ((uint32_t)0u)
+/** Strict non-lattice PQ policy: accepts 0x0101; rejects 0x0102, 0x0201, 0x0103, 0x0301. */
+#define CTAI_POLICY_SOVEREIGN_MAX_NON_LATTICE   ((uint32_t)1u)
+/** Explicit IETF interop policy: accepts 0x0201 (and stronger MRAE suites). */
+#define CTAI_POLICY_INTEROP_XWING               ((uint32_t)2u)
+/** Explicit NSA CNSA 2.0 opt-in policy: permits 0x0301. */
+#define CTAI_POLICY_CNSA2_STRICT_OPT_IN         ((uint32_t)3u)
+/** Explicit non-MRAE opt-in policy: permits 0x0103 (CTAI-Sovereign-Balanced). */
+#define CTAI_POLICY_SOVEREIGN_BALANCED_NON_MRAE ((uint32_t)4u)
+
+/* --------------------------------------------------------------------------
+ * Multi-Recipient Modes & Envelope Types
+ * -------------------------------------------------------------------------- */
+
+#define CTAI_RECIPIENT_ROUTING_HINT ((uint32_t)0u)
+#define CTAI_RECIPIENT_ANONYMOUS    ((uint32_t)1u)
+
+#define CTAI_ENV_SINGLE_RECIP       ((uint8_t)0x01u)
+#define CTAI_ENV_MULTI_RECIP        ((uint8_t)0x02u)
+#define CTAI_ENV_SIGNED             ((uint8_t)0x03u)
+#define CTAI_ENV_STREAM_CHUNK       ((uint8_t)0x04u)
+
+#define CTAI_FLAG_ATTACHED_SIG      ((uint16_t)0x0004u)
+#define CTAI_FLAG_DETACHED_SIG      ((uint16_t)0x0001u)
+
+/** Fixed private seed length in bytes for both KEM and signature seeds. */
+#define CTAI_SEED_BYTES             ((size_t)64u)
+
+/* --------------------------------------------------------------------------
+ * Status Codes (1-to-1 with Rust `CtaiError`)
+ * -------------------------------------------------------------------------- */
+
+#define CTAI_OK                          ((int32_t)0)
+#define CTAI_ERR_AUTHENTICATION_FAILED   ((int32_t)-1)
+#define CTAI_ERR_POLICY_VIOLATION        ((int32_t)-2)
+#define CTAI_ERR_KEY_EPOCH_EXPIRED       ((int32_t)-3)
+#define CTAI_ERR_MALFORMED_HEADER        ((int32_t)-4)
+#define CTAI_ERR_INVALID_KEY_LENGTH      ((int32_t)-5)
+#define CTAI_ERR_STREAM_STATE_VIOLATION  ((int32_t)-6)
+#define CTAI_ERR_ENTROPY_FAILURE         ((int32_t)-7)
+#define CTAI_ERR_FAULT_DETECTED          ((int32_t)-8)
+#define CTAI_ERR_NULL_POINTER            ((int32_t)-9)
+#define CTAI_ERR_INVALID_ARGUMENT        ((int32_t)-10)
+#define CTAI_ERR_INTERNAL_PANIC          ((int32_t)-11)
+
+/* --------------------------------------------------------------------------
+ * ABI Data Types
+ * -------------------------------------------------------------------------- */
+
+/** Heap-owned byte buffer allocated by Rust. Must be freed via `ctai_buffer_free`. */
+typedef struct CtaiBuffer {
+    uint8_t *ptr;
+    size_t len;
+    size_t cap;
+} CtaiBuffer;
+
+/** Non-owning read-only byte slice passed into FFI calls (e.g., recipient EK array). */
+typedef struct CtaiByteSlice {
+    const uint8_t *ptr;
+    size_t len;
+} CtaiByteSlice;
+
+/** Symmetric minimum security policy enforced on both seal and open. */
+typedef struct CtaiPolicy {
+    uint32_t preset;
+    uint32_t min_key_epoch;
+    uint8_t require_sender_signature;
+    uint8_t _reserved[3];
+} CtaiPolicy;
+
+/** Parsed cleartext header metadata from `ctai_inspect_header`. */
+typedef struct CtaiHeaderInfo {
+    uint16_t suite_id;
+    uint8_t envelope_type;
+    uint8_t _pad0;
+    uint16_t flags;
+    uint16_t _pad1;
+    uint32_t key_epoch;
+} CtaiHeaderInfo;
+
+/** Opaque stateful stream sealer handle (`0x04 StreamChunk`). */
+typedef struct CtaiStreamSealer CtaiStreamSealer;
+
+/** Opaque stateful stream opener handle (`0x04 StreamChunk`). */
+typedef struct CtaiStreamOpener CtaiStreamOpener;
+
+/* --------------------------------------------------------------------------
+ * Metadata & Memory Lifecycle
+ * -------------------------------------------------------------------------- */
+
+/** Returns a static NUL-terminated library version string (e.g. "0.2.0-alpha.1"). */
+const char *ctai_version(void);
+
+/** Returns a static NUL-terminated human-readable description of a status code. */
+const char *ctai_status_message(int32_t status);
+
+/**
+ * Cryptographically zeroizes `[0..buf->cap]` and frees `buf->ptr`.
+ * Resets `buf` to `{ NULL, 0, 0 }`. Safe to call on NULL or already-freed buffers.
+ */
+void ctai_buffer_free(CtaiBuffer *buf);
+
+/* --------------------------------------------------------------------------
+ * Key Generation
+ * -------------------------------------------------------------------------- */
+
+/**
+ * Generates a fresh 64-byte KEM private seed (from OS entropy via `CtaiDrbg`)
+ * and derives its canonical wire `EncapsulationKey` bound to `key_epoch`.
+ */
+int32_t ctai_kem_keygen(
+    uint16_t suite_id,
+    uint32_t key_epoch,
+    uint8_t out_sk_seed[64],
+    CtaiBuffer *out_ek
+);
+
+/**
+ * Generates a fresh 64-byte signing private seed (from OS entropy via `CtaiDrbg`)
+ * and derives its canonical wire `VerifyingKey` bound to `key_epoch`.
+ */
+int32_t ctai_sig_keygen(
+    uint16_t suite_id,
+    uint32_t key_epoch,
+    uint8_t out_sk_seed[64],
+    CtaiBuffer *out_vk
+);
+
+/* --------------------------------------------------------------------------
+ * 0x01 Single-Recipient Sealed Envelope (with optional inner StE signature)
+ * -------------------------------------------------------------------------- */
+
+int32_t ctai_seal(
+    uint16_t suite_id,
+    const CtaiPolicy *policy,
+    const uint8_t *recipient_ek,
+    size_t recipient_ek_len,
+    const uint8_t *sender_sk_seed_opt,
+    uint32_t sender_epoch,
+    const uint8_t *plaintext,
+    size_t plaintext_len,
+    const uint8_t *aad,
+    size_t aad_len,
+    CtaiBuffer *out_envelope
+);
+
+int32_t ctai_open(
+    uint16_t suite_id,
+    const CtaiPolicy *policy,
+    const uint8_t *recipient_sk_seed,
+    uint32_t recipient_epoch,
+    const uint8_t *expected_sender_vk_opt,
+    size_t expected_sender_vk_len,
+    const uint8_t *envelope,
+    size_t envelope_len,
+    const uint8_t *aad,
+    size_t aad_len,
+    CtaiBuffer *out_plaintext
+);
+
+/* --------------------------------------------------------------------------
+ * 0x02 Multi-Recipient Broadcast Envelope (RoutingHint & Anonymous)
+ * -------------------------------------------------------------------------- */
+
+int32_t ctai_multi_seal(
+    uint16_t suite_id,
+    const CtaiPolicy *policy,
+    const CtaiByteSlice *recipient_eks,
+    size_t recipient_count,
+    uint32_t recipient_mode,
+    const uint8_t *sender_sk_seed_opt,
+    uint32_t sender_epoch,
+    const uint8_t *plaintext,
+    size_t plaintext_len,
+    const uint8_t *aad,
+    size_t aad_len,
+    CtaiBuffer *out_envelope
+);
+
+int32_t ctai_multi_open(
+    uint16_t suite_id,
+    const CtaiPolicy *policy,
+    const uint8_t *recipient_sk_seed,
+    uint32_t recipient_epoch,
+    const uint8_t *expected_sender_vk_opt,
+    size_t expected_sender_vk_len,
+    const uint8_t *envelope,
+    size_t envelope_len,
+    const uint8_t *aad,
+    size_t aad_len,
+    CtaiBuffer *out_plaintext
+);
+
+/* --------------------------------------------------------------------------
+ * 0x03 Standalone Signed Envelope (Attached & Detached)
+ * -------------------------------------------------------------------------- */
+
+int32_t ctai_sign(
+    uint16_t suite_id,
+    const CtaiPolicy *policy,
+    const uint8_t *sender_sk_seed,
+    uint32_t sender_epoch,
+    const uint8_t *message,
+    size_t message_len,
+    const uint8_t *aad,
+    size_t aad_len,
+    uint8_t detached,
+    CtaiBuffer *out_envelope
+);
+
+int32_t ctai_verify(
+    uint16_t suite_id,
+    const CtaiPolicy *policy,
+    const uint8_t *sender_vk,
+    size_t sender_vk_len,
+    const uint8_t *envelope,
+    size_t envelope_len,
+    const uint8_t *detached_msg_opt,
+    size_t detached_msg_len,
+    const uint8_t *aad,
+    size_t aad_len,
+    CtaiBuffer *out_message_opt
+);
+
+/* --------------------------------------------------------------------------
+ * 0x04 Stateful Streaming AEAD (`StreamSealer` / `StreamOpener`)
+ * -------------------------------------------------------------------------- */
+
+int32_t ctai_stream_sealer_new(
+    uint16_t suite_id,
+    const CtaiPolicy *policy,
+    const uint8_t *recipient_ek,
+    size_t recipient_ek_len,
+    const uint8_t *aad,
+    size_t aad_len,
+    CtaiStreamSealer **out_sealer
+);
+
+int32_t ctai_stream_sealer_seal_chunk(
+    CtaiStreamSealer *sealer,
+    const uint8_t *plaintext,
+    size_t plaintext_len,
+    uint8_t is_final,
+    CtaiBuffer *out_chunk
+);
+
+void ctai_stream_sealer_free(CtaiStreamSealer *sealer);
+
+int32_t ctai_stream_opener_new(
+    uint16_t suite_id,
+    const CtaiPolicy *policy,
+    const uint8_t *recipient_sk_seed,
+    uint32_t recipient_epoch,
+    const uint8_t *aad,
+    size_t aad_len,
+    CtaiStreamOpener **out_opener
+);
+
+int32_t ctai_stream_opener_open_chunk(
+    CtaiStreamOpener *opener,
+    const uint8_t *chunk,
+    size_t chunk_len,
+    CtaiBuffer *out_plaintext
+);
+
+int32_t ctai_stream_opener_finish(CtaiStreamOpener *opener);
+
+void ctai_stream_opener_free(CtaiStreamOpener *opener);
+
+/* --------------------------------------------------------------------------
+ * Header Inspection (Cleartext Metadata Only — Unauthenticated Until Opened)
+ * -------------------------------------------------------------------------- */
+
+int32_t ctai_inspect_header(
+    const uint8_t *envelope,
+    size_t envelope_len,
+    CtaiHeaderInfo *out_info
+);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* CTQC_H */

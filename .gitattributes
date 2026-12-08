@@ -1,0 +1,4 @@
+# Pin shell scripts and ProVerif formal models to LF so CI scripts execute
+# cleanly on Linux and attested SHA-256 digests match across Windows/macOS/Linux.
+*.sh text eol=lf
+*.pv text eol=lf

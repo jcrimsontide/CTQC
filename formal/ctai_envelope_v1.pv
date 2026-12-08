@@ -1,0 +1,882 @@
+(* ========================================================================== *)
+(* CTAI-PostQuantum v0.1.1 Symbolic Formal Model (ProVerif 2.05)              *)
+(*                                                                            *)
+(* Normative correspondence with crates/ctai-envelope/src/:                   *)
+(*   - wire.rs, single.rs, multi.rs, stream.rs (SPEC.md §2.2-§2.6 & §5)       *)
+(*                                                                            *)
+(* Verifies:                                                                  *)
+(*   Q1. CTAI-KEM-COMB-v1 (k-1)-component compromise secrecy:                 *)
+(*       - 0x0101: HQC-256 survives (X448 + ML-KEM-1024 leaked)               *)
+(*       - 0x0101: ML-KEM-1024 survives (X448 + HQC-256 leaked)               *)
+(*       - 0x0101: X448 survives (ML-KEM-1024 + HQC-256 leaked)               *)
+(*       - 0x0102: FrodoKEM-1344 survives (X448 + ML-KEM-1024 leaked)         *)
+(*   Q2. Confidentiality of honest SingleRecip StE (Alice -> Bob) & real      *)
+(*       honest 2-recipient MultiRecip (0x02, Alice -> {Bob, Charlie})        *)
+(*       against external Dolev-Yao attacker + explicit Mallory               *)
+(*   Q3. Suite downgrade immunity under MinimumPolicy::sovereign_max          *)
+(*       (accepts only SUITE_0101 / SUITE_0102, never SUITE_0301)             *)
+(*   Q4. Key-epoch retirement (EPOCH_RETIRED never accepted even if leaked)   *)
+(*   Q5. Multi-principal SingleRecip StE (CTAI-STE-v2 inside AEAD) injective  *)
+(*       correspondence under 1-of-2 dual-PQC signature compromise AND        *)
+(*       explicit attacker principal Mallory (with leaked keys + valid        *)
+(*       Alice->Mallory envelopes), plus authorship-hijacking immunity        *)
+(*   Q6. Multi-principal MultiRecip (0x02) StE correspondence even when       *)
+(*       compromised co-recipient Mallory knows shared DEK (defeating         *)
+(*       ext_aad swap, recipient substitution, slot drop, & inner reorder)    *)
+(*   Q7. Stateful 0x04 StreamChunk (seq=0,is_final=0 -> seq=1,is_final=1)     *)
+(*       chunk confidentiality, monotonic order, cross-stream anti-splicing,  *)
+(*       and finish() truncation integrity                                    *)
+(*                                                                            *)
+(* Run: proverif formal/ctai_envelope_v1.pv                                   *)
+(* ========================================================================== *)
+
+set ignoreTypes = false.
+
+(* --- Network Channel (Dolev-Yao Adversary) --- *)
+free c: channel.
+
+(* --- Domain Types --- *)
+type suite_id.
+type env_type.
+type epoch.
+type flags_t.
+type kem_sk.
+type kem_pk.
+type kem_ct.
+type kem_ss.
+type sig_sk.
+type sig_pk.
+type sig_val.
+type sym_key.
+type nonce_t.
+type digest_t.
+type aad_t.
+type msg_t.
+type stream_id_t.
+type seq_t.
+type final_t.
+
+(* --- Frozen Protocol Constants (SPEC.md §2.1 & §2.6) --- *)
+const SUITE_0101: suite_id.      (* CTAI-Sovereign-Max-HQC *)
+const SUITE_0102: suite_id.      (* CTAI-Sovereign-Max-Frodo *)
+const SUITE_0301: suite_id.      (* CNSA-2.0-Strict (rejected by SovereignMax) *)
+
+const ENV_SINGLE: env_type.      (* 0x01 *)
+const ENV_MULTI: env_type.       (* 0x02 *)
+const ENV_STREAM: env_type.      (* 0x04 *)
+
+const EPOCH_RETIRED: epoch.      (* Retired epoch < min_key_epoch *)
+const EPOCH_ACTIVE: epoch.       (* Active epoch >= min_key_epoch *)
+
+const FLAGS_NONE: flags_t.       (* 0x0000 *)
+const FLAGS_ATTACHED: flags_t.   (* 0x0004 = bit2 *)
+
+const SEQ_0: seq_t.
+const SEQ_1: seq_t.
+
+const IS_FINAL_FALSE: final_t.   (* 0x00 *)
+const IS_FINAL_TRUE: final_t.    (* 0x01 *)
+
+const ANON_RECIP_TAG: bitstring. (* 0x00^16 *)
+
+const ALG_X448: bitstring.
+const ALG_MLKEM1024: bitstring.
+const ALG_HQC256: bitstring.
+const ALG_FRODO1344: bitstring.
+
+const DOM_ENV_SIG: bitstring.    (* "CTAI-ENV-SIG-v1" *)
+
+(* --- Secret Payloads for Secrecy Queries --- *)
+free secret_survive_hqc: msg_t [private].
+free secret_survive_mlkem: msg_t [private].
+free secret_survive_x448: msg_t [private].
+free secret_survive_frodo: msg_t [private].
+free secret_single_alice_bob: msg_t [private].
+free secret_multi_honest: msg_t [private].
+free secret_stream_m0: msg_t [private].
+free secret_stream_m1: msg_t [private].
+
+(* --- Type Embedding for Typed Inner Plaintexts --- *)
+fun msg_to_bits(msg_t): bitstring [data].
+
+(* --- Component KEM 1: X448 DH-KEM (0x0002) --- *)
+fun pk1(kem_sk): kem_pk.
+fun enc1(kem_pk, bitstring): kem_ct.
+fun ss1(kem_pk, bitstring): kem_ss.
+reduc forall sk: kem_sk, r: bitstring;
+    dec1(sk, enc1(pk1(sk), r)) = ss1(pk1(sk), r).
+
+(* --- Component KEM 2: ML-KEM-1024 (0x0011) --- *)
+fun pk2(kem_sk): kem_pk.
+fun enc2(kem_pk, bitstring): kem_ct.
+fun ss2(kem_pk, bitstring): kem_ss.
+reduc forall sk: kem_sk, r: bitstring;
+    dec2(sk, enc2(pk2(sk), r)) = ss2(pk2(sk), r).
+
+(* --- Component KEM 3: HQC-256 (0x0020) --- *)
+fun pk3(kem_sk): kem_pk.
+fun enc3(kem_pk, bitstring): kem_ct.
+fun ss3(kem_pk, bitstring): kem_ss.
+reduc forall sk: kem_sk, r: bitstring;
+    dec3(sk, enc3(pk3(sk), r)) = ss3(pk3(sk), r).
+
+(* --- Component KEM 4: FrodoKEM-1344-SHAKE (0x0021) --- *)
+fun pk4(kem_sk): kem_pk.
+fun enc4(kem_pk, bitstring): kem_ct.
+fun ss4(kem_pk, bitstring): kem_ss.
+reduc forall sk: kem_sk, r: bitstring;
+    dec4(sk, enc4(pk4(sk), r)) = ss4(pk4(sk), r).
+
+(* --- Epoch-Bound Public Key Digests (keys.rs / kem_combiner.rs) --- *)
+fun sha3_pk(bitstring, epoch, kem_pk): digest_t.
+fun sha3_pkb(suite_id, epoch, digest_t, digest_t, digest_t): digest_t.
+fun sha3_sigpk(suite_id, epoch, sig_pk, sig_pk): digest_t.
+
+(* --- Two-Stage CTAI-KEM-COMB-v1 (SPEC.md §2.2) --- *)
+fun kmac_split(kem_ss, bitstring, bitstring): bitstring.
+fun s_xor_3(bitstring, bitstring, bitstring): bitstring.
+fun shake_bind(bitstring, bitstring): sym_key.
+
+(* --- Domain-Separated Subkey Derivation --- *)
+fun kdf_subkey(sym_key, suite_id, env_type, digest_t, epoch): sym_key.
+fun kdf_dekwrap(sym_key, suite_id, digest_t, digest_t, nonce_t): sym_key.
+fun kdf_cnsa2(kem_ss, env_type, epoch, kem_pk, kem_ct): sym_key.
+fun sha3_hdr(suite_id, env_type, epoch, flags_t): digest_t.
+fun kmac_recip_id(digest_t, nonce_t): bitstring.
+
+(* --- Bellare-Hoang §7 RtC CMT-4 AEAD & CNSA AES-GCM (rtc_cmt4.rs) --- *)
+fun a_canon(bitstring, aad_t): bitstring.
+fun aead_ct(sym_key, suite_id, nonce_t, bitstring, bitstring): bitstring.
+fun aead_tbase(sym_key, suite_id, nonce_t, bitstring, bitstring): bitstring.
+fun kmac_rtc(sym_key, suite_id, nonce_t, bitstring, bitstring): bitstring.
+
+reduc forall k: sym_key, s: suite_id, n: nonce_t, a: bitstring, m: bitstring;
+    rtc_open(
+        k, s, n, a,
+        aead_ct(k, s, n, a, m),
+        aead_tbase(k, s, n, a, m),
+        kmac_rtc(k, s, n, a, aead_tbase(k, s, n, a, m))
+    ) = m.
+
+reduc forall k: sym_key, n: nonce_t, a: bitstring, m: bitstring;
+    gcm_open(
+        k, n, a,
+        aead_ct(k, SUITE_0301, n, a, m),
+        aead_tbase(k, SUITE_0301, n, a, m)
+    ) = m.
+
+(* --- MultiRecip Non-Circular XChaCha20-SIV DEK Wrap (rtc_cmt4.rs / xchacha_siv.rs) --- *)
+fun wrap_nonce(sym_key, digest_t, digest_t, nonce_t): nonce_t.
+fun wrap_dek(suite_id, sym_key, nonce_t, digest_t, digest_t, nonce_t, sym_key): bitstring.
+reduc forall s: suite_id, kek: sym_key, hd: digest_t, pkb: digest_t, an: nonce_t, dek: sym_key;
+    unwrap_dek(
+        s, kek,
+        wrap_nonce(kek, hd, pkb, an),
+        hd, pkb, an,
+        wrap_dek(s, kek, wrap_nonce(kek, hd, pkb, an), hd, pkb, an, dek)
+    ) = dek.
+
+(* --- Composite Dual-PQC Signatures: CTAI-SIG-COMB-v1 (sig_combiner.rs) --- *)
+fun spk_mldsa(sig_sk): sig_pk.
+fun spk_slhdsa(sig_sk): sig_pk.
+fun ctx_alg(suite_id): bitstring.
+fun m_prime(bitstring, suite_id, digest_t, digest_t): bitstring.
+fun sig_mldsa(sig_sk, bitstring, bitstring): sig_val.
+fun sig_slhdsa(sig_sk, bitstring, bitstring): sig_val.
+
+reduc forall sk: sig_sk, ctx: bitstring, mp: bitstring;
+    ver_mldsa(spk_mldsa(sk), ctx, mp, sig_mldsa(sk, ctx, mp)) = true.
+
+reduc forall sk: sig_sk, ctx: bitstring, mp: bitstring;
+    ver_slhdsa(spk_slhdsa(sk), ctx, mp, sig_slhdsa(sk, ctx, mp)) = true.
+
+(* --- Hardened StE Digests (wire.rs) --- *)
+fun sha3_recip_set2(digest_t, digest_t): digest_t.
+fun sha3_ste_v2(suite_id, env_type, epoch, digest_t, digest_t, aad_t, bitstring): digest_t.
+
+(* --- Security Events --- *)
+event SenderSealedSingle(suite_id, epoch, digest_t, digest_t, msg_t, aad_t).
+event RecipientAcceptedSingle(suite_id, epoch, msg_t).
+event RecipientAcceptedSignedSingle(suite_id, epoch, digest_t, digest_t, msg_t, aad_t).
+event RecipientAcceptedFromMallory(msg_t).
+
+event SenderSealedMulti(suite_id, digest_t, digest_t, msg_t, aad_t).
+event RecipientAcceptedSignedMulti(suite_id, digest_t, digest_t, msg_t, aad_t).
+event RecipientAcceptedMultiMember(suite_id, digest_t, digest_t, digest_t, msg_t, aad_t).
+
+event StreamSentComplete(stream_id_t, msg_t, msg_t).
+event StreamFinished(stream_id_t, msg_t, msg_t).
+
+(* --- Security Queries --- *)
+(* Q1: (k-1)-component compromise secrecy across all PQ + classical families *)
+query attacker(secret_survive_hqc).
+query attacker(secret_survive_mlkem).
+query attacker(secret_survive_x448).
+query attacker(secret_survive_frodo).
+
+(* Q2: Confidentiality of Alice->Bob SingleRecip StE & real honest MultiRecip *)
+query attacker(secret_single_alice_bob).
+query attacker(secret_multi_honest).
+
+(* Q3: Downgrade immunity (MinimumPolicy::sovereign_max never accepts SUITE_0301) *)
+query s: suite_id, e: epoch, m: msg_t;
+    event(RecipientAcceptedSingle(s, e, m)) ==> (s = SUITE_0101 || s = SUITE_0102).
+
+query s: suite_id, svk: digest_t, rsd: digest_t, m: msg_t, a: aad_t;
+    event(RecipientAcceptedSignedMulti(s, svk, rsd, m, a)) ==> (s = SUITE_0101 || s = SUITE_0102).
+
+(* Q4: Key-epoch retirement (EPOCH_RETIRED never accepted) *)
+query s: suite_id, e: epoch, m: msg_t;
+    event(RecipientAcceptedSingle(s, e, m)) ==> e = EPOCH_ACTIVE.
+
+(* Q5: Multi-principal injective correspondence for SingleRecip StE (under 1-of-2 sig leak + Mallory) *)
+query s: suite_id, ep: epoch, svk: digest_t, rpkb: digest_t, m: msg_t, a: aad_t;
+    inj-event(RecipientAcceptedSignedSingle(s, ep, svk, rpkb, m, a))
+    ==> inj-event(SenderSealedSingle(s, ep, svk, rpkb, m, a)).
+
+(* Q5b: Authorship-hijacking immunity: Mallory cannot claim authorship of Alice's secret to Bob *)
+query event(RecipientAcceptedFromMallory(secret_single_alice_bob)) ==> false.
+
+(* Q6: Multi-principal MultiRecip StE correspondence (even when Mallory knows shared DEK!) *)
+query s: suite_id, svk: digest_t, rsd: digest_t, m: msg_t, a: aad_t;
+    inj-event(RecipientAcceptedSignedMulti(s, svk, rsd, m, a))
+    ==> inj-event(SenderSealedMulti(s, svk, rsd, m, a)).
+
+query s: suite_id, svk: digest_t, rpkb: digest_t, rsd: digest_t, m: msg_t, a: aad_t;
+    event(RecipientAcceptedMultiMember(s, svk, rpkb, rsd, m, a))
+    ==> event(SenderSealedMulti(s, svk, rsd, m, a)).
+
+(* Q7: 0x04 StreamChunk chunk secrecy, monotonic order, anti-splicing & truncation resistance *)
+query attacker(secret_stream_m0).
+query attacker(secret_stream_m1).
+
+query q_sid: stream_id_t, m1: msg_t;
+    inj-event(StreamFinished(q_sid, secret_stream_m0, m1))
+    ==> inj-event(StreamSentComplete(q_sid, secret_stream_m0, m1)).
+
+(* --- Helper Let-Processes for Hybrid KEM Encap / Decap --- *)
+let SealSingleStE0101(
+    ep: epoch,
+    r_pk1: kem_pk, r_pk2: kem_pk, r_pk3: kem_pk,
+    sender_ep: epoch,
+    s_sk_mldsa: sig_sk, s_sk_slhdsa: sig_sk,
+    payload: msg_t,
+    ext_aad: aad_t
+) =
+    let d1 = sha3_pk(ALG_X448, ep, r_pk1) in
+    let d2 = sha3_pk(ALG_MLKEM1024, ep, r_pk2) in
+    let d3 = sha3_pk(ALG_HQC256, ep, r_pk3) in
+    let pkb = sha3_pkb(SUITE_0101, ep, d1, d2, d3) in
+    let vk1 = spk_mldsa(s_sk_mldsa) in
+    let vk2 = spk_slhdsa(s_sk_slhdsa) in
+    let svk_dig = sha3_sigpk(SUITE_0101, sender_ep, vk1, vk2) in
+
+    new e1: bitstring; new e2: bitstring; new e3: bitstring;
+    new n: nonce_t;
+    let ct1 = enc1(r_pk1, e1) in
+    let ct2 = enc2(r_pk2, e2) in
+    let ct3 = enc3(r_pk3, e3) in
+    let transcript = (SUITE_0101, ep, ct1, d1, ct2, d2, ct3, d3) in
+    let t1 = kmac_split(ss1(r_pk1, e1), ALG_X448, transcript) in
+    let t2 = kmac_split(ss2(r_pk2, e2), ALG_MLKEM1024, transcript) in
+    let t3 = kmac_split(ss3(r_pk3, e3), ALG_HQC256, transcript) in
+    let ss_master = shake_bind(s_xor_3(t1, t2, t3), transcript) in
+    let k_root = kdf_subkey(ss_master, SUITE_0101, ENV_SINGLE, pkb, ep) in
+
+    (* Hardened StE: sign CTAI-STE-v2 BEFORE AEAD and pack sig inside AEAD plaintext *)
+    let m_bits = msg_to_bits(payload) in
+    let ste_dig = sha3_ste_v2(SUITE_0101, ENV_SINGLE, sender_ep, svk_dig, pkb, ext_aad, m_bits) in
+    let mp = m_prime(DOM_ENV_SIG, SUITE_0101, svk_dig, ste_dig) in
+    let ca = ctx_alg(SUITE_0101) in
+    let sm = sig_mldsa(s_sk_mldsa, ca, mp) in
+    let sh = sig_slhdsa(s_sk_slhdsa, ca, mp) in
+    let sig_bundle = (SUITE_0101, sender_ep, sm, sh) in
+    let inner_pt = (m_bits, sig_bundle) in
+
+    let wire_prefix = (SUITE_0101, ENV_SINGLE, ep, FLAGS_ATTACHED, ct1, ct2, ct3, n) in
+    let ac = a_canon(wire_prefix, ext_aad) in
+    let ct = aead_ct(k_root, SUITE_0101, n, ac, inner_pt) in
+    let tb = aead_tbase(k_root, SUITE_0101, n, ac, inner_pt) in
+    let p_cmt = kmac_rtc(k_root, SUITE_0101, n, ac, tb) in
+    event SenderSealedSingle(SUITE_0101, ep, svk_dig, pkb, payload, ext_aad);
+    out(c, (wire_prefix, ct, tb, p_cmt)).
+
+let SealSingleStE0102(
+    ep: epoch,
+    r_pk1: kem_pk, r_pk2: kem_pk, r_pk4: kem_pk,
+    sender_ep: epoch,
+    s_sk_mldsa: sig_sk, s_sk_slhdsa: sig_sk,
+    payload: msg_t,
+    ext_aad: aad_t
+) =
+    let d1 = sha3_pk(ALG_X448, ep, r_pk1) in
+    let d2 = sha3_pk(ALG_MLKEM1024, ep, r_pk2) in
+    let d4 = sha3_pk(ALG_FRODO1344, ep, r_pk4) in
+    let pkb = sha3_pkb(SUITE_0102, ep, d1, d2, d4) in
+    let vk1 = spk_mldsa(s_sk_mldsa) in
+    let vk2 = spk_slhdsa(s_sk_slhdsa) in
+    let svk_dig = sha3_sigpk(SUITE_0102, sender_ep, vk1, vk2) in
+
+    new e1: bitstring; new e2: bitstring; new e4: bitstring;
+    new n: nonce_t;
+    let ct1 = enc1(r_pk1, e1) in
+    let ct2 = enc2(r_pk2, e2) in
+    let ct4 = enc4(r_pk4, e4) in
+    let transcript = (SUITE_0102, ep, ct1, d1, ct2, d2, ct4, d4) in
+    let t1 = kmac_split(ss1(r_pk1, e1), ALG_X448, transcript) in
+    let t2 = kmac_split(ss2(r_pk2, e2), ALG_MLKEM1024, transcript) in
+    let t4 = kmac_split(ss4(r_pk4, e4), ALG_FRODO1344, transcript) in
+    let ss_master = shake_bind(s_xor_3(t1, t2, t4), transcript) in
+    let k_root = kdf_subkey(ss_master, SUITE_0102, ENV_SINGLE, pkb, ep) in
+
+    let m_bits = msg_to_bits(payload) in
+    let ste_dig = sha3_ste_v2(SUITE_0102, ENV_SINGLE, sender_ep, svk_dig, pkb, ext_aad, m_bits) in
+    let mp = m_prime(DOM_ENV_SIG, SUITE_0102, svk_dig, ste_dig) in
+    let ca = ctx_alg(SUITE_0102) in
+    let sm = sig_mldsa(s_sk_mldsa, ca, mp) in
+    let sh = sig_slhdsa(s_sk_slhdsa, ca, mp) in
+    let sig_bundle = (SUITE_0102, sender_ep, sm, sh) in
+    let inner_pt = (m_bits, sig_bundle) in
+
+    let wire_prefix = (SUITE_0102, ENV_SINGLE, ep, FLAGS_ATTACHED, ct1, ct2, ct4, n) in
+    let ac = a_canon(wire_prefix, ext_aad) in
+    let ct = aead_ct(k_root, SUITE_0102, n, ac, inner_pt) in
+    let tb = aead_tbase(k_root, SUITE_0102, n, ac, inner_pt) in
+    let p_cmt = kmac_rtc(k_root, SUITE_0102, n, ac, tb) in
+    event SenderSealedSingle(SUITE_0102, ep, svk_dig, pkb, payload, ext_aad);
+    out(c, (wire_prefix, ct, tb, p_cmt)).
+
+(* CNSA-2.0-Strict (0x0301) SingleRecip sender for downgrade-rejection test *)
+let SealSingleCnsa0301(
+    ep: epoch,
+    r_pk2: kem_pk,
+    s_sk_mldsa: sig_sk,
+    payload: msg_t,
+    ext_aad: aad_t
+) =
+    new e2: bitstring; new n: nonce_t;
+    let ct2 = enc2(r_pk2, e2) in
+    let k_enc = kdf_cnsa2(ss2(r_pk2, e2), ENV_SINGLE, ep, r_pk2, ct2) in
+    let d2 = sha3_pk(ALG_MLKEM1024, ep, r_pk2) in
+    let svk_dig = sha3_sigpk(SUITE_0301, ep, spk_mldsa(s_sk_mldsa), spk_mldsa(s_sk_mldsa)) in
+    let m_bits = msg_to_bits(payload) in
+    let ste_dig = sha3_ste_v2(SUITE_0301, ENV_SINGLE, ep, svk_dig, d2, ext_aad, m_bits) in
+    let mp = m_prime(DOM_ENV_SIG, SUITE_0301, svk_dig, ste_dig) in
+    let sm = sig_mldsa(s_sk_mldsa, ctx_alg(SUITE_0301), mp) in
+    let inner_pt = (m_bits, (SUITE_0301, ep, sm)) in
+    let wire_prefix = (SUITE_0301, ENV_SINGLE, ep, FLAGS_ATTACHED, ct2, n) in
+    let ac = a_canon(wire_prefix, ext_aad) in
+    let ct = aead_ct(k_enc, SUITE_0301, n, ac, inner_pt) in
+    let tb = aead_tbase(k_enc, SUITE_0301, n, ac, inner_pt) in
+    out(c, (wire_prefix, ct, tb)).
+
+(* Honest SingleRecip Opener enforcing MinimumPolicy::sovereign_max + StE *)
+let OpenSingleStE(
+    r_ep: epoch,
+    r_sk1: kem_sk, r_sk2: kem_sk, r_sk3: kem_sk, r_sk4: kem_sk,
+    sender_ep: epoch,
+    exp_vk1: sig_pk, exp_vk2: sig_pk,
+    ext_aad: aad_t,
+    is_mallory_sender: bool
+) =
+    in(c, (
+        (w_s: suite_id, w_et: env_type, w_ep: epoch, w_fl: flags_t,
+         w_ct1: kem_ct, w_ct2: kem_ct, w_ct34: kem_ct, w_n: nonce_t),
+        w_ct: bitstring, w_tb: bitstring, w_p: bitstring
+    ));
+    (* Enforce MinimumPolicy::sovereign_max: only 0x0101 or 0x0102, active epoch == key epoch, StE flag *)
+    if (w_s = SUITE_0101 || w_s = SUITE_0102)
+       && w_et = ENV_SINGLE
+       && w_fl = FLAGS_ATTACHED
+       && w_ep = EPOCH_ACTIVE
+       && r_ep = EPOCH_ACTIVE
+       && w_ep = r_ep
+       && sender_ep = EPOCH_ACTIVE
+    then
+    let w_prefix = (w_s, w_et, w_ep, w_fl, w_ct1, w_ct2, w_ct34, w_n) in
+    let w_ac = a_canon(w_prefix, ext_aad) in
+    let r_pk1 = pk1(r_sk1) in
+    let r_pk2 = pk2(r_sk2) in
+    let d1 = sha3_pk(ALG_X448, r_ep, r_pk1) in
+    let d2 = sha3_pk(ALG_MLKEM1024, r_ep, r_pk2) in
+    let svk_dig = sha3_sigpk(w_s, sender_ep, exp_vk1, exp_vk2) in
+
+    if w_s = SUITE_0101 then (
+        let r_pk3 = pk3(r_sk3) in
+        let d3 = sha3_pk(ALG_HQC256, r_ep, r_pk3) in
+        let pkb = sha3_pkb(SUITE_0101, r_ep, d1, d2, d3) in
+        let w_tr = (SUITE_0101, r_ep, w_ct1, d1, w_ct2, d2, w_ct34, d3) in
+        let r_ss = shake_bind(s_xor_3(
+            kmac_split(dec1(r_sk1, w_ct1), ALG_X448, w_tr),
+            kmac_split(dec2(r_sk2, w_ct2), ALG_MLKEM1024, w_tr),
+            kmac_split(dec3(r_sk3, w_ct34), ALG_HQC256, w_tr)
+        ), w_tr) in
+        let r_k = kdf_subkey(r_ss, SUITE_0101, ENV_SINGLE, pkb, r_ep) in
+        let (m_bits: bitstring, (sig_s: suite_id, sig_ep: epoch, w_sm: sig_val, w_sh: sig_val)) =
+            rtc_open(r_k, SUITE_0101, w_n, w_ac, w_ct, w_tb, w_p) in
+        let msg_to_bits(pt) = m_bits in
+        if sig_s = SUITE_0101 && sig_ep = sender_ep then
+        let ste_dig = sha3_ste_v2(SUITE_0101, ENV_SINGLE, sender_ep, svk_dig, pkb, ext_aad, m_bits) in
+        let mp = m_prime(DOM_ENV_SIG, SUITE_0101, svk_dig, ste_dig) in
+        let ca = ctx_alg(SUITE_0101) in
+        if ver_mldsa(exp_vk1, ca, mp, w_sm) = true && ver_slhdsa(exp_vk2, ca, mp, w_sh) = true then
+        if is_mallory_sender = true then (
+            event RecipientAcceptedFromMallory(pt)
+        ) else (
+            event RecipientAcceptedSingle(SUITE_0101, w_ep, pt);
+            event RecipientAcceptedSignedSingle(SUITE_0101, w_ep, svk_dig, pkb, pt, ext_aad)
+        )
+    ) else (
+        let r_pk4 = pk4(r_sk4) in
+        let d4 = sha3_pk(ALG_FRODO1344, r_ep, r_pk4) in
+        let pkb = sha3_pkb(SUITE_0102, r_ep, d1, d2, d4) in
+        let w_tr = (SUITE_0102, r_ep, w_ct1, d1, w_ct2, d2, w_ct34, d4) in
+        let r_ss = shake_bind(s_xor_3(
+            kmac_split(dec1(r_sk1, w_ct1), ALG_X448, w_tr),
+            kmac_split(dec2(r_sk2, w_ct2), ALG_MLKEM1024, w_tr),
+            kmac_split(dec4(r_sk4, w_ct34), ALG_FRODO1344, w_tr)
+        ), w_tr) in
+        let r_k = kdf_subkey(r_ss, SUITE_0102, ENV_SINGLE, pkb, r_ep) in
+        let (m_bits: bitstring, (sig_s: suite_id, sig_ep: epoch, w_sm: sig_val, w_sh: sig_val)) =
+            rtc_open(r_k, SUITE_0102, w_n, w_ac, w_ct, w_tb, w_p) in
+        let msg_to_bits(pt) = m_bits in
+        if sig_s = SUITE_0102 && sig_ep = sender_ep then
+        let ste_dig = sha3_ste_v2(SUITE_0102, ENV_SINGLE, sender_ep, svk_dig, pkb, ext_aad, m_bits) in
+        let mp = m_prime(DOM_ENV_SIG, SUITE_0102, svk_dig, ste_dig) in
+        let ca = ctx_alg(SUITE_0102) in
+        if ver_mldsa(exp_vk1, ca, mp, w_sm) = true && ver_slhdsa(exp_vk2, ca, mp, w_sh) = true then
+        if is_mallory_sender = true then (
+            event RecipientAcceptedFromMallory(pt)
+        ) else (
+            event RecipientAcceptedSingle(SUITE_0102, w_ep, pt);
+            event RecipientAcceptedSignedSingle(SUITE_0102, w_ep, svk_dig, pkb, pt, ext_aad)
+        )
+    ).
+
+(* --- MultiRecip (0x02) Sender for 2-Recipient Set (SUITE_0102 XChaCha20-SIV) --- *)
+let SealMultiStE0102(
+    r_ep: epoch,
+    r1_pk1: kem_pk, r1_pk2: kem_pk, r1_pk4: kem_pk,
+    r2_pk1: kem_pk, r2_pk2: kem_pk, r2_pk4: kem_pk,
+    use_anon_mode: bool,
+    sender_ep: epoch,
+    s_sk_mldsa: sig_sk, s_sk_slhdsa: sig_sk,
+    payload: msg_t,
+    ext_aad: aad_t
+) =
+    let r1_d1 = sha3_pk(ALG_X448, r_ep, r1_pk1) in
+    let r1_d2 = sha3_pk(ALG_MLKEM1024, r_ep, r1_pk2) in
+    let r1_d4 = sha3_pk(ALG_FRODO1344, r_ep, r1_pk4) in
+    let pkb1 = sha3_pkb(SUITE_0102, r_ep, r1_d1, r1_d2, r1_d4) in
+
+    let r2_d1 = sha3_pk(ALG_X448, r_ep, r2_pk1) in
+    let r2_d2 = sha3_pk(ALG_MLKEM1024, r_ep, r2_pk2) in
+    let r2_d4 = sha3_pk(ALG_FRODO1344, r_ep, r2_pk4) in
+    let pkb2 = sha3_pkb(SUITE_0102, r_ep, r2_d1, r2_d2, r2_d4) in
+
+    if pkb1 <> pkb2 then
+    let vk1 = spk_mldsa(s_sk_mldsa) in
+    let vk2 = spk_slhdsa(s_sk_slhdsa) in
+    let svk_dig = sha3_sigpk(SUITE_0102, sender_ep, vk1, vk2) in
+
+    new dek: sym_key;
+    new n: nonce_t;
+    let hd = sha3_hdr(SUITE_0102, ENV_MULTI, r_ep, FLAGS_ATTACHED) in
+
+    (* Slot 1 *)
+    new a1: bitstring; new a2: bitstring; new a4: bitstring;
+    let c1_1 = enc1(r1_pk1, a1) in
+    let c1_2 = enc2(r1_pk2, a2) in
+    let c1_4 = enc4(r1_pk4, a4) in
+    let tr1 = (SUITE_0102, r_ep, c1_1, r1_d1, c1_2, r1_d2, c1_4, r1_d4) in
+    let ss_r1 = shake_bind(s_xor_3(
+        kmac_split(ss1(r1_pk1, a1), ALG_X448, tr1),
+        kmac_split(ss2(r1_pk2, a2), ALG_MLKEM1024, tr1),
+        kmac_split(ss4(r1_pk4, a4), ALG_FRODO1344, tr1)
+    ), tr1) in
+    let kek1 = kdf_dekwrap(ss_r1, SUITE_0102, hd, pkb1, n) in
+    let wn1 = wrap_nonce(kek1, hd, pkb1, n) in
+    let wdek1 = wrap_dek(SUITE_0102, kek1, wn1, hd, pkb1, n, dek) in
+    let tag1 = if use_anon_mode = true then ANON_RECIP_TAG else kmac_recip_id(pkb1, n) in
+
+    (* Slot 2 *)
+    new b1: bitstring; new b2: bitstring; new b4: bitstring;
+    let c2_1 = enc1(r2_pk1, b1) in
+    let c2_2 = enc2(r2_pk2, b2) in
+    let c2_4 = enc4(r2_pk4, b4) in
+    let tr2 = (SUITE_0102, r_ep, c2_1, r2_d1, c2_2, r2_d2, c2_4, r2_d4) in
+    let ss_r2 = shake_bind(s_xor_3(
+        kmac_split(ss1(r2_pk1, b1), ALG_X448, tr2),
+        kmac_split(ss2(r2_pk2, b2), ALG_MLKEM1024, tr2),
+        kmac_split(ss4(r2_pk4, b4), ALG_FRODO1344, tr2)
+    ), tr2) in
+    let kek2 = kdf_dekwrap(ss_r2, SUITE_0102, hd, pkb2, n) in
+    let wn2 = wrap_nonce(kek2, hd, pkb2, n) in
+    let wdek2 = wrap_dek(SUITE_0102, kek2, wn2, hd, pkb2, n, dek) in
+    let tag2 = if use_anon_mode = true then ANON_RECIP_TAG else kmac_recip_id(pkb2, n) in
+
+    (* Canonical sorted recipient-set commitment + StE signature inside AEAD *)
+    let rsd = sha3_recip_set2(pkb1, pkb2) in
+    let m_bits = msg_to_bits(payload) in
+    let ste_dig = sha3_ste_v2(SUITE_0102, ENV_MULTI, sender_ep, svk_dig, rsd, ext_aad, m_bits) in
+    let mp = m_prime(DOM_ENV_SIG, SUITE_0102, svk_dig, ste_dig) in
+    let ca = ctx_alg(SUITE_0102) in
+    let sm = sig_mldsa(s_sk_mldsa, ca, mp) in
+    let sh = sig_slhdsa(s_sk_slhdsa, ca, mp) in
+    let sig_bundle = (SUITE_0102, sender_ep, sm, sh) in
+    let inner_pt = (pkb1, pkb2, m_bits, sig_bundle) in
+
+    (* Wire slots (shuffled/emitted in either order; recipients scan all slots) *)
+    let rlist = ((tag2, c2_1, c2_2, c2_4, wdek2), (tag1, c1_1, c1_2, c1_4, wdek1)) in
+    let wire_prefix = (SUITE_0102, ENV_MULTI, r_ep, FLAGS_ATTACHED, n, rlist) in
+    let ac = a_canon(wire_prefix, ext_aad) in
+    let ct = aead_ct(dek, SUITE_0102, n, ac, inner_pt) in
+    let tb = aead_tbase(dek, SUITE_0102, n, ac, inner_pt) in
+    let p_cmt = kmac_rtc(dek, SUITE_0102, n, ac, tb) in
+    event SenderSealedMulti(SUITE_0102, svk_dig, rsd, payload, ext_aad);
+    out(c, (wire_prefix, ct, tb, p_cmt)).
+
+(* --- Helper: Verify MultiRecip Inner StE After DEK Unwrap --- *)
+let MultiRecipVerifyInner0102(
+    w_s: suite_id, w_ep: epoch, w_n: nonce_t,
+    w_ac: bitstring, w_ct: bitstring, w_tb: bitstring, w_p: bitstring,
+    r_dek: sym_key,
+    my_pkb: digest_t,
+    sender_ep: epoch,
+    exp_vk1: sig_pk, exp_vk2: sig_pk,
+    ext_aad: aad_t,
+    emit_single_target_event: bool
+) =
+    let (d_lo: digest_t, d_hi: digest_t, m_bits: bitstring,
+         (sig_s: suite_id, sig_ep: epoch, w_sm: sig_val, w_sh: sig_val)) =
+        rtc_open(r_dek, w_s, w_n, w_ac, w_ct, w_tb, w_p) in
+    let msg_to_bits(pt) = m_bits in
+    (* Enforce strict unique inner digest set + recipient membership *)
+    if d_lo <> d_hi && (d_lo = my_pkb || d_hi = my_pkb) && sig_s = w_s && sig_ep = sender_ep then
+    let rsd = sha3_recip_set2(d_lo, d_hi) in
+    let svk_dig = sha3_sigpk(w_s, sender_ep, exp_vk1, exp_vk2) in
+    let ste_dig = sha3_ste_v2(w_s, ENV_MULTI, sender_ep, svk_dig, rsd, ext_aad, m_bits) in
+    let mp = m_prime(DOM_ENV_SIG, w_s, svk_dig, ste_dig) in
+    let ca = ctx_alg(w_s) in
+    if ver_mldsa(exp_vk1, ca, mp, w_sm) = true && ver_slhdsa(exp_vk2, ca, mp, w_sh) = true then
+    event RecipientAcceptedMultiMember(w_s, svk_dig, my_pkb, rsd, pt, ext_aad);
+    if emit_single_target_event = true then
+    event RecipientAcceptedSignedMulti(w_s, svk_dig, rsd, pt, ext_aad).
+
+(* --- Helper: Constant-Time Trial Unwrap of One MultiRecip Slot (0x0102) --- *)
+let TrySlot0102(
+    r_ep: epoch, r_sk1: kem_sk, r_sk2: kem_sk, r_sk4: kem_sk,
+    d1: digest_t, d2: digest_t, d4: digest_t,
+    my_pkb: digest_t, my_tag: bitstring, w_hd: digest_t, w_n: nonce_t,
+    t_slot: bitstring, c_1: kem_ct, c_2: kem_ct, c_4: kem_ct, wd: bitstring,
+    ch_ok: channel, ch_fail: channel
+) =
+    if t_slot = ANON_RECIP_TAG || t_slot = my_tag then (
+        let tr = (SUITE_0102, r_ep, c_1, d1, c_2, d2, c_4, d4) in
+        let ss_cand = shake_bind(s_xor_3(
+            kmac_split(dec1(r_sk1, c_1), ALG_X448, tr),
+            kmac_split(dec2(r_sk2, c_2), ALG_MLKEM1024, tr),
+            kmac_split(dec4(r_sk4, c_4), ALG_FRODO1344, tr)
+        ), tr) in (
+            let kek = kdf_dekwrap(ss_cand, SUITE_0102, w_hd, my_pkb, w_n) in
+            let wn = wrap_nonce(kek, w_hd, my_pkb, w_n) in
+            let dek_cand = unwrap_dek(SUITE_0102, kek, wn, w_hd, my_pkb, w_n, wd) in
+            out(ch_ok, dek_cand)
+            else out(ch_fail, true)
+        ) else out(ch_fail, true)
+    ) else out(ch_fail, true).
+
+(* --- Honest MultiRecip Opener (Trial Decapsulation Over Slots + StE) --- *)
+let OpenMultiStE0102(
+    r_ep: epoch,
+    r_sk1: kem_sk, r_sk2: kem_sk, r_sk4: kem_sk,
+    sender_ep: epoch,
+    exp_vk1: sig_pk, exp_vk2: sig_pk,
+    ext_aad: aad_t,
+    emit_single_target_event: bool
+) =
+    in(c, (
+        (w_s: suite_id, w_et: env_type, w_ep: epoch, w_fl: flags_t, w_n: nonce_t,
+         ((t0: bitstring, c0_1: kem_ct, c0_2: kem_ct, c0_4: kem_ct, wd0: bitstring),
+          (t1: bitstring, c1_1: kem_ct, c1_2: kem_ct, c1_4: kem_ct, wd1: bitstring))),
+        w_ct: bitstring, w_tb: bitstring, w_p: bitstring
+    ));
+    (* Enforce policy (0x0301 rejected, active epoch, StE attached sig, mode homogeneity) *)
+    if w_s = SUITE_0102
+       && w_et = ENV_MULTI
+       && w_ep = EPOCH_ACTIVE
+       && r_ep = EPOCH_ACTIVE
+       && sender_ep = EPOCH_ACTIVE
+       && w_fl = FLAGS_ATTACHED
+    then
+    if (t0 = ANON_RECIP_TAG && t1 = ANON_RECIP_TAG)
+       || (t0 <> ANON_RECIP_TAG && t1 <> ANON_RECIP_TAG && t0 <> t1)
+    then
+    let r_pk1 = pk1(r_sk1) in let r_pk2 = pk2(r_sk2) in let r_pk4 = pk4(r_sk4) in
+    let d1 = sha3_pk(ALG_X448, r_ep, r_pk1) in
+    let d2 = sha3_pk(ALG_MLKEM1024, r_ep, r_pk2) in
+    let d4 = sha3_pk(ALG_FRODO1344, r_ep, r_pk4) in
+    let my_pkb = sha3_pkb(SUITE_0102, r_ep, d1, d2, d4) in
+    let my_tag = kmac_recip_id(my_pkb, w_n) in
+
+    let w_hd = sha3_hdr(w_s, w_et, w_ep, w_fl) in
+    let w_rlist = ((t0, c0_1, c0_2, c0_4, wd0), (t1, c1_1, c1_2, c1_4, wd1)) in
+    let w_prefix = (w_s, w_et, w_ep, w_fl, w_n, w_rlist) in
+    let w_ac = a_canon(w_prefix, ext_aad) in
+
+    (* Constant-time trial decapsulation across slot 0 and slot 1 *)
+    new ch_slot1: channel;
+    new ch_done: channel;
+    new ch_dek: channel;
+    (
+        TrySlot0102(r_ep, r_sk1, r_sk2, r_sk4, d1, d2, d4, my_pkb, my_tag, w_hd, w_n, t0, c0_1, c0_2, c0_4, wd0, ch_dek, ch_slot1)
+        |
+        (
+            in(ch_slot1, _: bool);
+            TrySlot0102(r_ep, r_sk1, r_sk2, r_sk4, d1, d2, d4, my_pkb, my_tag, w_hd, w_n, t1, c1_1, c1_2, c1_4, wd1, ch_dek, ch_done)
+        )
+        |
+        (
+            in(ch_dek, r_dek: sym_key);
+            MultiRecipVerifyInner0102(w_s, w_ep, w_n, w_ac, w_ct, w_tb, w_p, r_dek, my_pkb, sender_ep, exp_vk1, exp_vk2, ext_aad, emit_single_target_event)
+        )
+    ).
+
+(* --- Honest 2-Recipient MultiRecip Session (Fixes Codex #18!) --- *)
+let MultiRecipHonestSession(
+    r1_sk1: kem_sk, r1_sk2: kem_sk, r1_sk4: kem_sk,
+    r2_sk1: kem_sk, r2_sk2: kem_sk, r2_sk4: kem_sk,
+    s_sk_mldsa: sig_sk, s_sk_slhdsa: sig_sk,
+    payload: msg_t,
+    ext_aad: aad_t
+) =
+    let r1_pk1 = pk1(r1_sk1) in let r1_pk2 = pk2(r1_sk2) in let r1_pk4 = pk4(r1_sk4) in
+    let r2_pk1 = pk1(r2_sk1) in let r2_pk2 = pk2(r2_sk2) in let r2_pk4 = pk4(r2_sk4) in
+    let vk1 = spk_mldsa(s_sk_mldsa) in
+    let vk2 = spk_slhdsa(s_sk_slhdsa) in
+    out(c, (r1_pk1, r1_pk2, r1_pk4, r2_pk1, r2_pk2, r2_pk4, vk1, vk2));
+    (
+        SealMultiStE0102(EPOCH_ACTIVE, r1_pk1, r1_pk2, r1_pk4, r2_pk1, r2_pk2, r2_pk4, true, EPOCH_ACTIVE, s_sk_mldsa, s_sk_slhdsa, payload, ext_aad)
+        |
+        OpenMultiStE0102(EPOCH_ACTIVE, r1_sk1, r1_sk2, r1_sk4, EPOCH_ACTIVE, vk1, vk2, ext_aad, false)
+        |
+        OpenMultiStE0102(EPOCH_ACTIVE, r2_sk1, r2_sk2, r2_sk4, EPOCH_ACTIVE, vk1, vk2, ext_aad, false)
+    ).
+
+(* --- Stateful 0x04 StreamChunk Sealer (2-chunk ordered stream, flags = 0x0000) --- *)
+let StreamSealer0101(
+    ep: epoch,
+    r_pk1: kem_pk, r_pk2: kem_pk, r_pk3: kem_pk,
+    m0: msg_t, m1: msg_t,
+    ext_aad: aad_t
+) =
+    let d1 = sha3_pk(ALG_X448, ep, r_pk1) in
+    let d2 = sha3_pk(ALG_MLKEM1024, ep, r_pk2) in
+    let d3 = sha3_pk(ALG_HQC256, ep, r_pk3) in
+    let pkb = sha3_pkb(SUITE_0101, ep, d1, d2, d3) in
+
+    new st_id: stream_id_t;
+    new e1: bitstring; new e2: bitstring; new e3: bitstring;
+    let ct1 = enc1(r_pk1, e1) in
+    let ct2 = enc2(r_pk2, e2) in
+    let ct3 = enc3(r_pk3, e3) in
+    let tr = (SUITE_0101, ep, ct1, d1, ct2, d2, ct3, d3) in
+    let ss_master = shake_bind(s_xor_3(
+        kmac_split(ss1(r_pk1, e1), ALG_X448, tr),
+        kmac_split(ss2(r_pk2, e2), ALG_MLKEM1024, tr),
+        kmac_split(ss3(r_pk3, e3), ALG_HQC256, tr)
+    ), tr) in
+    let k_root = kdf_subkey(ss_master, SUITE_0101, ENV_STREAM, pkb, ep) in
+
+    (* Chunk 0: seq = 0, is_final = false, embeds kem_ct *)
+    new n0: nonce_t;
+    let wp0 = (SUITE_0101, ENV_STREAM, ep, FLAGS_NONE, st_id, SEQ_0, IS_FINAL_FALSE, ct1, ct2, ct3, n0) in
+    let ac0 = a_canon(wp0, ext_aad) in
+    let mb0 = msg_to_bits(m0) in
+    let ct_0 = aead_ct(k_root, SUITE_0101, n0, ac0, mb0) in
+    let tb_0 = aead_tbase(k_root, SUITE_0101, n0, ac0, mb0) in
+    let p_0 = kmac_rtc(k_root, SUITE_0101, n0, ac0, tb_0) in
+    out(c, (wp0, ct_0, tb_0, p_0));
+
+    (* Chunk 1: seq = 1, is_final = true, no kem_ct *)
+    new n1: nonce_t;
+    let wp1 = (SUITE_0101, ENV_STREAM, ep, FLAGS_NONE, st_id, SEQ_1, IS_FINAL_TRUE, n1) in
+    let ac1 = a_canon(wp1, ext_aad) in
+    let mb1 = msg_to_bits(m1) in
+    let ct_1 = aead_ct(k_root, SUITE_0101, n1, ac1, mb1) in
+    let tb_1 = aead_tbase(k_root, SUITE_0101, n1, ac1, mb1) in
+    let p_1 = kmac_rtc(k_root, SUITE_0101, n1, ac1, tb_1) in
+    event StreamSentComplete(st_id, m0, m1);
+    out(c, (wp1, ct_1, tb_1, p_1)).
+
+(* --- Stateful 0x04 StreamChunk Opener (Enforces seq=0->1, sid lock, finish() check) --- *)
+let StreamOpener0101(
+    r_ep: epoch,
+    r_sk1: kem_sk, r_sk2: kem_sk, r_sk3: kem_sk,
+    ext_aad: aad_t
+) =
+    (* Chunk 0: expected_seq = SEQ_0, not finalized *)
+    in(c, (
+        (w_s0: suite_id, w_et0: env_type, w_ep0: epoch, w_fl0: flags_t,
+         w_sid0: stream_id_t, w_seq0: seq_t, w_fin0: final_t,
+         w_ct1: kem_ct, w_ct2: kem_ct, w_ct3: kem_ct, w_n0: nonce_t),
+        w_ct_0: bitstring, w_tb_0: bitstring, w_p_0: bitstring
+    ));
+    if w_s0 = SUITE_0101
+       && w_et0 = ENV_STREAM
+       && w_fl0 = FLAGS_NONE
+       && w_ep0 = EPOCH_ACTIVE
+       && r_ep = EPOCH_ACTIVE
+       && w_ep0 = r_ep
+       && w_seq0 = SEQ_0
+       && w_fin0 = IS_FINAL_FALSE
+    then
+    let r_pk1 = pk1(r_sk1) in let r_pk2 = pk2(r_sk2) in let r_pk3 = pk3(r_sk3) in
+    let d1 = sha3_pk(ALG_X448, r_ep, r_pk1) in
+    let d2 = sha3_pk(ALG_MLKEM1024, r_ep, r_pk2) in
+    let d3 = sha3_pk(ALG_HQC256, r_ep, r_pk3) in
+    let pkb = sha3_pkb(SUITE_0101, r_ep, d1, d2, d3) in
+    let w_tr = (SUITE_0101, r_ep, w_ct1, d1, w_ct2, d2, w_ct3, d3) in
+    let r_ss = shake_bind(s_xor_3(
+        kmac_split(dec1(r_sk1, w_ct1), ALG_X448, w_tr),
+        kmac_split(dec2(r_sk2, w_ct2), ALG_MLKEM1024, w_tr),
+        kmac_split(dec3(r_sk3, w_ct3), ALG_HQC256, w_tr)
+    ), w_tr) in
+    let r_k = kdf_subkey(r_ss, SUITE_0101, ENV_STREAM, pkb, r_ep) in
+    let wp0 = (w_s0, w_et0, w_ep0, w_fl0, w_sid0, w_seq0, w_fin0, w_ct1, w_ct2, w_ct3, w_n0) in
+    let ac0 = a_canon(wp0, ext_aad) in
+    let mb0 = rtc_open(r_k, SUITE_0101, w_n0, ac0, w_ct_0, w_tb_0, w_p_0) in
+    let msg_to_bits(pt0) = mb0 in
+
+    (* Chunk 1: locked onto w_sid0 & r_k, expected_seq = SEQ_1, finish() requires IS_FINAL_TRUE *)
+    in(c, (
+        (w_s1: suite_id, w_et1: env_type, w_ep1: epoch, w_fl1: flags_t,
+         w_sid1: stream_id_t, w_seq1: seq_t, w_fin1: final_t, w_n1: nonce_t),
+        w_ct_1: bitstring, w_tb_1: bitstring, w_p_1: bitstring
+    ));
+    if w_s1 = SUITE_0101
+       && w_et1 = ENV_STREAM
+       && w_fl1 = FLAGS_NONE
+       && w_ep1 = EPOCH_ACTIVE
+       && w_ep1 = r_ep
+       && w_sid1 = w_sid0
+       && w_seq1 = SEQ_1
+       && w_fin1 = IS_FINAL_TRUE
+    then
+    let wp1 = (w_s1, w_et1, w_ep1, w_fl1, w_sid1, w_seq1, w_fin1, w_n1) in
+    let ac1 = a_canon(wp1, ext_aad) in
+    let mb1 = rtc_open(r_k, SUITE_0101, w_n1, ac1, w_ct_1, w_tb_1, w_p_1) in
+    let msg_to_bits(pt1) = mb1 in
+    event StreamFinished(w_sid0, pt0, pt1).
+
+(* --- Main Multi-Principal Threat Model Process --- *)
+process
+    new ext_aad_ab: aad_t;
+    new ext_aad_am: aad_t;
+    new ext_aad_multi_honest: aad_t;
+    new ext_aad_multi_mal: aad_t;
+    new ext_aad_stream: aad_t;
+    out(c, (ext_aad_ab, ext_aad_am, ext_aad_multi_honest, ext_aad_multi_mal, ext_aad_stream));
+
+    (* Principal 1: Alice (Honest Sender, 1-of-2 ML-DSA-87 compromised, SLH-DSA-256 honest) *)
+    new alice_mldsa: sig_sk;
+    new alice_slhdsa: sig_sk;
+    out(c, (alice_mldsa, spk_mldsa(alice_mldsa), spk_slhdsa(alice_slhdsa)));
+
+    (* Principal 2: Alice_Alt (Honest Sender, reverse 1-of-2 SLH-DSA-256f compromised, ML-DSA-87 honest) *)
+    new alice2_mldsa: sig_sk;
+    new alice2_slhdsa: sig_sk;
+    out(c, (alice2_slhdsa, spk_mldsa(alice2_mldsa), spk_slhdsa(alice2_slhdsa)));
+
+    (* Principal 3: Explicit Attacker Mallory (ALL signing & KEM keys fully leaked to c) *)
+    new mal_mldsa: sig_sk; new mal_slhdsa: sig_sk;
+    new mal_sk1: kem_sk; new mal_sk2: kem_sk; new mal_sk3: kem_sk; new mal_sk4: kem_sk;
+    out(c, (mal_mldsa, mal_slhdsa, mal_sk1, mal_sk2, mal_sk3, mal_sk4));
+
+    (* Principal 4: Honest Recipients Bob & Charlie *)
+    new bob_sk1: kem_sk; new bob_sk2: kem_sk; new bob_sk3: kem_sk; new bob_sk4: kem_sk;
+    out(c, (pk1(bob_sk1), pk2(bob_sk2), pk3(bob_sk3), pk4(bob_sk4)));
+
+    new charlie_sk1: kem_sk; new charlie_sk2: kem_sk; new charlie_sk3: kem_sk; new charlie_sk4: kem_sk;
+    out(c, (pk1(charlie_sk1), pk2(charlie_sk2), pk3(charlie_sk3), pk4(charlie_sk4)));
+
+    (* Triple-Hedge (k-1) Component Compromise Key Bundles *)
+    new a_sk1: kem_sk; new a_sk2: kem_sk; new a_sk3: kem_sk;
+    out(c, (a_sk1, a_sk2, pk1(a_sk1), pk2(a_sk2), pk3(a_sk3)));
+
+    new b_sk1: kem_sk; new b_sk2: kem_sk; new b_sk3: kem_sk;
+    out(c, (b_sk1, b_sk3, pk1(b_sk1), pk2(b_sk2), pk3(b_sk3)));
+
+    new c_sk1: kem_sk; new c_sk2: kem_sk; new c_sk3: kem_sk;
+    out(c, (c_sk2, c_sk3, pk1(c_sk1), pk2(c_sk2), pk3(c_sk3)));
+
+    new f_sk1: kem_sk; new f_sk2: kem_sk; new f_sk4: kem_sk;
+    out(c, (f_sk1, f_sk2, pk1(f_sk1), pk2(f_sk2), pk4(f_sk4)));
+
+    (* Retired Epoch Keypair (all keys compromised after retirement) *)
+    new ret_sk1: kem_sk; new ret_sk2: kem_sk; new ret_sk3: kem_sk; new ret_sk4: kem_sk;
+    new retired_msg: msg_t;
+    out(c, (ret_sk1, ret_sk2, ret_sk3, ret_sk4, retired_msg));
+
+    (* Public test messages *)
+    new msg_alice_to_mallory: msg_t;
+    new msg_cnsa_downgrade: msg_t;
+    new msg_group_mal: msg_t;
+    new msg_stream2_a: msg_t;
+    new msg_stream2_b: msg_t;
+    out(c, (msg_alice_to_mallory, msg_cnsa_downgrade, msg_group_mal, msg_stream2_a, msg_stream2_b));
+
+    (
+        (* 1. (k-1)-Compromise Triple-Hedge Secrecy & Integrity *)
+        SealSingleStE0101(EPOCH_ACTIVE, pk1(a_sk1), pk2(a_sk2), pk3(a_sk3), EPOCH_ACTIVE, alice_mldsa, alice_slhdsa, secret_survive_hqc, ext_aad_ab)
+        |
+        OpenSingleStE(EPOCH_ACTIVE, a_sk1, a_sk2, a_sk3, f_sk4, EPOCH_ACTIVE, spk_mldsa(alice_mldsa), spk_slhdsa(alice_slhdsa), ext_aad_ab, false)
+        |
+        SealSingleStE0101(EPOCH_ACTIVE, pk1(b_sk1), pk2(b_sk2), pk3(b_sk3), EPOCH_ACTIVE, alice_mldsa, alice_slhdsa, secret_survive_mlkem, ext_aad_ab)
+        |
+        OpenSingleStE(EPOCH_ACTIVE, b_sk1, b_sk2, b_sk3, f_sk4, EPOCH_ACTIVE, spk_mldsa(alice_mldsa), spk_slhdsa(alice_slhdsa), ext_aad_ab, false)
+        |
+        SealSingleStE0101(EPOCH_ACTIVE, pk1(c_sk1), pk2(c_sk2), pk3(c_sk3), EPOCH_ACTIVE, alice_mldsa, alice_slhdsa, secret_survive_x448, ext_aad_ab)
+        |
+        OpenSingleStE(EPOCH_ACTIVE, c_sk1, c_sk2, c_sk3, f_sk4, EPOCH_ACTIVE, spk_mldsa(alice_mldsa), spk_slhdsa(alice_slhdsa), ext_aad_ab, false)
+        |
+        SealSingleStE0102(EPOCH_ACTIVE, pk1(f_sk1), pk2(f_sk2), pk4(f_sk4), EPOCH_ACTIVE, alice2_mldsa, alice2_slhdsa, secret_survive_frodo, ext_aad_ab)
+        |
+        OpenSingleStE(EPOCH_ACTIVE, f_sk1, f_sk2, a_sk3, f_sk4, EPOCH_ACTIVE, spk_mldsa(alice2_mldsa), spk_slhdsa(alice2_slhdsa), ext_aad_ab, false)
+        |
+
+        (* 2. Multi-Principal SingleRecip StE: Alice->Bob + Alice->Mallory + Bob expecting Mallory *)
+        SealSingleStE0101(EPOCH_ACTIVE, pk1(bob_sk1), pk2(bob_sk2), pk3(bob_sk3), EPOCH_ACTIVE, alice_mldsa, alice_slhdsa, secret_single_alice_bob, ext_aad_ab)
+        |
+        SealSingleStE0101(EPOCH_ACTIVE, pk1(mal_sk1), pk2(mal_sk2), pk3(mal_sk3), EPOCH_ACTIVE, alice_mldsa, alice_slhdsa, msg_alice_to_mallory, ext_aad_am)
+        |
+        OpenSingleStE(EPOCH_ACTIVE, bob_sk1, bob_sk2, bob_sk3, bob_sk4, EPOCH_ACTIVE, spk_mldsa(alice_mldsa), spk_slhdsa(alice_slhdsa), ext_aad_ab, false)
+        |
+        OpenSingleStE(EPOCH_ACTIVE, bob_sk1, bob_sk2, bob_sk3, bob_sk4, EPOCH_ACTIVE, spk_mldsa(mal_mldsa), spk_slhdsa(mal_slhdsa), ext_aad_ab, true)
+        |
+
+        (* 3. Retired-Epoch & 0x0301 CNSA-2.0-Strict Downgrade Attempts *)
+        SealSingleStE0101(EPOCH_RETIRED, pk1(ret_sk1), pk2(ret_sk2), pk3(ret_sk3), EPOCH_ACTIVE, alice_mldsa, alice_slhdsa, retired_msg, ext_aad_ab)
+        |
+        OpenSingleStE(EPOCH_RETIRED, ret_sk1, ret_sk2, ret_sk3, ret_sk4, EPOCH_ACTIVE, spk_mldsa(alice_mldsa), spk_slhdsa(alice_slhdsa), ext_aad_ab, false)
+        |
+        SealSingleCnsa0301(EPOCH_ACTIVE, pk2(bob_sk2), alice_mldsa, msg_cnsa_downgrade, ext_aad_ab)
+        |
+
+        (* 4. REAL Honest 2-Recipient MultiRecip Secrecy (Alice -> {Bob, Charlie}, Anonymous mode) *)
+        MultiRecipHonestSession(bob_sk1, bob_sk2, bob_sk4, charlie_sk1, charlie_sk2, charlie_sk4, alice_mldsa, alice_slhdsa, secret_multi_honest, ext_aad_multi_honest)
+        |
+
+        (* 5. MultiRecip Compromised Co-Recipient (Alice -> {Charlie, Mallory}, RoutingHint mode) *)
+        SealMultiStE0102(EPOCH_ACTIVE, pk1(charlie_sk1), pk2(charlie_sk2), pk4(charlie_sk4), pk1(mal_sk1), pk2(mal_sk2), pk4(mal_sk4), false, EPOCH_ACTIVE, alice_mldsa, alice_slhdsa, msg_group_mal, ext_aad_multi_mal)
+        |
+        OpenMultiStE0102(EPOCH_ACTIVE, charlie_sk1, charlie_sk2, charlie_sk4, EPOCH_ACTIVE, spk_mldsa(alice_mldsa), spk_slhdsa(alice_slhdsa), ext_aad_multi_mal, true)
+        |
+
+        (* 6. Stateful 0x04 StreamChunk: Honest Stream 1 + Concurrent Stream 2 (splicing test) + Opener *)
+        StreamSealer0101(EPOCH_ACTIVE, pk1(bob_sk1), pk2(bob_sk2), pk3(bob_sk3), secret_stream_m0, secret_stream_m1, ext_aad_stream)
+        |
+        StreamSealer0101(EPOCH_ACTIVE, pk1(bob_sk1), pk2(bob_sk2), pk3(bob_sk3), msg_stream2_a, msg_stream2_b, ext_aad_stream)
+        |
+        StreamOpener0101(EPOCH_ACTIVE, bob_sk1, bob_sk2, bob_sk3, ext_aad_stream)
+    )
