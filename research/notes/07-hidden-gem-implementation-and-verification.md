@@ -1,6 +1,6 @@
 # Pillar 7: Hidden-Gem Implementation, Leakage-Resilience, Fault-Detection, Formal Verification & Curated Open-Access Literature
 
-> **Research Context:** CTQC Deep Research Dossier (OpenJM branch: `ctai-post-quantum`)  
+> **Research Context:** CTQC Deep Research Dossier  
 > **Companion Note:** Extends [05-side-channels-faults-and-formal-verification.md](./05-side-channels-faults-and-formal-verification.md) from *threat taxonomy & mainstream PQC toolchains* into **high-leverage ("hidden-gem") algorithmic defenses, composable masking theory, binary/speculative formal verification, lightweight algebraic fault detection, constant-time sampling primitives, and a verified open-access cryptography library**.  
 > **Verification Discipline:** Grounded via primary sources (NIST CSRC / `nvlpubs.nist.gov`, IACR ePrint, TCHES/ToSC, ACM PLDI/OOPSLA/SOSP, IEEE S&P, NDSS, USENIX Security, HAL Inria, arXiv, and official author/university repositories). Commercial books without legal open-access PDFs are explicitly distinguished from open-access editions; anything not directly verified in this pass is explicitly flagged.
 

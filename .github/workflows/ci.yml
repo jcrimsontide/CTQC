@@ -51,17 +51,13 @@ jobs:
 
       - name: Run strict Clippy (portable-scalar & legacy-mceliece feature matrix)
         run: |
-          cargo clippy -p ctai-primitives -p ctai-combiners -p ctai-aead -p ctai-envelope --features portable-scalar --all-targets --locked -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::indexing_slicing
+          cargo clippy --workspace --features portable-scalar --all-targets --locked -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::indexing_slicing
           cargo clippy -p ctai-primitives -p ctai-aead --features legacy-mceliece-hybrid-only --all-targets --locked -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::indexing_slicing
 
-      - name: Run strict Clippy on ctai-wasm (wasm32-unknown-unknown)
-        run: >
-          cargo clippy -p ctai-wasm --target wasm32-unknown-unknown --locked --
-          -D warnings
-          -D clippy::unwrap_used
-          -D clippy::expect_used
-          -D clippy::panic
-          -D clippy::indexing_slicing
+      - name: Run strict Clippy on ctai-wasm (wasm32-unknown-unknown default & +simd128)
+        run: |
+          cargo clippy -p ctai-wasm --target wasm32-unknown-unknown --locked -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::indexing_slicing
+          RUSTFLAGS="-C target-feature=+simd128" cargo clippy -p ctai-wasm --target wasm32-unknown-unknown --locked -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::indexing_slicing
 
       - name: Check #![no_std] embedded target (thumbv7em-none-eabihf)
         run: >
@@ -157,6 +153,12 @@ jobs:
           python3 ci/check_no_secret_div.py --binary target/release/ctai-verify-harness --audit-all-crypto-deps
           python3 ci/check_no_secret_div.py --binary target/release/libctai_ffi.so --audit-all-crypto-deps
 
+      - name: Gate 3 - Build, run & scan portable-scalar release verification harness
+        run: |
+          cargo build --release -p ctai-verify --features portable-scalar --bin ctai-verify-harness --locked
+          cargo run --release -p ctai-verify --features portable-scalar --bin ctai-verify-harness --locked
+          python3 ci/check_no_secret_div.py --binary target/release/ctai-verify-harness --audit-all-crypto-deps
+
       - name: Gate 6 & Negative Abuse Suites (release)
         run: cargo test --release -p ctai-verify --test fault_injection_suite --test negative_abuse_suite --locked
 
@@ -222,7 +224,7 @@ jobs:
           java --enable-native-access=ALL-UNNAMED -cp target/java-classes CtaiTest
           java --enable-native-access=ALL-UNNAMED -cp target/java-classes Quickstart
 
-      - name: Cross-Language Wire Interoperability (Python -> Node.js WASM -> Python -> Java FFM)
+      - name: Cross-Language Wire Interoperability (0x0102, 0x0112, 0x0113, 0x0114 across Python -> Node.js WASM -> Python -> Java FFM)
         env:
           PYTHONPATH: ${{ github.workspace }}/bindings/python
         run: |
@@ -230,55 +232,102 @@ jobs:
           python3 -c "
           import pathlib, ctqc as ctai
           d = pathlib.Path('target/interop_ci')
-          pol = ctai.Policy.sovereign_max(1)
-          with ctai.kem_keygen(ctai.Suite.DEFAULT, 1) as bob, ctai.sig_keygen(ctai.Suite.DEFAULT, 1) as alice:
-              env = ctai.seal(bob.ek, b'CI interop payload', aad=b'ci:interop', sender_sk_seed=alice.sk_seed, sender_epoch=1, policy=pol)
-              (d / 'bob_seed.bin').write_bytes(bytes(bob.sk_seed))
-              (d / 'bob_ek.bin').write_bytes(bob.ek)
-              (d / 'alice_vk.bin').write_bytes(alice.vk)
-              (d / 'py_env.bin').write_bytes(env)
+          cases = [
+              ('0102', ctai.Suite.SOVEREIGN_MAX_FRODO, ctai.Policy.sovereign_max(1)),
+              ('0112', ctai.Suite.SOVEREIGN_TURBO_MRAE, ctai.Policy.sovereign_max(1)),
+              ('0113', ctai.Suite.SOVEREIGN_TURBO_SW_MRAE, ctai.Policy.sovereign_max(1)),
+              ('0114', ctai.Suite.SOVEREIGN_STREAM_AEGIS, ctai.Policy.sovereign_stream_hft(1)),
+          ]
+          for tag, suite, pol in cases:
+              aad = ('ci:interop:' + tag).encode('utf-8')
+              payload = ('CI interop payload ' + tag).encode('utf-8')
+              with ctai.kem_keygen(suite, 1) as bob, ctai.sig_keygen(suite, 1) as alice:
+                  env = ctai.seal(recipient_ek=bob.ek, plaintext=payload, aad=aad, suite=suite, policy=pol, sender_sk_seed=alice.sk_seed, sender_epoch=1)
+                  (d / ('bob_seed_' + tag + '.bin')).write_bytes(bytes(bob.sk_seed))
+                  (d / ('bob_ek_' + tag + '.bin')).write_bytes(bob.ek)
+                  (d / ('alice_vk_' + tag + '.bin')).write_bytes(alice.vk)
+                  (d / ('py_env_' + tag + '.bin')).write_bytes(env)
           "
           node --input-type=module -e "
           import fs from 'node:fs';
           import { initCtai, Suite, Policy } from './bindings/js/src/index.mjs';
           const ctai = await initCtai();
-          const bobSeed = new Uint8Array(fs.readFileSync('target/interop_ci/bob_seed.bin'));
-          const bobEk = new Uint8Array(fs.readFileSync('target/interop_ci/bob_ek.bin'));
-          const aliceVk = new Uint8Array(fs.readFileSync('target/interop_ci/alice_vk.bin'));
-          const pyEnv = new Uint8Array(fs.readFileSync('target/interop_ci/py_env.bin'));
-          const aad = new TextEncoder().encode('ci:interop');
-          const pt = ctai.open({ suite: Suite.DEFAULT, policy: Policy.SOVEREIGN_MAX, minEpoch: 1, recipientSeed: bobSeed, recipientEpoch: 1, expectedSenderVk: aliceVk, envelope: pyEnv, aad });
-          if (new TextDecoder().decode(pt) !== 'CI interop payload') throw new Error('Python->JS mismatch');
-          const jsSender = ctai.sigKeygen({ suite: Suite.DEFAULT, epoch: 1 });
-          const jsEnv = ctai.seal({ suite: Suite.DEFAULT, policy: Policy.SOVEREIGN_MAX, minEpoch: 1, recipientEk: bobEk, senderSeed: jsSender.seed, senderEpoch: 1, plaintext: 'JS->Py->Java', aad });
-          fs.writeFileSync('target/interop_ci/js_vk.bin', jsSender.vk);
-          fs.writeFileSync('target/interop_ci/js_env.bin', jsEnv);
+          const cases = [
+            ['0102', Suite.SOVEREIGN_MAX_FRODO, Policy.SOVEREIGN_MAX],
+            ['0112', Suite.SOVEREIGN_TURBO_MRAE, Policy.SOVEREIGN_MAX],
+            ['0113', Suite.SOVEREIGN_TURBO_SW_MRAE, Policy.SOVEREIGN_MAX],
+            ['0114', Suite.SOVEREIGN_STREAM_AEGIS, Policy.SOVEREIGN_STREAM_HFT],
+          ];
+          for (const [tag, suite, policy] of cases) {
+            const bobSeed = new Uint8Array(fs.readFileSync('target/interop_ci/bob_seed_' + tag + '.bin'));
+            const bobEk = new Uint8Array(fs.readFileSync('target/interop_ci/bob_ek_' + tag + '.bin'));
+            const aliceVk = new Uint8Array(fs.readFileSync('target/interop_ci/alice_vk_' + tag + '.bin'));
+            const pyEnv = new Uint8Array(fs.readFileSync('target/interop_ci/py_env_' + tag + '.bin'));
+            const aad = new TextEncoder().encode('ci:interop:' + tag);
+            const pt = ctai.open({ suite, policy, minEpoch: 1, recipientSeed: bobSeed, recipientEpoch: 1, expectedSenderVk: aliceVk, envelope: pyEnv, aad });
+            if (new TextDecoder().decode(pt) !== 'CI interop payload ' + tag) throw new Error('Python->JS mismatch for ' + tag);
+            const jsSender = ctai.sigKeygen({ suite, epoch: 1 });
+            const jsEnv = ctai.seal({ suite, policy, minEpoch: 1, recipientEk: bobEk, senderSeed: jsSender.seed, senderEpoch: 1, plaintext: 'JS->Py->Java ' + tag, aad });
+            fs.writeFileSync('target/interop_ci/js_vk_' + tag + '.bin', jsSender.vk);
+            fs.writeFileSync('target/interop_ci/js_env_' + tag + '.bin', jsEnv);
+          }
           "
           python3 -c "
           import pathlib, ctqc as ctai
           d = pathlib.Path('target/interop_ci')
-          pt = ctai.open_envelope((d / 'bob_seed.bin').read_bytes(), (d / 'js_env.bin').read_bytes(), expected_sender_vk=(d / 'js_vk.bin').read_bytes(), aad=b'ci:interop', policy=ctai.Policy.sovereign_max(1))
-          assert pt == b'JS->Py->Java', pt
+          cases = [
+              ('0102', ctai.Suite.SOVEREIGN_MAX_FRODO, ctai.Policy.sovereign_max(1)),
+              ('0112', ctai.Suite.SOVEREIGN_TURBO_MRAE, ctai.Policy.sovereign_max(1)),
+              ('0113', ctai.Suite.SOVEREIGN_TURBO_SW_MRAE, ctai.Policy.sovereign_max(1)),
+              ('0114', ctai.Suite.SOVEREIGN_STREAM_AEGIS, ctai.Policy.sovereign_stream_hft(1)),
+          ]
+          for tag, suite, pol in cases:
+              aad = ('ci:interop:' + tag).encode('utf-8')
+              expected = ('JS->Py->Java ' + tag).encode('utf-8')
+              pt = ctai.open_envelope(
+                  recipient_sk_seed=(d / ('bob_seed_' + tag + '.bin')).read_bytes(),
+                  envelope=(d / ('js_env_' + tag + '.bin')).read_bytes(),
+                  aad=aad,
+                  recipient_epoch=1,
+                  suite=suite,
+                  policy=pol,
+                  expected_sender_vk=(d / ('js_vk_' + tag + '.bin')).read_bytes(),
+              )
+              assert pt == expected, (tag, pt)
           "
           cat > target/interop_ci/CiInterop.java << 'EOF'
           import ai.crimsontide.ctai.*;
           import java.nio.charset.StandardCharsets;
           import java.nio.file.*;
           public class CiInterop {
+            record InteropCase(String tag, Suite suite, Policy policy) {}
             public static void main(String[] args) throws Exception {
               Ctqc ctai = Ctqc.load();
-              byte[] bobSeed = Files.readAllBytes(Path.of("target/interop_ci/bob_seed.bin"));
-              byte[] pyPt = ctai.open(Suite.DEFAULT, Policy.SOVEREIGN_MAX, bobSeed, 1,
-                Files.readAllBytes(Path.of("target/interop_ci/alice_vk.bin")),
-                Files.readAllBytes(Path.of("target/interop_ci/py_env.bin")),
-                "ci:interop".getBytes(StandardCharsets.UTF_8));
-              byte[] jsPt = ctai.open(Suite.DEFAULT, Policy.SOVEREIGN_MAX, bobSeed, 1,
-                Files.readAllBytes(Path.of("target/interop_ci/js_vk.bin")),
-                Files.readAllBytes(Path.of("target/interop_ci/js_env.bin")),
-                "ci:interop".getBytes(StandardCharsets.UTF_8));
-              if (!new String(pyPt, StandardCharsets.UTF_8).equals("CI interop payload")) throw new AssertionError();
-              if (!new String(jsPt, StandardCharsets.UTF_8).equals("JS->Py->Java")) throw new AssertionError();
-              System.out.println("CI cross-language interop OK!");
+              InteropCase[] cases = new InteropCase[] {
+                new InteropCase("0102", Suite.SOVEREIGN_MAX_FRODO, Policy.SOVEREIGN_MAX),
+                new InteropCase("0112", Suite.SOVEREIGN_TURBO_MRAE, Policy.SOVEREIGN_MAX),
+                new InteropCase("0113", Suite.SOVEREIGN_TURBO_SW_MRAE, Policy.SOVEREIGN_MAX),
+                new InteropCase("0114", Suite.SOVEREIGN_STREAM_AEGIS, Policy.SOVEREIGN_STREAM_HFT),
+              };
+              for (InteropCase c : cases) {
+                byte[] bobSeed = Files.readAllBytes(Path.of("target/interop_ci/bob_seed_" + c.tag() + ".bin"));
+                byte[] aad = ("ci:interop:" + c.tag()).getBytes(StandardCharsets.UTF_8);
+                byte[] pyPt = ctai.open(c.suite(), c.policy(), bobSeed, 1,
+                  Files.readAllBytes(Path.of("target/interop_ci/alice_vk_" + c.tag() + ".bin")),
+                  Files.readAllBytes(Path.of("target/interop_ci/py_env_" + c.tag() + ".bin")),
+                  aad);
+                byte[] jsPt = ctai.open(c.suite(), c.policy(), bobSeed, 1,
+                  Files.readAllBytes(Path.of("target/interop_ci/js_vk_" + c.tag() + ".bin")),
+                  Files.readAllBytes(Path.of("target/interop_ci/js_env_" + c.tag() + ".bin")),
+                  aad);
+                if (!new String(pyPt, StandardCharsets.UTF_8).equals("CI interop payload " + c.tag())) {
+                  throw new AssertionError("Python->Java mismatch for " + c.tag());
+                }
+                if (!new String(jsPt, StandardCharsets.UTF_8).equals("JS->Py->Java " + c.tag())) {
+                  throw new AssertionError("JS->Java mismatch for " + c.tag());
+                }
+              }
+              System.out.println("CI cross-language interop OK (0x0102, 0x0112, 0x0113, 0x0114)!");
             }
           }
           EOF

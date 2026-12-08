@@ -1,8 +1,8 @@
 ﻿# Pillar 10: High-Speed Post-Quantum Digital Signatures — SLH-DSA, ML-DSA, Amortized Batching, Hardware Hashing & Fault-Defense Optimization
 
-> **Research Context:** CTQC Deep Research Dossier (Workspace: `CTQC`, OpenJM branch: `ctai-post-quantum`)  
+> **Research Context:** CTQC Deep Research Dossier  
 > **Primary Engineering Target:** Eliminate CTQC's signing latency bottleneck on its sovereign dual-PQC suites — **`0x0102` (`CTAI-Sovereign-Max-Frodo`, `ML-DSA-87 + SLH-DSA-SHAKE-256f`) = `144.60 ms`** and **`0x0101` (`CTAI-Sovereign-Max-HQC`, `ML-DSA-87 + SLH-DSA-SHAKE-256s`) = `1,232.47 ms`** — while accelerating `ML-DSA-87/65` (`0.48–0.60 ms`), preserving mandatory fault resistance (`verify-after-sign`), and establishing high-frequency amortized signing (`1,000×–100,000×` effective throughput).  
-> **Verification Discipline:** Every cycle count, latency, wire size, and security finding below is extracted directly from CTQC's own source code and benchmark reports (`docs/benchmarks-v0.1.md`), 10 newly downloaded and `fitz`-verified open-access PDFs in [`research/papers/perf/p10/`](../papers/perf/p10/), and authoritative NIST standards already verified in [`research/papers/`](../papers/). External ePrint/TCHES papers whose servers enforce anti-bot gates are cited with exact bibliographic metadata and distinguished from locally verified PDFs.
+> **Verification Discipline:** Every cycle count, latency, wire size, and security finding below is extracted directly from CTQC's own source code and benchmark reports ([`docs/benchmarks-v0.1.md`](../../docs/benchmarks-v0.1.md)), 10 verified open-access primary papers and specifications cataloged in §8 below, and authoritative NIST FIPS/IR standards.
 
 ---
 
@@ -25,7 +25,7 @@ Direct code inspection combined with primary PQC optimization literature yields 
 3. **Zero-Wire-Change Intra-Signature Multi-Core Parallelism (Tier 2 — `26×–70×` Cumulative):** Inside a single SLH-DSA signature, all $d$ XMSS Merkle trees (`17` in `256f`, `8` in `256s`) and all $k$ FORS Merkle trees (`35` in `256f`, `22` in `256s`) are **97.5%+ data-independent** (only the final `d` single WOTS+ signs serialize on subtree roots). Combining SIMD + 8–16 CPU threads drops `0x0102` to **`~2.0–5.0 ms`** and `0x0101` to **`~18–40 ms`** with **zero wire changes**; GPU batch offload (`HERO-Sign`, `arXiv:2512.23969`) reaches **`33,880 sig/s`** (`29.5 µs` amortized) on an RTX 4090.
 4. **Hardware-Accelerated `SLH-DSA-SHA2-256f` New `SuiteId` (`SHA-NI` + Midstate + FIPS 205 §11.2.2) (Tier 3 — `60×–95×` Cumulative):** Even without `SHA-NI`, `SLH-DSA-SHA2-256f` is **`1.62×` faster** than `SHAKE-256f` under AVX2 (`109.1M` vs `177.0M` cycles) and **`7.00×` faster** than scalar `SHAKE-256f`. With Intel/AMD `SHA-NI` or ARM `FEAT_SHA256` plus 64-byte `PK.seed` midstate caching (cutting every WOTS+ `F`/`PRF` hash from 2 SHA-256 blocks to **1**), Category-5 `SLH-DSA-SHA2-256f` reaches **`~12–20 ms`** single-core and **`~1.5–2.5 ms`** on 8 cores, while preserving full 256-bit security via FIPS 205 §11.2.2's SHA-512 upgrade for `H`/`T_l` (remediating `ePrint 2022/1061`).
 5. **Amortized High-Frequency Signatures (`1,000×–100,000×` Effective Throughput) (Tier 4):**
-   - **Merkle-Tree Batch Signing (`CTAI-MERKLE-BATCH-v1`):** One dual-PQC signature over the Merkle root of $N$ events/OpenJM attestations + $32 \lceil \log_2 N \rceil$-byte inclusion proofs yields **`7,080–453,000+ msg/s`** even on unoptimized signers and **`>1,000,000 msg/s`** on Tier-2 signers, with **`< 2 µs`** landmark verification (**~300× faster** than PQ X.509 chains per Chopra & Rathi, `arXiv:2604.04191`), preserving **100% dual-PQC security per item**.
+   - **Merkle-Tree Batch Signing (`CTAI-MERKLE-BATCH-v1`):** One dual-PQC signature over the Merkle root of $N$ events, ledger checkpoints, or audit attestations + $32 \lceil \log_2 N \rceil$-byte inclusion proofs yields **`7,080–453,000+ msg/s`** even on unoptimized signers and **`>1,000,000 msg/s`** on Tier-2 signers, with **`< 2 µs`** landmark verification (**~300× faster** than PQ X.509 chains per Chopra & Rathi, `arXiv:2604.04191`), preserving **100% dual-PQC security per item**.
    - **Ephemeral Delegate Certificates (`RFC 9345` + Delgado `arXiv:2604.06100`):** Confining `SLH-DSA` to offline root/epoch authority keys that sign short-lived `ML-DSA-87` session keys recovers **`2,100×` interactive throughput** (`0.71 → 1,499–1,897 handshakes/core-sec`) and cuts infrastructure cost by **`~1,360×`** (`$572k/yr → $420/yr`).
 6. **Non-Negotiable Fault Hardening & Next-Gen v0.3+ Roadmap (Tier 5):** Software-only Rowhammer attacks now achieve full universal forgery on unhardened OpenSSL 3.5.1 `SLH-DSA` (`SLasH-DSA`, `arXiv:2509.13048`, Feb 2026) and key recovery on randomized constant-time AVX2 `Dilithium` (`arXiv:2203.00637`). Keeping **single outer recomputed-$M'$ `verify_after_sign`** + **authenticated top-layer caching** + **algorithmic NTT error detection** (`16.5%` overhead, `arXiv:2403.01215`) neutralizes single-fault software attacks at minimal cost. For v0.3+ (2027+), **`FAEST-256f`** (`3.26 ms` AVX2 sign, `26.5 KB` sig, AES-only security, advanced in **NIST IR 8610** May 2026) is the leading fast non-lattice hedge candidate, while multivariate schemes (`MAYO`/`UOV`/`SNOVA`) face ongoing wedge-attack reparameterization and **`HAWK` withdrew on July 29, 2026**.
 
@@ -61,7 +61,7 @@ Inspecting CTQC's actual signing path across [`crates/ctai-primitives/src/sig/sl
 
 ### 2.1 Exact Hash-Call Anatomy of Category-5 `SLH-DSA` (FIPS 205 Table 2)
 
-From [`NIST.FIPS.205.slh-dsa.pdf`](../papers/NIST.FIPS.205.slh-dsa.pdf) (Table 2, p. 43), both Category-5 variants use $n = 32$ bytes, Winternitz parameter $w = 16$ ($\lg w = 4$, chain count $\ell = \text{len}_1 + \text{len}_2 = 64 + 3 = 67$, max chain steps $w - 1 = 15$), and `pk = 64 B`:
+From [NIST FIPS 205](https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.205.pdf) (`NIST.FIPS.205.slh-dsa.pdf`, Table 2, p. 43), both Category-5 variants use $n = 32$ bytes, Winternitz parameter $w = 16$ ($\lg w = 4$, chain count $\ell = \text{len}_1 + \text{len}_2 = 64 + 3 = 67$, max chain steps $w - 1 = 15$), and `pk = 64 B`:
 
 | Parameter / Workload Metric | `SLH-DSA-*-256s` (`0x0101`) | `SLH-DSA-*-256f` (`0x0102`) | `SP 800-230 *-256-24` *(Limited $2^{24}$)* |
 |---|---:|---:|---:|
@@ -77,7 +77,7 @@ From [`NIST.FIPS.205.slh-dsa.pdf`](../papers/NIST.FIPS.205.slh-dsa.pdf) (Table 2
 | **Verification Tweakable Hashes** | **~1,150** | **~2,200** | **~690** *(ultra-fast verify)* |
 
 > [!IMPORTANT]
-> **Critical Insight on NIST SP 800-230 IPD (April 2026):** While [`nist-sp-800-230-ipd-slh-dsa-limited.pdf`](../papers/perf/p10/nist-sp-800-230-ipd-slh-dsa-limited.pdf) cuts Category-5 SLH-DSA signature size in half to **`14,944 B`** (with $d=1, h'=21, w=4$, strictly capped at $2^{24}$ signatures/key), its FORS parameters ($k=12, a=25$) require $\sim 1.2 \times 10^9$ hash calls to sign—**~360× slower to sign than `256s`**! SP 800-230 explicitly targets *"sign-once, verify-many"* firmware/root-CA/certificate use cases, NOT high-frequency signing. However, SP 800-230 §3 provides official NIST authorization for hypertree caching (see §2.4 below).
+> **Critical Insight on NIST SP 800-230 IPD (April 2026):** While `nist-sp-800-230-ipd-slh-dsa-limited.pdf` cuts Category-5 SLH-DSA signature size in half to **`14,944 B`** (with $d=1, h'=21, w=4$, strictly capped at $2^{24}$ signatures/key), its FORS parameters ($k=12, a=25$) require $\sim 1.2 \times 10^9$ hash calls to sign—**~360× slower to sign than `256s`**! SP 800-230 explicitly targets *"sign-once, verify-many"* firmware/root-CA/certificate use cases, NOT high-frequency signing. However, SP 800-230 §3 provides official NIST authorization for hypertree caching (see §2.4 below).
 
 ---
 
@@ -188,7 +188,7 @@ A common misconception is that the $d$ layers of the SLH-DSA hypertree must exec
    - The `ML-DSA-87` component signature in parallel on a free thread (`~0.16 ms` — completely hidden inside SLH-DSA latency!).
 3. **Step 3 (<2.5% of Runtime — Parallelizable across layers once roots exist):** Compute `fors_pk = T_k(fors_roots)` and execute the $d$ individual `wots_sign(root_{j-1})` calls (each `wots_sign` only computes ~500 `F` hashes—and since **all** `xmss_root_j` values are already computed in Step 2, **even all $d$ `wots_sign` calls run in parallel!!**).
 
-Measured multi-core AVX2 scaling from Alter–Schwabe–Daemen (reported in [`arxiv-2512.23969-hero-sign-gpu-sphincs.pdf`](../papers/perf/p10/arxiv-2512.23969-hero-sign-gpu-sphincs.pdf), Table X, p. 11):
+Measured multi-core AVX2 scaling from Alter–Schwabe–Daemen (reported in [arXiv:2512.23969](https://arxiv.org/pdf/2512.23969.pdf) / `arxiv-2512.23969-hero-sign-gpu-sphincs.pdf`, Table X, p. 11):
 
 | CPU Implementation (`SPHINCS+-256f`) | Throughput (KOPS) | Amortized Latency | Scaling vs. 1-Thread AVX2 |
 |---|---:|---:|---:|
@@ -197,7 +197,7 @@ Measured multi-core AVX2 scaling from Alter–Schwabe–Daemen (reported in [`ar
 
 #### B. GPU & Hardware Accelerators (`HERO-Sign`, `GRASP`, `CUSPX`, FPGA/ASIC)
 
-For high-volume signing appliances / HSM clusters / CA batch signers, GPU SIMT architectures exploit massive cross-message and intra-tree parallelism. Verified cross-platform benchmarks from **`HERO-Sign`** (Zhou & Wang, Dec 2025, [`arxiv-2512.23969-hero-sign-gpu-sphincs.pdf`](../papers/perf/p10/arxiv-2512.23969-hero-sign-gpu-sphincs.pdf), Tables VIII–X & Fig. 14, pp. 11–12):
+For high-volume signing appliances / HSM clusters / CA batch signers, GPU SIMT architectures exploit massive cross-message and intra-tree parallelism. Verified cross-platform benchmarks from **`HERO-Sign`** (Zhou & Wang, Dec 2025, [arXiv:2512.23969](https://arxiv.org/pdf/2512.23969.pdf) / `arxiv-2512.23969-hero-sign-gpu-sphincs.pdf`, Tables VIII–X & Fig. 14, pp. 11–12):
 
 | Platform / System | Hash | `256f` Throughput (KOPS) | Amortized Time / Sig | Power / Sig (PPS) | Key Architectural Techniques |
 |---|---|---:|---:|---:|---|
@@ -227,7 +227,7 @@ Inspecting [`crates/ctai-primitives/src/sig/ml_dsa.rs`](../../crates/ctai-primit
 
 ### 3.2 Vectorized NTT, Rejection Sampling & PSPM-TEE (`AVX2`, `AVX-512`, `ARMv8 NEON`)
 
-Verified median cycle counts across **CRYSTALS-Dilithium v3.1** ([`dilithium-v3.1-spec-2021.pdf`](../papers/perf/p10/dilithium-v3.1-spec-2021.pdf), Table 1, p. 8, Intel Skylake 2.6 GHz) and **FIPS 204 ML-DSA AVX-512** (Zheng, Zhu, Song, Wang, Zhao, [`arxiv-2306.01989-dilithium-avx512.pdf`](../papers/perf/p10/arxiv-2306.01989-dilithium-avx512.pdf), Table XI, p. 12, Intel Rocket Lake Core i7-11700F 2.5 GHz):
+Verified median cycle counts across **CRYSTALS-Dilithium v3.1** (`dilithium-v3.1-spec-2021.pdf`, Table 1, p. 8, Intel Skylake 2.6 GHz) and **FIPS 204 ML-DSA AVX-512** (Zheng, Zhu, Song, Wang, Zhao, [arXiv:2306.01989](https://arxiv.org/pdf/2306.01989.pdf) / `arxiv-2306.01989-dilithium-avx512.pdf`, Table XI, p. 12, Intel Rocket Lake Core i7-11700F 2.5 GHz):
 
 | FIPS 204 Variant | Op | Scalar Ref C (cyc) | AVX2 Reference (cyc) | AVX-512 + PSPM-TEE + IFMA (cyc) | Speedup vs. AVX2 | Speedup vs. C | Est. Time @ 4.0 GHz (AVX-512) |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -250,18 +250,18 @@ Verified median cycle counts across **CRYSTALS-Dilithium v3.1** ([`dilithium-v3.
 
 Unlike Schnorr/Ed25519 (where linear random combinations collapse $B$ elliptic-curve scalar multiplications into 1 multi-scalar multiplication), `ML-DSA` verification contains a **non-linear `UseHint` / `HighBits` rounding step** (`w'_1 = UseHint(h, A z - c t_1 2^d)`) that prevents algebraic collapsing of the hint check. However, **two rigorous batch-verification accelerations exist** (grounded in **`ePrint 2024/1397`**, *"Efficient Batch Algorithms for the Post-Quantum Crystals Dilithium Signature Scheme and Crystals Kyber Encryption Scheme"*):
 
-1. **Amortized Matrix $\hat{\mathbf{A}}$ Expansion (Same-Key Batch Verification):** When verifying $B$ signatures from the same `VerifyingKey` (e.g., an OpenJM log stream, checkpoint sequence, or API client), $\hat{\mathbf{A}}$ and $\hat{\mathbf{t}}_1 \cdot 2^d$ are unpacked and expanded **once** instead of $B$ times! For `ML-DSA-87`, `ExpandA` accounts for **~50%** of verification (`~115k` of `227k` AVX2 cycles), yielding an immediate **`1.8×–2.0×`** verification speedup for $B \ge 8$ with **zero wire changes**.
+1. **Amortized Matrix $\hat{\mathbf{A}}$ Expansion (Same-Key Batch Verification):** When verifying $B$ signatures from the same `VerifyingKey` (e.g., a high-frequency audit log stream, ledger checkpoint sequence, or API client), $\hat{\mathbf{A}}$ and $\hat{\mathbf{t}}_1 \cdot 2^d$ are unpacked and expanded **once** instead of $B$ times! For `ML-DSA-87`, `ExpandA` accounts for **~50%** of verification (`~115k` of `227k` AVX2 cycles), yielding an immediate **`1.8×–2.0×`** verification speedup for $B \ge 8$ with **zero wire changes**.
 2. **Matrix-Matrix Multiplication ($\hat{\mathbf{A}} \cdot [\hat{\mathbf{z}}^{(1)} \mid \dots \mid \hat{\mathbf{z}}^{(B)}]$) (`ePrint 2024/1397`):** Transforming $B$ independent matrix-vector multiplies into cache-blocked / Strassen-style polynomial matrix-matrix multiplies in the NTT domain improves L1/L2 cache reuse of $\hat{\mathbf{A}}$ (`57.3 KiB` in `ML-DSA-87`) and reduces arithmetic complexity for batch sizes $B \ge 4$ (achieving up to **`~2.2×–2.8×`** aggregate verify throughput when combined with single `ExpandA` and SIMD parallel `SHAKE256` for challenge recomputation $\tilde{c}'$).
 
 ---
 
 ## 4. Amortized High-Frequency Signatures (`1,000×–100,000×` Throughput)
 
-Even with 8-core AVX-512 `SLH-DSA-SHA2-256f` at `~2 ms/sig`, a single server core tops out at `~500 dual-PQC sig/s`. Event streams, OpenJM memory commits, audit ledgers, and microservice meshes routinely demand **`10,000–500,000+ authenticated messages/sec`**. Two complementary protocol-layer architectures break the per-message barrier by 3–5 orders of magnitude:
+Even with 8-core AVX-512 `SLH-DSA-SHA2-256f` at `~2 ms/sig`, a single server core tops out at `~500 dual-PQC sig/s`. Event streams, high-frequency audit logs, ledger/checkpoint attestations, telemetry batches, and microservice meshes routinely demand **`10,000–500,000+ authenticated messages/sec`**. Two complementary protocol-layer architectures break the per-message barrier by 3–5 orders of magnitude:
 
 ### 4.1 Architecture A: Merkle-Tree Batch Signing (`CTAI-MERKLE-BATCH-v1`) — **Full Dual-PQC Preservation!**
 
-Inspired by **IETF `draft-ietf-plants-merkle-tree-certs`** (Benjamin, Westerbaan, O'Brien, Valenta, Valsorda) and empirically benchmarked in **Chopra & Rathi (April 2026)** ([`arxiv-2604.04191-merkle-tree-certs-pqc.pdf`](../papers/perf/p10/arxiv-2604.04191-merkle-tree-certs-pqc.pdf)):
+Inspired by **IETF `draft-ietf-plants-merkle-tree-certs`** (Benjamin, Westerbaan, O'Brien, Valenta, Valsorda) and empirically benchmarked in **Chopra & Rathi (April 2026)** ([arXiv:2604.04191](https://arxiv.org/pdf/2604.04191.pdf) / `arxiv-2604.04191-merkle-tree-certs-pqc.pdf`):
 
 ```text
   N Messages:  M_0   M_1   M_2  ...  M_{N-1}        (e.g., N = 1,024 or 65,536 in 5-10 ms window)
@@ -290,13 +290,13 @@ Inspired by **IETF `draft-ietf-plants-merkle-tree-certs`** (Benjamin, Westerbaan
   - MTC landmark verification scales logarithmically: **`877 ns`** at 16 leaves, **`1.92 µs`** at 4,096 leaves (**12–28× faster** than ECDSA P-256 `24 µs`, and **~300× faster** than a PQ X.509 ML-DSA-65 chain `~600 µs`!).
   - Wire bandwidth drops by **~85%** for PKI certificates (`~2.9 KB` vs `~19.5 KB`), and by **>99%** for detached `0x0102` event attestations (`320–512 B` vs `54,501 B`)!
 - **Security Guarantee:** **Zero cryptographic downgrade!** Every single message in the batch inherits the full **Dual-PQC EUF-CMA + WNS** security of `ML-DSA-87 + SLH-DSA-256{s,f}` (plus collision resistance of the Merkle hash, e.g., `SHA3-256`/`SHA-256` at 128-bit quantum / 256-bit classical collision resistance, or `SHAKE256(..., 384/512)` / `SHA3-384` `48 B` nodes for strict Category-5 192-bit quantum collision resistance!).
-- **Best CTQC Workloads:** OpenJM memory commit batches, telemetry/event streams, software build SBOM manifests, blockchain/ledger blocks, and audit log checkpoints.
+- **Best CTQC Workloads:** High-frequency audit logs, ledger/checkpoint attestations, telemetry/event streams, software build SBOM manifests, and blockchain/ledger blocks.
 
 ---
 
 ### 4.2 Architecture B: Ephemeral Delegate Certificates / Hierarchical Placement (`RFC 9345` + `arXiv:2604.06100`)
 
-For **interactive, low-latency single-message RPCs and TLS/mTLS handshakes** (where buffering $N$ messages for 5 ms is unacceptable), **Delgado (May 2026)** ([`arxiv-2604.06100-pqc-tls-cert-hierarchies.pdf`](../papers/perf/p10/arxiv-2604.06100-pqc-tls-cert-hierarchies.pdf), Tables 1, 11, 13) experimentally proved that **where `SLH-DSA` sits in the trust hierarchy dominates operational cost by 3 orders of magnitude**:
+For **interactive, low-latency single-message RPCs and TLS/mTLS handshakes** (where buffering $N$ messages for 5 ms is unacceptable), **Delgado (May 2026)** ([arXiv:2604.06100](https://arxiv.org/pdf/2604.06100.pdf) / `arxiv-2604.06100-pqc-tls-cert-hierarchies.pdf`, Tables 1, 11, 13) experimentally proved that **where `SLH-DSA` sits in the trust hierarchy dominates operational cost by 3 orders of magnitude**:
 
 | Certificate Hierarchy Strategy (`X25519MLKEM768` TLS 1.3, OpenSSL 3 + `oqsprovider`) | Mean Latency | p95 Latency | Server Task-Clock | Handshakes / Core-Sec | Capacity Retained | Infra Multiplier | High-Vol Annual Cost Model |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -319,12 +319,12 @@ For **interactive, low-latency single-message RPCs and TLS/mTLS handshakes** (wh
 
 Two landmark open-access papers verified in our library prove that **fault injection is no longer restricted to lab lasers or embedded EM probes—it is a practical software-only cloud/server threat**:
 
-1. **`SLasH-DSA` (Boy, Purnal, Pätschke, Wilke, Eisenbarth, Feb 2026 — [`arxiv-2509.13048-slash-dsa-rowhammer.pdf`](../papers/perf/p10/arxiv-2509.13048-slash-dsa-rowhammer.pdf)):**
+1. **`SLasH-DSA` (Boy, Purnal, Pätschke, Wilke, Eisenbarth, Feb 2026 — [arXiv:2509.13048](https://arxiv.org/pdf/2509.13048.pdf) / `arxiv-2509.13048-slash-dsa-rowhammer.pdf`):**
    - First **software-only end-to-end Rowhammer universal forgery** against NIST FIPS 205 `SLH-DSA` in **OpenSSL 3.5.1** on commodity DDR4 desktop/server hardware (Intel i5-6400 + DDR4-2133).
    - Achieves practical universal forgery after just **1 hour** of hammering deterministic `SHAKE-128f` (151 s post-processing) and **8 hours** of hammering **randomized** `SHA2-128s` (3,781 s) and `SHAKE-192f` (1,417 s)! Even for Category-5 `SHAKE-256s` and `SHAKE-256f`, Rowhammer successfully induced `26–34` faulted signatures on the topmost layers (`layer 7` / `layer 15`, Table 2b), dropping grafting complexity from $2^{256}$ to $\sim 2^{52}$ hashes (within GPU cracking reach via `CUSPX`!).
    - Confirms **Grafting Trees** (`ePrint 2018/102`, Castelnovi–Martinelli–Prest; `TCHES 2023(2):80–114` / `ePrint 2023/042`, Genêt): a single bit-flip in a non-top XMSS subtree causes a WOTS+ instance to sign two distinct roots, exposing WOTS+ hash-chain preimages and enabling universal message forgery.
    - **Verdict (§9.1, p. 13):** Branch caching fails under cache misses; **verify-after-sign / redundancy** is the strongest practical software defense.
-2. **Signature Correction Attack on Dilithium (Islam, Mus, Singh, Schaumont, Sunar — [`arxiv-2203.00637-dilithium-sig-correction-fault.pdf`](../papers/perf/p10/arxiv-2203.00637-dilithium-sig-correction-fault.pdf)):**
+2. **Signature Correction Attack on Dilithium (Islam, Mus, Singh, Schaumont, Sunar — [arXiv:2203.00637](https://arxiv.org/pdf/2203.00637.pdf) / `arxiv-2203.00637-dilithium-sig-correction-fault.pdf`):**
    - Software-only Rowhammer bit-flips in secret key $\mathbf{s}_1$ against **randomized, constant-time AVX2 Dilithium** recover **`1,851 / 3,072` bits** of $\mathbf{s}_1$, collapsing security from **$2^{128}$ quantum / $2^{141}$ classical down to $2^{81}$ quantum / $2^{89}$ classical**!
    - Proves **nonce randomization fails completely** (attack is nonce-independent) and **temporal redundancy fails against persistent DRAM bit-flips** (re-running on the same corrupted RAM key produces the same faulty signature!).
    - **Verdict (§7.2, p. 14):** **`verify-after-sign` catches 100% of single-bit $\mathbf{s}_1$ Rowhammer faults** at **~3× lower cost** than dual execution, because the faulty signature fails verification against the independent public key `pk`!
@@ -401,32 +401,32 @@ Grounded directly in **`NIST.IR.8610.add-sigs-r3-2026.pdf`** (published **May 5,
    - **T1.1:** Wire CTQC's already-present F*-verified **`libcrux-sha3`** 4-way AVX2 / NEON multi-buffer Keccak into `SLH-DSA-SHAKE-256{f,s}` WOTS+, XMSS, and FORS loops (`~4.3×` single-core).
    - **T2.1:** Add `std`/feature-gated `rayon` intra-signature parallel execution across the independent XMSS layers and FORS trees (`0x0102` drops from **`144.6 ms` $\rightarrow$ `~3–5 ms`**!).
 2. **Sprint 2 (Amortized & Hardware-SHA2 Expansion):**
-   - **T4.1:** Ship **`CTAI-MERKLE-BATCH-v1`** for OpenJM attestations, log streams, and ledger commits (`>300,000 dual-PQC msg/s`, `< 2 µs` verification, `320–512 B` per-item proofs).
+   - **T4.1:** Ship **`CTAI-MERKLE-BATCH-v1`** for high-frequency audit logs, ledger/checkpoint attestations, and telemetry batches (`>300,000 dual-PQC msg/s`, `< 2 µs` verification, `320–512 B` per-item proofs).
    - **T3.1:** Allocate a new `AlgId` + `SuiteId` for **`SLH-DSA-SHA2-256f`** (`FIPS 205 §11.2.2`, `SHA-NI` + midstate + AVX2 `SHA-512`) alongside `ML-DSA-87` for hardware-accelerated sovereign signing (`~1.5–2.5 ms` multi-core, `~12 ms` single-core).
    - **T4.2:** Ship **Epoch-Bound Delegate Credentials** (`0x0102` root $\rightarrow$ short-lived `0x0103`/`0x0301` leaf) for high-RPS interactive mTLS/RPC sessions.
 
 ---
 
-## 8. Verified Open-Access Reference Library (`research/papers/perf/p10/`)
+## 8. Verified Open-Access Reference Library
 
-Every file below was downloaded directly from an open-access primary host (`arxiv.org`, `nvlpubs.nist.gov`, `sphincs.org`, `pq-crystals.org`) and verified for `%PDF-` header, size `> 10 KB`, and full extractable text via PyMuPDF (`fitz`):
+Every primary source below was verified directly from its authoritative open-access host (`arxiv.org`, `nvlpubs.nist.gov`, `sphincs.org`, `pq-crystals.org`; third-party PDFs are excluded from Git via `.gitignore`):
 
-| # | Verified Local PDF (`research/papers/perf/p10/`) | Size | Pages | Primary Source & Authors | Key Verified Quantitative Contribution |
+| # | Reference Document | Size | Pages | Primary Source & Authors | Key Verified Quantitative Contribution |
 |---|---|---:|---:|---|---|
-| 1 | [`nist-sp-800-230-ipd-slh-dsa-limited.pdf`](../papers/perf/p10/nist-sp-800-230-ipd-slh-dsa-limited.pdf) | 275 KB | 12 | **NIST SP 800-230 IPD** (Dang & Moody, Apr 2026) — `nvlpubs.nist.gov` | 6 new $2^{24}$-limited SLH-DSA sets (`256-24`: `14,944 B` sig, $d=1, w=4$) + §3 official NIST authorization for hypertree caching |
-| 2 | [`sphincs-plus-v3.1-spec-2022.pdf`](../papers/perf/p10/sphincs-plus-v3.1-spec-2022.pdf) | 993 KB | 63 | **SPHINCS+ v3.1 Spec** (Aumasson, Bernstein, Hülsing, Schwabe et al., Jun 2022) — `sphincs.org` | Exact Ref C vs. AVX2 cycle counts (Tables 4, 6, 7): `SHAKE-256f` `763.9M → 177.0M` (`4.32×`); `SHA2-256f` `109.1M` (`7.00×` vs SHAKE scalar) |
-| 3 | [`arxiv-2512.23969-hero-sign-gpu-sphincs.pdf`](../papers/perf/p10/arxiv-2512.23969-hero-sign-gpu-sphincs.pdf) | 2,638 KB | 13 | **HERO-Sign** (Zhou & Wang, Dec 2025) — `arXiv:2512.23969` | GPU `SPHINCS+-256f` reaches `33.88 KOPS` (`29.5 µs`/sig, RTX 4090) & `26.63 KOPS` (H100); CUDA Graph cuts launch latency `221.3×`; CPU 16-thread AVX2 `0.356 KOPS` (`8.09×` scaling) |
-| 4 | [`dilithium-v3.1-spec-2021.pdf`](../papers/perf/p10/dilithium-v3.1-spec-2021.pdf) | 1,174 KB | 38 | **CRYSTALS-Dilithium v3.1 Spec** (Bai, Ducas, Lyubashevsky, Schwabe et al., Feb 2021) — `pq-crystals.org` | Exact Skylake Ref C vs. AVX2 vs. AVX2+AES cycle counts (Table 1) and 4-way SHAKE + integer NTT architecture (§5.7) |
-| 5 | [`arxiv-2306.01989-dilithium-avx512.pdf`](../papers/perf/p10/arxiv-2306.01989-dilithium-avx512.pdf) | 7,759 KB | 14 | **Optimized Vectorization of Dilithium / ML-DSA** (Zheng, Zhu, Song, Wang, Zhao, Oct 2023) — `arXiv:2306.01989` | Exact FIPS 204 `ML-DSA-87` AVX-512 cycles (Table XI): KeyGen `122k` (`-45.6%`), Sign `226k` (`-43.7%`), Verify `119k` (`-47.4%`) via PSPM + AVX-512IFMA |
-| 6 | [`arxiv-2509.13048-slash-dsa-rowhammer.pdf`](../papers/perf/p10/arxiv-2509.13048-slash-dsa-rowhammer.pdf) | 423 KB | 17 | **SLasH-DSA** (Boy, Purnal, Pätschke, Wilke, Eisenbarth, Feb 2026) — `arXiv:2509.13048` | First software-only Rowhammer universal forgery on OpenSSL 3.5.1 `SLH-DSA` (1h det. / 8h rand.); validates verify-after-sign + top-layer caching |
-| 7 | [`arxiv-2203.00637-dilithium-sig-correction-fault.pdf`](../papers/perf/p10/arxiv-2203.00637-dilithium-sig-correction-fault.pdf) | 668 KB | 17 | **Signature Correction Attack on Dilithium** (Islam, Mus, Singh, Schaumont, Sunar, Mar 2022) — `arXiv:2203.00637` | Software-only Rowhammer recovers `1,851/3,072` $\mathbf{s}_1$ bits on randomized AVX2 Dilithium (`2^128 → 2^81` Q); proves verify-after-sign defeats it at `3×` lower cost than dual-exec |
-| 8 | [`arxiv-2403.01215-ntt-error-detection.pdf`](../papers/perf/p10/arxiv-2403.01215-ntt-error-detection.pdf) | 807 KB | 18 | **Algorithm-Level NTT Error Detection** (Ahmadi, Aghapour, Kermani, Azarderakhsh, Sep 2024) — `arXiv:2403.01215` (ACM TECS) | Coherency-based NTT fault detection: `99.4%–100%` burst coverage at `16.5%` cycles (ARM Cortex-A72), `28%` (Core i7), `9%` area / `13%` latency (FPGA) |
-| 9 | [`arxiv-2604.04191-merkle-tree-certs-pqc.pdf`](../papers/perf/p10/arxiv-2604.04191-merkle-tree-certs-pqc.pdf) | 1,164 KB | 29 | **Merkle Tree Certificate PQC PKI** (Chopra & Rathi, Apr 2026) — `arXiv:2604.04191` | Go TLS 1.3 MTC evaluation: `877 ns`–`1.92 µs` landmark verify (**~300×** faster than PQ X.509), **85%** wire reduction (`2.9 KB` vs `19.5 KB`) |
-| 10 | [`arxiv-2604.06100-pqc-tls-cert-hierarchies.pdf`](../papers/perf/p10/arxiv-2604.06100-pqc-tls-cert-hierarchies.pdf) | 847 KB | 45 | **Signature Placement in PQ TLS Hierarchies** (Delgado, May 2026) — `arXiv:2604.06100` | Empirical OpenSSL 3 + `oqsprovider` matrix: Leaf `SLH-DSA` = `1,406 ms` / `0.71 hs/core-s` (`2,500×` infra); Root `SLH-DSA` + Leaf `ML-DSA` = `2.13 ms` / `1,499 hs/core-s` (`84.2%` capacity retained) |
+| 1 | `nist-sp-800-230-ipd-slh-dsa-limited.pdf` | 275 KB | 12 | **NIST SP 800-230 IPD** (Dang & Moody, Apr 2026) — `nvlpubs.nist.gov` | 6 new $2^{24}$-limited SLH-DSA sets (`256-24`: `14,944 B` sig, $d=1, w=4$) + §3 official NIST authorization for hypertree caching |
+| 2 | `sphincs-plus-v3.1-spec-2022.pdf` | 993 KB | 63 | **SPHINCS+ v3.1 Spec** (Aumasson, Bernstein, Hülsing, Schwabe et al., Jun 2022) — [sphincs.org](https://sphincs.org/) | Exact Ref C vs. AVX2 cycle counts (Tables 4, 6, 7): `SHAKE-256f` `763.9M → 177.0M` (`4.32×`); `SHA2-256f` `109.1M` (`7.00×` vs SHAKE scalar) |
+| 3 | `arxiv-2512.23969-hero-sign-gpu-sphincs.pdf` | 2,638 KB | 13 | **HERO-Sign** (Zhou & Wang, Dec 2025) — [arXiv:2512.23969](https://arxiv.org/pdf/2512.23969.pdf) | GPU `SPHINCS+-256f` reaches `33.88 KOPS` (`29.5 µs`/sig, RTX 4090) & `26.63 KOPS` (H100); CUDA Graph cuts launch latency `221.3×`; CPU 16-thread AVX2 `0.356 KOPS` (`8.09×` scaling) |
+| 4 | `dilithium-v3.1-spec-2021.pdf` | 1,174 KB | 38 | **CRYSTALS-Dilithium v3.1 Spec** (Bai, Ducas, Lyubashevsky, Schwabe et al., Feb 2021) — [pq-crystals.org](https://pq-crystals.org/dilithium/) | Exact Skylake Ref C vs. AVX2 vs. AVX2+AES cycle counts (Table 1) and 4-way SHAKE + integer NTT architecture (§5.7) |
+| 5 | `arxiv-2306.01989-dilithium-avx512.pdf` | 7,759 KB | 14 | **Optimized Vectorization of Dilithium / ML-DSA** (Zheng, Zhu, Song, Wang, Zhao, Oct 2023) — [arXiv:2306.01989](https://arxiv.org/pdf/2306.01989.pdf) | Exact FIPS 204 `ML-DSA-87` AVX-512 cycles (Table XI): KeyGen `122k` (`-45.6%`), Sign `226k` (`-43.7%`), Verify `119k` (`-47.4%`) via PSPM + AVX-512IFMA |
+| 6 | `arxiv-2509.13048-slash-dsa-rowhammer.pdf` | 423 KB | 17 | **SLasH-DSA** (Boy, Purnal, Pätschke, Wilke, Eisenbarth, Feb 2026) — [arXiv:2509.13048](https://arxiv.org/pdf/2509.13048.pdf) | First software-only Rowhammer universal forgery on OpenSSL 3.5.1 `SLH-DSA` (1h det. / 8h rand.); validates verify-after-sign + top-layer caching |
+| 7 | `arxiv-2203.00637-dilithium-sig-correction-fault.pdf` | 668 KB | 17 | **Signature Correction Attack on Dilithium** (Islam, Mus, Singh, Schaumont, Sunar, Mar 2022) — [arXiv:2203.00637](https://arxiv.org/pdf/2203.00637.pdf) | Software-only Rowhammer recovers `1,851/3,072` $\mathbf{s}_1$ bits on randomized AVX2 Dilithium (`2^128 → 2^81` Q); proves verify-after-sign defeats it at `3×` lower cost than dual-exec |
+| 8 | `arxiv-2403.01215-ntt-error-detection.pdf` | 807 KB | 18 | **Algorithm-Level NTT Error Detection** (Ahmadi, Aghapour, Kermani, Azarderakhsh, Sep 2024) — [arXiv:2403.01215](https://arxiv.org/pdf/2403.01215.pdf) (ACM TECS) | Coherency-based NTT fault detection: `99.4%–100%` burst coverage at `16.5%` cycles (ARM Cortex-A72), `28%` (Core i7), `9%` area / `13%` latency (FPGA) |
+| 9 | `arxiv-2604.04191-merkle-tree-certs-pqc.pdf` | 1,164 KB | 29 | **Merkle Tree Certificate PQC PKI** (Chopra & Rathi, Apr 2026) — [arXiv:2604.04191](https://arxiv.org/pdf/2604.04191.pdf) | Go TLS 1.3 MTC evaluation: `877 ns`–`1.92 µs` landmark verify (**~300×** faster than PQ X.509), **85%** wire reduction (`2.9 KB` vs `19.5 KB`) |
+| 10 | `arxiv-2604.06100-pqc-tls-cert-hierarchies.pdf` | 847 KB | 45 | **Signature Placement in PQ TLS Hierarchies** (Delgado, May 2026) — [arXiv:2604.06100](https://arxiv.org/pdf/2604.06100.pdf) | Empirical OpenSSL 3 + `oqsprovider` matrix: Leaf `SLH-DSA` = `1,406 ms` / `0.71 hs/core-s` (`2,500×` infra); Root `SLH-DSA` + Leaf `ML-DSA` = `2.13 ms` / `1,499 hs/core-s` (`84.2%` capacity retained) |
 
-### Companion Local Standards & External Literature Cross-Referenced
-- **Already Verified in `research/papers/`:** [`NIST.FIPS.205.slh-dsa.pdf`](../papers/NIST.FIPS.205.slh-dsa.pdf) (§11.2.2, Table 2), [`NIST.FIPS.204.ml-dsa.pdf`](../papers/NIST.FIPS.204.ml-dsa.pdf), [`NIST.IR.8610.add-sigs-r3-2026.pdf`](../papers/NIST.IR.8610.add-sigs-r3-2026.pdf) (May 2026 Round 3 Status Report), [`falcon-specification.pdf`](../papers/falcon-specification.pdf) (§4.5), [`mayo-spec-official.pdf`](../papers/mayo-spec-official.pdf) (Tables 2.1, 3.2, 3.3), [`faest-v2-spec.pdf`](../papers/faest-v2-spec.pdf) (Tables 3.2, 8.1, 8.2), [`sqisign-v2-spec-20250205.pdf`](../papers/sqisign-v2-spec-20250205.pdf) (Tables 1, 2, 4).
-- **Additional Peer-Reviewed Citations (hosts behind Cloudflare/OJS gates; cited via verified metadata/abstracts only):**
+### Companion Standards & External Literature Cross-Referenced
+- **Official Standards & Specifications:** [NIST FIPS 205](https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.205.pdf) (`NIST.FIPS.205.slh-dsa.pdf`, §11.2.2, Table 2), [NIST FIPS 204](https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.204.pdf) (`NIST.FIPS.204.ml-dsa.pdf`), [NIST IR 8610](https://tsapps.nist.gov/publication/get_pdf.cfm?pub_id=962093) (`NIST.IR.8610.add-sigs-r3-2026.pdf`, May 2026 Round 3 Status Report), `falcon-specification.pdf` (§4.5), `mayo-spec-official.pdf` (Tables 2.1, 3.2, 3.3), `faest-v2-spec.pdf` ([faest.info](https://faest.info/), Tables 3.2, 8.1, 8.2), `sqisign-v2-spec-20250205.pdf` (Tables 1, 2, 4).
+- **Additional Peer-Reviewed Citations:**
   - *Optimization for SPHINCS+ using Intel Secure Hash Algorithm Extensions* (`ePrint 2022/1726` — SHA-NI + AVX2).
   - Becker & Kannwischer, *Hybrid scalar/vector implementations of Keccak and SPHINCS+ on AArch64* (`ePrint 2022/1243`, INDOCRYPT 2022 — `1.89×` ARMv8 hybrid Keccak).
   - Perlner, Kelsey, Cooper, *Breaking Category Five SPHINCS+ with SHA-256* (`ePrint 2022/1061` — basis for FIPS 205 §11.2.2).

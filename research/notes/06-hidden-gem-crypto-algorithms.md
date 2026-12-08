@@ -1,6 +1,6 @@
 # Pillar 6 Research Dossier: Hidden Gem Cryptographic, Arithmetic, Protocol & Post-Quantum Zero-Knowledge Algorithms
 
-> **Project:** CTQC (OpenJM Branch: `ctai-post-quantum`)  
+> **Project:** CTQC (Crimsontide Quantum Cryptographic)  
 > **Pillar Scope:** Constant-Time Arithmetic & SIMD Micro-Gems (Plantard, Harvey/Shoup NTT, `safegcd`, `djbsort`, `VPCLMULQDQ` $\mathbb{F}_2[x]$, Multi-Lane Keccak), Protocol/Transcript/Key-Management Gems (STROBE/Merlin, SPQR RS Braiding, PQ-TreeKEM/CGKA, LWE Key-Homomorphic PRFs & Updatable Encryption, Puncturable/Bloom-Filter 0-RTT Encryption, PQ-OPRF/PQ-PAKE, Threshold ML-DSA/`Raccoon`), and Hash/Code/VOLE-Based PQ Zero-Knowledge Proof Systems (FRI/DEEP-FRI/STIR/WHIR, Binius/FRI-Binius, Ligero/Brakedown, VOLE-in-the-Head/FAEST)  
 > **Verification Standard:** Source-Driven Verification (`source-driven-development`). Every algorithm, author list, venue, year, mathematical formula, performance metric, and open-access PDF URL has been verified against primary sources (arXiv, IACR ePrint, TCHES, NIST CSRC, RFC Editor, and official upstream specs/repositories). Any unverified item or discrepancy is explicitly flagged rather than guessed.
 
@@ -120,7 +120,7 @@ Most post-quantum libraries stop at wrapping textbook NIST FIPS 203/204/205 refe
 
 * **Primary Sources:**
   * Jean-Marc Robert and Pascal Véron, *"Faster Multiplication over $\mathbb{F}_2[X]$ using AVX512 instruction set and VPCLMULQDQ instruction"* ([arXiv:2201.10473](https://arxiv.org/pdf/2201.10473.pdf)).
-  * NIST IR 8545 (*Status Report on the Fourth Round of the NIST PQC Standardization Process*, March 2025, selecting HQC) and HQC Specification v5.1 (local workspace copy: `research/papers/hqc-specifications-v5.1.pdf`).
+  * NIST IR 8545 (*Status Report on the Fourth Round of the NIST PQC Standardization Process*, March 2025, selecting HQC) and HQC Specification v5.1 (`hqc-specifications-v5.1.pdf`, [pqc-hqc.org](https://pqc-hqc.org/)).
 * **Why This Is the Performance Bottleneck for `CTAI-Sovereign-Max-HQC`:**
   * HQC-256 operates in the cyclic binary polynomial ring $\mathcal{R} = \mathbb{F}_2[X]/(X^{57637} - 1)$. Every key generation, encapsulation, and decapsulation performs large binary polynomial multiplications of degree $n = 57{,}637$ (901 64-bit limbs), dominating total runtime.
   * Crucially, binary polynomial multiplication over $\mathbb{F}_2[X]$ is **carry-free** (addition is XOR), making it both naturally constant-time and ideally suited to hardware carry-less multiplication instructions:
@@ -374,7 +374,7 @@ Every proof system below relies **exclusively on collision-resistant symmetric h
 
 * **Primary Sources:**
   * Carsten Baum, Lennart Braun, Cyprien Delpech de Saint Guilhem, Michael Klooß, Emmanuela Orsini, Lawrence Roy, and Peter Scholl, *"Publicly Verifiable Zero-Knowledge and Post-Quantum Signatures From VOLE-in-the-Head"*, *CRYPTO 2023*, LNCS Vol. 14085, pp. 581–615 ([ePrint 2023/996](https://eprint.iacr.org/2023/996.pdf)).
-  * **NIST IR 8610** (*Status Report on the Second Round of the Additional Digital Signature Schemes for the NIST PQC Standardization Process*, May 2026; PDF: [tsapps.nist.gov/publication/get_pdf.cfm?pub_id=962093](https://tsapps.nist.gov/publication/get_pdf.cfm?pub_id=962093); local workspace copy: `research/papers/NIST.IR.8610.add-sigs-r3-2026.pdf`) — **officially selected FAEST as one of 9 candidates advancing to NIST Round 3**.
+  * **NIST IR 8610** (*Status Report on the Second Round of the Additional Digital Signature Schemes for the NIST PQC Standardization Process*, May 2026; PDF: [tsapps.nist.gov/publication/get_pdf.cfm?pub_id=962093](https://tsapps.nist.gov/publication/get_pdf.cfm?pub_id=962093)) — **officially selected FAEST as one of 9 candidates advancing to NIST Round 3**.
   * Official FAEST Specification (v2/v3): [faest.info](https://faest.info/).
 * **Core Mathematical Mechanism (VOLEitH):**
   * Designated-verifier ZK protocols built on **Vector Oblivious Linear Evaluation (VOLE)**—where prover holds $(\mathbf{u}, \mathbf{v})$ and verifier holds $(\Delta, \mathbf{q})$ satisfying $\mathbf{q} = \mathbf{v} + \mathbf{u} \cdot \Delta$ over $\mathbb{F}_{2^\lambda}$—achieve blazing prover speed and tiny memory footprints (just streaming XORs/ANDs over AES/SHA circuits), but were previously interactive and designated-verifier only.
@@ -416,7 +416,7 @@ Mapping every verified hidden gem directly to CTQC's 8-crate architecture (`CAPA
 
 In strict compliance with `source-driven-development`:
 1. **`KemOpaque` Naming:** While hybrid KEM extensions to OPAQUE (e.g., *Hybrid PQ-OPAQUE* by Oleksandr Melnychenko) exist in informal literature, **no canonical IACR ePrint or IETF RFC specification titled `KemOpaque` was verified in this run**. CTQC's provable PQ-PAKE design therefore cites verified `CAKE`/`OCAKE` (`ePrint 2023/470`, `2023/1368`, `2025/458`), **RFC 9807** (OPAQUE), and verified lattice/FHE OPRFs (`ePrint 2019/1271`, `2023/232`).
-2. **Exact `FAEST-256s/f` v3 Byte Sizes:** `FAEST` advancement to NIST Round 3 (May 2026, NIST IR 8610) and `FAEST-128s/f` & `192s/f` v2 sizes (4,506 / 5,924 / 11,260 / 14,948 B) were verified; exact Level-5 `FAEST-256s/f` v3 sizes should be read directly from `research/papers/NIST.IR.8610.add-sigs-r3-2026.pdf` or `faest.info` prior to any wire specification.
+2. **Exact `FAEST-256s/f` v3 Byte Sizes:** `FAEST` advancement to NIST Round 3 (May 2026, NIST IR 8610) and `FAEST-128s/f` & `192s/f` v2 sizes (4,506 / 5,924 / 11,260 / 14,948 B) were verified; exact Level-5 `FAEST-256s/f` v3 sizes should be read directly from [NIST IR 8610](https://tsapps.nist.gov/publication/get_pdf.cfm?pub_id=962093) (`NIST.IR.8610.add-sigs-r3-2026.pdf`) or [faest.info](https://faest.info/) prior to any wire specification.
 3. **Paywalled Primary DOIs:** Thomas Plantard (IEEE TETC 2021, DOI `10.1109/TETC.2021.3073475`) and Green–Miers (IEEE S&P 2015, DOI `10.1109/SP.2015.26`) are publisher-hosted without verified direct arXiv/ePrint PDFs; open-access follow-ups (`ePrint 2022/956`, `ePrint 2018/199`, `ePrint 2020/882`) are linked below.
 
 ---

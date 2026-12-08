@@ -1,7 +1,6 @@
 # Capability Map: CTQC
 
 > **Status:** `ACCEPTED` (Approved 2026-12-07)
-> **OpenJM Memory Branch:** `ctai-post-quantum` (`project=openjm`)
 > **Date:** 2026-12-07
 
 CTQC bundles eight independently testable cryptographic and assurance capabilities arranged as a strict one-way DAG (zero dependency cycles). Every downstream module spec, plan, task, and Rust workspace crate traces directly to a stable kebab-case `Module id` below.

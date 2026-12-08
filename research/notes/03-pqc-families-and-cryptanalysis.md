@@ -1,6 +1,6 @@
 # Pillar 3: Post-Quantum Cryptographic Families, Mathematical Diversity & Landmark Cryptanalytic Breaks
 
-> **Prepared for:** CTQC Research Program (Branch: `ctai-post-quantum`)  
+> **Prepared for:** CTQC Research Program  
 > **Verification Standard:** Source-driven verification against NIST FIPS/SP/IR publications, ISO/IEC standards, IACR ePrint preprints, arXiv papers, and upstream algorithm specifications (verified through December 2026). Unverified or version-dependent figures are explicitly flagged.
 
 ---

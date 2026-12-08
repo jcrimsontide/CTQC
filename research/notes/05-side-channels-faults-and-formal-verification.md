@@ -1,6 +1,6 @@
 # Pillar 5: Side-Channel & Fault Attacks, Formal Verification, High-Assurance PQC Architecture, and Authoritative Reading Catalog
 
-> **Research Context:** CTQC Deep Research Dossier (OpenJM branch: `ctai-post-quantum`)  
+> **Research Context:** CTQC Deep Research Dossier  
 > **Verification Discipline:** Grounded via primary sources (IACR ePrint, USENIX Security, IEEE S&P, TCHES, NIST CSRC, upstream GitHub repositories, and publisher catalogs). Any claim or URL not directly verified during this investigation is explicitly flagged.
 
 ---

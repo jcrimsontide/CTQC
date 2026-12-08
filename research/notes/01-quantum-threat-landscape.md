@@ -1,6 +1,6 @@
 # Quantum Threat Landscape, Cryptanalytic Algorithms & Fault-Tolerant Hardware (Up Through 2026)
 
-> **Research Pillar 1 — CTQC (`ctai-post-quantum`)**
+> **Research Pillar 1 — CTQC**
 > **Verification Standard:** Source-driven synthesis; every cited paper title, author list, venue, identifier, quantitative estimate, and open-access URL below was cross-verified against primary repositories (arXiv, IACR Cryptology ePrint Archive, NIST CSRC, Zenodo, *Nature*, *Quantum*, *JACM*) as of December 2026. Any unverified or open nuance is explicitly flagged.
 
 ---

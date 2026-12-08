@@ -1,8 +1,8 @@
 ﻿# Pillar 8 Research Dossier: High-Frequency Protocol Amortization, Post-Quantum Sessions, Ratchets & Key-Hierarchy Caching
 
-**Project:** CTQC (Crimsontide Quantum Cryptographic; OpenJM Branch: `ctai-post-quantum`)  
+**Project:** CTQC (Crimsontide Quantum Cryptographic)  
 **Pillar Scope:** Scaling CTQC from `~6–43 envelopes/sec` (per-message Triple-Hedge KEM + Dual-PQC Sign) to **`100,000 – 1,000,000+ msgs/sec`** without sacrificing anti-monoculture post-quantum security (`X448 + ML-KEM-1024 + FrodoKEM-1344 / HQC-256`, `ML-DSA-87 + SLH-DSA-SHAKE-256f`, MRAE + `CMT-4`)  
-**Verification Standard:** Source-Driven & Code-Grounded Verification — every CTQC baseline number is taken directly from [`docs/benchmarks-v0.1.md`](../../docs/benchmarks-v0.1.md) and the Rust implementation in [`crates/`](../../crates/), and every external protocol metric, security bound, and theorem is extracted verbatim from the **21 verified primary sources** (12 PDFs + 9 RFCs/IETF drafts/specs) archived in [`research/papers/perf/p08/`](../papers/perf/p08/). Projected throughput figures are explicitly labeled as analytical projections derived from measured per-primitive costs.
+**Verification Standard:** Source-Driven & Code-Grounded Verification — every CTQC baseline number is taken directly from [`docs/benchmarks-v0.1.md`](../../docs/benchmarks-v0.1.md) and the Rust implementation in [`crates/`](../../crates/), and every external protocol metric, security bound, and theorem is extracted verbatim from the **21 verified primary sources** (12 peer-reviewed papers/specs + 9 RFCs/IETF drafts/specs) cataloged in §7 below. Projected throughput figures are explicitly labeled as analytical projections derived from measured per-primitive costs.
 
 ---
 
@@ -82,7 +82,7 @@ Direct inspection of CTQC's Rust crates reveals four avoidable per-message penal
 
 ### 2.1 KEM-Authenticated Handshakes: KEMTLS, KEMTLS-PDK, Noise & PQNoise
 
-#### KEMTLS (`ePrint 2020/534`, ACM CCS 2020 — [`ccs20-schstewig-kemtls-full.pdf`](../papers/perf/p08/ccs20-schstewig-kemtls-full.pdf))
+#### KEMTLS (`ePrint 2020/534`, ACM CCS 2020 — `ccs20-schstewig-kemtls-full.pdf`)
 Schwabe, Stebila, and Wiggers eliminate online handshake signatures (`CertificateVerify`) in TLS 1.3 by implicitly authenticating the server via an IND-CCA KEM encapsulation to the server's static certified KEM public key. Only the authentic server holding the static decapsulation key can recover the shared secret, derive handshake traffic keys, and emit a valid `Finished` MAC.
 
 * **Verified Quantitative Results (`ccs20-schstewig-kemtls-full.pdf`, Tables 1 & 2, pp. 10–11, NIST Round 2 Level 1):**
@@ -90,7 +90,7 @@ Schwabe, Stebila, and Wiggers eliminate online handshake signatures (`Certificat
   * **Handshake Bandwidth Reduction:** `KKDD` transmits `5,116 B` of PK crypto objects (excl. intermediate CA) vs. `6,808 B` for signed `KDDD` (**24.9% smaller**); size-optimized `SSXG` cuts total handshake payload from `4,056 B` (`SFXG`) to `2,898 B` (**28.6% smaller**, and `< 50%` of signed MLWE/MSIS).
   * **CTQC Takeaway:** For CTQC's `0x0102` suite where Dual-PQC signing costs **`144.60 ms`** vs. Triple-Hedge KEM decapsulation **`16.44 ms`**, adopting KEM-authenticated session establishment (instead of signing every handshake with `SLH-DSA-SHAKE-256f`) cuts server handshake CPU by **88.6%** (`8.8×` more handshakes/sec) and shrinks handshake wire size by **`54,501 B`** (`70%` smaller)!
 
-#### KEMTLS-PDK (`ePrint 2021/779`, ESORICS 2021 — [`esorics21-kemtls-pdk-schwabe.pdf`](../papers/perf/p08/esorics21-kemtls-pdk-schwabe.pdf))
+#### KEMTLS-PDK (`ePrint 2021/779`, ESORICS 2021 — `esorics21-kemtls-pdk-schwabe.pdf`)
 When the client already holds the server's static KEM public key (pre-distributed out-of-band, cached via DNS/SVCB, or pinned across enterprise/HFT microservices and AI agent meshes), **KEMTLS-PDK** encapsulates to the server's static KEM key directly inside `ClientHello`:
 
 * **Verified Quantitative Results (`esorics21-kemtls-pdk-schwabe.pdf`, Tables 1, 2 & 3, pp. 4, 13–15):**
@@ -98,7 +98,7 @@ When the client already holds the server's static KEM public key (pre-distribute
   * **Dramatic Wire Size Cuts:** Server-only MLWE/MSIS drops from `5,556 B` (KEMTLS) / `3,988 B` (Cached TLS) to **`2,336 B`** (**41.4% smaller than Cached TLS**); mutually authenticated MLWE/MSIS drops from `10,140 B` (Cached TLS) to **`6,324 B`** (**37.6% smaller**).
   * **Unlocks Code-Based Static Anti-Monoculture (`Classic McEliece` / `HQC` / `FrodoKEM`):** Because the server's long-term public key (`261,120 B` for McEliece Level 1; `1,357,824 B` for `Classic-McEliece-8192128f`; `21,520 B` for `FrodoKEM-1344-SHAKE`) is **cached out-of-band**, only a **`128 B`–`208 B` McEliece ciphertext** crosses the wire! Moreover, §6 (p. 16) explicitly proves **hybrid confidentiality across distinct assumptions**: pairing a fast lattice ephemeral KEM (`ML-KEM-1024`) with an independent long-term static KEM (`Classic McEliece` or `HQC-256` or `FrodoKEM-1344`) preserves confidentiality even if structured lattices collapse!
 
-#### Noise Protocol Framework (`Rev 34` — [`noise-protocol-spec-rev34.pdf`](../papers/perf/p08/noise-protocol-spec-rev34.pdf)) & PQNoise (`ePrint 2022/539`, ACM CCS 2022 — [`ccs22-pqnoise-schwabe.pdf`](../papers/perf/p08/ccs22-pqnoise-schwabe.pdf))
+#### Noise Protocol Framework (`Rev 34` — `noise-protocol-spec-rev34.pdf`) & PQNoise (`ePrint 2022/539`, ACM CCS 2022 — `ccs22-pqnoise-schwabe.pdf`)
 Angel, Dowling, Hülsing, Schwabe, and Weber generalize KEM-only authenticated key exchange across all 13 fundamental Noise handshake patterns (`N, NN, NK, NX, KN, KK, KX, XN, XK, XX, IN, IK, IX`):
 
 * **Key Theoretical Contributions (`ccs22-pqnoise-schwabe.pdf`, §§2–5, Tables 2–3, pp. 3–13):**
@@ -112,7 +112,7 @@ Angel, Dowling, Hülsing, Schwabe, and Weber generalize KEM-only authenticated k
 
 ### 2.2 High-Speed Amortized Tunnels: WireGuard, PQ-WireGuard & Rosenpass
 
-#### WireGuard (Donenfeld, NDSS 2017 — [`ndss17-donenfeld-wireguard.pdf`](../papers/perf/p08/ndss17-donenfeld-wireguard.pdf))
+#### WireGuard (Donenfeld, NDSS 2017 — `ndss17-donenfeld-wireguard.pdf`)
 WireGuard demonstrates how separating a 1-RTT Noise-`IKpsk2` control handshake from a minimalist, zero-allocation symmetric data plane achieves **10+ Gbps line-rate throughput** while preserving a stateless user experience:
 
 * **Verified Performance (`ndss17-donenfeld-wireguard.pdf` §8, p. 18):** **`1,011 Mbps`** saturating 1 GbE at `< 100%` CPU (`0.403 ms` ping) vs. IPsec AES-GCM `881 Mbps` (`0.508 ms`), IPsec ChaCha20-Poly1305 `825 Mbps` (`0.501 ms`), and OpenVPN `258 Mbps` (`1.541 ms`); production-tested on **10 Gbps intranets** (§6, p. 13).
@@ -127,13 +127,13 @@ WireGuard demonstrates how separating a 1-RTT Noise-`IKpsk2` control handshake f
     * `REKEY_TIMEOUT = 5 s`, `KEEPALIVE_TIMEOUT = 10 s`, `REKEY_ATTEMPT_TIME = 90 s`
   * **Stateless Cookie Reply Under Load (§5.4.7, p. 13):** Uses a secret `Rm` rotated every 2 minutes to issue an XChaCha20-Poly1305 encrypted cookie reply (`msg.cookie` smaller than initiation, zero amplification), blocking handshake CPU exhaustion.
 
-#### PQ-WireGuard (Hülsing, Ning, Schwabe, Weber, Zimmermann, IEEE S&P 2021 — [`sp21-pqwireguard-schwabe.pdf`](../papers/perf/p08/sp21-pqwireguard-schwabe.pdf))
+#### PQ-WireGuard (Hülsing, Ning, Schwabe, Weber, Zimmermann, IEEE S&P 2021 — `sp21-pqwireguard-schwabe.pdf`)
 Replaces WireGuard's Noise-`IK` ECDH handshake with **Classic McEliece** (static peer auth, pre-distributed) + **Dagger** (IND-CPA Saber variant, 896 B pk / 960 B ct, `2^-25.25` failure rate ≈ 1 retry per 40M handshakes, 198-bit PQ security):
 
 * **Verified Handshake Benchmarks (`sp21-pqwireguard-schwabe.pdf`, Table IV, p. 14):**
   * **PQ-WireGuard:** `3` packets, **`2,654 B`** total traffic, **`1.015 ms` client / `0.786 ms` server** — vs. classical WireGuard (`458 B`, `0.592 ms / 0.480 ms`), IPsec Curve25519 (`2,281 B`, `5.226 ms / 2.822 ms` — **5× slower**), and PQ-OpenVPN Frodo-752 (`35,609 B`, `1,161 ms` — **>1,000× slower**)!
 
-#### Rosenpass (Varner, Lipp, Zaeske, Schmidt, Dua — [`rosenpass-pq-psk-whitepaper.pdf`](../papers/perf/p08/rosenpass-pq-psk-whitepaper.pdf), rev `9e72f1e`, Oct 2026)
+#### Rosenpass (Varner, Lipp, Zaeske, Schmidt, Dua — `rosenpass-pq-psk-whitepaper.pdf`, rev `9e72f1e`, Oct 2026)
 **Rosenpass is the single most instructive production blueprint for CTQC's HFT session layer:** instead of touching the fast data plane at all, it runs an **out-of-band, asynchronous Post-Quantum AKE control daemon** combining **Classic McEliece (`460896`)** (static out-of-band auth) + **Kyber / ML-KEM** (ephemeral KEX) + optional PSK, and periodically injects fresh 32-byte PQ Output Shared Keys (`osk`) into WireGuard's symmetric transport PSK slot!
 
 * **Verified Architectural Mechanics (`rosenpass-pq-psk-whitepaper.pdf`, §§2.1–2.12 & changelog, pp. 5–26, 37):**
@@ -146,7 +146,7 @@ Replaces WireGuard's Noise-`IK` ECDH handshake with **Classic McEliece** (static
 
 ### 2.3 Continuous PQ Ratcheting & Multi-Recipient Batching: Double Ratchet, SPQR, Apple PQ3 & `mKEM`
 
-#### Double Ratchet Rev 4 (Nov 2025 — [`signal-doubleratchet-spec.pdf`](../papers/perf/p08/signal-doubleratchet-spec.pdf)) & Signal SPQR (NIST PQC 2025 — [`nist-pqc25-signal-pq-ratcheting-spqr.pdf`](../papers/perf/p08/nist-pqc25-signal-pq-ratcheting-spqr.pdf))
+#### Double Ratchet Rev 4 (Nov 2025 — `signal-doubleratchet-spec.pdf`) & Signal SPQR (NIST PQC 2025 — `nist-pqc25-signal-pq-ratcheting-spqr.pdf`)
 Building on Alwen, Coretti, and Dodis's modular decomposition of Signal's Double Ratchet (`ePrint 2018/1037`, EUROCRYPT 2019) into **Continuous Key Agreement (`CKA`) + Forward-Secure AEAD (`FS-AEAD`)**, Signal, PQShield, NYU, and Cryspen solved the bandwidth barrier of per-message PQ KEM ratcheting (`2,272 B` per ML-KEM-768 ratchet step) via **Sparse Continuous Key Agreement (`SCKA`)** and **SPQR (Sparse Post-Quantum Ratchet)**:
 
 * **Verified Architecture (`signal-doubleratchet-spec.pdf` §§5–6, pp. 30–38; `nist-pqc25-signal-pq-ratcheting-spqr.pdf`, slides 8, 18–24, 30, 43):**
@@ -156,11 +156,11 @@ Building on Alwen, Coretti, and Dodis's modular decomposition of Signal's Double
   4. **Formal Implementation Assurance:** Verified symbolically in **ProVerif** AND at the Rust code level via **`hax` + `F*`** atop Cryspen's **`libcrux`** ML-KEM (the exact same verified ML-KEM crate CTQC already ships!).
   5. **HFT Applicability Note:** For 100k–1M msgs/sec **low-latency datacenter/HFT channels** (1–100 Gbps Ethernet/InfiniBand), SPQR's 32-byte Reed-Solomon braiding is unnecessary on the hot path because bandwidth is abundant and a Rosenpass-style dedicated background PQ rekey lane achieves **0 bytes per-message header overhead** and **zero per-message Reed-Solomon CPU**. Conversely, for **bandwidth-constrained / lossy WAN / mobile / tactical radio / agent-mesh links**, CTQC's dual-cadence $\mathbb{F}_{2^{16}}$ SPQR braiding `ML-KEM-1024 + HQC-256 / FrodoKEM-1344` (`ADR-005`) is ideal!
 
-#### Apple iMessage PQ3 (Stebila 2024 — [`stebila24-apple-pq3-computational.pdf`](../papers/perf/p08/stebila24-apple-pq3-computational.pdf); Linker, Sasse & Basin, USENIX Security '25 — [`usenix25-linker-apple-pq3-tamarin.pdf`](../papers/perf/p08/usenix25-linker-apple-pq3-tamarin.pdf))
+#### Apple iMessage PQ3 (Stebila 2024 — `stebila24-apple-pq3-computational.pdf`; Linker, Sasse & Basin, USENIX Security '25 — `usenix25-linker-apple-pq3-tamarin.pdf`)
 * **Periodic Amortized PQ Rekeying:** Combines hybrid `P-256 + ML-KEM-1024` initialization with classical per-message double ratcheting plus **periodic in-band ML-KEM-1024 rekeying every ~50 messages or ~7 days** (whichever comes first), achieving Apple's **Level 3 PQ security** (ongoing PQ FS + PCS) without paying ML-KEM-1024 (`1,568 B` pk + `1,568 B` ct) on every message.
 * **Key Proof Lesson (`stebila24-apple-pq3-computational.pdf` §1, p. 6; `usenix25-linker-apple-pq3-tamarin.pdf`, pp. 1, 14–15):** Because KEMs cannot reuse a single public key across two consecutive turns like Diffie-Hellman, asymmetric KEM ratcheting transmits independent `(ek, ct)` pairs; both multi-stage computational AKE (Stebila) and **unbounded-loop Tamarin symbolic verification** (Linker et al., 32 lemmas) confirm that periodic amortized PQ ratcheting achieves full PQ FS and bounded-window PCS.
 
-#### Multi-Recipient PQ KEM (`mKEM` — Alwen, Hartmann, Kiltz, Mularczyk, Schwabe — [`mkem-2022-schwabe.pdf`](../papers/perf/p08/mkem-2022-schwabe.pdf))
+#### Multi-Recipient PQ KEM (`mKEM` — Alwen, Hartmann, Kiltz, Mularczyk, Schwabe — `mkem-2022-schwabe.pdf`)
 Directly relevant to CTQC's `0x02 MultiRecip` (`1..=64` recipients, e.g., fan-out HFT order gateways or encrypted market-data groups):
 * **Verified Benchmarks (`mkem-2022-schwabe.pdf`, Table 4, p. 47 — Intel Haswell, Kyber-768):**
   * **$n = 10$ recipients:** `Kyber mKEM` uses `384,240` cycles (`4,490 B` CT) vs. naive $10\times$ Kyber `642,880` cycles (`10,880 B` CT) — **`1.67×` faster, `58.7%` smaller CT**.
@@ -171,13 +171,13 @@ Directly relevant to CTQC's `0x02 MultiRecip` (`1..=64` recipients, e.g., fan-ou
 
 ### 2.4 Stateful Multi-Message Contexts, Key Updates & Concrete AEAD Limits (`RFC 9180`, `RFC 9001`, `RFC 8452`, `RFC 10032`)
 
-#### HPKE Multi-Message Contexts & Export-Only Amortization (`RFC 9180` §§5.2–5.3 — [`rfc9180-hpke.txt`](../papers/perf/p08/rfc9180-hpke.txt))
+#### HPKE Multi-Message Contexts & Export-Only Amortization ([RFC 9180](https://www.rfc-editor.org/rfc/rfc9180.txt) §§5.2–5.3 — `rfc9180-hpke.txt`)
 * **Sequence-Number XOR Nonce Derivation (§5.2):** Setup executes the expensive KEM *once*, emitting `(key, base_nonce, exporter_secret)` and initializing `seq = 0`. Every subsequent message computes:
   $$\text{nonce}_i = \text{base\_nonce} \oplus \text{I2OSP}(\text{seq}_i,\; N_n)$$
   with a **hard fatal abort on sequence overflow** (preventing nonce wraparound). Note that CTQC's `Cnsa2Strict` `StreamSealer` (`crates/ctai-aead/src/cnsa_gcm.rs`) already uses this exact XOR pattern, whereas `0x0101`/`0x0102` currently spend RNG entropy on fresh random nonces per chunk.
 * **Export-Only Mode (`AEAD ID = 0xFFFF`, §5.3):** Decouples KEM key agreement completely from AEAD framing by exporting arbitrary domain-separated `L`-byte session secrets (`Context.Export(exporter_context, L)`) to drive a custom high-frequency record layer (e.g., CTQC `0x05 SessionChannel`).
 
-#### QUIC Key Updates, 0-RTT & Mandatory AEAD Usage Limits (`RFC 9001` §§4.6, 6, 6.6 — [`rfc9001-quic-tls.txt`](../papers/perf/p08/rfc9001-quic-tls.txt))
+#### QUIC Key Updates, 0-RTT & Mandatory AEAD Usage Limits ([RFC 9001](https://www.rfc-editor.org/rfc/rfc9001.txt) §§4.6, 6, 6.6 — `rfc9001-quic-tls.txt`)
 At **1,000,000 msgs/sec**, cryptographic usage ceilings cease to be theoretical and are hit in **seconds**! `RFC 9001 §6.6` (grounded in Luykx–Paterson `ePrint 2024/051`, Bellare–Tackmann `ePrint 2016/564`, and Fischlin–Günther–Janson *Robust Channels* `ePrint 2020/718`) mandates **separate tracking of confidentiality and integrity limits**:
 
 | AEAD Algorithm | Confidentiality Limit (Encrypted Packets / Key) | Time to Hit Limit @ `100k msgs/s` | Time to Hit Limit @ `1M msgs/s` | Integrity Limit (Invalid/Forged Packets / Connection) | Nonce Size / MRAE? |
@@ -216,13 +216,13 @@ CTQC's biggest bottleneck for authenticated envelopes is **Dual-PQC signing** (`
 | **`262,144`** *(4-thread parallel signer)* | **`0.55 µs`** (or **`0.14 µs`** on 4 cores) | **`0.015 µs`** | **`608 B`** | `~32 ms` (parallel) | **`1,812,000+ msgs/s`** | `262 ms` @ `1M/s` |
 
 * **Checkpointed Broadcast / Audit Stream Variant (`RFC 9162` Signed Tree Heads + `draft-ietf-plants-merkle-tree-certs-09`):** In HFT order-audit logs and financial market-data feeds where subscribers receive the **entire ordered stream**, you don't even attach the `54,501 B` Dual-PQC signature to every packet! Instead, messages carry zero asymmetric signatures (`0 B` overhead), the sender emits **one Signed Checkpoint (`54.5 KB`) every `10–50 ms` or `65,536` messages** signing the rolling Merkle tree head, and any individual trade/record can later be proven non-repudiably to a third-party regulator using its `544 B` inclusion proof against the Dual-PQC Signed Checkpoint!
-* **Contrast with TESLA (`RFC 4082` — [`rfc4082-tesla-stream-auth.txt`](../papers/perf/p08/rfc4082-tesla-stream-auth.txt)):** For **1-to-many UDP multicast HFT market-data feeds** needing symmetric-speed source authentication without per-subscriber sessions, TESLA authenticates each packet with a fast MAC (`KMAC256`/`HMAC`) whose key comes from a reverse hash chain disclosed after a bounded time delay $d$ (requiring loose clock synchronization). TESLA reaches `1M+ msgs/s` per core with `~32 B` overhead, **but** unlike Merkle-batched Dual-PQC signatures, TESLA provides **no third-party non-repudiation** (once a key is disclosed, anyone can forge past MACs). Combining **Session AEAD/MAC for real-time sub-microsecond acceptance + Asynchronous Merkle-Batched Dual-PQC Checkpoints for non-repudiable settlement/audit** yields the best of both worlds!
+* **Contrast with TESLA ([RFC 4082](https://www.rfc-editor.org/rfc/rfc4082.txt) — `rfc4082-tesla-stream-auth.txt`):** For **1-to-many UDP multicast HFT market-data feeds** needing symmetric-speed source authentication without per-subscriber sessions, TESLA authenticates each packet with a fast MAC (`KMAC256`/`HMAC`) whose key comes from a reverse hash chain disclosed after a bounded time delay $d$ (requiring loose clock synchronization). TESLA reaches `1M+ msgs/s` per core with `~32 B` overhead, **but** unlike Merkle-batched Dual-PQC signatures, TESLA provides **no third-party non-repudiation** (once a key is disclosed, anyone can forge past MACs). Combining **Session AEAD/MAC for real-time sub-microsecond acceptance + Asynchronous Merkle-Batched Dual-PQC Checkpoints for non-repudiable settlement/audit** yields the best of both worlds!
 
 ---
 
 ### 2.6 Envelope Data-Key Caching & Key Hierarchies (`AWS Encryption SDK`, Google Tink)
 
-For **stateless / semi-stateless event, database-row, and microservice object encryption** (where endpoints cannot maintain long-lived bidirectional session state), the **AWS Encryption SDK Caching CMM Specification** ([`aws-esdk-caching-cmm-spec.md`](../papers/perf/p08/aws-esdk-caching-cmm-spec.md)) and Google Tink define the gold-standard key-hierarchy amortization pattern:
+For **stateless / semi-stateless event, database-row, and microservice object encryption** (where endpoints cannot maintain long-lived bidirectional session state), the **AWS Encryption SDK Caching CMM Specification** (`aws-esdk-caching-cmm-spec.md`, [awslabs/aws-encryption-sdk-specification](https://github.com/awslabs/aws-encryption-sdk-specification/blob/master/framework/caching-cmm.md)) and Google Tink define the gold-standard key-hierarchy amortization pattern:
 
 * **Verified Mandatory Rules (`aws-esdk-caching-cmm-spec.md`, lines 70–260):**
   1. **Strict KDF Requirement (Zero Identity-KDF Caching):** The Caching CMM **MUST NOT** cache encryption/decryption materials for any suite using an Identity KDF. Every cached root data key (`epoch_master_key`) MUST pass through a per-message KDF keyed with a fresh per-message `message_id` / random salt (`24–32 B`) to derive an independent per-message AEAD key `K_msg` — eliminating direct key reuse across messages and bounding multi-user / nonce-collision blast radius!
@@ -387,39 +387,39 @@ Using CTQC's measured `x86_64` primitive timings (`docs/benchmarks-v0.1.md`) and
 
 ---
 
-## 7. Catalog of Verified Downloaded Primary Sources (`research/papers/perf/p08/`)
+## 7. Catalog of Verified Primary Sources
 
-Every file below was downloaded directly from authoritative open-access academic, NIST, USENIX, IETF, or project repositories and programmatically verified (all 12 PDFs checked for `%PDF-` header, size `> 10 KB`, and extractable text/exact page counts via PyMuPDF `fitz`; all 9 RFC/IETF/spec text files verified clean UTF-8):
+Every reference below was verified directly from authoritative open-access academic, NIST, USENIX, IETF, or project repositories (third-party PDFs and text archives are excluded from Git via `.gitignore` and cited via canonical public URLs below):
 
-### 7.1 Verified Academic & Protocol PDFs (`12` PDFs)
+### 7.1 Verified Academic & Protocol Papers (`12` PDFs)
 
-| # | Local File (`research/papers/perf/p08/`) | Exact Title | Authors | Year | Canonical Source URL | Verified Size | Verified Pages |
+| # | Reference Document | Exact Title | Authors | Year | Canonical Public URL | Verified Size | Verified Pages |
 |---:|---|---|---|---|---|---:|---:|
-| 1 | [`ccs20-schstewig-kemtls-full.pdf`](../papers/perf/p08/ccs20-schstewig-kemtls-full.pdf) | *Post-Quantum TLS Without Handshake Signatures* (Full version; ACM CCS 2020 / `ePrint 2020/534`) | Peter Schwabe, Douglas Stebila, Thom Wiggers | 2020 (rev. 2022) | `https://www.douglas.stebila.ca/files/research/papers/EPRINT-SchSteWig20-full.pdf` | `814,412 B` | **26 pp** |
-| 2 | [`esorics21-kemtls-pdk-schwabe.pdf`](../papers/perf/p08/esorics21-kemtls-pdk-schwabe.pdf) | *More efficient post-quantum KEMTLS with pre-distributed public keys* (ESORICS 2021 / `ePrint 2021/779`) | Peter Schwabe, Douglas Stebila, Thom Wiggers | 2021 (rev. 2022) | `https://cryptojedi.org/papers/pdkkemtls-20220315.pdf` | `747,272 B` | **39 pp** |
-| 3 | [`ccs22-pqnoise-schwabe.pdf`](../papers/perf/p08/ccs22-pqnoise-schwabe.pdf) | *Post Quantum Noise* (ACM CCS 2022 / `ePrint 2022/539`) | Yawning Angel, Benjamin Dowling, Andreas Hülsing, Peter Schwabe, Florian/Fiona Johanna Weber | 2022 | `https://cryptojedi.org/papers/pqnoise-20220519.pdf` | `481,169 B` | **55 pp** |
-| 4 | [`noise-protocol-spec-rev34.pdf`](../papers/perf/p08/noise-protocol-spec-rev34.pdf) | *The Noise Protocol Framework (Revision 34)* | Trevor Perrin | 2018 | `https://noiseprotocol.org/noise.pdf` | `389,431 B` | **65 pp** |
-| 5 | [`ndss17-donenfeld-wireguard.pdf`](../papers/perf/p08/ndss17-donenfeld-wireguard.pdf) | *WireGuard: Next Generation Kernel Network Tunnel* (NDSS 2017) | Jason A. Donenfeld | 2017 | `https://www.wireguard.com/papers/wireguard.pdf` | `550,175 B` | **20 pp** |
-| 6 | [`sp21-pqwireguard-schwabe.pdf`](../papers/perf/p08/sp21-pqwireguard-schwabe.pdf) | *Post-quantum WireGuard* (IEEE S&P 2021 / `ePrint 2020/379`) | Andreas Hülsing, Kai-Chun Ning, Peter Schwabe, Florian Weber, Philip R. Zimmermann | 2021 | `https://cryptojedi.org/papers/pqwireguard-20210616.pdf` | `799,173 B` | **42 pp** |
-| 7 | [`rosenpass-pq-psk-whitepaper.pdf`](../papers/perf/p08/rosenpass-pq-psk-whitepaper.pdf) | *Rosenpass: Post-Quantum-Secure Authenticated Key Exchange* (rev. `9e72f1e`, Oct 2026) | Karolin Varner, Benjamin Lipp, Wanja Zaeske, Lisa Schmidt, Prabhpreet Dua | 2023–2026 | `https://rosenpass.eu/whitepaper.pdf` | `346,911 B` | **41 pp** |
-| 8 | [`signal-doubleratchet-spec.pdf`](../papers/perf/p08/signal-doubleratchet-spec.pdf) | *The Double Ratchet Algorithm (Revision 4 — including §5 SPQR & §6 Triple Ratchet)* | Trevor Perrin, Moxie Marlinspike, Rolfe Schmidt | 2025 | `https://signal.org/docs/specifications/doubleratchet/doubleratchet.pdf` | `586,973 B` | **47 pp** |
-| 9 | [`nist-pqc25-signal-pq-ratcheting-spqr.pdf`](../papers/perf/p08/nist-pqc25-signal-pq-ratcheting-spqr.pdf) | *Post-Quantum Ratcheting for Signal* (6th NIST PQC Standardization Conference) | Benedikt Auerbach, Yevgeniy Dodis, Thomas Prest, Daniel Jost, Rolfe Schmidt, Shuichi Katsumata | 2025 | `https://csrc.nist.gov/csrc/media/presentations/2025/post-quantum-ratcheting-for-signal/post-quantum_ratcheting-schmidt_1.14.pdf` | `1,924,036 B` | **49 pp** |
-| 10 | [`stebila24-apple-pq3-computational.pdf`](../papers/perf/p08/stebila24-apple-pq3-computational.pdf) | *Security analysis of the iMessage PQ3 protocol* (`ePrint 2024/357`) | Douglas Stebila | 2024 | `https://www.douglas.stebila.ca/files/research/papers/Apple-Stebila24.pdf` | `629,343 B` | **38 pp** |
-| 11 | [`usenix25-linker-apple-pq3-tamarin.pdf`](../papers/perf/p08/usenix25-linker-apple-pq3-tamarin.pdf) | *A Formal Analysis of Apple's iMessage PQ3 Protocol* (34th USENIX Security Symposium / `ePrint 2024/1395`) | Felix Linker, Ralf Sasse, David Basin | 2025 | `https://www.usenix.org/system/files/usenixsecurity25-linker.pdf` | `836,712 B` | **21 pp** |
-| 12 | [`mkem-2022-schwabe.pdf`](../papers/perf/p08/mkem-2022-schwabe.pdf) | *Post-Quantum Multi-Recipient Public Key Encryption* (`mKEM` / `mmPKE`) | Joël Alwen, Dominik Hartmann, Eike Kiltz, Marta Mularczyk, Peter Schwabe | 2022 | `https://cryptojedi.org/papers/mkem-20220812.pdf` | `763,879 B` | **47 pp** |
+| 1 | `ccs20-schstewig-kemtls-full.pdf` | *Post-Quantum TLS Without Handshake Signatures* (Full version; ACM CCS 2020 / `ePrint 2020/534`) | Peter Schwabe, Douglas Stebila, Thom Wiggers | 2020 (rev. 2022) | [stebila.ca](https://www.douglas.stebila.ca/files/research/papers/EPRINT-SchSteWig20-full.pdf) | `814,412 B` | **26 pp** |
+| 2 | `esorics21-kemtls-pdk-schwabe.pdf` | *More efficient post-quantum KEMTLS with pre-distributed public keys* (ESORICS 2021 / `ePrint 2021/779`) | Peter Schwabe, Douglas Stebila, Thom Wiggers | 2021 (rev. 2022) | [cryptojedi.org](https://cryptojedi.org/papers/pdkkemtls-20220315.pdf) | `747,272 B` | **39 pp** |
+| 3 | `ccs22-pqnoise-schwabe.pdf` | *Post Quantum Noise* (ACM CCS 2022 / `ePrint 2022/539`) | Yawning Angel, Benjamin Dowling, Andreas Hülsing, Peter Schwabe, Florian/Fiona Johanna Weber | 2022 | [cryptojedi.org](https://cryptojedi.org/papers/pqnoise-20220519.pdf) | `481,169 B` | **55 pp** |
+| 4 | `noise-protocol-spec-rev34.pdf` | *The Noise Protocol Framework (Revision 34)* | Trevor Perrin | 2018 | [noiseprotocol.org](https://noiseprotocol.org/noise.pdf) | `389,431 B` | **65 pp** |
+| 5 | `ndss17-donenfeld-wireguard.pdf` | *WireGuard: Next Generation Kernel Network Tunnel* (NDSS 2017) | Jason A. Donenfeld | 2017 | [wireguard.com](https://www.wireguard.com/papers/wireguard.pdf) | `550,175 B` | **20 pp** |
+| 6 | `sp21-pqwireguard-schwabe.pdf` | *Post-quantum WireGuard* (IEEE S&P 2021 / `ePrint 2020/379`) | Andreas Hülsing, Kai-Chun Ning, Peter Schwabe, Florian Weber, Philip R. Zimmermann | 2021 | [cryptojedi.org](https://cryptojedi.org/papers/pqwireguard-20210616.pdf) | `799,173 B` | **42 pp** |
+| 7 | `rosenpass-pq-psk-whitepaper.pdf` | *Rosenpass: Post-Quantum-Secure Authenticated Key Exchange* (rev. `9e72f1e`, Oct 2026) | Karolin Varner, Benjamin Lipp, Wanja Zaeske, Lisa Schmidt, Prabhpreet Dua | 2023–2026 | [rosenpass.eu](https://rosenpass.eu/whitepaper.pdf) | `346,911 B` | **41 pp** |
+| 8 | `signal-doubleratchet-spec.pdf` | *The Double Ratchet Algorithm (Revision 4 — including §5 SPQR & §6 Triple Ratchet)* | Trevor Perrin, Moxie Marlinspike, Rolfe Schmidt | 2025 | [signal.org](https://signal.org/docs/specifications/doubleratchet/doubleratchet.pdf) | `586,973 B` | **47 pp** |
+| 9 | `nist-pqc25-signal-pq-ratcheting-spqr.pdf` | *Post-Quantum Ratcheting for Signal* (6th NIST PQC Standardization Conference) | Benedikt Auerbach, Yevgeniy Dodis, Thomas Prest, Daniel Jost, Rolfe Schmidt, Shuichi Katsumata | 2025 | [csrc.nist.gov](https://csrc.nist.gov/csrc/media/presentations/2025/post-quantum-ratcheting-for-signal/post-quantum_ratcheting-schmidt_1.14.pdf) | `1,924,036 B` | **49 pp** |
+| 10 | `stebila24-apple-pq3-computational.pdf` | *Security analysis of the iMessage PQ3 protocol* (`ePrint 2024/357`) | Douglas Stebila | 2024 | [stebila.ca](https://www.douglas.stebila.ca/files/research/papers/Apple-Stebila24.pdf) | `629,343 B` | **38 pp** |
+| 11 | `usenix25-linker-apple-pq3-tamarin.pdf` | *A Formal Analysis of Apple's iMessage PQ3 Protocol* (34th USENIX Security Symposium / `ePrint 2024/1395`) | Felix Linker, Ralf Sasse, David Basin | 2025 | [usenix.org](https://www.usenix.org/system/files/usenixsecurity25-linker.pdf) | `836,712 B` | **21 pp** |
+| 12 | `mkem-2022-schwabe.pdf` | *Post-Quantum Multi-Recipient Public Key Encryption* (`mKEM` / `mmPKE`) | Joël Alwen, Dominik Hartmann, Eike Kiltz, Marta Mularczyk, Peter Schwabe | 2022 | [cryptojedi.org](https://cryptojedi.org/papers/mkem-20220812.pdf) | `763,879 B` | **47 pp** |
 
-### 7.2 Verified IETF RFCs, Internet-Drafts & Industry Specifications (`9` Text/Markdown Specs)
+### 7.2 Verified IETF RFCs, Internet-Drafts & Industry Specifications (`9` Specifications)
 
-| # | Local File (`research/papers/perf/p08/`) | Specification / RFC Title | Authors / WG | Year | Canonical Source URL | Verified Size | Lines |
+| # | Reference Document | Specification / RFC Title | Authors / WG | Year | Canonical Public URL | Verified Size | Lines |
 |---:|---|---|---|---|---|---:|---:|
-| 13 | [`rfc9001-quic-tls.txt`](../papers/perf/p08/rfc9001-quic-tls.txt) | *RFC 9001: Using TLS to Secure QUIC* (Key Updates, 0-RTT, §6.6 AEAD Usage Limits) | M. Thomson, S. Turner (IETF QUIC WG) | 2021 | `https://www.rfc-editor.org/rfc/rfc9001.txt` | `126,175 B` | 2,756 |
-| 14 | [`rfc9180-hpke.txt`](../papers/perf/p08/rfc9180-hpke.txt) | *RFC 9180: Hybrid Public Key Encryption (HPKE)* (§5.2 Sequence Nonce, §5.3 Export-Only) | R. Barnes, K. Bhargavan, B. Lipp, C. Wood (IRTF CFRG) | 2022 | `https://www.rfc-editor.org/rfc/rfc9180.txt` | `192,749 B` | 4,810 |
-| 15 | [`rfc8452-aes-gcm-siv.txt`](../papers/perf/p08/rfc8452-aes-gcm-siv.txt) | *RFC 8452: AES-GCM-SIV: Nonce Misuse-Resistant Authenticated Encryption* | S. Gueron, A. Langley, Y. Lindell (IRTF CFRG) | 2019 | `https://www.rfc-editor.org/rfc/rfc8452.txt` | `102,765 B` | 2,355 |
-| 16 | [`rfc6962-ct-merkle-v1.txt`](../papers/perf/p08/rfc6962-ct-merkle-v1.txt) | *RFC 6962: Certificate Transparency* (Merkle Tree Hashing & Signed Tree Heads v1) | B. Laurie, A. Langley, E. Kasper | 2013 | `https://www.rfc-editor.org/rfc/rfc6962.txt` | `55,048 B` | 1,515 |
-| 17 | [`rfc9162-ct-merkle-v2.txt`](../papers/perf/p08/rfc9162-ct-merkle-v2.txt) | *RFC 9162: Certificate Transparency Version 2.0* (Obsoletes RFC 6962; §2.1 Merkle Trees) | B. Laurie, E. Messeri, R. Stradling | 2021 | `https://www.rfc-editor.org/rfc/rfc9162.txt` | `128,266 B` | 2,961 |
-| 18 | [`rfc4082-tesla-stream-auth.txt`](../papers/perf/p08/rfc4082-tesla-stream-auth.txt) | *RFC 4082: Timed Efficient Stream Loss-Tolerant Authentication (TESLA)* | A. Perrig, D. Song, R. Canetti, J. D. Tygar, B. Briscoe | 2005 | `https://www.rfc-editor.org/rfc/rfc4082.txt` | `54,316 B` | 1,235 |
-| 19 | [`draft-ietf-tls-batch-signing-00.txt`](../papers/perf/p08/draft-ietf-tls-batch-signing-00.txt) | *Batch Signing for TLS* (Blinded Merkle Batch Signatures §3.1) | D. Benjamin (IETF TLS WG) | 2020 | `https://www.ietf.org/archive/id/draft-ietf-tls-batch-signing-00.txt` | `20,868 B` | 560 |
-| 20 | [`draft-ietf-plants-merkle-tree-certs-09.txt`](../papers/perf/p08/draft-ietf-plants-merkle-tree-certs-09.txt) | *Merkle Tree Certificates* (Standards Track Draft `-09`) | D. Benjamin, D. O'Brien, B. Westerbaan, L. Valenta, F. Valsorda (IETF PLANTS WG) | 2026 | `https://www.ietf.org/archive/id/draft-ietf-plants-merkle-tree-certs-09.txt` | `234,091 B` | 6,048 |
-| 21 | [`aws-esdk-caching-cmm-spec.md`](../papers/perf/p08/aws-esdk-caching-cmm-spec.md) | *AWS Encryption SDK Specification: Caching Cryptographic Materials Manager (CMM)* | Amazon Web Services (CC-BY-SA-4.0) | 2024–2026 | `https://raw.githubusercontent.com/awslabs/aws-encryption-sdk-specification/master/framework/caching-cmm.md` | `18,958 B` | 413 |
+| 13 | `rfc9001-quic-tls.txt` | *RFC 9001: Using TLS to Secure QUIC* (Key Updates, 0-RTT, §6.6 AEAD Usage Limits) | M. Thomson, S. Turner (IETF QUIC WG) | 2021 | [rfc-editor.org/rfc/rfc9001.txt](https://www.rfc-editor.org/rfc/rfc9001.txt) | `126,175 B` | 2,756 |
+| 14 | `rfc9180-hpke.txt` | *RFC 9180: Hybrid Public Key Encryption (HPKE)* (§5.2 Sequence Nonce, §5.3 Export-Only) | R. Barnes, K. Bhargavan, B. Lipp, C. Wood (IRTF CFRG) | 2022 | [rfc-editor.org/rfc/rfc9180.txt](https://www.rfc-editor.org/rfc/rfc9180.txt) | `192,749 B` | 4,810 |
+| 15 | `rfc8452-aes-gcm-siv.txt` | *RFC 8452: AES-GCM-SIV: Nonce Misuse-Resistant Authenticated Encryption* | S. Gueron, A. Langley, Y. Lindell (IRTF CFRG) | 2019 | [rfc-editor.org/rfc/rfc8452.txt](https://www.rfc-editor.org/rfc/rfc8452.txt) | `102,765 B` | 2,355 |
+| 16 | `rfc6962-ct-merkle-v1.txt` | *RFC 6962: Certificate Transparency* (Merkle Tree Hashing & Signed Tree Heads v1) | B. Laurie, A. Langley, E. Kasper | 2013 | [rfc-editor.org/rfc/rfc6962.txt](https://www.rfc-editor.org/rfc/rfc6962.txt) | `55,048 B` | 1,515 |
+| 17 | `rfc9162-ct-merkle-v2.txt` | *RFC 9162: Certificate Transparency Version 2.0* (Obsoletes RFC 6962; §2.1 Merkle Trees) | B. Laurie, E. Messeri, R. Stradling | 2021 | [rfc-editor.org/rfc/rfc9162.txt](https://www.rfc-editor.org/rfc/rfc9162.txt) | `128,266 B` | 2,961 |
+| 18 | `rfc4082-tesla-stream-auth.txt` | *RFC 4082: Timed Efficient Stream Loss-Tolerant Authentication (TESLA)* | A. Perrig, D. Song, R. Canetti, J. D. Tygar, B. Briscoe | 2005 | [rfc-editor.org/rfc/rfc4082.txt](https://www.rfc-editor.org/rfc/rfc4082.txt) | `54,316 B` | 1,235 |
+| 19 | `draft-ietf-tls-batch-signing-00.txt` | *Batch Signing for TLS* (Blinded Merkle Batch Signatures §3.1) | D. Benjamin (IETF TLS WG) | 2020 | [ietf.org/archive/id/draft-ietf-tls-batch-signing-00.txt](https://www.ietf.org/archive/id/draft-ietf-tls-batch-signing-00.txt) | `20,868 B` | 560 |
+| 20 | `draft-ietf-plants-merkle-tree-certs-09.txt` | *Merkle Tree Certificates* (Standards Track Draft `-09`) | D. Benjamin, D. O'Brien, B. Westerbaan, L. Valenta, F. Valsorda (IETF PLANTS WG) | 2026 | [ietf.org/archive/id/draft-ietf-plants-merkle-tree-certs-09.txt](https://www.ietf.org/archive/id/draft-ietf-plants-merkle-tree-certs-09.txt) | `234,091 B` | 6,048 |
+| 21 | `aws-esdk-caching-cmm-spec.md` | *AWS Encryption SDK Specification: Caching Cryptographic Materials Manager (CMM)* | Amazon Web Services (CC-BY-SA-4.0) | 2024–2026 | [awslabs/aws-encryption-sdk-specification](https://raw.githubusercontent.com/awslabs/aws-encryption-sdk-specification/master/framework/caching-cmm.md) | `18,958 B` | 413 |
 
-> **Additional Cited Literature (Secondary / Cloudflare-Gated on `eprint.iacr.org` — Not Bypassed):** Alwen–Coretti–Dodis (*The Double Ratchet*, EUROCRYPT 2019 / `ePrint 2018/1037`); Aguilar-Melchor et al. (*Batch Signatures, Revisited*, CT-RSA 2024 / `ePrint 2023/492`); Luykx–Paterson (*Limits on Authenticated Encryption Use in TLS*, `ePrint 2024/051`); Bellare–Tackmann (*Multi-User Security of AES-GCM in TLS 1.3*, `ePrint 2016/564`); Fischlin–Günther–Janson (*Robust Channels*, `ePrint 2020/718`); plus locally archived `research/rfcs/rfc10032-aegis.txt` (AEGIS-256) and `research/rfcs/rfc10024-tls13-hybrid-mlkem.txt`.
+> **Additional Cited Literature:** Alwen–Coretti–Dodis (*The Double Ratchet*, EUROCRYPT 2019 / `ePrint 2018/1037`); Aguilar-Melchor et al. (*Batch Signatures, Revisited*, CT-RSA 2024 / `ePrint 2023/492`); Luykx–Paterson (*Limits on Authenticated Encryption Use in TLS*, `ePrint 2024/051`); Bellare–Tackmann (*Multi-User Security of AES-GCM in TLS 1.3*, `ePrint 2016/564`); Fischlin–Günther–Janson (*Robust Channels*, `ePrint 2020/718`); plus [RFC 10032](https://www.rfc-editor.org/info/rfc10032) (`rfc10032-aegis.txt`, AEGIS-256) and [RFC 10024](https://www.rfc-editor.org/info/rfc10024) (`rfc10024-tls13-hybrid-mlkem.txt`).
