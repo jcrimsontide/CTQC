@@ -50,6 +50,12 @@ extern "C" {
 #define CTAI_SUITE_SOVEREIGN_MAX_FRODO    ((uint16_t)0x0102u)
 /** 0x0103: X25519 + ML-KEM-1024 + HQC-256 | ML-DSA-87 + Ed25519 | XChaCha20-Poly1305 + RtC-384 (Explicitly Non-MRAE) */
 #define CTAI_SUITE_SOVEREIGN_BALANCED     ((uint16_t)0x0103u)
+/** 0x0112: X448 + ML-KEM-1024 + FrodoKEM-1344-SHAKE | ML-DSA-87 + SLH-DSA-256f | AES-256-GCM-SIV + TurboSHAKE256 RtC-384 */
+#define CTAI_SUITE_SOVEREIGN_TURBO_MRAE   ((uint16_t)0x0112u)
+/** 0x0113: X448 + ML-KEM-1024 + FrodoKEM-1344-SHAKE | ML-DSA-87 + SLH-DSA-256f | XChaCha20-TurboSIV + TurboSHAKE256 RtC-384 */
+#define CTAI_SUITE_SOVEREIGN_TURBO_SW_MRAE ((uint16_t)0x0113u)
+/** 0x0114 (Opt-In Non-MRAE Stream): X448 + ML-KEM-1024 + FrodoKEM-1344-SHAKE | ML-DSA-87 + SLH-DSA-256f | AEGIS-256 + TurboSHAKE256 CTX-384 */
+#define CTAI_SUITE_SOVEREIGN_STREAM_AEGIS ((uint16_t)0x0114u)
 /** 0x0201: IETF X-Wing (draft-11) | RFC 10073 ML-DSA-65 + Ed25519 | AES-256-GCM-SIV + RtC-384 */
 #define CTAI_SUITE_INTEROP_XWING          ((uint16_t)0x0201u)
 /** 0x0301 (Opt-In): NSA CNSA 2.0 Strict — ML-KEM-1024 | ML-DSA-87 | AES-256-GCM (MultiRecip forbidden) */
@@ -72,6 +78,8 @@ extern "C" {
 #define CTAI_POLICY_CNSA2_STRICT_OPT_IN         ((uint32_t)3u)
 /** Explicit non-MRAE opt-in policy: permits 0x0103 (CTAI-Sovereign-Balanced). */
 #define CTAI_POLICY_SOVEREIGN_BALANCED_NON_MRAE ((uint32_t)4u)
+/** Explicit non-MRAE streaming HFT policy: permits 0x0114 (CTAI-Sovereign-Stream-AEGIS) plus sovereign MRAE suites. */
+#define CTAI_POLICY_SOVEREIGN_STREAM_HFT        ((uint32_t)5u)
 
 /* --------------------------------------------------------------------------
  * Multi-Recipient Modes & Envelope Types
@@ -84,6 +92,8 @@ extern "C" {
 #define CTAI_ENV_MULTI_RECIP        ((uint8_t)0x02u)
 #define CTAI_ENV_SIGNED             ((uint8_t)0x03u)
 #define CTAI_ENV_STREAM_CHUNK       ((uint8_t)0x04u)
+#define CTAI_ENV_SESSION_CHANNEL    ((uint8_t)0x05u)
+#define CTAI_ENV_MERKLE_BATCH_SIGNED ((uint8_t)0x07u)
 
 #define CTAI_FLAG_ATTACHED_SIG      ((uint16_t)0x0004u)
 #define CTAI_FLAG_DETACHED_SIG      ((uint16_t)0x0001u)
@@ -107,6 +117,7 @@ extern "C" {
 #define CTAI_ERR_NULL_POINTER            ((int32_t)-9)
 #define CTAI_ERR_INVALID_ARGUMENT        ((int32_t)-10)
 #define CTAI_ERR_INTERNAL_PANIC          ((int32_t)-11)
+#define CTAI_ERR_BUFFER_TOO_SMALL        ((int32_t)-12)
 
 /* --------------------------------------------------------------------------
  * ABI Data Types
@@ -148,6 +159,12 @@ typedef struct CtaiStreamSealer CtaiStreamSealer;
 
 /** Opaque stateful stream opener handle (`0x04 StreamChunk`). */
 typedef struct CtaiStreamOpener CtaiStreamOpener;
+
+/** Opaque pre-expanded KEM decapsulation key handle (immutable, thread-safe, zeroized on free). */
+typedef struct CtaiExpandedKemKey CtaiExpandedKemKey;
+
+/** Opaque pre-prepared signing key handle (immutable, thread-safe, zeroized on free). */
+typedef struct CtaiPreparedSigKey CtaiPreparedSigKey;
 
 /* --------------------------------------------------------------------------
  * Metadata & Memory Lifecycle
@@ -340,6 +357,146 @@ int32_t ctai_inspect_header(
     const uint8_t *envelope,
     size_t envelope_len,
     CtaiHeaderInfo *out_info
+);
+
+/* --------------------------------------------------------------------------
+ * High-Frequency Cached Key Handles, Caller-Buffer Streaming & Batch FFI
+ * -------------------------------------------------------------------------- */
+
+int32_t ctai_kem_key_expand(
+    uint16_t suite_id,
+    const uint8_t *sk_seed,
+    uint32_t key_epoch,
+    CtaiExpandedKemKey **out_key
+);
+
+int32_t ctai_kem_key_expand_cached_matrix_a(
+    uint16_t suite_id,
+    const uint8_t *sk_seed,
+    uint32_t key_epoch,
+    CtaiExpandedKemKey **out_key
+);
+
+void ctai_kem_key_free(CtaiExpandedKemKey *key);
+
+int32_t ctai_sig_key_prepare(
+    uint16_t suite_id,
+    const uint8_t *sk_seed,
+    uint32_t key_epoch,
+    CtaiPreparedSigKey **out_key
+);
+
+void ctai_sig_key_free(CtaiPreparedSigKey *key);
+
+int32_t ctai_open_expanded(
+    const CtaiExpandedKemKey *recipient_key,
+    const CtaiPolicy *policy,
+    const uint8_t *expected_sender_vk_opt,
+    size_t expected_sender_vk_len,
+    const uint8_t *envelope,
+    size_t envelope_len,
+    const uint8_t *aad,
+    size_t aad_len,
+    CtaiBuffer *out_plaintext
+);
+
+int32_t ctai_multi_open_expanded(
+    const CtaiExpandedKemKey *recipient_key,
+    const CtaiPolicy *policy,
+    const uint8_t *expected_sender_vk_opt,
+    size_t expected_sender_vk_len,
+    const uint8_t *envelope,
+    size_t envelope_len,
+    const uint8_t *aad,
+    size_t aad_len,
+    CtaiBuffer *out_plaintext
+);
+
+int32_t ctai_stream_opener_new_expanded(
+    const CtaiExpandedKemKey *recipient_key,
+    const CtaiPolicy *policy,
+    const uint8_t *aad,
+    size_t aad_len,
+    CtaiStreamOpener **out_opener
+);
+
+int32_t ctai_seal_prepared(
+    const CtaiPreparedSigKey *sender_key,
+    const CtaiPolicy *policy,
+    const uint8_t *recipient_ek,
+    size_t recipient_ek_len,
+    const uint8_t *plaintext,
+    size_t plaintext_len,
+    const uint8_t *aad,
+    size_t aad_len,
+    CtaiBuffer *out_envelope
+);
+
+int32_t ctai_multi_seal_prepared(
+    const CtaiPreparedSigKey *sender_key,
+    const CtaiPolicy *policy,
+    const CtaiByteSlice *recipient_eks,
+    size_t recipient_count,
+    uint32_t recipient_mode,
+    const uint8_t *plaintext,
+    size_t plaintext_len,
+    const uint8_t *aad,
+    size_t aad_len,
+    CtaiBuffer *out_envelope
+);
+
+int32_t ctai_sign_prepared(
+    const CtaiPreparedSigKey *sender_key,
+    const CtaiPolicy *policy,
+    const uint8_t *message,
+    size_t message_len,
+    const uint8_t *aad,
+    size_t aad_len,
+    uint8_t detached,
+    CtaiBuffer *out_envelope
+);
+
+int32_t ctai_stream_sealer_seal_chunk_into(
+    CtaiStreamSealer *sealer,
+    const uint8_t *plaintext,
+    size_t plaintext_len,
+    uint8_t is_final,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_len
+);
+
+int32_t ctai_stream_opener_open_chunk_into(
+    CtaiStreamOpener *opener,
+    const uint8_t *chunk,
+    size_t chunk_len,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_len
+);
+
+int32_t ctai_open_batch_expanded(
+    const CtaiExpandedKemKey *recipient_key,
+    const CtaiPolicy *policy,
+    const uint8_t *expected_sender_vk_opt,
+    size_t expected_sender_vk_len,
+    const CtaiByteSlice *envelopes,
+    const CtaiByteSlice *aads_opt,
+    size_t count,
+    CtaiBuffer *out_plaintexts,
+    int32_t *out_statuses
+);
+
+int32_t ctai_verify_batch(
+    uint16_t suite_id,
+    const CtaiPolicy *policy,
+    const uint8_t *sender_vk,
+    size_t sender_vk_len,
+    const CtaiByteSlice *envelopes,
+    const CtaiByteSlice *detached_msgs_opt,
+    const CtaiByteSlice *aads_opt,
+    size_t count,
+    int32_t *out_statuses
 );
 
 #ifdef __cplusplus

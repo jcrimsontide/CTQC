@@ -19,11 +19,14 @@ from enum import IntEnum
 from typing import Any, Callable, Dict, Iterable, Optional, Type, Union
 
 from ._ffi import (
+    CTAI_ENV_MERKLE_BATCH_SIGNED,
     CTAI_ENV_MULTI_RECIP,
+    CTAI_ENV_SESSION_CHANNEL,
     CTAI_ENV_SIGNED,
     CTAI_ENV_SINGLE_RECIP,
     CTAI_ENV_STREAM_CHUNK,
     CTAI_ERR_AUTHENTICATION_FAILED,
+    CTAI_ERR_BUFFER_TOO_SMALL,
     CTAI_ERR_ENTROPY_FAILURE,
     CTAI_ERR_FAULT_DETECTED,
     CTAI_ERR_INTERNAL_PANIC,
@@ -42,6 +45,7 @@ from ._ffi import (
     CTAI_POLICY_SOVEREIGN_BALANCED_NON_MRAE,
     CTAI_POLICY_SOVEREIGN_MAX,
     CTAI_POLICY_SOVEREIGN_MAX_NON_LATTICE,
+    CTAI_POLICY_SOVEREIGN_STREAM_HFT,
     CTAI_RECIPIENT_ANONYMOUS,
     CTAI_RECIPIENT_ROUTING_HINT,
     CTAI_SEED_BYTES,
@@ -51,19 +55,26 @@ from ._ffi import (
     CTAI_SUITE_SOVEREIGN_BALANCED,
     CTAI_SUITE_SOVEREIGN_MAX_FRODO,
     CTAI_SUITE_SOVEREIGN_MAX_HQC,
+    CTAI_SUITE_SOVEREIGN_STREAM_AEGIS,
+    CTAI_SUITE_SOVEREIGN_TURBO_MRAE,
+    CTAI_SUITE_SOVEREIGN_TURBO_SW_MRAE,
     BufferLike,
     CArgScope,
     CtaiBuffer,
     CtaiByteSlice,
+    CtaiExpandedKemKeyHandle,
     CtaiHeaderInfo,
     CtaiPolicy,
+    CtaiPreparedSigKeyHandle,
     CtaiStreamOpenerHandle,
     CtaiStreamSealerHandle,
     EMPTY_SLICE_SENTINEL_PTR,
+    WritableBufferLike,
     buffer_to_bytes,
     get_lib,
     status_message_from_lib,
     to_c_bytes,
+    to_writable_c_bytes,
 )
 
 # ---------------------------------------------------------------------------
@@ -75,6 +86,7 @@ FLAG_NONE: int = 0x0000
 FLAG_ATTACHED_SIG: int = CTAI_FLAG_ATTACHED_SIG
 FLAG_DETACHED_SIG: int = CTAI_FLAG_DETACHED_SIG
 _MAX_RECIPIENTS: int = 64
+_MAX_BATCH_COUNT: int = 65_536
 
 
 class Suite(IntEnum):
@@ -84,6 +96,9 @@ class Suite(IntEnum):
     SOVEREIGN_MAX_FRODO = CTAI_SUITE_SOVEREIGN_MAX_FRODO
     DEFAULT = CTAI_SUITE_DEFAULT
     SOVEREIGN_BALANCED = CTAI_SUITE_SOVEREIGN_BALANCED
+    SOVEREIGN_TURBO_MRAE = CTAI_SUITE_SOVEREIGN_TURBO_MRAE
+    SOVEREIGN_TURBO_SW_MRAE = CTAI_SUITE_SOVEREIGN_TURBO_SW_MRAE
+    SOVEREIGN_STREAM_AEGIS = CTAI_SUITE_SOVEREIGN_STREAM_AEGIS
     INTEROP_XWING = CTAI_SUITE_INTEROP_XWING
     CNSA2_STRICT = CTAI_SUITE_CNSA2_STRICT
 
@@ -96,6 +111,7 @@ class PolicyPreset(IntEnum):
     INTEROP_XWING = CTAI_POLICY_INTEROP_XWING
     CNSA2_STRICT_OPT_IN = CTAI_POLICY_CNSA2_STRICT_OPT_IN
     SOVEREIGN_BALANCED_NON_MRAE = CTAI_POLICY_SOVEREIGN_BALANCED_NON_MRAE
+    SOVEREIGN_STREAM_HFT = CTAI_POLICY_SOVEREIGN_STREAM_HFT
 
 
 class RecipientMode(IntEnum):
@@ -112,6 +128,8 @@ class EnvelopeType(IntEnum):
     MULTI_RECIP = CTAI_ENV_MULTI_RECIP
     SIGNED = CTAI_ENV_SIGNED
     STREAM_CHUNK = CTAI_ENV_STREAM_CHUNK
+    SESSION_CHANNEL = CTAI_ENV_SESSION_CHANNEL
+    MERKLE_BATCH_SIGNED = CTAI_ENV_MERKLE_BATCH_SIGNED
 
 
 class StatusCode(IntEnum):
@@ -129,6 +147,7 @@ class StatusCode(IntEnum):
     NULL_POINTER = CTAI_ERR_NULL_POINTER
     INVALID_ARGUMENT = CTAI_ERR_INVALID_ARGUMENT
     INTERNAL_PANIC = CTAI_ERR_INTERNAL_PANIC
+    BUFFER_TOO_SMALL = CTAI_ERR_BUFFER_TOO_SMALL
 
 
 # ---------------------------------------------------------------------------
@@ -189,6 +208,19 @@ class InternalPanicError(CtaiError):
     """Unexpected Rust panic caught safely at the FFI boundary."""
 
 
+class BufferTooSmallError(CtaiError):
+    """Caller-provided output buffer is smaller than the required byte length."""
+
+    def __init__(
+        self,
+        status_code: int,
+        message: str,
+        required_len: Optional[int] = None,
+    ) -> None:
+        self.required_len: Optional[int] = required_len
+        super().__init__(status_code, message)
+
+
 _ERROR_MAP: Dict[int, Type[CtaiError]] = {
     CTAI_ERR_AUTHENTICATION_FAILED: AuthenticationFailedError,
     CTAI_ERR_POLICY_VIOLATION: PolicyViolationError,
@@ -201,6 +233,7 @@ _ERROR_MAP: Dict[int, Type[CtaiError]] = {
     CTAI_ERR_NULL_POINTER: NullPointerError,
     CTAI_ERR_INVALID_ARGUMENT: InvalidArgumentError,
     CTAI_ERR_INTERNAL_PANIC: InternalPanicError,
+    CTAI_ERR_BUFFER_TOO_SMALL: BufferTooSmallError,
 }
 
 
@@ -289,6 +322,19 @@ class Policy:
         """Explicit non-MRAE opt-in policy: permits ``0x0103``."""
         return cls(
             preset=PolicyPreset.SOVEREIGN_BALANCED_NON_MRAE,
+            min_key_epoch=min_key_epoch,
+            require_sender_signature=require_sender_signature,
+        )
+
+    @classmethod
+    def sovereign_stream_hft(
+        cls,
+        min_key_epoch: int = 1,
+        require_sender_signature: bool = False,
+    ) -> Policy:
+        """Explicit non-MRAE HFT streaming policy: permits ``0x0114`` plus sovereign MRAE suites."""
+        return cls(
+            preset=PolicyPreset.SOVEREIGN_STREAM_HFT,
             min_key_epoch=min_key_epoch,
             require_sender_signature=require_sender_signature,
         )
@@ -388,6 +434,179 @@ class SigKeypair(_BaseKeypair):
         )
 
 
+class _BaseNativeKey:
+    """Thread-safe lifecycle container for immutable native cached key handles.
+
+    Uses a lightweight in-flight reference counter so concurrent threads can run
+    decapsulation/signing calls in parallel across the GIL while ``close()``
+    defers native deallocation until all in-flight calls complete.
+    """
+
+    def __init__(
+        self,
+        suite_id: int,
+        key_epoch: int,
+        lib: ctypes.CDLL,
+        free_fn: Callable[[Any], None],
+    ) -> None:
+        self.suite_id: Union[Suite, int] = _coerce_suite(suite_id)
+        self.key_epoch: int = key_epoch
+        self._lib: ctypes.CDLL = lib
+        self._free_fn: Callable[[Any], None] = free_fn
+        self._handle: Optional[Any] = None
+        self._lock: threading.Lock = threading.Lock()
+        self._in_use: int = 0
+        self._closing: bool = False
+
+    @property
+    def closed(self) -> bool:
+        """Return ``True`` once :meth:`close` has been requested or completed."""
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            return True
+        with lock:
+            return self._closing or not self._handle
+
+    def _acquire_handle(self) -> Any:
+        with self._lock:
+            if self._closing or not self._handle:
+                raise RuntimeError(f"{type(self).__name__} is closed")
+            self._in_use += 1
+            return self._handle
+
+    def _release_handle(self) -> None:
+        handle_to_free: Optional[Any] = None
+        with self._lock:
+            self._in_use -= 1
+            if self._closing and self._in_use == 0 and self._handle:
+                handle_to_free = self._handle
+                self._handle = None
+        if handle_to_free:
+            self._free_fn(handle_to_free)
+
+    def close(self) -> None:
+        """Zeroize and release the native key handle (idempotent, thread-safe)."""
+        handle_to_free: Optional[Any] = None
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            return
+        with lock:
+            self._closing = True
+            if self._in_use == 0 and self._handle:
+                handle_to_free = self._handle
+                self._handle = None
+        if handle_to_free:
+            free_fn = getattr(self, "_free_fn", None)
+            if free_fn is not None:
+                free_fn(handle_to_free)
+
+    def __enter__(self) -> Any:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+class ExpandedKemKey(_BaseNativeKey):
+    """Pre-expanded, immutable, thread-safe KEM decapsulation key handle."""
+
+    def __init__(
+        self,
+        suite: int,
+        sk_seed: BufferLike,
+        epoch: int = 1,
+        *,
+        cache_matrix_a: bool = False,
+    ) -> None:
+        lib = get_lib()
+        suite_u16 = _validate_uint(suite, bits=16, name="suite")
+        epoch_u32 = _validate_uint(epoch, bits=32, name="epoch")
+        super().__init__(suite_u16, epoch_u32, lib, lib.ctai_kem_key_free)
+        self.cache_matrix_a: bool = bool(cache_matrix_a)
+
+        with CArgScope() as scope:
+            sk_ptr = _validate_seed(sk_seed, name="sk_seed", scope=scope)
+            out_handle = ctypes.POINTER(CtaiExpandedKemKeyHandle)()
+            c_fn = (
+                lib.ctai_kem_key_expand_cached_matrix_a
+                if self.cache_matrix_a
+                else lib.ctai_kem_key_expand
+            )
+            status = c_fn(suite_u16, sk_ptr, epoch_u32, ctypes.byref(out_handle))
+            _check_status(lib, status)
+            self._handle = out_handle
+
+    @classmethod
+    def from_keypair(
+        cls,
+        kp: KemKeypair,
+        *,
+        cache_matrix_a: bool = False,
+    ) -> ExpandedKemKey:
+        """Expand a :class:`KemKeypair` into a reusable :class:`ExpandedKemKey`."""
+        if not isinstance(kp, KemKeypair):
+            raise TypeError(f"kp must be a KemKeypair, got {type(kp).__name__}")
+        return cls(kp.suite_id, kp.sk_seed, kp.key_epoch, cache_matrix_a=cache_matrix_a)
+
+    def __enter__(self) -> ExpandedKemKey:
+        return self
+
+    def __repr__(self) -> str:
+        return (
+            f"ExpandedKemKey(suite_id={self.suite_id!r}, key_epoch={self.key_epoch}, "
+            f"cache_matrix_a={self.cache_matrix_a}, closed={self.closed})"
+        )
+
+
+class PreparedSigKey(_BaseNativeKey):
+    """Pre-prepared, immutable, thread-safe signing key handle."""
+
+    def __init__(
+        self,
+        suite: int,
+        sk_seed: BufferLike,
+        epoch: int = 1,
+    ) -> None:
+        lib = get_lib()
+        suite_u16 = _validate_uint(suite, bits=16, name="suite")
+        epoch_u32 = _validate_uint(epoch, bits=32, name="epoch")
+        super().__init__(suite_u16, epoch_u32, lib, lib.ctai_sig_key_free)
+
+        with CArgScope() as scope:
+            sk_ptr = _validate_seed(sk_seed, name="sk_seed", scope=scope)
+            out_handle = ctypes.POINTER(CtaiPreparedSigKeyHandle)()
+            status = lib.ctai_sig_key_prepare(
+                suite_u16,
+                sk_ptr,
+                epoch_u32,
+                ctypes.byref(out_handle),
+            )
+            _check_status(lib, status)
+            self._handle = out_handle
+
+    @classmethod
+    def from_keypair(cls, kp: SigKeypair) -> PreparedSigKey:
+        """Prepare a :class:`SigKeypair` into a reusable :class:`PreparedSigKey`."""
+        if not isinstance(kp, SigKeypair):
+            raise TypeError(f"kp must be a SigKeypair, got {type(kp).__name__}")
+        return cls(kp.suite_id, kp.sk_seed, kp.key_epoch)
+
+    def __enter__(self) -> PreparedSigKey:
+        return self
+
+    def __repr__(self) -> str:
+        return (
+            f"PreparedSigKey(suite_id={self.suite_id!r}, key_epoch={self.key_epoch}, "
+            f"closed={self.closed})"
+        )
+
+
 # ---------------------------------------------------------------------------
 # Internal Validation & ABI Conversion Helpers
 # ---------------------------------------------------------------------------
@@ -403,6 +622,13 @@ def _coerce_suite(value: int) -> Union[Suite, int]:
 def _coerce_envelope_type(value: int) -> Union[EnvelopeType, int]:
     try:
         return EnvelopeType(value)
+    except ValueError:
+        return int(value)
+
+
+def _coerce_status(value: int) -> Union[StatusCode, int]:
+    try:
+        return StatusCode(value)
     except ValueError:
         return int(value)
 
@@ -574,6 +800,26 @@ def sig_keygen(suite: int = Suite.DEFAULT, key_epoch: int = 1) -> SigKeypair:
         key_epoch,
     )
     return SigKeypair(suite_id=suite_u16, key_epoch=epoch_u32, sk_seed=sk_seed, vk=vk_bytes)
+
+
+def expand_kem_key(
+    suite: int,
+    sk_seed: BufferLike,
+    epoch: int = 1,
+    *,
+    cache_matrix_a: bool = False,
+) -> ExpandedKemKey:
+    """Expand a 64-byte KEM private seed once into a reusable :class:`ExpandedKemKey`."""
+    return ExpandedKemKey(suite, sk_seed, epoch, cache_matrix_a=cache_matrix_a)
+
+
+def prepare_sig_key(
+    suite: int,
+    sk_seed: BufferLike,
+    epoch: int = 1,
+) -> PreparedSigKey:
+    """Prepare a 64-byte signing private seed once into a reusable :class:`PreparedSigKey`."""
+    return PreparedSigKey(suite, sk_seed, epoch)
 
 
 # ---------------------------------------------------------------------------
@@ -919,6 +1165,47 @@ class StreamSealer:
                 finally:
                     self._lib.ctai_buffer_free(ctypes.byref(out_buf))
 
+    def seal_chunk_into(
+        self,
+        plaintext: BufferLike,
+        out_buf: WritableBufferLike,
+        *,
+        is_final: bool = False,
+    ) -> int:
+        """Encrypt and authenticate the next sequential chunk directly into ``out_buf``."""
+        with self._lock:
+            if not self._handle:
+                raise StreamStateViolationError(
+                    CTAI_ERR_STREAM_STATE_VIOLATION,
+                    "stream sealer is closed",
+                )
+            with CArgScope() as scope:
+                pt_ptr, pt_len, pt_keepalive = to_c_bytes(plaintext, name="plaintext")
+                scope.track(pt_keepalive)
+                out_len = ctypes.c_size_t(0)
+                c_out, out_cap = to_writable_c_bytes(out_buf, name="out_buf")
+                try:
+                    status = self._lib.ctai_stream_sealer_seal_chunk_into(
+                        self._handle,
+                        pt_ptr,
+                        pt_len,
+                        1 if is_final else 0,
+                        c_out,
+                        out_cap,
+                        ctypes.byref(out_len),
+                    )
+                    written = int(out_len.value)
+                finally:
+                    c_out = None
+            if status == CTAI_ERR_BUFFER_TOO_SMALL:
+                raise BufferTooSmallError(
+                    CTAI_ERR_BUFFER_TOO_SMALL,
+                    status_message_from_lib(self._lib, status),
+                    required_len=written,
+                )
+            _check_status(self._lib, status)
+            return written
+
     def close(self) -> None:
         """Zeroize and release the native ``CtaiStreamSealer`` handle (idempotent)."""
         with self._lock:
@@ -979,6 +1266,48 @@ class StreamOpener:
             _check_status(lib, status)
             self._handle = out_handle
 
+    @classmethod
+    def from_expanded(
+        cls,
+        expanded_key: ExpandedKemKey,
+        policy: Optional[Policy] = None,
+        aad: Optional[BufferLike] = b"",
+    ) -> StreamOpener:
+        """Initialize a :class:`StreamOpener` backed by a cached :class:`ExpandedKemKey`.
+
+        The native opener retains an internal reference-counted handle so ``expanded_key``
+        may safely be closed before chunks are opened.
+        """
+        if not isinstance(expanded_key, ExpandedKemKey):
+            raise TypeError(
+                f"expanded_key must be an ExpandedKemKey, got {type(expanded_key).__name__}"
+            )
+        lib = get_lib()
+        c_policy = _to_c_policy(policy)
+        key_handle = expanded_key._acquire_handle()
+        try:
+            with CArgScope() as scope:
+                aad_ptr, aad_len, aad_keepalive = to_c_bytes(aad, name="aad", allow_none=True)
+                scope.track(aad_keepalive)
+                out_handle = ctypes.POINTER(CtaiStreamOpenerHandle)()
+                status = lib.ctai_stream_opener_new_expanded(
+                    key_handle,
+                    ctypes.byref(c_policy),
+                    aad_ptr,
+                    aad_len,
+                    ctypes.byref(out_handle),
+                )
+                _check_status(lib, status)
+        finally:
+            expanded_key._release_handle()
+
+        instance = cls.__new__(cls)
+        instance._handle = out_handle
+        instance._lock = threading.Lock()
+        instance._lib = lib
+        instance._free_fn = lib.ctai_stream_opener_free
+        return instance
+
     def open_chunk(self, chunk: BufferLike) -> bytes:
         """Authenticate and decrypt the next sequential stream chunk."""
         with self._lock:
@@ -1002,6 +1331,44 @@ class StreamOpener:
                     return buffer_to_bytes(out_buf)
                 finally:
                     self._lib.ctai_buffer_free(ctypes.byref(out_buf))
+
+    def open_chunk_into(
+        self,
+        chunk: BufferLike,
+        out_buf: WritableBufferLike,
+    ) -> int:
+        """Authenticate and decrypt the next sequential stream chunk directly into ``out_buf``."""
+        with self._lock:
+            if not self._handle:
+                raise StreamStateViolationError(
+                    CTAI_ERR_STREAM_STATE_VIOLATION,
+                    "stream opener is closed",
+                )
+            with CArgScope() as scope:
+                chunk_ptr, chunk_len, chunk_keepalive = to_c_bytes(chunk, name="chunk")
+                scope.track(chunk_keepalive)
+                out_len = ctypes.c_size_t(0)
+                c_out, out_cap = to_writable_c_bytes(out_buf, name="out_buf")
+                try:
+                    status = self._lib.ctai_stream_opener_open_chunk_into(
+                        self._handle,
+                        chunk_ptr,
+                        chunk_len,
+                        c_out,
+                        out_cap,
+                        ctypes.byref(out_len),
+                    )
+                    written = int(out_len.value)
+                finally:
+                    c_out = None
+            if status == CTAI_ERR_BUFFER_TOO_SMALL:
+                raise BufferTooSmallError(
+                    CTAI_ERR_BUFFER_TOO_SMALL,
+                    status_message_from_lib(self._lib, status),
+                    required_len=written,
+                )
+            _check_status(self._lib, status)
+            return written
 
     def finish(self) -> None:
         """Verify that a terminal ``is_final=True`` chunk was authenticated."""
@@ -1037,6 +1404,477 @@ class StreamOpener:
 
 
 # ---------------------------------------------------------------------------
+# Cached-Key High-Frequency & Multi-Core Batch Operations
+# ---------------------------------------------------------------------------
+
+
+def _open_expanded_common(
+    c_fn_name: str,
+    recipient_key: ExpandedKemKey,
+    envelope: BufferLike,
+    aad: Optional[BufferLike],
+    policy: Optional[Policy],
+    expected_sender_vk: Optional[BufferLike],
+) -> bytes:
+    if not isinstance(recipient_key, ExpandedKemKey):
+        raise TypeError(
+            f"recipient_key must be an ExpandedKemKey, got {type(recipient_key).__name__}"
+        )
+    lib = get_lib()
+    c_policy = _to_c_policy(policy)
+    key_handle = recipient_key._acquire_handle()
+    try:
+        with CArgScope() as scope:
+            vk_ptr, vk_len, vk_keepalive = to_c_bytes(
+                expected_sender_vk,
+                name="expected_sender_vk",
+                allow_none=True,
+                empty_as_non_null=True,
+            )
+            scope.track(vk_keepalive)
+            env_ptr, env_len, env_keepalive = to_c_bytes(envelope, name="envelope")
+            scope.track(env_keepalive)
+            aad_ptr, aad_len, aad_keepalive = to_c_bytes(aad, name="aad", allow_none=True)
+            scope.track(aad_keepalive)
+
+            out_buf = CtaiBuffer()
+            c_fn = getattr(lib, c_fn_name)
+            try:
+                status = c_fn(
+                    key_handle,
+                    ctypes.byref(c_policy),
+                    vk_ptr,
+                    vk_len,
+                    env_ptr,
+                    env_len,
+                    aad_ptr,
+                    aad_len,
+                    ctypes.byref(out_buf),
+                )
+                _check_status(lib, status)
+                return buffer_to_bytes(out_buf)
+            finally:
+                lib.ctai_buffer_free(ctypes.byref(out_buf))
+    finally:
+        recipient_key._release_handle()
+
+
+def open_expanded(
+    recipient_key: ExpandedKemKey,
+    envelope: BufferLike,
+    aad: Optional[BufferLike] = b"",
+    policy: Optional[Policy] = None,
+    expected_sender_vk: Optional[BufferLike] = None,
+) -> bytes:
+    """Open and authenticate a ``0x01 SingleRecip`` envelope using a cached :class:`ExpandedKemKey`."""
+    return _open_expanded_common(
+        "ctai_open_expanded",
+        recipient_key=recipient_key,
+        envelope=envelope,
+        aad=aad,
+        policy=policy,
+        expected_sender_vk=expected_sender_vk,
+    )
+
+
+def multi_open_expanded(
+    recipient_key: ExpandedKemKey,
+    envelope: BufferLike,
+    aad: Optional[BufferLike] = b"",
+    policy: Optional[Policy] = None,
+    expected_sender_vk: Optional[BufferLike] = None,
+) -> bytes:
+    """Open and authenticate a ``0x02 MultiRecip`` envelope using a cached :class:`ExpandedKemKey`."""
+    return _open_expanded_common(
+        "ctai_multi_open_expanded",
+        recipient_key=recipient_key,
+        envelope=envelope,
+        aad=aad,
+        policy=policy,
+        expected_sender_vk=expected_sender_vk,
+    )
+
+
+def seal_prepared(
+    sender_key: PreparedSigKey,
+    recipient_ek: BufferLike,
+    plaintext: BufferLike,
+    aad: Optional[BufferLike] = b"",
+    policy: Optional[Policy] = None,
+) -> bytes:
+    """Seal a signed ``0x01 SingleRecip`` envelope using a cached :class:`PreparedSigKey`."""
+    if not isinstance(sender_key, PreparedSigKey):
+        raise TypeError(f"sender_key must be a PreparedSigKey, got {type(sender_key).__name__}")
+    lib = get_lib()
+    c_policy = _to_c_policy(policy)
+    key_handle = sender_key._acquire_handle()
+    try:
+        with CArgScope() as scope:
+            ek_ptr, ek_len, ek_keepalive = to_c_bytes(
+                recipient_ek,
+                name="recipient_ek",
+                empty_as_non_null=True,
+            )
+            scope.track(ek_keepalive)
+            pt_ptr, pt_len, pt_keepalive = to_c_bytes(plaintext, name="plaintext")
+            scope.track(pt_keepalive)
+            aad_ptr, aad_len, aad_keepalive = to_c_bytes(aad, name="aad", allow_none=True)
+            scope.track(aad_keepalive)
+
+            out_buf = CtaiBuffer()
+            try:
+                status = lib.ctai_seal_prepared(
+                    key_handle,
+                    ctypes.byref(c_policy),
+                    ek_ptr,
+                    ek_len,
+                    pt_ptr,
+                    pt_len,
+                    aad_ptr,
+                    aad_len,
+                    ctypes.byref(out_buf),
+                )
+                _check_status(lib, status)
+                return buffer_to_bytes(out_buf)
+            finally:
+                lib.ctai_buffer_free(ctypes.byref(out_buf))
+    finally:
+        sender_key._release_handle()
+
+
+def multi_seal_prepared(
+    sender_key: PreparedSigKey,
+    recipient_eks: Iterable[BufferLike],
+    plaintext: BufferLike,
+    aad: Optional[BufferLike] = b"",
+    recipient_mode: int = RecipientMode.ROUTING_HINT,
+    policy: Optional[Policy] = None,
+) -> bytes:
+    """Seal a signed ``0x02 MultiRecip`` broadcast envelope using a cached :class:`PreparedSigKey`."""
+    if not isinstance(sender_key, PreparedSigKey):
+        raise TypeError(f"sender_key must be a PreparedSigKey, got {type(sender_key).__name__}")
+    lib = get_lib()
+    mode_u32 = _validate_uint(recipient_mode, bits=32, name="recipient_mode")
+    c_policy = _to_c_policy(policy)
+
+    ek_inputs: list[BufferLike] = []
+    for ek in recipient_eks:
+        if len(ek_inputs) >= _MAX_RECIPIENTS:
+            raise MalformedHeaderError(
+                CTAI_ERR_MALFORMED_HEADER,
+                f"recipient_eks count exceeds maximum ({_MAX_RECIPIENTS})",
+            )
+        ek_inputs.append(ek)
+
+    recip_count = len(ek_inputs)
+    key_handle = sender_key._acquire_handle()
+    try:
+        with CArgScope() as scope:
+            if recip_count > 0:
+                slices_array: Any = _build_byte_slices(
+                    ek_inputs,
+                    name="recipient_eks",
+                    scope=scope,
+                    empty_as_non_null=True,
+                )
+            else:
+                slices_array = EMPTY_SLICE_SENTINEL_PTR
+
+            pt_ptr, pt_len, pt_keepalive = to_c_bytes(plaintext, name="plaintext")
+            scope.track(pt_keepalive)
+            aad_ptr, aad_len, aad_keepalive = to_c_bytes(aad, name="aad", allow_none=True)
+            scope.track(aad_keepalive)
+
+            out_buf = CtaiBuffer()
+            try:
+                status = lib.ctai_multi_seal_prepared(
+                    key_handle,
+                    ctypes.byref(c_policy),
+                    slices_array,
+                    recip_count,
+                    mode_u32,
+                    pt_ptr,
+                    pt_len,
+                    aad_ptr,
+                    aad_len,
+                    ctypes.byref(out_buf),
+                )
+                _check_status(lib, status)
+                return buffer_to_bytes(out_buf)
+            finally:
+                lib.ctai_buffer_free(ctypes.byref(out_buf))
+    finally:
+        sender_key._release_handle()
+
+
+def sign_prepared(
+    sender_key: PreparedSigKey,
+    message: BufferLike,
+    aad: Optional[BufferLike] = b"",
+    detached: bool = False,
+    policy: Optional[Policy] = None,
+) -> bytes:
+    """Create a ``0x03 Signed`` attached or detached signature using a cached :class:`PreparedSigKey`."""
+    if not isinstance(sender_key, PreparedSigKey):
+        raise TypeError(f"sender_key must be a PreparedSigKey, got {type(sender_key).__name__}")
+    lib = get_lib()
+    c_policy = _to_c_policy(policy)
+    key_handle = sender_key._acquire_handle()
+    try:
+        with CArgScope() as scope:
+            msg_ptr, msg_len, msg_keepalive = to_c_bytes(message, name="message")
+            scope.track(msg_keepalive)
+            aad_ptr, aad_len, aad_keepalive = to_c_bytes(aad, name="aad", allow_none=True)
+            scope.track(aad_keepalive)
+
+            out_buf = CtaiBuffer()
+            try:
+                status = lib.ctai_sign_prepared(
+                    key_handle,
+                    ctypes.byref(c_policy),
+                    msg_ptr,
+                    msg_len,
+                    aad_ptr,
+                    aad_len,
+                    1 if detached else 0,
+                    ctypes.byref(out_buf),
+                )
+                _check_status(lib, status)
+                return buffer_to_bytes(out_buf)
+            finally:
+                lib.ctai_buffer_free(ctypes.byref(out_buf))
+    finally:
+        sender_key._release_handle()
+
+
+def _collect_batch_items(
+    items: Iterable[Any],
+    *,
+    name: str,
+    expected_len: Optional[int] = None,
+) -> list[Any]:
+    if isinstance(items, (bytes, bytearray, memoryview, str)):
+        raise TypeError(f"{name} must be an iterable of buffers, not {type(items).__name__}")
+    collected: list[Any] = []
+    limit = _MAX_BATCH_COUNT if expected_len is None else expected_len
+    for item in items:
+        if len(collected) >= limit:
+            if expected_len is not None:
+                raise InvalidArgumentError(
+                    CTAI_ERR_INVALID_ARGUMENT,
+                    f"{name} length exceeds envelopes count ({expected_len})",
+                )
+            raise InvalidArgumentError(
+                CTAI_ERR_INVALID_ARGUMENT,
+                f"{name} count exceeds maximum batch size ({_MAX_BATCH_COUNT})",
+            )
+        collected.append(item)
+    if expected_len is not None and len(collected) != expected_len:
+        raise InvalidArgumentError(
+            CTAI_ERR_INVALID_ARGUMENT,
+            f"{name} length ({len(collected)}) must match envelopes count ({expected_len})",
+        )
+    return collected
+
+
+def _build_byte_slices(
+    items: list[Any],
+    *,
+    name: str,
+    scope: CArgScope,
+    allow_none: bool = False,
+    empty_as_non_null: bool = False,
+) -> Any:
+    slices = (CtaiByteSlice * len(items))()
+    for idx, item in enumerate(items):
+        ptr, length, owner = to_c_bytes(
+            item,
+            name=f"{name}[{idx}]",
+            allow_none=allow_none,
+            empty_as_non_null=empty_as_non_null,
+        )
+        scope.track(owner)
+        slices[idx].ptr = ptr
+        slices[idx].len = length
+    return slices
+
+
+def open_batch_expanded(
+    recipient_key: ExpandedKemKey,
+    envelopes: Iterable[BufferLike],
+    aads: Optional[Iterable[Optional[BufferLike]]] = None,
+    policy: Optional[Policy] = None,
+    expected_sender_vk: Optional[BufferLike] = None,
+) -> list[tuple[int, Optional[bytes]]]:
+    """Open up to 65,536 ``0x01 SingleRecip`` envelopes in a single multi-core FFI crossing.
+
+    Returns a list of ``(status_code, plaintext_or_none)`` tuples matching ``envelopes``.
+    Every native ``CtaiBuffer`` is guaranteed to be zeroized and freed in ``finally``.
+    """
+    if not isinstance(recipient_key, ExpandedKemKey):
+        raise TypeError(
+            f"recipient_key must be an ExpandedKemKey, got {type(recipient_key).__name__}"
+        )
+    lib = get_lib()
+    c_policy = _to_c_policy(policy)
+    env_list = _collect_batch_items(envelopes, name="envelopes")
+    count = len(env_list)
+    aad_list = (
+        None
+        if aads is None
+        else _collect_batch_items(aads, name="aads", expected_len=count)
+    )
+
+    key_handle = recipient_key._acquire_handle()
+    try:
+        with CArgScope() as scope:
+            vk_ptr, vk_len, vk_keepalive = to_c_bytes(
+                expected_sender_vk,
+                name="expected_sender_vk",
+                allow_none=True,
+                empty_as_non_null=True,
+            )
+            scope.track(vk_keepalive)
+
+            if count == 0:
+                status = lib.ctai_open_batch_expanded(
+                    key_handle,
+                    ctypes.byref(c_policy),
+                    vk_ptr,
+                    vk_len,
+                    None,
+                    None,
+                    0,
+                    None,
+                    None,
+                )
+                _check_status(lib, status)
+                return []
+
+            env_slices = _build_byte_slices(env_list, name="envelopes", scope=scope)
+            aad_slices = (
+                None
+                if aad_list is None
+                else _build_byte_slices(aad_list, name="aads", scope=scope, allow_none=True)
+            )
+
+            out_bufs = (CtaiBuffer * count)()
+            out_statuses = (ctypes.c_int32 * count)()
+            try:
+                status = lib.ctai_open_batch_expanded(
+                    key_handle,
+                    ctypes.byref(c_policy),
+                    vk_ptr,
+                    vk_len,
+                    env_slices,
+                    aad_slices,
+                    count,
+                    out_bufs,
+                    out_statuses,
+                )
+                _check_status(lib, status)
+                results: list[tuple[int, Optional[bytes]]] = []
+                for idx in range(count):
+                    item_status = int(out_statuses[idx])
+                    if item_status == CTAI_OK:
+                        results.append((_coerce_status(item_status), buffer_to_bytes(out_bufs[idx])))
+                    else:
+                        results.append((_coerce_status(item_status), None))
+                return results
+            finally:
+                for idx in range(count):
+                    lib.ctai_buffer_free(ctypes.byref(out_bufs[idx]))
+    finally:
+        recipient_key._release_handle()
+
+
+def verify_batch(
+    sender_vk: BufferLike,
+    envelopes: Iterable[BufferLike],
+    detached_msgs: Optional[Iterable[Optional[BufferLike]]] = None,
+    aads: Optional[Iterable[Optional[BufferLike]]] = None,
+    suite: int = Suite.DEFAULT,
+    policy: Optional[Policy] = None,
+) -> list[int]:
+    """Verify up to 65,536 ``0x03 Signed`` envelopes in a single multi-core FFI crossing.
+
+    Parses ``sender_vk`` once and returns per-envelope status codes (``StatusCode.OK == 0``
+    for valid signatures).
+    """
+    lib = get_lib()
+    suite_u16 = _validate_uint(suite, bits=16, name="suite")
+    c_policy = _to_c_policy(policy)
+    env_list = _collect_batch_items(envelopes, name="envelopes")
+    count = len(env_list)
+    det_list = (
+        None
+        if detached_msgs is None
+        else _collect_batch_items(detached_msgs, name="detached_msgs", expected_len=count)
+    )
+    aad_list = (
+        None
+        if aads is None
+        else _collect_batch_items(aads, name="aads", expected_len=count)
+    )
+
+    with CArgScope() as scope:
+        vk_ptr, vk_len, vk_keepalive = to_c_bytes(
+            sender_vk,
+            name="sender_vk",
+            empty_as_non_null=True,
+        )
+        scope.track(vk_keepalive)
+
+        if count == 0:
+            status = lib.ctai_verify_batch(
+                suite_u16,
+                ctypes.byref(c_policy),
+                vk_ptr,
+                vk_len,
+                None,
+                None,
+                None,
+                0,
+                None,
+            )
+            _check_status(lib, status)
+            return []
+
+        env_slices = _build_byte_slices(env_list, name="envelopes", scope=scope)
+        det_slices = (
+            None
+            if det_list is None
+            else _build_byte_slices(
+                det_list,
+                name="detached_msgs",
+                scope=scope,
+                allow_none=True,
+                empty_as_non_null=True,
+            )
+        )
+        aad_slices = (
+            None
+            if aad_list is None
+            else _build_byte_slices(aad_list, name="aads", scope=scope, allow_none=True)
+        )
+
+        out_statuses = (ctypes.c_int32 * count)()
+        status = lib.ctai_verify_batch(
+            suite_u16,
+            ctypes.byref(c_policy),
+            vk_ptr,
+            vk_len,
+            env_slices,
+            det_slices,
+            aad_slices,
+            count,
+            out_statuses,
+        )
+        _check_status(lib, status)
+        return [_coerce_status(int(out_statuses[idx])) for idx in range(count)]
+
+
+# ---------------------------------------------------------------------------
 # Cleartext Header Inspection
 # ---------------------------------------------------------------------------
 
@@ -1060,9 +1898,11 @@ def inspect_header(envelope: BufferLike) -> HeaderInfo:
 
 __all__ = [
     "AuthenticationFailedError",
+    "BufferTooSmallError",
     "CtaiError",
     "EntropyFailureError",
     "EnvelopeType",
+    "ExpandedKemKey",
     "FLAG_ATTACHED_SIG",
     "FLAG_DETACHED_SIG",
     "FLAG_NONE",
@@ -1078,6 +1918,7 @@ __all__ = [
     "Policy",
     "PolicyPreset",
     "PolicyViolationError",
+    "PreparedSigKey",
     "RecipientMode",
     "SEED_BYTES",
     "SigKeypair",
@@ -1086,15 +1927,24 @@ __all__ = [
     "StreamSealer",
     "StreamStateViolationError",
     "Suite",
+    "expand_kem_key",
     "inspect_header",
     "kem_keygen",
     "multi_open",
+    "multi_open_expanded",
     "multi_seal",
+    "multi_seal_prepared",
+    "open_batch_expanded",
     "open_envelope",
+    "open_expanded",
+    "prepare_sig_key",
     "seal",
+    "seal_prepared",
     "sig_keygen",
     "sign",
+    "sign_prepared",
     "status_message",
     "verify",
+    "verify_batch",
     "version",
 ]

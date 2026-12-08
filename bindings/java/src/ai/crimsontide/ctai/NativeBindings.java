@@ -6,6 +6,7 @@ import java.lang.foreign.Linker;
 import java.lang.foreign.MemoryLayout;
 import java.lang.foreign.MemoryLayout.PathElement;
 import java.lang.foreign.MemorySegment;
+import java.lang.foreign.SegmentAllocator;
 import java.lang.foreign.StructLayout;
 import java.lang.foreign.SymbolLookup;
 import java.lang.foreign.ValueLayout;
@@ -15,6 +16,7 @@ import java.lang.invoke.MethodType;
 import java.lang.invoke.VarHandle;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
@@ -35,6 +37,11 @@ import java.util.Objects;
 final class NativeBindings {
 
     static final int MAX_RECIPIENTS = 64;
+    static final int MAX_BATCH_COUNT = 65_536;
+
+    private static final int SCRATCH_BYTES = 64 * 1024;
+    private static final int CRITICAL_CHUNK_MAX_BYTES = 64 * 1024;
+    private static final ThreadLocal<ScratchSlot> THREAD_SCRATCH = ThreadLocal.withInitial(ScratchSlot::new);
 
     private static final Linker LINKER = Linker.nativeLinker();
     private static final ValueLayout SIZE_T_LAYOUT = resolveSizeTLayout();
@@ -101,6 +108,23 @@ final class NativeBindings {
     private final MethodHandle ctaiStreamOpenerFinish;
     private final MethodHandle ctaiStreamOpenerFree;
     private final MethodHandle ctaiInspectHeader;
+    private final MethodHandle ctaiKemKeyExpand;
+    private final MethodHandle ctaiKemKeyExpandCachedMatrixA;
+    private final MethodHandle ctaiKemKeyFree;
+    private final MethodHandle ctaiSigKeyPrepare;
+    private final MethodHandle ctaiSigKeyFree;
+    private final MethodHandle ctaiOpenExpanded;
+    private final MethodHandle ctaiMultiOpenExpanded;
+    private final MethodHandle ctaiStreamOpenerNewExpanded;
+    private final MethodHandle ctaiSealPrepared;
+    private final MethodHandle ctaiMultiSealPrepared;
+    private final MethodHandle ctaiSignPrepared;
+    private final MethodHandle ctaiStreamSealerSealChunkInto;
+    private final MethodHandle ctaiStreamSealerSealChunkIntoCritical;
+    private final MethodHandle ctaiStreamOpenerOpenChunkInto;
+    private final MethodHandle ctaiStreamOpenerOpenChunkIntoCritical;
+    private final MethodHandle ctaiOpenBatchExpanded;
+    private final MethodHandle ctaiVerifyBatch;
 
     private NativeBindings(SymbolLookup lookup) {
         this.ctaiVersion = downcall(lookup, "ctai_version", FunctionDescriptor.of(ValueLayout.ADDRESS));
@@ -255,6 +279,154 @@ final class NativeBindings {
                 ValueLayout.JAVA_INT,
                 ValueLayout.ADDRESS,
                 SIZE_T_LAYOUT,
+                ValueLayout.ADDRESS),
+                Linker.Option.critical(true));
+
+        this.ctaiKemKeyExpand = downcall(lookup, "ctai_kem_key_expand", FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.JAVA_SHORT,
+                ValueLayout.ADDRESS,
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS));
+
+        this.ctaiKemKeyExpandCachedMatrixA = downcall(lookup, "ctai_kem_key_expand_cached_matrix_a",
+                FunctionDescriptor.of(
+                        ValueLayout.JAVA_INT,
+                        ValueLayout.JAVA_SHORT,
+                        ValueLayout.ADDRESS,
+                        ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS));
+
+        this.ctaiKemKeyFree = downcall(lookup, "ctai_kem_key_free",
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
+
+        this.ctaiSigKeyPrepare = downcall(lookup, "ctai_sig_key_prepare", FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.JAVA_SHORT,
+                ValueLayout.ADDRESS,
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS));
+
+        this.ctaiSigKeyFree = downcall(lookup, "ctai_sig_key_free",
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
+
+        this.ctaiOpenExpanded = downcall(lookup, "ctai_open_expanded", FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
+                ValueLayout.ADDRESS));
+
+        this.ctaiMultiOpenExpanded = downcall(lookup, "ctai_multi_open_expanded", FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
+                ValueLayout.ADDRESS));
+
+        this.ctaiStreamOpenerNewExpanded = downcall(lookup, "ctai_stream_opener_new_expanded", FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
+                ValueLayout.ADDRESS));
+
+        this.ctaiSealPrepared = downcall(lookup, "ctai_seal_prepared", FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
+                ValueLayout.ADDRESS));
+
+        this.ctaiMultiSealPrepared = downcall(lookup, "ctai_multi_seal_prepared", FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
+                ValueLayout.ADDRESS));
+
+        this.ctaiSignPrepared = downcall(lookup, "ctai_sign_prepared", FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
+                ValueLayout.JAVA_BYTE,
+                ValueLayout.ADDRESS));
+
+        FunctionDescriptor sealChunkIntoDesc = FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
+                ValueLayout.JAVA_BYTE,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
+                ValueLayout.ADDRESS);
+        this.ctaiStreamSealerSealChunkInto = downcall(
+                lookup, "ctai_stream_sealer_seal_chunk_into", sealChunkIntoDesc);
+        this.ctaiStreamSealerSealChunkIntoCritical = downcall(
+                lookup, "ctai_stream_sealer_seal_chunk_into", sealChunkIntoDesc, Linker.Option.critical(true));
+
+        FunctionDescriptor openChunkIntoDesc = FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
+                ValueLayout.ADDRESS);
+        this.ctaiStreamOpenerOpenChunkInto = downcall(
+                lookup, "ctai_stream_opener_open_chunk_into", openChunkIntoDesc);
+        this.ctaiStreamOpenerOpenChunkIntoCritical = downcall(
+                lookup, "ctai_stream_opener_open_chunk_into", openChunkIntoDesc, Linker.Option.critical(true));
+
+        this.ctaiOpenBatchExpanded = downcall(lookup, "ctai_open_batch_expanded", FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS));
+
+        this.ctaiVerifyBatch = downcall(lookup, "ctai_verify_batch", FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.JAVA_SHORT,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
                 ValueLayout.ADDRESS));
     }
 
@@ -289,19 +461,19 @@ final class NativeBindings {
     KemKeypair kemKeygen(Suite suite, int epoch) {
         Objects.requireNonNull(suite, "suite");
         requireNonNegativeEpoch(epoch, "epoch");
-        try (Arena arena = Arena.ofConfined()) {
-            MemorySegment outEk = arena.allocate(CTAI_BUFFER_LAYOUT);
-            MemorySegment seedSeg = arena.allocate(Ctqc.SEED_BYTES);
+        try (ScratchArena scratch = ScratchArena.acquire()) {
+            MemorySegment outEk = allocateOutBuffer(scratch);
+            MemorySegment seedSeg = scratch.allocate(Ctqc.SEED_BYTES);
             try {
                 int status = (int) ctaiKemKeygen.invokeExact(suite.id(), epoch, seedSeg, outEk);
                 checkStatus(status, "ctai_kem_keygen");
                 byte[] seed = seedSeg.toArray(ValueLayout.JAVA_BYTE);
-                byte[] ek = copyBuffer(arena, outEk);
+                byte[] ek = copyBuffer(outEk);
                 return new KemKeypair(suite, epoch, seed, ek);
             } catch (Throwable t) {
                 throw rethrowUnchecked(t);
             } finally {
-                seedSeg.fill((byte) 0);
+                zeroizeSegment(seedSeg);
                 freeBuffer(outEk);
             }
         }
@@ -310,19 +482,19 @@ final class NativeBindings {
     SigKeypair sigKeygen(Suite suite, int epoch) {
         Objects.requireNonNull(suite, "suite");
         requireNonNegativeEpoch(epoch, "epoch");
-        try (Arena arena = Arena.ofConfined()) {
-            MemorySegment outVk = arena.allocate(CTAI_BUFFER_LAYOUT);
-            MemorySegment seedSeg = arena.allocate(Ctqc.SEED_BYTES);
+        try (ScratchArena scratch = ScratchArena.acquire()) {
+            MemorySegment outVk = allocateOutBuffer(scratch);
+            MemorySegment seedSeg = scratch.allocate(Ctqc.SEED_BYTES);
             try {
                 int status = (int) ctaiSigKeygen.invokeExact(suite.id(), epoch, seedSeg, outVk);
                 checkStatus(status, "ctai_sig_keygen");
                 byte[] seed = seedSeg.toArray(ValueLayout.JAVA_BYTE);
-                byte[] vk = copyBuffer(arena, outVk);
+                byte[] vk = copyBuffer(outVk);
                 return new SigKeypair(suite, epoch, seed, vk);
             } catch (Throwable t) {
                 throw rethrowUnchecked(t);
             } finally {
-                seedSeg.fill((byte) 0);
+                zeroizeSegment(seedSeg);
                 freeBuffer(outVk);
             }
         }
@@ -342,14 +514,15 @@ final class NativeBindings {
         requireNonNegativeEpoch(senderEpoch, "senderEpoch");
         Objects.requireNonNull(plaintext, "plaintext");
 
-        try (Arena arena = Arena.ofConfined()) {
-            MemorySegment policySeg = writePolicy(arena, policy);
-            SliceArg ekArg = requiredSlice(arena, recipientEk);
-            SliceArg ptArg = slice(arena, plaintext);
-            SliceArg aadArg = slice(arena, aad);
-            MemorySegment outEnv = arena.allocate(CTAI_BUFFER_LAYOUT);
-            MemorySegment senderSeedSeg = writeOptionalSeed(arena, senderSeed, "senderSeed");
+        try (ScratchArena scratch = ScratchArena.acquire()) {
+            MemorySegment policySeg = writePolicy(scratch, policy);
+            SliceArg ekArg = requiredSlice(scratch, recipientEk);
+            SliceArg aadArg = slice(scratch, aad);
+            MemorySegment outEnv = allocateOutBuffer(scratch);
+            MemorySegment senderSeedSeg = writeOptionalSeed(scratch, senderSeed, "senderSeed");
+            SliceArg ptArg = null;
             try {
+                ptArg = slice(scratch, plaintext);
                 int status = (int) ctaiSeal.invokeExact(
                         suite.id(),
                         policySeg,
@@ -363,11 +536,14 @@ final class NativeBindings {
                         aadArg.len(),
                         outEnv);
                 checkStatus(status, "ctai_seal");
-                return copyBuffer(arena, outEnv);
+                return copyBuffer(outEnv);
             } catch (Throwable t) {
                 throw rethrowUnchecked(t);
             } finally {
-                zeroizeSeedSegment(senderSeedSeg);
+                zeroizeSegment(senderSeedSeg);
+                if (ptArg != null) {
+                    zeroizeSegment(ptArg.ptr());
+                }
                 freeBuffer(outEnv);
             }
         }
@@ -386,13 +562,13 @@ final class NativeBindings {
         requireNonNegativeEpoch(recipientEpoch, "recipientEpoch");
         Objects.requireNonNull(envelope, "envelope");
 
-        try (Arena arena = Arena.ofConfined()) {
-            MemorySegment policySeg = writePolicy(arena, policy);
-            SliceArg vkArg = optionalSlice(arena, expectedSenderVk);
-            SliceArg envArg = slice(arena, envelope);
-            SliceArg aadArg = slice(arena, aad);
-            MemorySegment outPt = arena.allocate(CTAI_BUFFER_LAYOUT);
-            MemorySegment recipSeedSeg = writeRequiredSeed(arena, recipientSeed, "recipientSeed");
+        try (ScratchArena scratch = ScratchArena.acquire()) {
+            MemorySegment policySeg = writePolicy(scratch, policy);
+            SliceArg vkArg = optionalSlice(scratch, expectedSenderVk);
+            SliceArg envArg = slice(scratch, envelope);
+            SliceArg aadArg = slice(scratch, aad);
+            MemorySegment outPt = allocateOutBuffer(scratch);
+            MemorySegment recipSeedSeg = writeRequiredSeed(scratch, recipientSeed, "recipientSeed");
             try {
                 int status = (int) ctaiOpen.invokeExact(
                         suite.id(),
@@ -407,11 +583,11 @@ final class NativeBindings {
                         aadArg.len(),
                         outPt);
                 checkStatus(status, "ctai_open");
-                return copyBuffer(arena, outPt);
+                return copyBuffer(outPt);
             } catch (Throwable t) {
                 throw rethrowUnchecked(t);
             } finally {
-                zeroizeSeedSegment(recipSeedSeg);
+                zeroizeSegment(recipSeedSeg);
                 freeBuffer(outPt);
             }
         }
@@ -437,14 +613,15 @@ final class NativeBindings {
             throw new CtaiException(code, statusMessage(code), "ctai_multi_seal");
         }
 
-        try (Arena arena = Arena.ofConfined()) {
-            MemorySegment policySeg = writePolicy(arena, policy);
-            SliceArg ekSlicesArg = buildByteSliceArray(arena, recipientEks);
-            SliceArg ptArg = slice(arena, plaintext);
-            SliceArg aadArg = slice(arena, aad);
-            MemorySegment outEnv = arena.allocate(CTAI_BUFFER_LAYOUT);
-            MemorySegment senderSeedSeg = writeOptionalSeed(arena, senderSeed, "senderSeed");
+        try (ScratchArena scratch = ScratchArena.acquire()) {
+            MemorySegment policySeg = writePolicy(scratch, policy);
+            SliceArg ekSlicesArg = buildRequiredSliceArray(scratch, recipientEks, "recipientEks");
+            SliceArg aadArg = slice(scratch, aad);
+            MemorySegment outEnv = allocateOutBuffer(scratch);
+            MemorySegment senderSeedSeg = writeOptionalSeed(scratch, senderSeed, "senderSeed");
+            SliceArg ptArg = null;
             try {
+                ptArg = slice(scratch, plaintext);
                 int status = (int) ctaiMultiSeal.invokeExact(
                         suite.id(),
                         policySeg,
@@ -459,11 +636,14 @@ final class NativeBindings {
                         aadArg.len(),
                         outEnv);
                 checkStatus(status, "ctai_multi_seal");
-                return copyBuffer(arena, outEnv);
+                return copyBuffer(outEnv);
             } catch (Throwable t) {
                 throw rethrowUnchecked(t);
             } finally {
-                zeroizeSeedSegment(senderSeedSeg);
+                zeroizeSegment(senderSeedSeg);
+                if (ptArg != null) {
+                    zeroizeSegment(ptArg.ptr());
+                }
                 freeBuffer(outEnv);
             }
         }
@@ -482,13 +662,13 @@ final class NativeBindings {
         requireNonNegativeEpoch(recipientEpoch, "recipientEpoch");
         Objects.requireNonNull(envelope, "envelope");
 
-        try (Arena arena = Arena.ofConfined()) {
-            MemorySegment policySeg = writePolicy(arena, policy);
-            SliceArg vkArg = optionalSlice(arena, expectedSenderVk);
-            SliceArg envArg = slice(arena, envelope);
-            SliceArg aadArg = slice(arena, aad);
-            MemorySegment outPt = arena.allocate(CTAI_BUFFER_LAYOUT);
-            MemorySegment recipSeedSeg = writeRequiredSeed(arena, recipientSeed, "recipientSeed");
+        try (ScratchArena scratch = ScratchArena.acquire()) {
+            MemorySegment policySeg = writePolicy(scratch, policy);
+            SliceArg vkArg = optionalSlice(scratch, expectedSenderVk);
+            SliceArg envArg = slice(scratch, envelope);
+            SliceArg aadArg = slice(scratch, aad);
+            MemorySegment outPt = allocateOutBuffer(scratch);
+            MemorySegment recipSeedSeg = writeRequiredSeed(scratch, recipientSeed, "recipientSeed");
             try {
                 int status = (int) ctaiMultiOpen.invokeExact(
                         suite.id(),
@@ -503,11 +683,11 @@ final class NativeBindings {
                         aadArg.len(),
                         outPt);
                 checkStatus(status, "ctai_multi_open");
-                return copyBuffer(arena, outPt);
+                return copyBuffer(outPt);
             } catch (Throwable t) {
                 throw rethrowUnchecked(t);
             } finally {
-                zeroizeSeedSegment(recipSeedSeg);
+                zeroizeSegment(recipSeedSeg);
                 freeBuffer(outPt);
             }
         }
@@ -526,12 +706,12 @@ final class NativeBindings {
         requireNonNegativeEpoch(senderEpoch, "senderEpoch");
         Objects.requireNonNull(message, "message");
 
-        try (Arena arena = Arena.ofConfined()) {
-            MemorySegment policySeg = writePolicy(arena, policy);
-            SliceArg msgArg = slice(arena, message);
-            SliceArg aadArg = slice(arena, aad);
-            MemorySegment outEnv = arena.allocate(CTAI_BUFFER_LAYOUT);
-            MemorySegment senderSeedSeg = writeRequiredSeed(arena, senderSeed, "senderSeed");
+        try (ScratchArena scratch = ScratchArena.acquire()) {
+            MemorySegment policySeg = writePolicy(scratch, policy);
+            SliceArg msgArg = slice(scratch, message);
+            SliceArg aadArg = slice(scratch, aad);
+            MemorySegment outEnv = allocateOutBuffer(scratch);
+            MemorySegment senderSeedSeg = writeRequiredSeed(scratch, senderSeed, "senderSeed");
             try {
                 int status = (int) ctaiSign.invokeExact(
                         suite.id(),
@@ -545,11 +725,11 @@ final class NativeBindings {
                         (byte) (detached ? 1 : 0),
                         outEnv);
                 checkStatus(status, "ctai_sign");
-                return copyBuffer(arena, outEnv);
+                return copyBuffer(outEnv);
             } catch (Throwable t) {
                 throw rethrowUnchecked(t);
             } finally {
-                zeroizeSeedSegment(senderSeedSeg);
+                zeroizeSegment(senderSeedSeg);
                 freeBuffer(outEnv);
             }
         }
@@ -567,13 +747,13 @@ final class NativeBindings {
         Objects.requireNonNull(senderVk, "senderVk");
         Objects.requireNonNull(envelope, "envelope");
 
-        try (Arena arena = Arena.ofConfined()) {
-            MemorySegment policySeg = writePolicy(arena, policy);
-            SliceArg vkArg = requiredSlice(arena, senderVk);
-            SliceArg envArg = slice(arena, envelope);
-            SliceArg detachedArg = optionalSlice(arena, detachedMessage);
-            SliceArg aadArg = slice(arena, aad);
-            MemorySegment outMsg = arena.allocate(CTAI_BUFFER_LAYOUT);
+        try (ScratchArena scratch = ScratchArena.acquire()) {
+            MemorySegment policySeg = writePolicy(scratch, policy);
+            SliceArg vkArg = requiredSlice(scratch, senderVk);
+            SliceArg envArg = slice(scratch, envelope);
+            SliceArg detachedArg = optionalSlice(scratch, detachedMessage);
+            SliceArg aadArg = slice(scratch, aad);
+            MemorySegment outMsg = allocateOutBuffer(scratch);
             try {
                 int status = (int) ctaiVerify.invokeExact(
                         suite.id(),
@@ -588,7 +768,7 @@ final class NativeBindings {
                         aadArg.len(),
                         outMsg);
                 checkStatus(status, "ctai_verify");
-                return copyBuffer(arena, outMsg);
+                return copyBuffer(outMsg);
             } catch (Throwable t) {
                 throw rethrowUnchecked(t);
             } finally {
@@ -602,11 +782,11 @@ final class NativeBindings {
         Objects.requireNonNull(policy, "policy");
         Objects.requireNonNull(recipientEk, "recipientEk");
 
-        try (Arena arena = Arena.ofConfined()) {
-            MemorySegment policySeg = writePolicy(arena, policy);
-            SliceArg ekArg = requiredSlice(arena, recipientEk);
-            SliceArg aadArg = slice(arena, aad);
-            MemorySegment outPtr = arena.allocate(ValueLayout.ADDRESS);
+        try (ScratchArena scratch = ScratchArena.acquire()) {
+            MemorySegment policySeg = writePolicy(scratch, policy);
+            SliceArg ekArg = requiredSlice(scratch, recipientEk);
+            SliceArg aadArg = slice(scratch, aad);
+            MemorySegment outPtr = allocateOutPointer(scratch);
             try {
                 int status = (int) ctaiStreamSealerNew.invokeExact(
                         suite.id(),
@@ -626,9 +806,9 @@ final class NativeBindings {
     }
 
     byte[] streamSealerSealChunk(MemorySegment handle, byte[] plaintext, boolean isFinal) {
-        try (Arena arena = Arena.ofConfined()) {
-            SliceArg ptArg = slice(arena, plaintext);
-            MemorySegment outChunk = arena.allocate(CTAI_BUFFER_LAYOUT);
+        try (ScratchArena scratch = ScratchArena.acquire()) {
+            SliceArg ptArg = slice(scratch, plaintext);
+            MemorySegment outChunk = allocateOutBuffer(scratch);
             try {
                 int status = (int) ctaiStreamSealerSealChunk.invokeExact(
                         handle,
@@ -637,11 +817,68 @@ final class NativeBindings {
                         (byte) (isFinal ? 1 : 0),
                         outChunk);
                 checkStatus(status, "ctai_stream_sealer_seal_chunk");
-                return copyBuffer(arena, outChunk);
+                return copyBuffer(outChunk);
             } catch (Throwable t) {
                 throw rethrowUnchecked(t);
             } finally {
+                zeroizeSegment(ptArg.ptr());
                 freeBuffer(outChunk);
+            }
+        }
+    }
+
+    int streamSealerSealChunkInto(MemorySegment handle, byte[] plaintext, boolean isFinal, byte[] outBuf) {
+        boolean useCritical = plaintext.length <= CRITICAL_CHUNK_MAX_BYTES
+                && (plaintext != outBuf || plaintext.length == 0 || outBuf.length == 0);
+        if (useCritical) {
+            try (ScratchArena scratch = ScratchArena.acquire()) {
+                MemorySegment ptSeg = plaintext.length == 0 ? MemorySegment.NULL : MemorySegment.ofArray(plaintext);
+                MemorySegment outSeg = outBuf.length == 0 ? MemorySegment.NULL : MemorySegment.ofArray(outBuf);
+                MemorySegment outLenSeg = scratch.allocate(SIZE_T_LAYOUT);
+                writeSizeT(outLenSeg, 0L, 0L);
+                try {
+                    int status = (int) ctaiStreamSealerSealChunkIntoCritical.invokeExact(
+                            handle,
+                            ptSeg,
+                            (long) plaintext.length,
+                            (byte) (isFinal ? 1 : 0),
+                            outSeg,
+                            (long) outBuf.length,
+                            outLenSeg);
+                    long written = readSizeT(outLenSeg, 0L);
+                    checkChunkIntoStatus(status, "ctai_stream_sealer_seal_chunk_into", written, outBuf.length);
+                    return Math.toIntExact(written);
+                } catch (Throwable t) {
+                    throw rethrowUnchecked(t);
+                }
+            }
+        }
+
+        try (Arena arena = Arena.ofConfined()) {
+            SliceArg ptArg = slice(arena, plaintext);
+            MemorySegment outSeg = outBuf.length == 0 ? MemorySegment.NULL : arena.allocate(outBuf.length, 1L);
+            MemorySegment outLenSeg = arena.allocate(SIZE_T_LAYOUT);
+            writeSizeT(outLenSeg, 0L, 0L);
+            try {
+                int status = (int) ctaiStreamSealerSealChunkInto.invokeExact(
+                        handle,
+                        ptArg.ptr(),
+                        ptArg.len(),
+                        (byte) (isFinal ? 1 : 0),
+                        outSeg,
+                        (long) outBuf.length,
+                        outLenSeg);
+                long written = readSizeT(outLenSeg, 0L);
+                checkChunkIntoStatus(status, "ctai_stream_sealer_seal_chunk_into", written, outBuf.length);
+                int n = Math.toIntExact(written);
+                if (n > 0) {
+                    MemorySegment.copy(outSeg, ValueLayout.JAVA_BYTE, 0L, outBuf, 0, n);
+                }
+                return n;
+            } catch (Throwable t) {
+                throw rethrowUnchecked(t);
+            } finally {
+                zeroizeSegment(ptArg.ptr());
             }
         }
     }
@@ -667,11 +904,11 @@ final class NativeBindings {
         Objects.requireNonNull(policy, "policy");
         requireNonNegativeEpoch(recipientEpoch, "recipientEpoch");
 
-        try (Arena arena = Arena.ofConfined()) {
-            MemorySegment policySeg = writePolicy(arena, policy);
-            SliceArg aadArg = slice(arena, aad);
-            MemorySegment outPtr = arena.allocate(ValueLayout.ADDRESS);
-            MemorySegment recipSeedSeg = writeRequiredSeed(arena, recipientSeed, "recipientSeed");
+        try (ScratchArena scratch = ScratchArena.acquire()) {
+            MemorySegment policySeg = writePolicy(scratch, policy);
+            SliceArg aadArg = slice(scratch, aad);
+            MemorySegment outPtr = allocateOutPointer(scratch);
+            MemorySegment recipSeedSeg = writeRequiredSeed(scratch, recipientSeed, "recipientSeed");
             try {
                 int status = (int) ctaiStreamOpenerNew.invokeExact(
                         suite.id(),
@@ -687,15 +924,15 @@ final class NativeBindings {
             } catch (Throwable t) {
                 throw rethrowUnchecked(t);
             } finally {
-                zeroizeSeedSegment(recipSeedSeg);
+                zeroizeSegment(recipSeedSeg);
             }
         }
     }
 
     byte[] streamOpenerOpenChunk(MemorySegment handle, byte[] chunk) {
-        try (Arena arena = Arena.ofConfined()) {
-            SliceArg chunkArg = slice(arena, chunk);
-            MemorySegment outPt = arena.allocate(CTAI_BUFFER_LAYOUT);
+        try (ScratchArena scratch = ScratchArena.acquire()) {
+            SliceArg chunkArg = slice(scratch, chunk);
+            MemorySegment outPt = allocateOutBuffer(scratch);
             try {
                 int status = (int) ctaiStreamOpenerOpenChunk.invokeExact(
                         handle,
@@ -703,11 +940,65 @@ final class NativeBindings {
                         chunkArg.len(),
                         outPt);
                 checkStatus(status, "ctai_stream_opener_open_chunk");
-                return copyBuffer(arena, outPt);
+                return copyBuffer(outPt);
             } catch (Throwable t) {
                 throw rethrowUnchecked(t);
             } finally {
                 freeBuffer(outPt);
+            }
+        }
+    }
+
+    int streamOpenerOpenChunkInto(MemorySegment handle, byte[] chunk, byte[] outBuf) {
+        boolean useCritical = chunk.length <= CRITICAL_CHUNK_MAX_BYTES
+                && (chunk != outBuf || chunk.length == 0 || outBuf.length == 0);
+        if (useCritical) {
+            try (ScratchArena scratch = ScratchArena.acquire()) {
+                MemorySegment chunkSeg = chunk.length == 0 ? MemorySegment.NULL : MemorySegment.ofArray(chunk);
+                MemorySegment outSeg = outBuf.length == 0 ? MemorySegment.NULL : MemorySegment.ofArray(outBuf);
+                MemorySegment outLenSeg = scratch.allocate(SIZE_T_LAYOUT);
+                writeSizeT(outLenSeg, 0L, 0L);
+                try {
+                    int status = (int) ctaiStreamOpenerOpenChunkIntoCritical.invokeExact(
+                            handle,
+                            chunkSeg,
+                            (long) chunk.length,
+                            outSeg,
+                            (long) outBuf.length,
+                            outLenSeg);
+                    long written = readSizeT(outLenSeg, 0L);
+                    checkChunkIntoStatus(status, "ctai_stream_opener_open_chunk_into", written, outBuf.length);
+                    return Math.toIntExact(written);
+                } catch (Throwable t) {
+                    throw rethrowUnchecked(t);
+                }
+            }
+        }
+
+        try (Arena arena = Arena.ofConfined()) {
+            SliceArg chunkArg = slice(arena, chunk);
+            MemorySegment outSeg = outBuf.length == 0 ? MemorySegment.NULL : arena.allocate(outBuf.length, 1L);
+            MemorySegment outLenSeg = arena.allocate(SIZE_T_LAYOUT);
+            writeSizeT(outLenSeg, 0L, 0L);
+            try {
+                int status = (int) ctaiStreamOpenerOpenChunkInto.invokeExact(
+                        handle,
+                        chunkArg.ptr(),
+                        chunkArg.len(),
+                        outSeg,
+                        (long) outBuf.length,
+                        outLenSeg);
+                long written = readSizeT(outLenSeg, 0L);
+                checkChunkIntoStatus(status, "ctai_stream_opener_open_chunk_into", written, outBuf.length);
+                int n = Math.toIntExact(written);
+                if (n > 0) {
+                    MemorySegment.copy(outSeg, ValueLayout.JAVA_BYTE, 0L, outBuf, 0, n);
+                }
+                return n;
+            } catch (Throwable t) {
+                throw rethrowUnchecked(t);
+            } finally {
+                zeroizeSegment(outSeg);
             }
         }
     }
@@ -734,11 +1025,14 @@ final class NativeBindings {
 
     HeaderInfo inspectHeader(byte[] envelope) {
         Objects.requireNonNull(envelope, "envelope");
-        try (Arena arena = Arena.ofConfined()) {
-            SliceArg envArg = slice(arena, envelope);
-            MemorySegment outInfo = arena.allocate(CTAI_HEADER_INFO_LAYOUT);
+        try (ScratchArena scratch = ScratchArena.acquire()) {
+            MemorySegment envSeg = envelope.length == 0
+                    ? MemorySegment.NULL
+                    : MemorySegment.ofArray(envelope);
+            MemorySegment outInfo = scratch.allocate(CTAI_HEADER_INFO_LAYOUT);
+            outInfo.fill((byte) 0);
             try {
-                int status = (int) ctaiInspectHeader.invokeExact(envArg.ptr(), envArg.len(), outInfo);
+                int status = (int) ctaiInspectHeader.invokeExact(envSeg, (long) envelope.length, outInfo);
                 checkStatus(status, "ctai_inspect_header");
                 int suiteId = Short.toUnsignedInt((short) INFO_SUITE_ID_VH.get(outInfo, 0L));
                 int envType = Byte.toUnsignedInt((byte) INFO_ENV_TYPE_VH.get(outInfo, 0L));
@@ -751,10 +1045,477 @@ final class NativeBindings {
         }
     }
 
+    ExpandedKemKey expandKemKey(Suite suite, byte[] skSeed, int epoch, boolean cachedMatrixA) {
+        Objects.requireNonNull(suite, "suite");
+        requireNonNegativeEpoch(epoch, "epoch");
+        try (ScratchArena scratch = ScratchArena.acquire()) {
+            MemorySegment outPtr = allocateOutPointer(scratch);
+            MemorySegment seedSeg = writeRequiredSeed(scratch, skSeed, "skSeed");
+            try {
+                MethodHandle fn = cachedMatrixA ? ctaiKemKeyExpandCachedMatrixA : ctaiKemKeyExpand;
+                String op = cachedMatrixA ? "ctai_kem_key_expand_cached_matrix_a" : "ctai_kem_key_expand";
+                int status = (int) fn.invokeExact(suite.id(), seedSeg, epoch, outPtr);
+                checkStatus(status, op);
+                MemorySegment handle = outPtr.get(ValueLayout.ADDRESS, 0L);
+                return new ExpandedKemKey(this, suite, epoch, cachedMatrixA, handle);
+            } catch (Throwable t) {
+                throw rethrowUnchecked(t);
+            } finally {
+                zeroizeSegment(seedSeg);
+            }
+        }
+    }
+
+    void kemKeyFree(MemorySegment handle) {
+        if (handle == null || handle.address() == 0L) {
+            return;
+        }
+        try {
+            ctaiKemKeyFree.invokeExact(handle);
+        } catch (Throwable t) {
+            throw rethrowUnchecked(t);
+        }
+    }
+
+    PreparedSigKey prepareSigKey(Suite suite, byte[] skSeed, int epoch) {
+        Objects.requireNonNull(suite, "suite");
+        requireNonNegativeEpoch(epoch, "epoch");
+        try (ScratchArena scratch = ScratchArena.acquire()) {
+            MemorySegment outPtr = allocateOutPointer(scratch);
+            MemorySegment seedSeg = writeRequiredSeed(scratch, skSeed, "skSeed");
+            try {
+                int status = (int) ctaiSigKeyPrepare.invokeExact(suite.id(), seedSeg, epoch, outPtr);
+                checkStatus(status, "ctai_sig_key_prepare");
+                MemorySegment handle = outPtr.get(ValueLayout.ADDRESS, 0L);
+                return new PreparedSigKey(this, suite, epoch, handle);
+            } catch (Throwable t) {
+                throw rethrowUnchecked(t);
+            } finally {
+                zeroizeSegment(seedSeg);
+            }
+        }
+    }
+
+    void sigKeyFree(MemorySegment handle) {
+        if (handle == null || handle.address() == 0L) {
+            return;
+        }
+        try {
+            ctaiSigKeyFree.invokeExact(handle);
+        } catch (Throwable t) {
+            throw rethrowUnchecked(t);
+        }
+    }
+
+    byte[] openExpanded(
+            ExpandedKemKey recipientKey,
+            Policy policy,
+            byte[] expectedSenderVk,
+            byte[] envelope,
+            byte[] aad) {
+        Objects.requireNonNull(recipientKey, "recipientKey");
+        Objects.requireNonNull(policy, "policy");
+        Objects.requireNonNull(envelope, "envelope");
+
+        return recipientKey.withHandle(handle -> {
+            try (ScratchArena scratch = ScratchArena.acquire()) {
+                MemorySegment policySeg = writePolicy(scratch, policy);
+                SliceArg vkArg = optionalSlice(scratch, expectedSenderVk);
+                SliceArg envArg = slice(scratch, envelope);
+                SliceArg aadArg = slice(scratch, aad);
+                MemorySegment outPt = allocateOutBuffer(scratch);
+                try {
+                    int status = (int) ctaiOpenExpanded.invokeExact(
+                            handle,
+                            policySeg,
+                            vkArg.ptr(),
+                            vkArg.len(),
+                            envArg.ptr(),
+                            envArg.len(),
+                            aadArg.ptr(),
+                            aadArg.len(),
+                            outPt);
+                    checkStatus(status, "ctai_open_expanded");
+                    return copyBuffer(outPt);
+                } catch (Throwable t) {
+                    throw rethrowUnchecked(t);
+                } finally {
+                    freeBuffer(outPt);
+                }
+            }
+        });
+    }
+
+    byte[] multiOpenExpanded(
+            ExpandedKemKey recipientKey,
+            Policy policy,
+            byte[] expectedSenderVk,
+            byte[] envelope,
+            byte[] aad) {
+        Objects.requireNonNull(recipientKey, "recipientKey");
+        Objects.requireNonNull(policy, "policy");
+        Objects.requireNonNull(envelope, "envelope");
+
+        return recipientKey.withHandle(handle -> {
+            try (ScratchArena scratch = ScratchArena.acquire()) {
+                MemorySegment policySeg = writePolicy(scratch, policy);
+                SliceArg vkArg = optionalSlice(scratch, expectedSenderVk);
+                SliceArg envArg = slice(scratch, envelope);
+                SliceArg aadArg = slice(scratch, aad);
+                MemorySegment outPt = allocateOutBuffer(scratch);
+                try {
+                    int status = (int) ctaiMultiOpenExpanded.invokeExact(
+                            handle,
+                            policySeg,
+                            vkArg.ptr(),
+                            vkArg.len(),
+                            envArg.ptr(),
+                            envArg.len(),
+                            aadArg.ptr(),
+                            aadArg.len(),
+                            outPt);
+                    checkStatus(status, "ctai_multi_open_expanded");
+                    return copyBuffer(outPt);
+                } catch (Throwable t) {
+                    throw rethrowUnchecked(t);
+                } finally {
+                    freeBuffer(outPt);
+                }
+            }
+        });
+    }
+
+    StreamOpener streamOpenerNewExpanded(ExpandedKemKey recipientKey, Policy policy, byte[] aad) {
+        Objects.requireNonNull(recipientKey, "recipientKey");
+        Objects.requireNonNull(policy, "policy");
+
+        return recipientKey.withHandle(handle -> {
+            try (ScratchArena scratch = ScratchArena.acquire()) {
+                MemorySegment policySeg = writePolicy(scratch, policy);
+                SliceArg aadArg = slice(scratch, aad);
+                MemorySegment outPtr = allocateOutPointer(scratch);
+                try {
+                    int status = (int) ctaiStreamOpenerNewExpanded.invokeExact(
+                            handle,
+                            policySeg,
+                            aadArg.ptr(),
+                            aadArg.len(),
+                            outPtr);
+                    checkStatus(status, "ctai_stream_opener_new_expanded");
+                    MemorySegment openerHandle = outPtr.get(ValueLayout.ADDRESS, 0L);
+                    return new StreamOpener(this, openerHandle);
+                } catch (Throwable t) {
+                    throw rethrowUnchecked(t);
+                }
+            }
+        });
+    }
+
+    byte[] sealPrepared(
+            PreparedSigKey senderKey,
+            Policy policy,
+            byte[] recipientEk,
+            byte[] plaintext,
+            byte[] aad) {
+        Objects.requireNonNull(senderKey, "senderKey");
+        Objects.requireNonNull(policy, "policy");
+        Objects.requireNonNull(recipientEk, "recipientEk");
+        Objects.requireNonNull(plaintext, "plaintext");
+
+        return senderKey.withHandle(handle -> {
+            try (ScratchArena scratch = ScratchArena.acquire()) {
+                MemorySegment policySeg = writePolicy(scratch, policy);
+                SliceArg ekArg = requiredSlice(scratch, recipientEk);
+                SliceArg aadArg = slice(scratch, aad);
+                MemorySegment outEnv = allocateOutBuffer(scratch);
+                SliceArg ptArg = null;
+                try {
+                    ptArg = slice(scratch, plaintext);
+                    int status = (int) ctaiSealPrepared.invokeExact(
+                            handle,
+                            policySeg,
+                            ekArg.ptr(),
+                            ekArg.len(),
+                            ptArg.ptr(),
+                            ptArg.len(),
+                            aadArg.ptr(),
+                            aadArg.len(),
+                            outEnv);
+                    checkStatus(status, "ctai_seal_prepared");
+                    return copyBuffer(outEnv);
+                } catch (Throwable t) {
+                    throw rethrowUnchecked(t);
+                } finally {
+                    if (ptArg != null) {
+                        zeroizeSegment(ptArg.ptr());
+                    }
+                    freeBuffer(outEnv);
+                }
+            }
+        });
+    }
+
+    byte[] multiSealPrepared(
+            PreparedSigKey senderKey,
+            Policy policy,
+            List<byte[]> recipientEks,
+            RecipientMode mode,
+            byte[] plaintext,
+            byte[] aad) {
+        Objects.requireNonNull(senderKey, "senderKey");
+        Objects.requireNonNull(policy, "policy");
+        Objects.requireNonNull(recipientEks, "recipientEks");
+        Objects.requireNonNull(mode, "mode");
+        Objects.requireNonNull(plaintext, "plaintext");
+        if (recipientEks.size() > MAX_RECIPIENTS) {
+            int code = CtaiException.ERR_MALFORMED_HEADER;
+            throw new CtaiException(code, statusMessage(code), "ctai_multi_seal_prepared");
+        }
+
+        return senderKey.withHandle(handle -> {
+            try (ScratchArena scratch = ScratchArena.acquire()) {
+                MemorySegment policySeg = writePolicy(scratch, policy);
+                SliceArg ekSlicesArg = buildRequiredSliceArray(scratch, recipientEks, "recipientEks");
+                SliceArg aadArg = slice(scratch, aad);
+                MemorySegment outEnv = allocateOutBuffer(scratch);
+                SliceArg ptArg = null;
+                try {
+                    ptArg = slice(scratch, plaintext);
+                    int status = (int) ctaiMultiSealPrepared.invokeExact(
+                            handle,
+                            policySeg,
+                            ekSlicesArg.ptr(),
+                            ekSlicesArg.len(),
+                            mode.code(),
+                            ptArg.ptr(),
+                            ptArg.len(),
+                            aadArg.ptr(),
+                            aadArg.len(),
+                            outEnv);
+                    checkStatus(status, "ctai_multi_seal_prepared");
+                    return copyBuffer(outEnv);
+                } catch (Throwable t) {
+                    throw rethrowUnchecked(t);
+                } finally {
+                    if (ptArg != null) {
+                        zeroizeSegment(ptArg.ptr());
+                    }
+                    freeBuffer(outEnv);
+                }
+            }
+        });
+    }
+
+    byte[] signPrepared(
+            PreparedSigKey senderKey,
+            Policy policy,
+            byte[] message,
+            byte[] aad,
+            boolean detached) {
+        Objects.requireNonNull(senderKey, "senderKey");
+        Objects.requireNonNull(policy, "policy");
+        Objects.requireNonNull(message, "message");
+
+        return senderKey.withHandle(handle -> {
+            try (ScratchArena scratch = ScratchArena.acquire()) {
+                MemorySegment policySeg = writePolicy(scratch, policy);
+                SliceArg msgArg = slice(scratch, message);
+                SliceArg aadArg = slice(scratch, aad);
+                MemorySegment outEnv = allocateOutBuffer(scratch);
+                try {
+                    int status = (int) ctaiSignPrepared.invokeExact(
+                            handle,
+                            policySeg,
+                            msgArg.ptr(),
+                            msgArg.len(),
+                            aadArg.ptr(),
+                            aadArg.len(),
+                            (byte) (detached ? 1 : 0),
+                            outEnv);
+                    checkStatus(status, "ctai_sign_prepared");
+                    return copyBuffer(outEnv);
+                } catch (Throwable t) {
+                    throw rethrowUnchecked(t);
+                } finally {
+                    freeBuffer(outEnv);
+                }
+            }
+        });
+    }
+
+    List<BatchOpenResult> openBatchExpanded(
+            ExpandedKemKey recipientKey,
+            Policy policy,
+            byte[] expectedSenderVk,
+            List<byte[]> envelopes,
+            List<byte[]> aads) {
+        Objects.requireNonNull(recipientKey, "recipientKey");
+        Objects.requireNonNull(policy, "policy");
+        Objects.requireNonNull(envelopes, "envelopes");
+        int count = envelopes.size();
+        if (aads != null && aads.size() != count) {
+            throw new IllegalArgumentException(
+                    "aads size (" + aads.size() + ") must match envelopes size (" + count + ")");
+        }
+        if (count > MAX_BATCH_COUNT) {
+            int code = CtaiException.ERR_INVALID_ARGUMENT;
+            throw new CtaiException(code, statusMessage(code), "ctai_open_batch_expanded");
+        }
+
+        return recipientKey.withHandle(handle -> {
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment policySeg = writePolicy(arena, policy);
+                SliceArg vkArg = optionalSlice(arena, expectedSenderVk);
+                if (count == 0) {
+                    try {
+                        int globalStatus = (int) ctaiOpenBatchExpanded.invokeExact(
+                                handle,
+                                policySeg,
+                                vkArg.ptr(),
+                                vkArg.len(),
+                                MemorySegment.NULL,
+                                MemorySegment.NULL,
+                                0L,
+                                MemorySegment.NULL,
+                                MemorySegment.NULL);
+                        checkStatus(globalStatus, "ctai_open_batch_expanded");
+                        return List.of();
+                    } catch (Throwable t) {
+                        throw rethrowUnchecked(t);
+                    }
+                }
+
+                SliceArg envSlices = buildDataSliceArray(arena, envelopes, "envelopes", false);
+                MemorySegment aadSlicesPtr = aads == null
+                        ? MemorySegment.NULL
+                        : buildDataSliceArray(arena, aads, "aads", true).ptr();
+                long bufStride = CTAI_BUFFER_LAYOUT.byteSize();
+                MemorySegment outPlaintexts = arena.allocate(CTAI_BUFFER_LAYOUT, count);
+                MemorySegment outStatuses = arena.allocate(ValueLayout.JAVA_INT, count);
+                try {
+                    int globalStatus = (int) ctaiOpenBatchExpanded.invokeExact(
+                            handle,
+                            policySeg,
+                            vkArg.ptr(),
+                            vkArg.len(),
+                            envSlices.ptr(),
+                            aadSlicesPtr,
+                            (long) count,
+                            outPlaintexts,
+                            outStatuses);
+                    checkStatus(globalStatus, "ctai_open_batch_expanded");
+                    List<BatchOpenResult> results = new ArrayList<>(count);
+                    for (int i = 0; i < count; i++) {
+                        int itemStatus = outStatuses.getAtIndex(ValueLayout.JAVA_INT, i);
+                        byte[] pt = itemStatus == CtaiException.OK
+                                ? copyBuffer(outPlaintexts.asSlice(i * bufStride, bufStride))
+                                : null;
+                        results.add(new BatchOpenResult(itemStatus, pt));
+                    }
+                    return List.copyOf(results);
+                } catch (Throwable t) {
+                    throw rethrowUnchecked(t);
+                } finally {
+                    for (int i = 0; i < count; i++) {
+                        freeBuffer(outPlaintexts.asSlice(i * bufStride, bufStride));
+                    }
+                }
+            }
+        });
+    }
+
+    int[] verifyBatch(
+            Suite suite,
+            Policy policy,
+            byte[] senderVk,
+            List<byte[]> envelopes,
+            List<byte[]> detachedMessages,
+            List<byte[]> aads) {
+        Objects.requireNonNull(suite, "suite");
+        Objects.requireNonNull(policy, "policy");
+        Objects.requireNonNull(senderVk, "senderVk");
+        Objects.requireNonNull(envelopes, "envelopes");
+        int count = envelopes.size();
+        if (detachedMessages != null && detachedMessages.size() != count) {
+            throw new IllegalArgumentException(
+                    "detachedMessages size (" + detachedMessages.size()
+                            + ") must match envelopes size (" + count + ")");
+        }
+        if (aads != null && aads.size() != count) {
+            throw new IllegalArgumentException(
+                    "aads size (" + aads.size() + ") must match envelopes size (" + count + ")");
+        }
+        if (count > MAX_BATCH_COUNT) {
+            int code = CtaiException.ERR_INVALID_ARGUMENT;
+            throw new CtaiException(code, statusMessage(code), "ctai_verify_batch");
+        }
+
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment policySeg = writePolicy(arena, policy);
+            SliceArg vkArg = requiredSlice(arena, senderVk);
+            if (count == 0) {
+                try {
+                    int globalStatus = (int) ctaiVerifyBatch.invokeExact(
+                            suite.id(),
+                            policySeg,
+                            vkArg.ptr(),
+                            vkArg.len(),
+                            MemorySegment.NULL,
+                            MemorySegment.NULL,
+                            MemorySegment.NULL,
+                            0L,
+                            MemorySegment.NULL);
+                    checkStatus(globalStatus, "ctai_verify_batch");
+                    return new int[0];
+                } catch (Throwable t) {
+                    throw rethrowUnchecked(t);
+                }
+            }
+
+            SliceArg envSlices = buildDataSliceArray(arena, envelopes, "envelopes", false);
+            MemorySegment detSlicesPtr = detachedMessages == null
+                    ? MemorySegment.NULL
+                    : buildOptionalSliceArray(arena, detachedMessages).ptr();
+            MemorySegment aadSlicesPtr = aads == null
+                    ? MemorySegment.NULL
+                    : buildDataSliceArray(arena, aads, "aads", true).ptr();
+            MemorySegment outStatuses = arena.allocate(ValueLayout.JAVA_INT, count);
+            try {
+                int globalStatus = (int) ctaiVerifyBatch.invokeExact(
+                        suite.id(),
+                        policySeg,
+                        vkArg.ptr(),
+                        vkArg.len(),
+                        envSlices.ptr(),
+                        detSlicesPtr,
+                        aadSlicesPtr,
+                        (long) count,
+                        outStatuses);
+                checkStatus(globalStatus, "ctai_verify_batch");
+                return outStatuses.toArray(ValueLayout.JAVA_INT);
+            } catch (Throwable t) {
+                throw rethrowUnchecked(t);
+            }
+        }
+    }
+
     private void checkStatus(int status, String operation) {
         if (status != CtaiException.OK) {
             throw new CtaiException(status, statusMessage(status), operation);
         }
+    }
+
+    private void checkChunkIntoStatus(int status, String operation, long outLen, int outCap) {
+        if (status == CtaiException.OK) {
+            return;
+        }
+        if (status == CtaiException.ERR_BUFFER_TOO_SMALL) {
+            throw new CtaiException(
+                    status,
+                    statusMessage(status),
+                    operation + " (required=" + outLen + ", capacity=" + outCap + ")");
+        }
+        throw new CtaiException(status, statusMessage(status), operation);
     }
 
     private void freeBuffer(MemorySegment buf) {
@@ -768,7 +1529,19 @@ final class NativeBindings {
         }
     }
 
-    private static byte[] copyBuffer(Arena arena, MemorySegment outBuf) {
+    private static MemorySegment allocateOutBuffer(SegmentAllocator allocator) {
+        MemorySegment buf = allocator.allocate(CTAI_BUFFER_LAYOUT);
+        buf.fill((byte) 0);
+        return buf;
+    }
+
+    private static MemorySegment allocateOutPointer(SegmentAllocator allocator) {
+        MemorySegment ptr = allocator.allocate(ValueLayout.ADDRESS);
+        ptr.set(ValueLayout.ADDRESS, 0L, MemorySegment.NULL);
+        return ptr;
+    }
+
+    private static byte[] copyBuffer(MemorySegment outBuf) {
         long len = readSizeT(BUF_LEN_VH, outBuf, 0L);
         if (len == 0L) {
             return new byte[0];
@@ -778,37 +1551,38 @@ final class NativeBindings {
             return new byte[0];
         }
         int byteLen = Math.toIntExact(len);
-        MemorySegment view = ptr.reinterpret(byteLen, arena, null);
+        MemorySegment view = ptr.reinterpret(byteLen);
         return view.toArray(ValueLayout.JAVA_BYTE);
     }
 
-    private static MemorySegment writePolicy(Arena arena, Policy policy) {
-        MemorySegment seg = arena.allocate(CTAI_POLICY_LAYOUT);
+    private static MemorySegment writePolicy(SegmentAllocator allocator, Policy policy) {
+        MemorySegment seg = allocator.allocate(CTAI_POLICY_LAYOUT);
+        seg.fill((byte) 0);
         POLICY_PRESET_VH.set(seg, 0L, policy.preset().code());
         POLICY_MIN_EPOCH_VH.set(seg, 0L, policy.minKeyEpoch());
         POLICY_REQ_SIG_VH.set(seg, 0L, (byte) (policy.requireSenderSignature() ? 1 : 0));
         return seg;
     }
 
-    private MemorySegment writeRequiredSeed(Arena arena, byte[] seed, String paramName) {
+    private MemorySegment writeRequiredSeed(SegmentAllocator allocator, byte[] seed, String paramName) {
         Objects.requireNonNull(seed, paramName);
         if (seed.length != Ctqc.SEED_BYTES) {
             int code = CtaiException.ERR_INVALID_KEY_LENGTH;
             throw new CtaiException(code, statusMessage(code), paramName + " length=" + seed.length);
         }
-        return arena.allocateFrom(ValueLayout.JAVA_BYTE, seed);
+        return allocator.allocateFrom(ValueLayout.JAVA_BYTE, seed);
     }
 
-    private MemorySegment writeOptionalSeed(Arena arena, byte[] seed, String paramName) {
+    private MemorySegment writeOptionalSeed(SegmentAllocator allocator, byte[] seed, String paramName) {
         if (seed == null) {
             return MemorySegment.NULL;
         }
-        return writeRequiredSeed(arena, seed, paramName);
+        return writeRequiredSeed(allocator, seed, paramName);
     }
 
-    private static void zeroizeSeedSegment(MemorySegment seedSeg) {
-        if (seedSeg != null && seedSeg.address() != 0L && seedSeg.byteSize() > 0L) {
-            seedSeg.fill((byte) 0);
+    private static void zeroizeSegment(MemorySegment seg) {
+        if (seg != null && seg.address() != 0L && seg.byteSize() > 0L) {
+            seg.fill((byte) 0);
         }
     }
 
@@ -818,43 +1592,86 @@ final class NativeBindings {
         }
     }
 
-    private static SliceArg slice(Arena arena, byte[] bytes) {
+    private static SliceArg slice(SegmentAllocator allocator, byte[] bytes) {
         if (bytes == null || bytes.length == 0) {
             return new SliceArg(MemorySegment.NULL, 0L);
         }
-        return new SliceArg(arena.allocateFrom(ValueLayout.JAVA_BYTE, bytes), (long) bytes.length);
+        return new SliceArg(allocator.allocateFrom(ValueLayout.JAVA_BYTE, bytes), (long) bytes.length);
     }
 
-    private static SliceArg requiredSlice(Arena arena, byte[] bytes) {
+    private static SliceArg requiredSlice(SegmentAllocator allocator, byte[] bytes) {
         if (bytes.length == 0) {
             // Non-NULL 0-length pointer preserves distinction from C NULL for required key slices.
-            return new SliceArg(arena.allocate(1L), 0L);
+            return new SliceArg(allocator.allocate(1L), 0L);
         }
-        return new SliceArg(arena.allocateFrom(ValueLayout.JAVA_BYTE, bytes), (long) bytes.length);
+        return new SliceArg(allocator.allocateFrom(ValueLayout.JAVA_BYTE, bytes), (long) bytes.length);
     }
 
-    private static SliceArg optionalSlice(Arena arena, byte[] bytes) {
+    private static SliceArg optionalSlice(SegmentAllocator allocator, byte[] bytes) {
         if (bytes == null) {
             return new SliceArg(MemorySegment.NULL, 0L);
         }
         if (bytes.length == 0) {
             // Non-NULL pointer with length 0 signals Some(&[]) rather than None across ctai-ffi.
-            return new SliceArg(arena.allocate(1L), 0L);
+            return new SliceArg(allocator.allocate(1L), 0L);
         }
-        return new SliceArg(arena.allocateFrom(ValueLayout.JAVA_BYTE, bytes), (long) bytes.length);
+        return new SliceArg(allocator.allocateFrom(ValueLayout.JAVA_BYTE, bytes), (long) bytes.length);
     }
 
-    private static SliceArg buildByteSliceArray(Arena arena, List<byte[]> items) {
+    private static SliceArg buildRequiredSliceArray(
+            SegmentAllocator allocator,
+            List<byte[]> items,
+            String paramName) {
         int count = items.size();
         if (count == 0) {
             // Non-NULL pointer with count == 0 ensures empty list maps to MALFORMED_HEADER rather than NULL_POINTER.
-            return new SliceArg(arena.allocate(1L), 0L);
+            return new SliceArg(allocator.allocate(1L), 0L);
         }
         long stride = CTAI_BYTE_SLICE_LAYOUT.byteSize();
-        MemorySegment arraySeg = arena.allocate(CTAI_BYTE_SLICE_LAYOUT, count);
+        MemorySegment arraySeg = allocator.allocate(CTAI_BYTE_SLICE_LAYOUT, count);
         for (int i = 0; i < count; i++) {
-            byte[] item = Objects.requireNonNull(items.get(i), "recipientEks[" + i + "]");
-            SliceArg itemArg = requiredSlice(arena, item);
+            byte[] item = Objects.requireNonNull(items.get(i), paramName + "[" + i + "]");
+            SliceArg itemArg = requiredSlice(allocator, item);
+            long offset = i * stride;
+            SLICE_PTR_VH.set(arraySeg, offset, itemArg.ptr());
+            writeSizeT(SLICE_LEN_VH, arraySeg, offset, itemArg.len());
+        }
+        return new SliceArg(arraySeg, (long) count);
+    }
+
+    private static SliceArg buildDataSliceArray(
+            SegmentAllocator allocator,
+            List<byte[]> items,
+            String paramName,
+            boolean allowNullElements) {
+        int count = items.size();
+        if (count == 0) {
+            return new SliceArg(MemorySegment.NULL, 0L);
+        }
+        long stride = CTAI_BYTE_SLICE_LAYOUT.byteSize();
+        MemorySegment arraySeg = allocator.allocate(CTAI_BYTE_SLICE_LAYOUT, count);
+        for (int i = 0; i < count; i++) {
+            byte[] item = items.get(i);
+            if (!allowNullElements) {
+                Objects.requireNonNull(item, paramName + "[" + i + "]");
+            }
+            SliceArg itemArg = slice(allocator, item);
+            long offset = i * stride;
+            SLICE_PTR_VH.set(arraySeg, offset, itemArg.ptr());
+            writeSizeT(SLICE_LEN_VH, arraySeg, offset, itemArg.len());
+        }
+        return new SliceArg(arraySeg, (long) count);
+    }
+
+    private static SliceArg buildOptionalSliceArray(SegmentAllocator allocator, List<byte[]> items) {
+        int count = items.size();
+        if (count == 0) {
+            return new SliceArg(MemorySegment.NULL, 0L);
+        }
+        long stride = CTAI_BYTE_SLICE_LAYOUT.byteSize();
+        MemorySegment arraySeg = allocator.allocate(CTAI_BYTE_SLICE_LAYOUT, count);
+        for (int i = 0; i < count; i++) {
+            SliceArg itemArg = optionalSlice(allocator, items.get(i));
             long offset = i * stride;
             SLICE_PTR_VH.set(arraySeg, offset, itemArg.ptr());
             writeSizeT(SLICE_LEN_VH, arraySeg, offset, itemArg.len());
@@ -885,10 +1702,29 @@ final class NativeBindings {
         }
     }
 
-    private static MethodHandle downcall(SymbolLookup lookup, String name, FunctionDescriptor descriptor) {
+    private static long readSizeT(MemorySegment seg, long offset) {
+        if (SIZE_T_IS_64) {
+            return seg.get(ValueLayout.JAVA_LONG, offset);
+        }
+        return Integer.toUnsignedLong(seg.get(ValueLayout.JAVA_INT, offset));
+    }
+
+    private static void writeSizeT(MemorySegment seg, long offset, long value) {
+        if (SIZE_T_IS_64) {
+            seg.set(ValueLayout.JAVA_LONG, offset, value);
+        } else {
+            seg.set(ValueLayout.JAVA_INT, offset, Math.toIntExact(value));
+        }
+    }
+
+    private static MethodHandle downcall(
+            SymbolLookup lookup,
+            String name,
+            FunctionDescriptor descriptor,
+            Linker.Option... options) {
         MemorySegment symbol = lookup.find(name)
                 .orElseThrow(() -> new UnsatisfiedLinkError("Missing symbol in ctai_ffi: " + name));
-        MethodHandle mh = LINKER.downcallHandle(symbol, descriptor);
+        MethodHandle mh = LINKER.downcallHandle(symbol, descriptor, options);
         if (!SIZE_T_IS_64) {
             MethodType mt = mh.type();
             Class<?>[] params = mt.parameterArray();
@@ -922,6 +1758,71 @@ final class NativeBindings {
             throw err;
         }
         return new IllegalStateException("Unexpected native invocation failure", t);
+    }
+
+    private static final class ScratchSlot {
+        final MemorySegment segment = Arena.ofAuto().allocate(SCRATCH_BYTES, 16L);
+        boolean inUse;
+    }
+
+    /**
+     * Thread-local reusable 64 KiB off-heap bump allocator backed by {@link SegmentAllocator#slicingAllocator},
+     * spilling cleanly to a confined {@link Arena} when an allocation exceeds remaining scratch space
+     * or on re-entrant calls.
+     */
+    private static final class ScratchArena implements SegmentAllocator, AutoCloseable {
+        private final ScratchSlot slot;
+        private final SegmentAllocator slicer;
+        private long used;
+        private Arena overflowArena;
+
+        static ScratchArena acquire() {
+            ScratchSlot slot = THREAD_SCRATCH.get();
+            if (!slot.inUse) {
+                slot.inUse = true;
+                return new ScratchArena(slot);
+            }
+            return new ScratchArena(null);
+        }
+
+        private ScratchArena(ScratchSlot slot) {
+            this.slot = slot;
+            this.slicer = slot != null ? SegmentAllocator.slicingAllocator(slot.segment) : null;
+        }
+
+        @Override
+        public MemorySegment allocate(long byteSize, long byteAlignment) {
+            if (byteSize < 0L || byteAlignment <= 0L || Long.bitCount(byteAlignment) != 1) {
+                throw new IllegalArgumentException(
+                        "Invalid allocation size/alignment: size=" + byteSize + ", align=" + byteAlignment);
+            }
+            if (slicer != null && byteAlignment <= 16L) {
+                long aligned = (used + byteAlignment - 1L) & ~(byteAlignment - 1L);
+                if (aligned <= SCRATCH_BYTES && byteSize <= SCRATCH_BYTES - aligned) {
+                    try {
+                        MemorySegment seg = slicer.allocate(byteSize, byteAlignment);
+                        used = aligned + byteSize;
+                        return seg;
+                    } catch (IndexOutOfBoundsException ignored) {
+                        // Fall through to confined overflow arena
+                    }
+                }
+            }
+            if (overflowArena == null) {
+                overflowArena = Arena.ofConfined();
+            }
+            return overflowArena.allocate(byteSize, byteAlignment);
+        }
+
+        @Override
+        public void close() {
+            if (overflowArena != null) {
+                overflowArena.close();
+            }
+            if (slot != null) {
+                slot.inUse = false;
+            }
+        }
     }
 
     private record SliceArg(MemorySegment ptr, long len) {

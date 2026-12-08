@@ -6,21 +6,26 @@
 //! `#[forbid(unsafe_code)]` Rust code.
 
 mod dispatch;
+mod keys;
 mod stream;
 mod types;
 
 pub use types::{
-    CTAI_ENV_MULTI_RECIP, CTAI_ENV_SIGNED, CTAI_ENV_SINGLE_RECIP, CTAI_ENV_STREAM_CHUNK,
-    CTAI_ERR_AUTHENTICATION_FAILED, CTAI_ERR_ENTROPY_FAILURE, CTAI_ERR_FAULT_DETECTED,
+    CTAI_ENV_MERKLE_BATCH_SIGNED, CTAI_ENV_MULTI_RECIP, CTAI_ENV_SESSION_CHANNEL, CTAI_ENV_SIGNED,
+    CTAI_ENV_SINGLE_RECIP, CTAI_ENV_STREAM_CHUNK, CTAI_ERR_AUTHENTICATION_FAILED,
+    CTAI_ERR_BUFFER_TOO_SMALL, CTAI_ERR_ENTROPY_FAILURE, CTAI_ERR_FAULT_DETECTED,
     CTAI_ERR_INTERNAL_PANIC, CTAI_ERR_INVALID_ARGUMENT, CTAI_ERR_INVALID_KEY_LENGTH,
     CTAI_ERR_KEY_EPOCH_EXPIRED, CTAI_ERR_MALFORMED_HEADER, CTAI_ERR_NULL_POINTER,
     CTAI_ERR_POLICY_VIOLATION, CTAI_ERR_STREAM_STATE_VIOLATION, CTAI_FLAG_ATTACHED_SIG,
     CTAI_FLAG_DETACHED_SIG, CTAI_OK, CTAI_POLICY_CNSA2_STRICT_OPT_IN, CTAI_POLICY_INTEROP_XWING,
     CTAI_POLICY_SOVEREIGN_BALANCED_NON_MRAE, CTAI_POLICY_SOVEREIGN_MAX,
-    CTAI_POLICY_SOVEREIGN_MAX_NON_LATTICE, CTAI_RECIPIENT_ANONYMOUS, CTAI_RECIPIENT_ROUTING_HINT,
-    CTAI_SEED_BYTES, CTAI_SUITE_CNSA2_STRICT, CTAI_SUITE_DEFAULT, CTAI_SUITE_INTEROP_XWING,
+    CTAI_POLICY_SOVEREIGN_MAX_NON_LATTICE, CTAI_POLICY_SOVEREIGN_STREAM_HFT,
+    CTAI_RECIPIENT_ANONYMOUS, CTAI_RECIPIENT_ROUTING_HINT, CTAI_SEED_BYTES,
+    CTAI_SUITE_CNSA2_STRICT, CTAI_SUITE_DEFAULT, CTAI_SUITE_INTEROP_XWING,
     CTAI_SUITE_SOVEREIGN_BALANCED, CTAI_SUITE_SOVEREIGN_MAX_FRODO, CTAI_SUITE_SOVEREIGN_MAX_HQC,
-    CtaiBuffer, CtaiByteSlice, CtaiHeaderInfo, CtaiPolicy, CtaiStreamOpener, CtaiStreamSealer,
+    CTAI_SUITE_SOVEREIGN_STREAM_AEGIS, CTAI_SUITE_SOVEREIGN_TURBO_MRAE,
+    CTAI_SUITE_SOVEREIGN_TURBO_SW_MRAE, CtaiBuffer, CtaiByteSlice, CtaiExpandedKemKey,
+    CtaiHeaderInfo, CtaiPolicy, CtaiPreparedSigKey, CtaiStreamOpener, CtaiStreamSealer,
 };
 
 #[allow(unsafe_code)]
@@ -34,19 +39,26 @@ mod boundary {
     use zeroize::Zeroizing;
 
     use crate::dispatch::{
-        dispatch_kem_keygen, dispatch_multi_open, dispatch_multi_seal, dispatch_open,
-        dispatch_seal, dispatch_sig_keygen, dispatch_sign, dispatch_stream_opener_new,
-        dispatch_stream_sealer_new, dispatch_verify, inspect_header_impl, is_known_suite,
+        dispatch_kem_keygen, dispatch_multi_open, dispatch_multi_open_expanded,
+        dispatch_multi_seal, dispatch_multi_seal_prepared, dispatch_open,
+        dispatch_open_batch_expanded, dispatch_open_expanded, dispatch_seal,
+        dispatch_seal_prepared, dispatch_sig_keygen, dispatch_sign, dispatch_sign_prepared,
+        dispatch_stream_opener_new, dispatch_stream_sealer_new, dispatch_verify,
+        dispatch_verify_batch, inspect_header_impl, is_known_suite,
     };
+    use crate::keys::{ExpandedKemState, PreparedSigState};
     use crate::stream::{OpenerState, SealerState};
     use crate::types::{
-        CTAI_ERR_AUTHENTICATION_FAILED, CTAI_ERR_ENTROPY_FAILURE, CTAI_ERR_FAULT_DETECTED,
-        CTAI_ERR_INTERNAL_PANIC, CTAI_ERR_INVALID_ARGUMENT, CTAI_ERR_INVALID_KEY_LENGTH,
-        CTAI_ERR_KEY_EPOCH_EXPIRED, CTAI_ERR_MALFORMED_HEADER, CTAI_ERR_NULL_POINTER,
-        CTAI_ERR_POLICY_VIOLATION, CTAI_ERR_STREAM_STATE_VIOLATION, CTAI_OK, CTAI_SEED_BYTES,
-        CtaiBuffer, CtaiByteSlice, CtaiHeaderInfo, CtaiPolicy, CtaiStreamOpener, CtaiStreamSealer,
-        parse_policy, parse_recipient_mode, zeroize_full_vec,
+        CTAI_ERR_AUTHENTICATION_FAILED, CTAI_ERR_BUFFER_TOO_SMALL, CTAI_ERR_ENTROPY_FAILURE,
+        CTAI_ERR_FAULT_DETECTED, CTAI_ERR_INTERNAL_PANIC, CTAI_ERR_INVALID_ARGUMENT,
+        CTAI_ERR_INVALID_KEY_LENGTH, CTAI_ERR_KEY_EPOCH_EXPIRED, CTAI_ERR_MALFORMED_HEADER,
+        CTAI_ERR_NULL_POINTER, CTAI_ERR_POLICY_VIOLATION, CTAI_ERR_STREAM_STATE_VIOLATION, CTAI_OK,
+        CTAI_SEED_BYTES, CtaiBuffer, CtaiByteSlice, CtaiExpandedKemKey, CtaiHeaderInfo, CtaiPolicy,
+        CtaiPreparedSigKey, CtaiStreamOpener, CtaiStreamSealer, parse_policy, parse_recipient_mode,
+        zeroize_full_vec,
     };
+
+    const MAX_BATCH_COUNT: usize = 65_536;
 
     const VERSION_BYTES: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
     const VERSION_CSTR: &CStr = match CStr::from_bytes_with_nul(VERSION_BYTES) {
@@ -180,6 +192,7 @@ mod boundary {
                 CTAI_ERR_NULL_POINTER => c"null pointer argument",
                 CTAI_ERR_INVALID_ARGUMENT => c"invalid argument",
                 CTAI_ERR_INTERNAL_PANIC => c"internal panic caught at FFI boundary",
+                CTAI_ERR_BUFFER_TOO_SMALL => c"output buffer too small",
                 _ => c"unknown status code",
             }
             .as_ptr()
@@ -776,12 +789,616 @@ mod boundary {
             Ok(())
         })
     }
+
+    unsafe fn read_mut_bytes<'a>(ptr: *mut u8, len: usize) -> Result<&'a mut [u8], i32> {
+        if ptr.is_null() {
+            if len == 0 {
+                Ok(&mut [])
+            } else {
+                Err(CTAI_ERR_NULL_POINTER)
+            }
+        } else if len == 0 {
+            Ok(&mut [])
+        } else if len > isize::MAX as usize {
+            Err(CTAI_ERR_INVALID_ARGUMENT)
+        } else {
+            // SAFETY: `ptr` is non-null and caller guarantees `len` writable bytes for `'a`.
+            Ok(unsafe { core::slice::from_raw_parts_mut(ptr, len) })
+        }
+    }
+
+    /// Expands a 64-byte KEM private seed once into a reusable, thread-safe `CtaiExpandedKemKey`.
+    ///
+    /// # Safety
+    /// `sk_seed` must be readable for 64 bytes; `out_key` must be writable and later freed via `ctai_kem_key_free`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ctai_kem_key_expand(
+        suite_id: u16,
+        sk_seed: *const u8,
+        key_epoch: u32,
+        out_key: *mut *mut CtaiExpandedKemKey,
+    ) -> i32 {
+        run_ffi_i32(|| {
+            // SAFETY: Pointers are validated non-null before reads/writes.
+            unsafe {
+                init_out_ptr(out_key)?;
+                let seed = read_seed_64(sk_seed)?;
+                let state = ExpandedKemState::new(suite_id, &seed, key_epoch, false)?;
+                *out_key = Box::into_raw(Box::new(state)).cast::<CtaiExpandedKemKey>();
+            }
+            Ok(())
+        })
+    }
+
+    /// Expands a 64-byte KEM private seed into a reusable `CtaiExpandedKemKey` with optional
+    /// pre-expanded public Matrix A (`3.45 MiB` for `0x0102` FrodoKEM-1344-SHAKE).
+    ///
+    /// # Safety
+    /// `sk_seed` must be readable for 64 bytes; `out_key` must be writable and later freed via `ctai_kem_key_free`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ctai_kem_key_expand_cached_matrix_a(
+        suite_id: u16,
+        sk_seed: *const u8,
+        key_epoch: u32,
+        out_key: *mut *mut CtaiExpandedKemKey,
+    ) -> i32 {
+        run_ffi_i32(|| {
+            // SAFETY: Pointers are validated non-null before reads/writes.
+            unsafe {
+                init_out_ptr(out_key)?;
+                let seed = read_seed_64(sk_seed)?;
+                let state = ExpandedKemState::new(suite_id, &seed, key_epoch, true)?;
+                *out_key = Box::into_raw(Box::new(state)).cast::<CtaiExpandedKemKey>();
+            }
+            Ok(())
+        })
+    }
+
+    /// Zeroizes and frees a `CtaiExpandedKemKey` handle. Safe on `NULL`.
+    ///
+    /// # Safety
+    /// `key` must be `NULL` or a handle returned by `ctai_kem_key_expand*` not yet freed.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ctai_kem_key_free(key: *mut CtaiExpandedKemKey) {
+        let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+            if !key.is_null() {
+                // SAFETY: `key` originated from `Box::into_raw(Box::new(ExpandedKemState))`.
+                unsafe {
+                    drop(Box::from_raw(key.cast::<ExpandedKemState>()));
+                }
+            }
+        }));
+    }
+
+    /// Expands a 64-byte signing private seed once into a reusable `CtaiPreparedSigKey`
+    /// (precomputing ML-DSA key material and SLH-DSA top-tree caches).
+    ///
+    /// # Safety
+    /// `sk_seed` must be readable for 64 bytes; `out_key` must be writable and later freed via `ctai_sig_key_free`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ctai_sig_key_prepare(
+        suite_id: u16,
+        sk_seed: *const u8,
+        key_epoch: u32,
+        out_key: *mut *mut CtaiPreparedSigKey,
+    ) -> i32 {
+        run_ffi_i32(|| {
+            // SAFETY: Pointers are validated non-null before reads/writes.
+            unsafe {
+                init_out_ptr(out_key)?;
+                let seed = read_seed_64(sk_seed)?;
+                let state = PreparedSigState::new(suite_id, &seed, key_epoch)?;
+                *out_key = Box::into_raw(Box::new(state)).cast::<CtaiPreparedSigKey>();
+            }
+            Ok(())
+        })
+    }
+
+    /// Zeroizes and frees a `CtaiPreparedSigKey` handle. Safe on `NULL`.
+    ///
+    /// # Safety
+    /// `key` must be `NULL` or a handle returned by `ctai_sig_key_prepare` not yet freed.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ctai_sig_key_free(key: *mut CtaiPreparedSigKey) {
+        let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+            if !key.is_null() {
+                // SAFETY: `key` originated from `Box::into_raw(Box::new(PreparedSigState))`.
+                unsafe {
+                    drop(Box::from_raw(key.cast::<PreparedSigState>()));
+                }
+            }
+        }));
+    }
+
+    /// Opens a `0x01 = SingleRecip` envelope using a cached `CtaiExpandedKemKey`.
+    ///
+    /// # Safety
+    /// `recipient_key` must be a live handle; remaining pointers follow the contract in `ctai.h`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ctai_open_expanded(
+        recipient_key: *const CtaiExpandedKemKey,
+        policy: *const CtaiPolicy,
+        expected_sender_vk_opt: *const u8,
+        expected_sender_vk_len: usize,
+        envelope: *const u8,
+        envelope_len: usize,
+        aad: *const u8,
+        aad_len: usize,
+        out_plaintext: *mut CtaiBuffer,
+    ) -> i32 {
+        run_ffi_i32(|| {
+            // SAFETY: All pointers are validated non-null before dereference.
+            unsafe {
+                init_out_buffer(out_plaintext)?;
+                if recipient_key.is_null() {
+                    return Err(CTAI_ERR_NULL_POINTER);
+                }
+                let pol = read_policy(policy)?;
+                let exp_vk = read_opt_bytes(expected_sender_vk_opt, expected_sender_vk_len)?;
+                let env = read_bytes(envelope, envelope_len)?;
+                let aad_bytes = read_bytes(aad, aad_len)?;
+                let key = &*recipient_key.cast::<ExpandedKemState>();
+                let mut pt = dispatch_open_expanded(key, &pol, exp_vk, env, aad_bytes)?;
+                let vec = core::mem::take(&mut *pt);
+                *out_plaintext = CtaiBuffer::from_vec(vec);
+            }
+            Ok(())
+        })
+    }
+
+    /// Opens a `0x02 = MultiRecip` envelope using a cached `CtaiExpandedKemKey`.
+    ///
+    /// # Safety
+    /// `recipient_key` must be a live handle; remaining pointers follow the contract in `ctai.h`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ctai_multi_open_expanded(
+        recipient_key: *const CtaiExpandedKemKey,
+        policy: *const CtaiPolicy,
+        expected_sender_vk_opt: *const u8,
+        expected_sender_vk_len: usize,
+        envelope: *const u8,
+        envelope_len: usize,
+        aad: *const u8,
+        aad_len: usize,
+        out_plaintext: *mut CtaiBuffer,
+    ) -> i32 {
+        run_ffi_i32(|| {
+            // SAFETY: All pointers are validated non-null before dereference.
+            unsafe {
+                init_out_buffer(out_plaintext)?;
+                if recipient_key.is_null() {
+                    return Err(CTAI_ERR_NULL_POINTER);
+                }
+                let pol = read_policy(policy)?;
+                let exp_vk = read_opt_bytes(expected_sender_vk_opt, expected_sender_vk_len)?;
+                let env = read_bytes(envelope, envelope_len)?;
+                let aad_bytes = read_bytes(aad, aad_len)?;
+                let key = &*recipient_key.cast::<ExpandedKemState>();
+                let mut pt = dispatch_multi_open_expanded(key, &pol, exp_vk, env, aad_bytes)?;
+                let vec = core::mem::take(&mut *pt);
+                *out_plaintext = CtaiBuffer::from_vec(vec);
+            }
+            Ok(())
+        })
+    }
+
+    /// Initializes a `0x04 = StreamChunk` opener handle backed by a cached `CtaiExpandedKemKey`.
+    ///
+    /// Retains an internal reference-counted handle so `recipient_key` may safely be freed while
+    /// the returned `CtaiStreamOpener` remains active.
+    ///
+    /// # Safety
+    /// `recipient_key` must be a live handle and `out_opener` must be non-null.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ctai_stream_opener_new_expanded(
+        recipient_key: *const CtaiExpandedKemKey,
+        policy: *const CtaiPolicy,
+        aad: *const u8,
+        aad_len: usize,
+        out_opener: *mut *mut CtaiStreamOpener,
+    ) -> i32 {
+        run_ffi_i32(|| {
+            // SAFETY: All pointers are validated non-null before dereference.
+            unsafe {
+                init_out_ptr(out_opener)?;
+                if recipient_key.is_null() {
+                    return Err(CTAI_ERR_NULL_POINTER);
+                }
+                let pol = read_policy(policy)?;
+                let aad_bytes = read_bytes(aad, aad_len)?;
+                let key = &*recipient_key.cast::<ExpandedKemState>();
+                let state = OpenerState::new_expanded(key, aad_bytes.to_vec(), pol)?;
+                *out_opener = Box::into_raw(Box::new(state)).cast::<CtaiStreamOpener>();
+            }
+            Ok(())
+        })
+    }
+
+    /// Seals a `0x01 = SingleRecip` signed (`StE`) envelope using a cached `CtaiPreparedSigKey`.
+    ///
+    /// # Safety
+    /// `sender_key` must be a live handle; remaining pointers follow the contract in `ctai.h`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ctai_seal_prepared(
+        sender_key: *const CtaiPreparedSigKey,
+        policy: *const CtaiPolicy,
+        recipient_ek: *const u8,
+        recipient_ek_len: usize,
+        plaintext: *const u8,
+        plaintext_len: usize,
+        aad: *const u8,
+        aad_len: usize,
+        out_envelope: *mut CtaiBuffer,
+    ) -> i32 {
+        run_ffi_i32(|| {
+            // SAFETY: All pointers are validated non-null before dereference.
+            unsafe {
+                init_out_buffer(out_envelope)?;
+                if sender_key.is_null() {
+                    return Err(CTAI_ERR_NULL_POINTER);
+                }
+                let pol = read_policy(policy)?;
+                let ek = read_required_bytes(recipient_ek, recipient_ek_len)?;
+                let pt = read_bytes(plaintext, plaintext_len)?;
+                let aad_bytes = read_bytes(aad, aad_len)?;
+                let key = &*sender_key.cast::<PreparedSigState>();
+                let env = dispatch_seal_prepared(key, &pol, ek, pt, aad_bytes)?;
+                *out_envelope = CtaiBuffer::from_vec(env);
+            }
+            Ok(())
+        })
+    }
+
+    /// Seals a `0x02 = MultiRecip` signed (`StE`) envelope using a cached `CtaiPreparedSigKey`.
+    ///
+    /// # Safety
+    /// `sender_key` must be a live handle; remaining pointers follow the contract in `ctai.h`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ctai_multi_seal_prepared(
+        sender_key: *const CtaiPreparedSigKey,
+        policy: *const CtaiPolicy,
+        recipient_eks: *const CtaiByteSlice,
+        recipient_count: usize,
+        recipient_mode: u32,
+        plaintext: *const u8,
+        plaintext_len: usize,
+        aad: *const u8,
+        aad_len: usize,
+        out_envelope: *mut CtaiBuffer,
+    ) -> i32 {
+        run_ffi_i32(|| {
+            // SAFETY: All pointers are validated non-null and bounded before reads.
+            unsafe {
+                init_out_buffer(out_envelope)?;
+                if sender_key.is_null() || recipient_eks.is_null() {
+                    return Err(CTAI_ERR_NULL_POINTER);
+                }
+                let pol = read_policy(policy)?;
+                let mode = parse_recipient_mode(recipient_mode)?;
+                if recipient_count == 0 || recipient_count > MAX_RECIPIENTS {
+                    return Err(CTAI_ERR_MALFORMED_HEADER);
+                }
+                let slice_arr = core::slice::from_raw_parts(recipient_eks, recipient_count);
+                let mut ek_slices: Vec<&[u8]> = Vec::with_capacity(recipient_count);
+                for s in slice_arr {
+                    ek_slices.push(read_required_bytes(s.ptr, s.len)?);
+                }
+                let pt = read_bytes(plaintext, plaintext_len)?;
+                let aad_bytes = read_bytes(aad, aad_len)?;
+                let key = &*sender_key.cast::<PreparedSigState>();
+                let env = dispatch_multi_seal_prepared(key, &pol, &ek_slices, mode, pt, aad_bytes)?;
+                *out_envelope = CtaiBuffer::from_vec(env);
+            }
+            Ok(())
+        })
+    }
+
+    /// Signs a `0x03 = Signed` envelope using a cached `CtaiPreparedSigKey`.
+    ///
+    /// # Safety
+    /// `sender_key` must be a live handle; remaining pointers follow the contract in `ctai.h`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ctai_sign_prepared(
+        sender_key: *const CtaiPreparedSigKey,
+        policy: *const CtaiPolicy,
+        message: *const u8,
+        message_len: usize,
+        aad: *const u8,
+        aad_len: usize,
+        detached: u8,
+        out_envelope: *mut CtaiBuffer,
+    ) -> i32 {
+        run_ffi_i32(|| {
+            // SAFETY: All pointers are validated non-null before dereference.
+            unsafe {
+                init_out_buffer(out_envelope)?;
+                if sender_key.is_null() {
+                    return Err(CTAI_ERR_NULL_POINTER);
+                }
+                let pol = read_policy(policy)?;
+                let msg = read_bytes(message, message_len)?;
+                let aad_bytes = read_bytes(aad, aad_len)?;
+                let key = &*sender_key.cast::<PreparedSigState>();
+                let env = dispatch_sign_prepared(key, &pol, msg, aad_bytes, detached != 0)?;
+                *out_envelope = CtaiBuffer::from_vec(env);
+            }
+            Ok(())
+        })
+    }
+
+    /// Zero-allocation caller-buffer streaming chunk seal.
+    ///
+    /// Writes sealed wire bytes directly into `out_buf[..out_cap]` and stores the written length
+    /// into `*out_len`. If `out_cap` is smaller than required, stores the exact required byte
+    /// length into `*out_len`, leaves stream state unchanged, and returns `CTAI_ERR_BUFFER_TOO_SMALL`.
+    ///
+    /// # Safety
+    /// `sealer` and `out_len` must be non-null; `out_buf` must be writable for `out_cap` bytes.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ctai_stream_sealer_seal_chunk_into(
+        sealer: *mut CtaiStreamSealer,
+        plaintext: *const u8,
+        plaintext_len: usize,
+        is_final: u8,
+        out_buf: *mut u8,
+        out_cap: usize,
+        out_len: *mut usize,
+    ) -> i32 {
+        run_ffi_i32(|| {
+            if out_len.is_null() {
+                return Err(CTAI_ERR_NULL_POINTER);
+            }
+            // SAFETY: `out_len` validated non-null.
+            unsafe {
+                *out_len = 0;
+            }
+            if sealer.is_null() {
+                return Err(CTAI_ERR_NULL_POINTER);
+            }
+            // SAFETY: Pointers and bounds validated before slice creation.
+            unsafe {
+                let pt = read_bytes(plaintext, plaintext_len)?;
+                let dst = read_mut_bytes(out_buf, out_cap)?;
+                let state = &mut *sealer.cast::<SealerState>();
+                match state.seal_chunk_into(pt, is_final != 0, dst) {
+                    Ok(written) => {
+                        *out_len = written;
+                        Ok(())
+                    }
+                    Err((code, required)) => {
+                        *out_len = required;
+                        Err(code)
+                    }
+                }
+            }
+        })
+    }
+
+    /// Zero-allocation caller-buffer streaming chunk open.
+    ///
+    /// Writes authenticated plaintext directly into `out_buf[..out_cap]` and stores the written
+    /// length into `*out_len`. If `out_cap` is smaller than required, stores the exact required
+    /// byte length into `*out_len`, leaves stream state unchanged, and returns `CTAI_ERR_BUFFER_TOO_SMALL`.
+    ///
+    /// # Safety
+    /// `opener` and `out_len` must be non-null; `out_buf` must be writable for `out_cap` bytes.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ctai_stream_opener_open_chunk_into(
+        opener: *mut CtaiStreamOpener,
+        chunk: *const u8,
+        chunk_len: usize,
+        out_buf: *mut u8,
+        out_cap: usize,
+        out_len: *mut usize,
+    ) -> i32 {
+        run_ffi_i32(|| {
+            if out_len.is_null() {
+                return Err(CTAI_ERR_NULL_POINTER);
+            }
+            // SAFETY: `out_len` validated non-null.
+            unsafe {
+                *out_len = 0;
+            }
+            if opener.is_null() {
+                return Err(CTAI_ERR_NULL_POINTER);
+            }
+            // SAFETY: Pointers and bounds validated before slice creation.
+            unsafe {
+                let chunk_bytes = read_bytes(chunk, chunk_len)?;
+                let dst = read_mut_bytes(out_buf, out_cap)?;
+                let state = &mut *opener.cast::<OpenerState>();
+                match state.open_chunk_into(chunk_bytes, dst) {
+                    Ok(written) => {
+                        *out_len = written;
+                        Ok(())
+                    }
+                    Err((code, required)) => {
+                        *out_len = required;
+                        Err(code)
+                    }
+                }
+            }
+        })
+    }
+
+    /// Opens up to `65,536` `0x01 = SingleRecip` envelopes in a single multi-core FFI crossing
+    /// using a cached `CtaiExpandedKemKey`.
+    ///
+    /// Writes each per-envelope status into `out_statuses[i]` and each decrypted plaintext buffer
+    /// into `out_plaintexts[i]` (which the caller must free via `ctai_buffer_free`).
+    ///
+    /// # Safety
+    /// When `count > 0`, `envelopes`, `out_plaintexts`, and `out_statuses` must point to `count`
+    /// valid elements; if `aads_opt` is non-null it must point to `count` valid `CtaiByteSlice`s.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ctai_open_batch_expanded(
+        recipient_key: *const CtaiExpandedKemKey,
+        policy: *const CtaiPolicy,
+        expected_sender_vk_opt: *const u8,
+        expected_sender_vk_len: usize,
+        envelopes: *const CtaiByteSlice,
+        aads_opt: *const CtaiByteSlice,
+        count: usize,
+        out_plaintexts: *mut CtaiBuffer,
+        out_statuses: *mut i32,
+    ) -> i32 {
+        run_ffi_i32(|| {
+            // SAFETY: All pointer/count invariants checked before reading or writing arrays.
+            unsafe {
+                if count > MAX_BATCH_COUNT {
+                    return Err(CTAI_ERR_INVALID_ARGUMENT);
+                }
+                if count > 0 {
+                    if !out_plaintexts.is_null() {
+                        for buf in core::slice::from_raw_parts_mut(out_plaintexts, count) {
+                            *buf = CtaiBuffer::empty();
+                        }
+                    }
+                    if !out_statuses.is_null() {
+                        for st in core::slice::from_raw_parts_mut(out_statuses, count) {
+                            *st = CTAI_ERR_INVALID_ARGUMENT;
+                        }
+                    }
+                }
+                if recipient_key.is_null() {
+                    return Err(CTAI_ERR_NULL_POINTER);
+                }
+                let pol = read_policy(policy)?;
+                let exp_vk = read_opt_bytes(expected_sender_vk_opt, expected_sender_vk_len)?;
+                if count == 0 {
+                    return Ok(());
+                }
+                if envelopes.is_null() || out_plaintexts.is_null() || out_statuses.is_null() {
+                    return Err(CTAI_ERR_NULL_POINTER);
+                }
+                let env_arr = core::slice::from_raw_parts(envelopes, count);
+                let mut env_slices: Vec<&[u8]> = Vec::with_capacity(count);
+                for s in env_arr {
+                    env_slices.push(read_bytes(s.ptr, s.len)?);
+                }
+                let mut aad_slices: Vec<&[u8]> = Vec::with_capacity(count);
+                if aads_opt.is_null() {
+                    aad_slices.resize(count, &[]);
+                } else {
+                    for s in core::slice::from_raw_parts(aads_opt, count) {
+                        aad_slices.push(read_bytes(s.ptr, s.len)?);
+                    }
+                }
+                let key = &*recipient_key.cast::<ExpandedKemState>();
+                let results =
+                    dispatch_open_batch_expanded(key, &pol, exp_vk, &env_slices, &aad_slices)?;
+                let out_bufs = core::slice::from_raw_parts_mut(out_plaintexts, count);
+                let out_sts = core::slice::from_raw_parts_mut(out_statuses, count);
+                for ((res, dst_buf), dst_st) in results
+                    .into_iter()
+                    .zip(out_bufs.iter_mut())
+                    .zip(out_sts.iter_mut())
+                {
+                    match res {
+                        Ok(mut pt) => {
+                            let vec = core::mem::take(&mut *pt);
+                            *dst_buf = CtaiBuffer::from_vec(vec);
+                            *dst_st = CTAI_OK;
+                        }
+                        Err(code) => {
+                            *dst_buf = CtaiBuffer::empty();
+                            *dst_st = code;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Verifies up to `65,536` `0x03 = Signed` envelopes in a single multi-core FFI crossing,
+    /// parsing `sender_vk` once and storing per-item results in `out_statuses[i]`.
+    ///
+    /// # Safety
+    /// When `count > 0`, `envelopes` and `out_statuses` must point to `count` valid elements;
+    /// non-null `detached_msgs_opt` / `aads_opt` must each point to `count` valid `CtaiByteSlice`s.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ctai_verify_batch(
+        suite_id: u16,
+        policy: *const CtaiPolicy,
+        sender_vk: *const u8,
+        sender_vk_len: usize,
+        envelopes: *const CtaiByteSlice,
+        detached_msgs_opt: *const CtaiByteSlice,
+        aads_opt: *const CtaiByteSlice,
+        count: usize,
+        out_statuses: *mut i32,
+    ) -> i32 {
+        run_ffi_i32(|| {
+            // SAFETY: All pointer/count invariants checked before reading or writing arrays.
+            unsafe {
+                if count > MAX_BATCH_COUNT {
+                    return Err(CTAI_ERR_INVALID_ARGUMENT);
+                }
+                if count > 0 && !out_statuses.is_null() {
+                    for st in core::slice::from_raw_parts_mut(out_statuses, count) {
+                        *st = CTAI_ERR_INVALID_ARGUMENT;
+                    }
+                }
+                let pol = read_policy(policy)?;
+                if !is_known_suite(suite_id) {
+                    return Err(CTAI_ERR_INVALID_ARGUMENT);
+                }
+                let vk = read_required_bytes(sender_vk, sender_vk_len)?;
+                if count == 0 {
+                    return Ok(());
+                }
+                if envelopes.is_null() || out_statuses.is_null() {
+                    return Err(CTAI_ERR_NULL_POINTER);
+                }
+                let mut env_slices: Vec<&[u8]> = Vec::with_capacity(count);
+                for s in core::slice::from_raw_parts(envelopes, count) {
+                    env_slices.push(read_bytes(s.ptr, s.len)?);
+                }
+                let det_vec: Option<Vec<Option<&[u8]>>> = if detached_msgs_opt.is_null() {
+                    None
+                } else {
+                    let mut v = Vec::with_capacity(count);
+                    for s in core::slice::from_raw_parts(detached_msgs_opt, count) {
+                        v.push(read_opt_bytes(s.ptr, s.len)?);
+                    }
+                    Some(v)
+                };
+                let mut aad_slices: Vec<&[u8]> = Vec::with_capacity(count);
+                if aads_opt.is_null() {
+                    aad_slices.resize(count, &[]);
+                } else {
+                    for s in core::slice::from_raw_parts(aads_opt, count) {
+                        aad_slices.push(read_bytes(s.ptr, s.len)?);
+                    }
+                }
+                let statuses = dispatch_verify_batch(
+                    suite_id,
+                    &pol,
+                    vk,
+                    &env_slices,
+                    det_vec.as_deref(),
+                    &aad_slices,
+                )?;
+                let out_sts = core::slice::from_raw_parts_mut(out_statuses, count);
+                for (dst, src) in out_sts.iter_mut().zip(statuses) {
+                    *dst = src;
+                }
+            }
+            Ok(())
+        })
+    }
 }
 
 pub use boundary::{
-    ctai_buffer_free, ctai_inspect_header, ctai_kem_keygen, ctai_multi_open, ctai_multi_seal,
-    ctai_open, ctai_seal, ctai_sig_keygen, ctai_sign, ctai_status_message,
+    ctai_buffer_free, ctai_inspect_header, ctai_kem_key_expand,
+    ctai_kem_key_expand_cached_matrix_a, ctai_kem_key_free, ctai_kem_keygen, ctai_multi_open,
+    ctai_multi_open_expanded, ctai_multi_seal, ctai_multi_seal_prepared, ctai_open,
+    ctai_open_batch_expanded, ctai_open_expanded, ctai_seal, ctai_seal_prepared, ctai_sig_key_free,
+    ctai_sig_key_prepare, ctai_sig_keygen, ctai_sign, ctai_sign_prepared, ctai_status_message,
     ctai_stream_opener_finish, ctai_stream_opener_free, ctai_stream_opener_new,
-    ctai_stream_opener_open_chunk, ctai_stream_sealer_free, ctai_stream_sealer_new,
-    ctai_stream_sealer_seal_chunk, ctai_verify, ctai_version,
+    ctai_stream_opener_new_expanded, ctai_stream_opener_open_chunk,
+    ctai_stream_opener_open_chunk_into, ctai_stream_sealer_free, ctai_stream_sealer_new,
+    ctai_stream_sealer_seal_chunk, ctai_stream_sealer_seal_chunk_into, ctai_verify,
+    ctai_verify_batch, ctai_version,
 };

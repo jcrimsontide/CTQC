@@ -8,21 +8,26 @@ use core::ptr;
 
 use ctai_ffi::{
     CTAI_ENV_MULTI_RECIP, CTAI_ENV_SIGNED, CTAI_ENV_SINGLE_RECIP, CTAI_ENV_STREAM_CHUNK,
-    CTAI_ERR_AUTHENTICATION_FAILED, CTAI_ERR_ENTROPY_FAILURE, CTAI_ERR_FAULT_DETECTED,
-    CTAI_ERR_INTERNAL_PANIC, CTAI_ERR_INVALID_ARGUMENT, CTAI_ERR_INVALID_KEY_LENGTH,
-    CTAI_ERR_KEY_EPOCH_EXPIRED, CTAI_ERR_MALFORMED_HEADER, CTAI_ERR_NULL_POINTER,
-    CTAI_ERR_POLICY_VIOLATION, CTAI_ERR_STREAM_STATE_VIOLATION, CTAI_FLAG_ATTACHED_SIG,
-    CTAI_FLAG_DETACHED_SIG, CTAI_OK, CTAI_POLICY_CNSA2_STRICT_OPT_IN, CTAI_POLICY_INTEROP_XWING,
-    CTAI_POLICY_SOVEREIGN_BALANCED_NON_MRAE, CTAI_POLICY_SOVEREIGN_MAX,
+    CTAI_ERR_AUTHENTICATION_FAILED, CTAI_ERR_BUFFER_TOO_SMALL, CTAI_ERR_ENTROPY_FAILURE,
+    CTAI_ERR_FAULT_DETECTED, CTAI_ERR_INTERNAL_PANIC, CTAI_ERR_INVALID_ARGUMENT,
+    CTAI_ERR_INVALID_KEY_LENGTH, CTAI_ERR_KEY_EPOCH_EXPIRED, CTAI_ERR_MALFORMED_HEADER,
+    CTAI_ERR_NULL_POINTER, CTAI_ERR_POLICY_VIOLATION, CTAI_ERR_STREAM_STATE_VIOLATION,
+    CTAI_FLAG_ATTACHED_SIG, CTAI_FLAG_DETACHED_SIG, CTAI_OK, CTAI_POLICY_CNSA2_STRICT_OPT_IN,
+    CTAI_POLICY_INTEROP_XWING, CTAI_POLICY_SOVEREIGN_BALANCED_NON_MRAE, CTAI_POLICY_SOVEREIGN_MAX,
     CTAI_POLICY_SOVEREIGN_MAX_NON_LATTICE, CTAI_RECIPIENT_ANONYMOUS, CTAI_RECIPIENT_ROUTING_HINT,
     CTAI_SEED_BYTES, CTAI_SUITE_CNSA2_STRICT, CTAI_SUITE_DEFAULT, CTAI_SUITE_INTEROP_XWING,
     CTAI_SUITE_SOVEREIGN_BALANCED, CTAI_SUITE_SOVEREIGN_MAX_FRODO, CTAI_SUITE_SOVEREIGN_MAX_HQC,
-    CtaiBuffer, CtaiByteSlice, CtaiHeaderInfo, CtaiPolicy, CtaiStreamOpener, CtaiStreamSealer,
-    ctai_buffer_free, ctai_inspect_header, ctai_kem_keygen, ctai_multi_open, ctai_multi_seal,
-    ctai_open, ctai_seal, ctai_sig_keygen, ctai_sign, ctai_status_message,
+    CtaiBuffer, CtaiByteSlice, CtaiExpandedKemKey, CtaiHeaderInfo, CtaiPolicy, CtaiPreparedSigKey,
+    CtaiStreamOpener, CtaiStreamSealer, ctai_buffer_free, ctai_inspect_header, ctai_kem_key_expand,
+    ctai_kem_key_expand_cached_matrix_a, ctai_kem_key_free, ctai_kem_keygen, ctai_multi_open,
+    ctai_multi_open_expanded, ctai_multi_seal, ctai_multi_seal_prepared, ctai_open,
+    ctai_open_batch_expanded, ctai_open_expanded, ctai_seal, ctai_seal_prepared, ctai_sig_key_free,
+    ctai_sig_key_prepare, ctai_sig_keygen, ctai_sign, ctai_sign_prepared, ctai_status_message,
     ctai_stream_opener_finish, ctai_stream_opener_free, ctai_stream_opener_new,
-    ctai_stream_opener_open_chunk, ctai_stream_sealer_free, ctai_stream_sealer_new,
-    ctai_stream_sealer_seal_chunk, ctai_verify, ctai_version,
+    ctai_stream_opener_new_expanded, ctai_stream_opener_open_chunk,
+    ctai_stream_opener_open_chunk_into, ctai_stream_sealer_free, ctai_stream_sealer_new,
+    ctai_stream_sealer_seal_chunk, ctai_stream_sealer_seal_chunk_into, ctai_verify,
+    ctai_verify_batch, ctai_version,
 };
 
 struct OwnedBuf(CtaiBuffer);
@@ -1729,5 +1734,455 @@ fn policy_matrix_epoch_and_null_invalid_arg_boundaries() {
     unsafe {
         ctai_stream_sealer_free(ptr::null_mut());
         ctai_stream_opener_free(ptr::null_mut());
+    }
+}
+
+#[test]
+fn cached_keys_caller_buffer_streaming_and_batch_ffi() {
+    for (suite, preset, cache_mat_a) in [
+        (
+            CTAI_SUITE_SOVEREIGN_MAX_FRODO,
+            CTAI_POLICY_SOVEREIGN_MAX,
+            true,
+        ),
+        (CTAI_SUITE_INTEROP_XWING, CTAI_POLICY_INTEROP_XWING, false),
+    ] {
+        let pol_signed = policy(preset, 1, 1);
+        let pol_open = policy(preset, 1, 0);
+
+        let mut kem_sk = [0u8; CTAI_SEED_BYTES];
+        let mut kem_ek = OwnedBuf::new();
+        assert_eq!(
+            unsafe { ctai_kem_keygen(suite, 2, kem_sk.as_mut_ptr(), &mut kem_ek.0) },
+            CTAI_OK
+        );
+
+        let mut sig_sk = [0u8; CTAI_SEED_BYTES];
+        let mut sig_vk = OwnedBuf::new();
+        assert_eq!(
+            unsafe { ctai_sig_keygen(suite, 2, sig_sk.as_mut_ptr(), &mut sig_vk.0) },
+            CTAI_OK
+        );
+
+        // Expand KEM key (with optional Matrix A cache for 0x0102) & prepare Sig key
+        let mut exp_kem: *mut CtaiExpandedKemKey = ptr::null_mut();
+        let rc = if cache_mat_a {
+            unsafe { ctai_kem_key_expand_cached_matrix_a(suite, kem_sk.as_ptr(), 2, &mut exp_kem) }
+        } else {
+            unsafe { ctai_kem_key_expand(suite, kem_sk.as_ptr(), 2, &mut exp_kem) }
+        };
+        assert_eq!(rc, CTAI_OK);
+        assert!(!exp_kem.is_null());
+
+        let mut prep_sig: *mut CtaiPreparedSigKey = ptr::null_mut();
+        assert_eq!(
+            unsafe { ctai_sig_key_prepare(suite, sig_sk.as_ptr(), 2, &mut prep_sig) },
+            CTAI_OK
+        );
+        assert!(!prep_sig.is_null());
+
+        // 1. Seal prepared + Open expanded (0x01)
+        let aad = b"ffi:phase2-aad";
+        let pt = b"cached-key high-frequency payload";
+        let mut env = OwnedBuf::new();
+        assert_eq!(
+            unsafe {
+                ctai_seal_prepared(
+                    prep_sig,
+                    &pol_signed,
+                    kem_ek.0.ptr,
+                    kem_ek.0.len,
+                    pt.as_ptr(),
+                    pt.len(),
+                    aad.as_ptr(),
+                    aad.len(),
+                    &mut env.0,
+                )
+            },
+            CTAI_OK
+        );
+        let mut dec = OwnedBuf::new();
+        assert_eq!(
+            unsafe {
+                ctai_open_expanded(
+                    exp_kem,
+                    &pol_signed,
+                    sig_vk.0.ptr,
+                    sig_vk.0.len,
+                    env.0.ptr,
+                    env.0.len,
+                    aad.as_ptr(),
+                    aad.len(),
+                    &mut dec.0,
+                )
+            },
+            CTAI_OK
+        );
+        assert_eq!(dec.as_slice(), pt);
+
+        // 2. Multi-recipient seal prepared + open expanded (0x02)
+        let ek_slices = [CtaiByteSlice {
+            ptr: kem_ek.0.ptr,
+            len: kem_ek.0.len,
+        }];
+        let mut multi_env = OwnedBuf::new();
+        assert_eq!(
+            unsafe {
+                ctai_multi_seal_prepared(
+                    prep_sig,
+                    &pol_signed,
+                    ek_slices.as_ptr(),
+                    1,
+                    CTAI_RECIPIENT_ROUTING_HINT,
+                    pt.as_ptr(),
+                    pt.len(),
+                    aad.as_ptr(),
+                    aad.len(),
+                    &mut multi_env.0,
+                )
+            },
+            CTAI_OK
+        );
+        let mut multi_dec = OwnedBuf::new();
+        assert_eq!(
+            unsafe {
+                ctai_multi_open_expanded(
+                    exp_kem,
+                    &pol_signed,
+                    sig_vk.0.ptr,
+                    sig_vk.0.len,
+                    multi_env.0.ptr,
+                    multi_env.0.len,
+                    aad.as_ptr(),
+                    aad.len(),
+                    &mut multi_dec.0,
+                )
+            },
+            CTAI_OK
+        );
+        assert_eq!(multi_dec.as_slice(), pt);
+
+        // 3. Batch open (3 envelopes: 2 valid + 1 tampered)
+        let mut env2 = OwnedBuf::new();
+        assert_eq!(
+            unsafe {
+                ctai_seal(
+                    suite,
+                    &pol_open,
+                    kem_ek.0.ptr,
+                    kem_ek.0.len,
+                    ptr::null(),
+                    0,
+                    b"batch-msg-1".as_ptr(),
+                    11,
+                    aad.as_ptr(),
+                    aad.len(),
+                    &mut env2.0,
+                )
+            },
+            CTAI_OK
+        );
+        let mut env3 = OwnedBuf::new();
+        assert_eq!(
+            unsafe {
+                ctai_seal(
+                    suite,
+                    &pol_open,
+                    kem_ek.0.ptr,
+                    kem_ek.0.len,
+                    ptr::null(),
+                    0,
+                    b"batch-msg-2".as_ptr(),
+                    11,
+                    aad.as_ptr(),
+                    aad.len(),
+                    &mut env3.0,
+                )
+            },
+            CTAI_OK
+        );
+        let mut bad_env = env3.as_slice().to_vec();
+        if let Some(last) = bad_env.last_mut() {
+            *last ^= 0xFF;
+        }
+        let env_batch = [
+            CtaiByteSlice {
+                ptr: env2.0.ptr,
+                len: env2.0.len,
+            },
+            CtaiByteSlice {
+                ptr: bad_env.as_ptr(),
+                len: bad_env.len(),
+            },
+            CtaiByteSlice {
+                ptr: env3.0.ptr,
+                len: env3.0.len,
+            },
+        ];
+        let aad_batch = [
+            CtaiByteSlice {
+                ptr: aad.as_ptr(),
+                len: aad.len(),
+            },
+            CtaiByteSlice {
+                ptr: aad.as_ptr(),
+                len: aad.len(),
+            },
+            CtaiByteSlice {
+                ptr: aad.as_ptr(),
+                len: aad.len(),
+            },
+        ];
+        let mut out_pts = [
+            CtaiBuffer::empty(),
+            CtaiBuffer::empty(),
+            CtaiBuffer::empty(),
+        ];
+        let mut out_sts = [-99i32; 3];
+        assert_eq!(
+            unsafe {
+                ctai_open_batch_expanded(
+                    exp_kem,
+                    &pol_open,
+                    ptr::null(),
+                    0,
+                    env_batch.as_ptr(),
+                    aad_batch.as_ptr(),
+                    3,
+                    out_pts.as_mut_ptr(),
+                    out_sts.as_mut_ptr(),
+                )
+            },
+            CTAI_OK
+        );
+        assert_eq!(out_sts[0], CTAI_OK);
+        assert_eq!(out_sts[1], CTAI_ERR_AUTHENTICATION_FAILED);
+        assert_eq!(out_sts[2], CTAI_OK);
+        let [b0, b1, b2] = out_pts;
+        let p0 = OwnedBuf(b0);
+        let p1 = OwnedBuf(b1);
+        let p2 = OwnedBuf(b2);
+        assert_eq!(p0.as_slice(), b"batch-msg-1");
+        assert!(p1.0.ptr.is_null());
+        assert_eq!(p2.as_slice(), b"batch-msg-2");
+
+        // 4. Sign prepared + Batch verify (2 valid + 1 tampered)
+        let mut s1 = OwnedBuf::new();
+        let mut s2 = OwnedBuf::new();
+        assert_eq!(
+            unsafe {
+                ctai_sign_prepared(
+                    prep_sig,
+                    &pol_open,
+                    b"signed-1".as_ptr(),
+                    8,
+                    aad.as_ptr(),
+                    aad.len(),
+                    0,
+                    &mut s1.0,
+                )
+            },
+            CTAI_OK
+        );
+        assert_eq!(
+            unsafe {
+                ctai_sign_prepared(
+                    prep_sig,
+                    &pol_open,
+                    b"signed-2".as_ptr(),
+                    8,
+                    aad.as_ptr(),
+                    aad.len(),
+                    0,
+                    &mut s2.0,
+                )
+            },
+            CTAI_OK
+        );
+        let mut s_bad = s2.as_slice().to_vec();
+        if let Some(last) = s_bad.last_mut() {
+            *last ^= 0x55;
+        }
+        let sig_batch = [
+            CtaiByteSlice {
+                ptr: s1.0.ptr,
+                len: s1.0.len,
+            },
+            CtaiByteSlice {
+                ptr: s_bad.as_ptr(),
+                len: s_bad.len(),
+            },
+            CtaiByteSlice {
+                ptr: s2.0.ptr,
+                len: s2.0.len,
+            },
+        ];
+        let mut ver_sts = [-99i32; 3];
+        assert_eq!(
+            unsafe {
+                ctai_verify_batch(
+                    suite,
+                    &pol_open,
+                    sig_vk.0.ptr,
+                    sig_vk.0.len,
+                    sig_batch.as_ptr(),
+                    ptr::null(),
+                    aad_batch.as_ptr(),
+                    3,
+                    ver_sts.as_mut_ptr(),
+                )
+            },
+            CTAI_OK
+        );
+        assert_eq!(ver_sts, [CTAI_OK, CTAI_ERR_AUTHENTICATION_FAILED, CTAI_OK]);
+
+        // 5. Zero-alloc caller-buffer streaming (`_into`) + expanded stream opener + lifetime independence
+        let mut sealer: *mut CtaiStreamSealer = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                ctai_stream_sealer_new(
+                    suite,
+                    &pol_open,
+                    kem_ek.0.ptr,
+                    kem_ek.0.len,
+                    aad.as_ptr(),
+                    aad.len(),
+                    &mut sealer,
+                )
+            },
+            CTAI_OK
+        );
+        let mut opener: *mut CtaiStreamOpener = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                ctai_stream_opener_new_expanded(
+                    exp_kem,
+                    &pol_open,
+                    aad.as_ptr(),
+                    aad.len(),
+                    &mut opener,
+                )
+            },
+            CTAI_OK
+        );
+
+        // Free expanded key BEFORE opening chunk 0 — Arc ref keeps stream opener 100% valid!
+        unsafe {
+            ctai_kem_key_free(exp_kem);
+            ctai_sig_key_free(prep_sig);
+        }
+
+        // Query exact size with (NULL, 0) -> CTAI_ERR_BUFFER_TOO_SMALL + required len, state intact
+        let mut needed = 0usize;
+        assert_eq!(
+            unsafe {
+                ctai_stream_sealer_seal_chunk_into(
+                    sealer,
+                    b"chunk-zero".as_ptr(),
+                    10,
+                    0,
+                    ptr::null_mut(),
+                    0,
+                    &mut needed,
+                )
+            },
+            CTAI_ERR_BUFFER_TOO_SMALL
+        );
+        assert!(needed > 10);
+
+        let mut c0_buf = vec![0u8; needed];
+        let mut c0_len = 0usize;
+        assert_eq!(
+            unsafe {
+                ctai_stream_sealer_seal_chunk_into(
+                    sealer,
+                    b"chunk-zero".as_ptr(),
+                    10,
+                    0,
+                    c0_buf.as_mut_ptr(),
+                    c0_buf.len(),
+                    &mut c0_len,
+                )
+            },
+            CTAI_OK
+        );
+        assert_eq!(c0_len, needed);
+
+        let mut c1_buf = vec![0u8; 512];
+        let mut c1_len = 0usize;
+        assert_eq!(
+            unsafe {
+                ctai_stream_sealer_seal_chunk_into(
+                    sealer,
+                    b"chunk-final".as_ptr(),
+                    11,
+                    1,
+                    c1_buf.as_mut_ptr(),
+                    c1_buf.len(),
+                    &mut c1_len,
+                )
+            },
+            CTAI_OK
+        );
+
+        // Undersized open buffer returns CTAI_ERR_BUFFER_TOO_SMALL without advancing opener seq
+        let mut tiny = [0u8; 4];
+        let mut pt_needed = 0usize;
+        assert_eq!(
+            unsafe {
+                ctai_stream_opener_open_chunk_into(
+                    opener,
+                    c0_buf.as_ptr(),
+                    c0_len,
+                    tiny.as_mut_ptr(),
+                    tiny.len(),
+                    &mut pt_needed,
+                )
+            },
+            CTAI_ERR_BUFFER_TOO_SMALL
+        );
+        assert_eq!(pt_needed, 10);
+
+        let mut pt0 = [0u8; 16];
+        let mut pt0_len = 0usize;
+        assert_eq!(
+            unsafe {
+                ctai_stream_opener_open_chunk_into(
+                    opener,
+                    c0_buf.as_ptr(),
+                    c0_len,
+                    pt0.as_mut_ptr(),
+                    pt0.len(),
+                    &mut pt0_len,
+                )
+            },
+            CTAI_OK
+        );
+        assert_eq!(pt0.get(..pt0_len), Some(b"chunk-zero".as_slice()));
+
+        let mut pt1 = [0u8; 16];
+        let mut pt1_len = 0usize;
+        assert_eq!(
+            unsafe {
+                ctai_stream_opener_open_chunk_into(
+                    opener,
+                    c1_buf.as_ptr(),
+                    c1_len,
+                    pt1.as_mut_ptr(),
+                    pt1.len(),
+                    &mut pt1_len,
+                )
+            },
+            CTAI_OK
+        );
+        assert_eq!(pt1.get(..pt1_len), Some(b"chunk-final".as_slice()));
+        assert_eq!(unsafe { ctai_stream_opener_finish(opener) }, CTAI_OK);
+
+        unsafe {
+            ctai_stream_sealer_free(sealer);
+            ctai_stream_opener_free(opener);
+            ctai_kem_key_free(ptr::null_mut());
+            ctai_sig_key_free(ptr::null_mut());
+        }
     }
 }

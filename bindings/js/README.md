@@ -22,7 +22,7 @@ From the repository root:
 
 ```sh
 rustup target add wasm32-unknown-unknown
-cargo build --release -p ctai-wasm --target wasm32-unknown-unknown
+RUSTFLAGS="-C target-feature=+simd128" cargo build --release -p ctai-wasm --target wasm32-unknown-unknown
 ```
 
 This emits `target/wasm32-unknown-unknown/release/ctai_wasm.wasm`. In a git checkout, calling `initCtai()` with no arguments in Node.js automatically resolves `CTAI_WASM_PATH` if set, or falls back to the workspace release binary at `target/wasm32-unknown-unknown/release/ctai_wasm.wasm`.

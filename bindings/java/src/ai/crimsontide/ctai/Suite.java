@@ -13,6 +13,15 @@ public enum Suite {
     /** {@code 0x0103}: X25519 + ML-KEM-1024 + HQC-256 | ML-DSA-87 + Ed25519 | XChaCha20-Poly1305 + RtC-384 (Explicitly Non-MRAE). */
     SOVEREIGN_BALANCED((short) 0x0103),
 
+    /** {@code 0x0112}: X448 + ML-KEM-1024 + FrodoKEM-1344-SHAKE | ML-DSA-87 + SLH-DSA-256f | AES-256-GCM-SIV + TurboSHAKE256 RtC-384. */
+    SOVEREIGN_TURBO_MRAE((short) 0x0112),
+
+    /** {@code 0x0113}: X448 + ML-KEM-1024 + FrodoKEM-1344-SHAKE | ML-DSA-87 + SLH-DSA-256f | XChaCha20-TurboSIV + TurboSHAKE256 RtC-384. */
+    SOVEREIGN_TURBO_SW_MRAE((short) 0x0113),
+
+    /** {@code 0x0114} (Opt-In Non-MRAE Stream): X448 + ML-KEM-1024 + FrodoKEM-1344-SHAKE | ML-DSA-87 + SLH-DSA-256f | AEGIS-256 + TurboSHAKE256 CTX-384. */
+    SOVEREIGN_STREAM_AEGIS((short) 0x0114),
+
     /** {@code 0x0201}: IETF X-Wing (draft-11) | RFC 10073 ML-DSA-65 + Ed25519 | AES-256-GCM-SIV + RtC-384. */
     INTEROP_XWING((short) 0x0201),
 

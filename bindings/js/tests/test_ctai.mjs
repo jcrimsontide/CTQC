@@ -848,4 +848,586 @@ describe('CTQC WebAssembly SDK', async () => {
     so.finish();
     so.close();
   });
+
+  it('exposes Status.BUFFER_TOO_SMALL (-12) and statusMessage', () => {
+    assert.equal(Status.BUFFER_TOO_SMALL, -12);
+    assert.match(statusMessage(Status.BUFFER_TOO_SMALL), /buffer/i);
+    const err = new CtaiError(Status.BUFFER_TOO_SMALL);
+    assert.equal(err.code, -12);
+    assert.equal(err.statusName, 'BUFFER_TOO_SMALL');
+  });
+
+  it('supports cached ExpandedKemKey (incl. cached Matrix A) and PreparedSigKey across seal/open/multiOpen/sign', () => {
+    const matrix = [
+      { suite: Suite.SOVEREIGN_MAX_FRODO, policy: Policy.SOVEREIGN_MAX, cacheMatrixA: true, name: '0x0102-cachedA' },
+      { suite: Suite.SOVEREIGN_MAX_FRODO, policy: Policy.SOVEREIGN_MAX, cacheMatrixA: false, name: '0x0102-plain' },
+      { suite: Suite.INTEROP_XWING, policy: Policy.INTEROP_XWING, cacheMatrixA: false, name: '0x0201' },
+      { suite: Suite.INTEROP_XWING, policy: Policy.INTEROP_XWING, cacheMatrixA: true, name: '0x0201-cachedA-noop' },
+      { suite: Suite.CNSA2_STRICT, policy: Policy.CNSA2_STRICT_OPT_IN, cacheMatrixA: false, name: '0x0301' },
+    ];
+
+    for (const { suite, policy, cacheMatrixA, name } of matrix) {
+      const bob = ctai.kemKeygen({ suite, epoch: 4 });
+      const eve = ctai.kemKeygen({ suite, epoch: 4 });
+      const alice = ctai.sigKeygen({ suite, epoch: 4 });
+
+      const bobExpanded = ctai.expandKemKey({
+        seed: bob.seed,
+        suite,
+        epoch: 4,
+        cacheMatrixA,
+      });
+      const eveExpanded = ctai.expandKemKey(eve);
+      const alicePrepared = ctai.prepareSigKey(alice);
+
+      assert.equal(bobExpanded.suite, suite);
+      assert.equal(bobExpanded.epoch, 4);
+      assert.equal(alicePrepared.suite, suite);
+      assert.equal(alicePrepared.epoch, 4);
+
+      const pt = encoder.encode(`cached-${name}-payload`);
+      const aad = `aad-${name}`;
+
+      try {
+        // SingleRecip StE using prepared sig key + expanded KEM key
+        const env = ctai.sealPrepared({
+          senderKey: alicePrepared,
+          policy,
+          minEpoch: 4,
+          requireSenderSignature: true,
+          recipientEk: bob.ek,
+          plaintext: pt,
+          aad,
+        });
+
+        const opened = ctai.openExpanded({
+          recipientKey: bobExpanded,
+          policy,
+          minEpoch: 4,
+          requireSenderSignature: true,
+          expectedSenderVk: alice.vk,
+          envelope: env,
+          aad,
+        });
+        assert.deepEqual(opened, pt);
+
+        // Tampered AAD fails closed
+        assertCtaiStatus(
+          () =>
+            ctai.openExpanded({
+              recipientKey: bobExpanded,
+              policy,
+              minEpoch: 4,
+              requireSenderSignature: true,
+              expectedSenderVk: alice.vk,
+              envelope: env,
+              aad: 'tampered',
+            }),
+          Status.AUTHENTICATION_FAILED,
+          `${name} openExpanded tampered AAD`,
+        );
+
+        // MultiRecip open with expanded KEM key (for suites allowing MultiRecip)
+        if (suite !== Suite.CNSA2_STRICT) {
+          const menv = ctai.multiSeal({
+            suite,
+            policy,
+            minEpoch: 4,
+            requireSenderSignature: true,
+            recipientEks: [bob.ek],
+            mode: RecipientMode.ANONYMOUS,
+            senderSeed: alice.seed,
+            senderEpoch: 4,
+            plaintext: pt,
+            aad,
+          });
+          const mopened = ctai.multiOpenExpanded({
+            recipientKey: bobExpanded,
+            policy,
+            minEpoch: 4,
+            requireSenderSignature: true,
+            expectedSenderVk: alice.vk,
+            envelope: menv,
+            aad,
+          });
+          assert.deepEqual(mopened, pt);
+
+          assertCtaiStatus(
+            () =>
+              ctai.multiOpenExpanded({
+                recipientKey: eveExpanded,
+                policy,
+                minEpoch: 4,
+                requireSenderSignature: true,
+                expectedSenderVk: alice.vk,
+                envelope: menv,
+                aad,
+              }),
+            Status.AUTHENTICATION_FAILED,
+            `${name} multiOpenExpanded outsider`,
+          );
+        }
+
+        // Attached & detached signPrepared + verify
+        const attached = ctai.signPrepared({
+          senderKey: alicePrepared,
+          policy,
+          minEpoch: 4,
+          message: pt,
+          aad,
+          detached: false,
+        });
+        assert.deepEqual(
+          ctai.verify({
+            suite,
+            policy,
+            minEpoch: 4,
+            senderVk: alice.vk,
+            envelope: attached,
+            aad,
+          }),
+          pt,
+        );
+
+        const detached = ctai.signPrepared({
+          senderKey: alicePrepared,
+          policy,
+          minEpoch: 4,
+          message: pt,
+          aad,
+          detached: true,
+        });
+        const detVerified = ctai.verify({
+          suite,
+          policy,
+          minEpoch: 4,
+          senderVk: alice.vk,
+          envelope: detached,
+          detachedMessage: pt,
+          aad,
+        });
+        assert.equal(detVerified.byteLength, 0);
+      } finally {
+        const disposeSym = Symbol.dispose ?? Symbol.for('Symbol.dispose');
+        bobExpanded[disposeSym]();
+        bobExpanded.close(); // idempotent
+        eveExpanded.close();
+        alicePrepared[disposeSym]();
+        alicePrepared.close(); // idempotent
+        bob.zeroize();
+        eve.zeroize();
+        alice.zeroize();
+      }
+
+      // Closed handles must reject further operations
+      assertCtaiStatus(
+        () =>
+          ctai.openExpanded({
+            recipientKey: bobExpanded,
+            policy,
+            minEpoch: 4,
+            envelope: new Uint8Array(16),
+          }),
+        Status.INVALID_ARGUMENT,
+        `${name} closed ExpandedKemKey rejected`,
+      );
+      assertCtaiStatus(
+        () =>
+          ctai.sealPrepared({
+            senderKey: alicePrepared,
+            policy,
+            minEpoch: 4,
+            recipientEk: bob.ek,
+            plaintext: 'x',
+          }),
+        Status.INVALID_ARGUMENT,
+        `${name} closed PreparedSigKey rejected`,
+      );
+    }
+  });
+
+  it('supports streamOpenerNewExpanded even when ExpandedKemKey is closed before chunk 0', () => {
+    const suite = Suite.INTEROP_XWING;
+    const policy = Policy.INTEROP_XWING;
+    const aad = 'expanded-stream-aad';
+
+    const bob = ctai.kemKeygen({ suite, epoch: 2 });
+    const expanded = ctai.expandKemKey(bob);
+
+    // Policy rejects requireSenderSignature: true on streamOpenerNewExpanded
+    assertCtaiStatus(
+      () =>
+        ctai.streamOpenerNewExpanded({
+          recipientKey: expanded,
+          policy,
+          minEpoch: 2,
+          requireSenderSignature: true,
+          aad,
+        }),
+      Status.POLICY_VIOLATION,
+      'streamOpenerNewExpanded rejects requireSenderSignature: true',
+    );
+
+    const sealer = ctai.createStreamSealer({
+      suite,
+      policy,
+      minEpoch: 2,
+      recipientEk: bob.ek,
+      aad,
+    });
+    const c0 = sealer.sealChunk('alpha-', false);
+    const c1 = sealer.sealChunk(new Uint8Array(0), false);
+    const c2 = sealer.sealChunk('omega', true);
+    sealer.close();
+
+    const opener = ctai.streamOpenerNewExpanded({
+      recipientKey: expanded,
+      policy,
+      minEpoch: 2,
+      aad,
+    });
+
+    // Free ExpandedKemKey BEFORE opening chunk 0 — must remain 100% memory-safe!
+    expanded.close();
+    bob.zeroize();
+
+    const p0 = opener.openChunk(c0);
+    const p1 = opener.openChunk(c1);
+    const p2 = opener.openChunk(c2);
+    opener.finish();
+    opener.close();
+
+    assert.equal(decoder.decode(p0), 'alpha-');
+    assert.equal(p1.byteLength, 0);
+    assert.equal(decoder.decode(p2), 'omega');
+  });
+
+  it('streams via 64 KiB scratch buffer (_into), handles oversized fallback, and returns BUFFER_TOO_SMALL on undersized _into', async () => {
+    // 1. High-level SDK streaming across 0 B, medium (16 KiB scratch path), and large (48 KiB fallback path)
+    const suite = Suite.INTEROP_XWING;
+    const policy = Policy.INTEROP_XWING;
+    const aad = 'scratch-and-fallback-aad';
+    const bob = ctai.kemKeygen({ suite, epoch: 1 });
+
+    const chunk16k = new Uint8Array(16_384);
+    for (let i = 0; i < chunk16k.length; i += 1) {
+      chunk16k[i] = (i * 31) & 0xff;
+    }
+    const chunk48k = new Uint8Array(49_152);
+    for (let i = 0; i < chunk48k.length; i += 1) {
+      chunk48k[i] = (i * 17 + 7) & 0xff;
+    }
+
+    const sealer = ctai.createStreamSealer({
+      suite,
+      policy,
+      minEpoch: 1,
+      recipientEk: bob.ek,
+      aad,
+    });
+    const w0 = sealer.sealChunk(chunk16k, false);
+    const w1 = sealer.sealChunk(new Uint8Array(0), false);
+    const w2 = sealer.sealChunk(chunk48k, false);
+    const w3 = sealer.sealChunk('tail-string', true);
+    sealer.close();
+
+    const opener = ctai.createStreamOpener({
+      suite,
+      policy,
+      minEpoch: 1,
+      recipientSeed: bob.seed,
+      recipientEpoch: 1,
+      aad,
+    });
+    assert.deepEqual(opener.openChunk(w0), chunk16k);
+    assert.equal(opener.openChunk(w1).byteLength, 0);
+    assert.deepEqual(opener.openChunk(w2), chunk48k);
+    assert.equal(decoder.decode(opener.openChunk(w3)), 'tail-string');
+    opener.finish();
+    opener.close();
+    bob.zeroize();
+
+    // 2. Direct WASM ABI verification for scratch buffer, zeroize, _into, BUFFER_TOO_SMALL, and CtaiFastDrbg amortization
+    const wasmUrl = new URL('../../../target/wasm32-unknown-unknown/release/ctai_wasm.wasm', import.meta.url);
+    const wasmBytes = await readFile(wasmUrl);
+    let randomCalls = 0;
+    let rawMem = null;
+    const { instance } = await WebAssembly.instantiate(wasmBytes, {
+      env: {
+        ctai_get_random(ptr, len) {
+          randomCalls += 1;
+          const view = new Uint8Array(rawMem.buffer, ptr >>> 0, len >>> 0);
+          globalThis.crypto.getRandomValues(view);
+          return Status.OK;
+        },
+      },
+    });
+    const exp = instance.exports;
+    rawMem = exp.memory;
+
+    // Persistent 64 KiB scratch buffer & zeroization
+    const scratchPtr = exp.ctai_wasm_scratch_ptr() >>> 0;
+    const scratchLen = exp.ctai_wasm_scratch_len() >>> 0;
+    assert.ok(scratchPtr > 0);
+    assert.equal(scratchLen, 65_536);
+    assert.equal(exp.ctai_wasm_scratch_ptr() >>> 0, scratchPtr);
+
+    new Uint8Array(rawMem.buffer, scratchPtr, scratchLen).fill(0x5a);
+    exp.ctai_wasm_scratch_zeroize();
+    assert.ok(
+      new Uint8Array(rawMem.buffer, scratchPtr, scratchLen).every((b) => b === 0),
+      'ctai_wasm_scratch_zeroize must wipe all 65,536 bytes',
+    );
+
+    // Amortized CtaiFastDrbg: 5 consecutive keygens should only seed the thread-local DRBG once (2 entropy reads total)
+    const callsBefore = randomCalls;
+    const seedPtr = exp.ctai_wasm_alloc(64) >>> 0;
+    const slots = exp.ctai_wasm_alloc(12) >>> 0;
+    let ekPtr = 0;
+    let ekLen = 0;
+    for (let i = 0; i < 5; i += 1) {
+      assert.equal(exp.ctai_wasm_kem_keygen(Suite.INTEROP_XWING, 1, seedPtr, slots, slots + 4), Status.OK);
+      const dv = new DataView(rawMem.buffer);
+      const p = dv.getUint32(slots, true);
+      const l = dv.getUint32(slots + 4, true);
+      if (i === 4) {
+        ekPtr = p;
+        ekLen = l;
+      } else {
+        exp.ctai_wasm_dealloc_zeroize(p, l);
+      }
+    }
+    assert.equal(randomCalls - callsBefore, 2, 'CtaiFastDrbg should amortize host CSPRNG across calls');
+
+    // Create sealer & test BUFFER_TOO_SMALL + scratch _into roundtrip
+    const sealerH = exp.ctai_wasm_stream_sealer_new(
+      Suite.INTEROP_XWING,
+      Policy.INTEROP_XWING,
+      1,
+      0,
+      ekPtr,
+      ekLen,
+      0,
+      0,
+      slots + 8,
+    ) >>> 0;
+    assert.ok(sealerH > 0);
+    assert.equal(new DataView(rawMem.buffer).getInt32(slots + 8, true), Status.OK);
+
+    const ptBytes = encoder.encode('wasm-into-buffer-too-small-check');
+    const inPtr = scratchPtr + 8;
+    const outPtr = scratchPtr + 8 + ptBytes.byteLength;
+    new Uint8Array(rawMem.buffer, inPtr, ptBytes.byteLength).set(ptBytes);
+
+    // Undersized outCap (8 bytes) -> BUFFER_TOO_SMALL (-12) + exact required len in scratchPtr
+    const rcSmallSeal = exp.ctai_wasm_stream_sealer_seal_chunk_into(
+      sealerH,
+      inPtr,
+      ptBytes.byteLength,
+      1,
+      outPtr,
+      8,
+      scratchPtr,
+    );
+    assert.equal(rcSmallSeal, Status.BUFFER_TOO_SMALL);
+    const neededSeal = new DataView(rawMem.buffer).getUint32(scratchPtr, true);
+    assert.ok(neededSeal > ptBytes.byteLength);
+
+    // Retry immediately with full scratch capacity -> succeeds because state did not advance
+    const outCap = scratchLen - 8 - ptBytes.byteLength;
+    const rcSeal = exp.ctai_wasm_stream_sealer_seal_chunk_into(
+      sealerH,
+      inPtr,
+      ptBytes.byteLength,
+      1,
+      outPtr,
+      outCap,
+      scratchPtr,
+    );
+    assert.equal(rcSeal, Status.OK);
+    const writtenSeal = new DataView(rawMem.buffer).getUint32(scratchPtr, true);
+    assert.equal(writtenSeal, neededSeal);
+    const sealedChunk = new Uint8Array(rawMem.buffer, outPtr, writtenSeal).slice();
+    exp.ctai_wasm_scratch_zeroize();
+    exp.ctai_wasm_stream_sealer_free(sealerH);
+
+    // Open via _into: test BUFFER_TOO_SMALL first, then succeed
+    const openerH = exp.ctai_wasm_stream_opener_new(
+      Suite.INTEROP_XWING,
+      Policy.INTEROP_XWING,
+      1,
+      0,
+      seedPtr,
+      1,
+      0,
+      0,
+      slots + 8,
+    ) >>> 0;
+    assert.ok(openerH > 0);
+
+    const openInPtr = scratchPtr + 8;
+    const openOutPtr = scratchPtr + 8 + sealedChunk.byteLength;
+    new Uint8Array(rawMem.buffer, openInPtr, sealedChunk.byteLength).set(sealedChunk);
+
+    const rcSmallOpen = exp.ctai_wasm_stream_opener_open_chunk_into(
+      openerH,
+      openInPtr,
+      sealedChunk.byteLength,
+      openOutPtr,
+      4,
+      scratchPtr,
+    );
+    assert.equal(rcSmallOpen, Status.BUFFER_TOO_SMALL);
+    assert.equal(new DataView(rawMem.buffer).getUint32(scratchPtr, true), ptBytes.byteLength);
+
+    const rcOpen = exp.ctai_wasm_stream_opener_open_chunk_into(
+      openerH,
+      openInPtr,
+      sealedChunk.byteLength,
+      openOutPtr,
+      scratchLen - 8 - sealedChunk.byteLength,
+      scratchPtr,
+    );
+    assert.equal(rcOpen, Status.OK);
+    const writtenOpen = new DataView(rawMem.buffer).getUint32(scratchPtr, true);
+    assert.equal(writtenOpen, ptBytes.byteLength);
+    assert.deepEqual(new Uint8Array(rawMem.buffer, openOutPtr, writtenOpen), ptBytes);
+
+    assert.equal(exp.ctai_wasm_stream_opener_finish(openerH), Status.OK);
+    exp.ctai_wasm_stream_opener_free(openerH);
+    exp.ctai_wasm_scratch_zeroize();
+    exp.ctai_wasm_dealloc_zeroize(ekPtr, ekLen);
+    exp.ctai_wasm_dealloc_zeroize(seedPtr, 64);
+    exp.ctai_wasm_dealloc_zeroize(slots, 12);
+  });
+
+  it('proves StreamSealer.sealChunk and StreamOpener.openChunk make zero per-chunk WASM heap allocs on scratch fast path and zeroize scratch in finally', async () => {
+    const wasmUrl = new URL('../../../target/wasm32-unknown-unknown/release/ctai_wasm.wasm', import.meta.url);
+    const wasmBytes = await readFile(wasmUrl);
+
+    let allocCount = 0;
+    let deallocCount = 0;
+    let scratchZeroizeCount = 0;
+    let capturedExports = null;
+
+    const origInstantiate = WebAssembly.instantiate;
+    WebAssembly.instantiate = async function spyInstantiate(src, importObj) {
+      const result = await origInstantiate.call(this, src, importObj);
+      const rawExports = result.instance.exports;
+      capturedExports = rawExports;
+      const wrappedExports = {
+        ...rawExports,
+        ctai_wasm_alloc: (...args) => {
+          allocCount += 1;
+          return rawExports.ctai_wasm_alloc(...args);
+        },
+        ctai_wasm_dealloc_zeroize: (...args) => {
+          deallocCount += 1;
+          return rawExports.ctai_wasm_dealloc_zeroize(...args);
+        },
+        ctai_wasm_scratch_zeroize: (...args) => {
+          scratchZeroizeCount += 1;
+          return rawExports.ctai_wasm_scratch_zeroize(...args);
+        },
+      };
+      return {
+        module: result.module,
+        instance: Object.create(WebAssembly.Instance.prototype, {
+          exports: { value: wrappedExports, enumerable: true },
+        }),
+      };
+    };
+
+    let spyClient;
+    try {
+      spyClient = await initCtai(wasmBytes);
+    } finally {
+      WebAssembly.instantiate = origInstantiate;
+    }
+
+    const bob = spyClient.kemKeygen({ suite: Suite.INTEROP_XWING, epoch: 1 });
+    const sealer = spyClient.createStreamSealer({
+      suite: Suite.INTEROP_XWING,
+      policy: Policy.INTEROP_XWING,
+      minEpoch: 1,
+      recipientEk: bob.ek,
+      aad: 'zero-alloc-stream',
+    });
+    const opener = spyClient.createStreamOpener({
+      suite: Suite.INTEROP_XWING,
+      policy: Policy.INTEROP_XWING,
+      minEpoch: 1,
+      recipientSeed: bob.seed,
+      recipientEpoch: 1,
+      aad: 'zero-alloc-stream',
+    });
+
+    const scratchPtr = capturedExports.ctai_wasm_scratch_ptr() >>> 0;
+    const scratchLen = capturedExports.ctai_wasm_scratch_len() >>> 0;
+    const assertScratchZeroed = (label) => {
+      const view = new Uint8Array(capturedExports.memory.buffer, scratchPtr, scratchLen);
+      assert.ok(view.every((b) => b === 0), `${label}: scratch buffer was not zeroized`);
+    };
+
+    try {
+      // Reset counters before hot-path chunk sealing/opening
+      allocCount = 0;
+      deallocCount = 0;
+      scratchZeroizeCount = 0;
+
+      const payload0 = new Uint8Array(4096).fill(0x42);
+      const c0 = sealer.sealChunk(payload0, false);
+      const c1 = sealer.sealChunk('second-scratch-chunk', true);
+
+      assert.equal(allocCount, 0, 'sealChunk fast path must make 0 ctai_wasm_alloc calls');
+      assert.equal(deallocCount, 0, 'sealChunk fast path must make 0 ctai_wasm_dealloc_zeroize calls');
+      assert.equal(scratchZeroizeCount, 2, 'sealChunk fast path must zeroize scratch on every call');
+      assertScratchZeroed('after sealChunk');
+
+      // Open both chunks with zero WASM heap allocations
+      allocCount = 0;
+      deallocCount = 0;
+      scratchZeroizeCount = 0;
+
+      assert.deepEqual(opener.openChunk(c0), payload0);
+
+      // Tampered chunk must still wipe scratch in finally
+      const badC1 = c1.slice();
+      badC1[badC1.length - 1] ^= 0xff;
+      assertCtaiStatus(
+        () => opener.openChunk(badC1),
+        Status.AUTHENTICATION_FAILED,
+        'Tampered chunk fails closed',
+      );
+      assertScratchZeroed('after failed openChunk');
+
+      assert.equal(decoder.decode(opener.openChunk(c1)), 'second-scratch-chunk');
+      assert.equal(allocCount, 0, 'openChunk fast path must make 0 ctai_wasm_alloc calls');
+      assert.equal(deallocCount, 0, 'openChunk fast path must make 0 ctai_wasm_dealloc_zeroize calls');
+      assert.equal(scratchZeroizeCount, 3, 'openChunk must zeroize scratch on both success and failure');
+      assertScratchZeroed('after openChunk');
+      opener.finish();
+
+      // Cross-client ExpandedKemKey handle isolation
+      const foreignKey = spyClient.expandKemKey(bob);
+      try {
+        assertCtaiStatus(
+          () =>
+            ctai.openExpanded({
+              recipientKey: foreignKey,
+              policy: Policy.INTEROP_XWING,
+              envelope: new Uint8Array(16),
+            }),
+          Status.INVALID_ARGUMENT,
+          'Cross-client ExpandedKemKey must be rejected',
+        );
+      } finally {
+        foreignKey.close();
+      }
+    } finally {
+      sealer.close();
+      opener.close();
+      bob.zeroize();
+    }
+  });
 });

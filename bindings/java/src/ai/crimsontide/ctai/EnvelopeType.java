@@ -14,7 +14,13 @@ public enum EnvelopeType {
     SIGNED((byte) 0x03),
 
     /** {@code 0x04}: Stateful streaming AEAD chunk. */
-    STREAM_CHUNK((byte) 0x04);
+    STREAM_CHUNK((byte) 0x04),
+
+    /** {@code 0x05}: Bidirectional stateful high-frequency session channel. */
+    SESSION_CHANNEL((byte) 0x05),
+
+    /** {@code 0x07}: Blinded RFC 9162 Merkle-batched Dual-PQC signature envelope. */
+    MERKLE_BATCH_SIGNED((byte) 0x07);
 
     private final byte code;
 

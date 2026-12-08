@@ -33,6 +33,8 @@ public final class CtaiException extends RuntimeException {
     public static final int ERR_INVALID_ARGUMENT = -10;
     /** {@code -11}: Unexpected Rust panic caught at the FFI boundary. */
     public static final int ERR_INTERNAL_PANIC = -11;
+    /** {@code -12}: Caller-supplied output buffer is too small. */
+    public static final int ERR_BUFFER_TOO_SMALL = -12;
 
     private final int statusCode;
     private final String statusMessage;
