@@ -18,7 +18,10 @@ bindings/js/node_modules/
 # Large downloaded third-party PDFs/books remain local research artifacts
 research/papers/*.pdf
 research/papers/split/*.pdf
+research/papers/perf/
 research/books/*.pdf
 research/books/excerpts/*.pdf
 research/books/galbraith/*.pdf
 research/rfcs/*.txt
+# Executive one-pager PDF remains local marketing collateral
+CTQC-One-Pager.pdf

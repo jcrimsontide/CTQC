@@ -13,7 +13,7 @@
   <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-1.100.1%20%7C%202024-orange.svg" alt="Rust"></a>
   <a href="#verification--benchmarks"><img src="https://img.shields.io/badge/embedded-no__std%20ready-brightgreen.svg" alt="Embedded Ready"></a>
   <a href="formal/README.md"><img src="https://img.shields.io/badge/ProVerif%202.05-16%2F16%20Verified-success.svg" alt="ProVerif"></a>
-  <a href="docs/benchmarks-v0.1.md"><img src="https://img.shields.io/badge/dudect-9%2F9%20Pass-success.svg" alt="dudect"></a>
+  <a href="docs/benchmarks-v0.3.md"><img src="https://img.shields.io/badge/dudect-12%2F12%20Pass-success.svg" alt="dudect"></a>
 </p>
 
 <p>
@@ -70,13 +70,16 @@ flowchart LR
 
 Every operation requires an explicit `MinimumPolicy`, so weaker or retired suites can never slip in silently.
 
-| Suite | Best For | Algorithms | Open *(1 KiB)* |
-|---|---|---|---:|
-| **`0x0102`** *(Default)*<br>`DefaultSovereignSuite` | Maximum long-term secrecy; 100% software constant-time | **KEM:** `X448` + `ML-KEM-1024` + `FrodoKEM-1344`<br>**Sig:** `ML-DSA-87` + `SLH-DSA-256f`<br>**AEAD:** `XChaCha20-SIV` + `RtC-384` | `23.2 ms` |
-| **`0x0101`**<br>`CtaiSovereignMaxHqc` | Non-lattice PQ hedge (code-based + lattice; `0x0111` reserved for final FIPS 207) | **KEM:** `X448` + `ML-KEM-1024` + `HQC-256`<br>**Sig:** `ML-DSA-87` + `SLH-DSA-256s`<br>**AEAD:** `AES-256-GCM-SIV` + `RtC-384` | `7.5 ms` |
-| **`0x0201`**<br>`CtaiInteropXWing` | Fast, compact APIs, tokens, mobile & IETF interop (`X-Wing` + `RFC 10073`) | **KEM:** `ML-KEM-768` + `X25519` (`X-Wing`)<br>**Sig:** `ML-DSA-65` + `Ed25519` (`RFC 10073`)<br>**AEAD:** `AES-256-GCM-SIV` + `RtC-384` | `186.8 µs` |
-| **`0x0103`**<br>`CtaiSovereignBalanced` | High throughput when non-SIV AEAD is explicitly accepted | **KEM:** `X25519` + `ML-KEM-1024` + `HQC-256`<br>**Sig:** `ML-DSA-87` + `Ed25519`<br>**AEAD:** `XChaCha20-Poly1305` + `RtC-384` | `7.3 ms` |
-| **`0x0301`** *(Opt-In)*<br>`Cnsa2Strict` | Government / DoD compliance only (`MultiRecip` forbidden) | **KEM:** `ML-KEM-1024`<br>**Sig:** `ML-DSA-87`<br>**AEAD:** `AES-256-GCM` | `99.5 µs` |
+| Suite | Best For | Algorithms | One-Shot Open *(1 KiB, Exp)* | `0x05 SessionChannel` *(1 KiB / 256 B)* |
+|---|---|---|---:|---:|
+| **`0x0102`** *(Default)*<br>`DefaultSovereignSuite` | Maximum long-term secrecy; 100% software constant-time | **KEM:** `X448` + `ML-KEM-1024` + `FrodoKEM-1344`<br>**Sig:** `ML-DSA-87` + `SLH-DSA-256f`<br>**AEAD:** `XChaCha20-SIV` + `RtC-384` | `2.02 ms` *(1.27 ms cached $A$)* | `4.21 / 2.27 µs` *(238k / 441k/s)* |
+| **`0x0112`** *(v0.3 Turbo MRAE)*<br>`CtaiSovereignTurboMrae` | **High-frequency sovereign MRAE + CMT-4** (accepted by default policy) | **KEM:** `X448` + `ML-KEM-1024` + `FrodoKEM-1344`<br>**Sig:** `ML-DSA-87` + `SLH-DSA-256f`<br>**AEAD:** `AES-256-GCM-SIV` + `TurboSHAKE256 RtC-384` | `2.0 ms` *(1.27 ms cached $A$)* | **`0.96 / 0.79 µs`** *(1.04M / 1.27M/s)* |
+| **`0x0113`** *(v0.3 Turbo SW-MRAE)*<br>`CtaiSovereignTurboSwMrae` | High-frequency 100% software constant-time MRAE + CMT-4 (zero AES) | **KEM:** `X448` + `ML-KEM-1024` + `FrodoKEM-1344`<br>**Sig:** `ML-DSA-87` + `SLH-DSA-256f`<br>**AEAD:** `XChaCha20-TurboSIV` + `TurboSHAKE256 RtC-384` | `2.0 ms` *(1.27 ms cached $A$)* | **`2.50 / 1.26 µs`** *(399k / 791k/s)* |
+| **`0x0114`** *(Opt-In HFT Stream)*<br>`CtaiSovereignStreamAegis` | **Ultra-low-latency streaming sessions** (explicit non-MRAE opt-in) | **KEM:** `X448` + `ML-KEM-1024` + `FrodoKEM-1344`<br>**Sig:** `ML-DSA-87` + `SLH-DSA-256f`<br>**AEAD:** `AEGIS-256` + `TurboSHAKE256 CTX-384` | `2.0 ms` *(1.27 ms cached $A$)* | **`1.03 / 0.56 µs`** *(966k / **1.77M/s**)* |
+| **`0x0101`**<br>`CtaiSovereignMaxHqc` | Non-lattice PQ hedge (code-based + lattice; `0x0111` reserved for final FIPS 207) | **KEM:** `X448` + `ML-KEM-1024` + `HQC-256`<br>**Sig:** `ML-DSA-87` + `SLH-DSA-256s`<br>**AEAD:** `AES-256-GCM-SIV` + `RtC-384` | `4.63 ms` | `1.87 µs` *(`0x04` Stream, 535k/s)* |
+| **`0x0201`**<br>`CtaiInteropXWing` | Fast, compact APIs, tokens, mobile & IETF interop (`X-Wing` + `RFC 10073`) | **KEM:** `ML-KEM-768` + `X25519` (`X-Wing`)<br>**Sig:** `ML-DSA-65` + `Ed25519` (`RFC 10073`)<br>**AEAD:** `AES-256-GCM-SIV` + `RtC-384` | `66.1 µs` | `1.82 µs` *(`0x04` Stream, 551k/s)* |
+| **`0x0103`**<br>`CtaiSovereignBalanced` | Balanced non-MRAE envelope profile (explicit opt-in) | **KEM:** `X25519` + `ML-KEM-1024` + `HQC-256`<br>**Sig:** `ML-DSA-87` + `Ed25519`<br>**AEAD:** `XChaCha20-Poly1305` + `RtC-384` | `4.06 ms` | `3.25 µs` *(`0x04` Stream, 308k/s)* |
+| **`0x0301`** *(Opt-In)*<br>`Cnsa2Strict` | Government / DoD compliance only (`MultiRecip` forbidden) | **KEM:** `ML-KEM-1024`<br>**Sig:** `ML-DSA-87`<br>**AEAD:** `AES-256-GCM` | `28.0 µs` | `0.92 µs` *(`0x04` Stream, 864k/s)* |
 
 *Legacy archive hybrid suite `0x0F01` (Classic McEliece hybrid) is disabled by default behind the `legacy-mceliece-hybrid-only` Cargo feature.*
 
@@ -160,7 +163,7 @@ fn roundtrip() -> Result<(), CtaiError> {
 }
 ```
 
-### 6 Runnable Rust Examples
+### 7 Runnable Rust Examples
 
 Every workflow ships with a standalone, Clippy-clean example in [`crates/ctai-envelope/examples/`](crates/ctai-envelope/examples/). Run any of them with:
 
@@ -176,6 +179,7 @@ cargo run --release -p ctai-envelope --example <name> --locked
 | [`04_streaming_encryption`](crates/ctai-envelope/examples/04_streaming_encryption.rs) | `0x04` StreamChunk | Multi-chunk file/network encryption with `StreamOpener::finish()` truncation defense |
 | [`05_interop_and_cnsa2`](crates/ctai-envelope/examples/05_interop_and_cnsa2.rs) | Policy Opt-In | Default policy blocking weak suites vs. explicit `X-Wing` (`0x0201`) & `CNSA 2.0` (`0x0301`) |
 | [`06_drbg_policy_and_fault_hardening`](crates/ctai-envelope/examples/06_drbg_policy_and_fault_hardening.rs) | Hardening | Fork-safe `CtaiDrbg`, `key_epoch` rotation, non-lattice policy & simulated fault detection |
+| [`07_high_frequency_session_and_merkle`](crates/ctai-envelope/examples/07_high_frequency_session_and_merkle.rs) | `0x05` & `0x07` | Persistent `SessionChannel` (`0x0112`/`0x0114`, async PQ PCS rekey) & `MerkleBatchSigned` (1,024 items, 1 Dual-PQC sig) |
 
 <details>
 <summary><strong>Preview snippets: Multi-Recipient Anonymous, Detached Signatures &amp; Streaming</strong></summary>
@@ -252,7 +256,7 @@ Build the shared library and WebAssembly module once:
 cargo build --release -p ctai-ffi --locked
 
 rustup target add wasm32-unknown-unknown
-cargo build --release -p ctai-wasm --target wasm32-unknown-unknown --locked
+RUSTFLAGS="-C target-feature=+simd128" cargo build --release -p ctai-wasm --target wasm32-unknown-unknown --locked
 ```
 
 <details open>
@@ -375,33 +379,38 @@ ctai_buffer_free(&alice_vk); ctai_buffer_free(&bob_ek);
 |---|---|---|
 | **KATs, Tests & Cross-Platform CI** | FIPS 203/204/205, ISO `FrodoKEM-1344`, `X-Wing`, `RFC 10073` KATs; Linux/macOS/Windows CI; bare-metal ARM Cortex-M4F; C, Python, WASM & Java cross-interop | **PASS** (`7/7` CI jobs) |
 | **Formal Protocol Proof (`ProVerif 2.05`)** | 882-line symbolic model ([`formal/ctai_envelope_v1.pv`](formal/ctai_envelope_v1.pv)) covering `k-1` KEM secrecy, downgrades, co-recipient tampering & streams | **PASS** (`16/16` true + `7/7` sanity) |
-| **Secret Division Scan (`Gate 3`)** | Release disassembly across `689` harness + `725` `ctai_ffi` symbols (Windows & Linux ELF) ensuring no CPU `div` on secrets | **PASS** (`0` owned / `0` unaudited) |
-| **Constant-Time Timing (`dudect`)** | Welch's *t*-test across 9 secret paths including anonymous `MultiRecip` vs. forged `[0u8; 32]` payloads | **PASS** (`9/9`, `\|t\| < 4.5`) |
+| **Secret Division Scan (`Gate 3`)** | Release disassembly across `750` harness + `827` `ctai_ffi` symbols (Windows & Linux ELF) ensuring no CPU `div` on secrets | **PASS** (`0` owned / `0` unaudited) |
+| **Constant-Time Timing (`dudect`)** | Welch's *t*-test across 12 secret paths including v0.3 Turbo AEADs (`0x0112`–`0x0114`) & anonymous `MultiRecip` | **PASS** (`12/12`, `max \|t\| = 2.407 < 4.5`) |
 | **Fault, Abuse & Supply Chain** | Synthetic signing bit-flips, policy/AAD abuse tests, and `cargo-deny` v2 (advisories, licenses, bans, sources) | **PASS** |
 | **External Audit & Linux Taint Runs** | Valgrind `TIMECOP` / `BINSEC/Rel` harnesses built ([`ci/`](ci/)); independent Tier-2 external audit scheduled before `v1.0` | **Tracked** ([checklist](docs/tier2-audit-checklist.md)) |
 
-### Envelope Latency & Wire Sizes (`1 KiB` payload, `--release`, `x86_64`)
+### Envelope & High-Frequency Latency (`1 KiB` payload, `--release`, `x86_64`)
 
-| Suite | Profile | Envelope Seal | Envelope Open | KEM Ciphertext | Signature Size |
-|---|---|---:|---:|---:|---:|
-| **`0x0102`** | `CTAI-Sovereign-Max-Frodo` *(Default)* | 12.88 ms | 23.21 ms | 23,340 B | 54,501 B |
-| **`0x0101`** | `CTAI-Sovereign-Max-HQC` *(Non-Lattice)* | 3.56 ms | 7.52 ms | 16,065 B | 34,437 B |
-| **`0x0103`** | `CTAI-Sovereign-Balanced` *(Non-MRAE)* | 3.62 ms | 7.27 ms | 16,041 B | 4,709 B |
-| **`0x0201`** | `CTAI-Interop-XWing` *(IETF)* | 92.5 µs | 186.8 µs | 1,134 B | 3,391 B |
-| **`0x0301`** | `CNSA-2.0-Strict` *(Opt-In)* | 32.2 µs | 99.5 µs | 1,576 B | 4,639 B |
+Full v0.3 before/after benchmarks, `0x05 SessionChannel`, `0x07 MerkleBatchSigned`, and `dudect` tables are documented in [`docs/benchmarks-v0.3.md`](docs/benchmarks-v0.3.md).
+
+| Suite / Protocol | Profile | One-Shot Seal | One-Shot Open *(Expanded)* | High-Frequency Throughput *(1 Core)* |
+|---|---|---:|---:|---:|
+| **`0x05` · `0x0114`** | `SessionChannel` (`AEGIS-256 + CTX-384`) | — | — | **`966k/s`** *(1 KiB)* · **`1.77M/s`** *(256 B)* |
+| **`0x05` · `0x0112`** | `SessionChannel` (`AES-GCM-SIV + Turbo RtC-384`, MRAE) | — | — | **`1.04M/s`** *(1 KiB, 1.06 GB/s)* · **`1.27M/s`** *(256 B)* |
+| **`0x07` · `0x0102`** | `MerkleBatchSigned` (`ML-DSA-87 + SLH-DSA-256f`, $B=4096$) | — | — | **`325k/s`** sign (`12.61 ms`/batch) · **`256k/s`** proof verify (`3.90 µs`) |
+| **`0x0102`** | `CTAI-Sovereign-Max-Frodo` *(Default)* | 2.14 ms | 2.02 ms *(1.27 ms cached $A$)* | `238k/s` (`0x05` 1 KiB) · `441k/s` *(256 B)* |
+| **`0x0101`** | `CTAI-Sovereign-Max-HQC` *(Non-Lattice)* | 2.64 ms | 4.63 ms | `535k/s` (`0x04` Stream 1 KiB) |
+| **`0x0103`** | `CTAI-Sovereign-Balanced` *(Non-MRAE)* | 2.85 ms | 4.06 ms | `308k/s` (`0x04` Stream 1 KiB) |
+| **`0x0201`** | `CTAI-Interop-XWing` *(IETF)* | 84.4 µs | 66.1 µs | `551k/s` (`0x04` Stream 1 KiB) |
+| **`0x0301`** | `CNSA-2.0-Strict` *(Opt-In)* | 28.8 µs | 28.0 µs | `864k/s` (`0x04` Stream 1 KiB) |
 
 <details>
-<summary><strong>Detailed primitive timings (KEM Encap/Decap &amp; Sign/Verify)</strong></summary>
+<summary><strong>Detailed primitive timings (KEM Encap/Decap &amp; Sign/Verify — v0.3 SIMD + Multi-Core)</strong></summary>
 
-Full methodology and hardware details are documented in [`docs/benchmarks-v0.1.md`](docs/benchmarks-v0.1.md).
+Full methodology, before/after speedup ratios (up to `23×` on one-shot FrodoKEM/SLH-DSA and `>10,000×` via `0x05`/`0x07`), and `dudect` stats are in [`docs/benchmarks-v0.3.md`](docs/benchmarks-v0.3.md) (baseline preserved in [`docs/benchmarks-v0.1.md`](docs/benchmarks-v0.1.md)).
 
-| Suite | KEM Encap | KEM Decap | Sign *(with verify-after-sign)* | Verify |
+| Suite | KEM Encap | KEM Decap *(Expanded)* | Sign *(Prepared, w/ verify-after-sign)* | Verify |
 |---|---:|---:|---:|---:|
-| **`0x0102`** | 8.74 ms | 16.44 ms | 144.60 ms | 3.83 ms |
-| **`0x0101`** | 3.85 ms | 6.23 ms | 1,232.47 ms | 1.67 ms |
-| **`0x0103`** | 2.94 ms | 5.27 ms | 0.60 ms | 0.12 ms |
-| **`0x0201`** | 84.8 µs | 122.7 µs | 0.57 ms | 0.09 ms |
-| **`0x0301`** | 24.8 µs | 58.9 µs | 0.48 ms | 0.09 ms |
+| **`0x0102`** | 1.95 ms | 1.86 ms *(1.27 ms cached $A$)* | **9.65 ms** *(down from 144.6 ms)* | 1.77 ms |
+| **`0x0101`** | 2.99 ms | 3.81 ms | **63.59 ms** *(down from 1,232.5 ms)* | 0.80 ms |
+| **`0x0103`** | 2.58 ms | 4.76 ms | 0.34 ms | 0.13 ms |
+| **`0x0201`** | 76.2 µs | 60.8 µs | 0.29 ms | 0.09 ms |
+| **`0x0301`** | 27.3 µs | 22.1 µs | 0.28 ms | 0.09 ms |
 
 </details>
 
@@ -459,7 +468,7 @@ CTQC/
 | [`SPEC.md`](SPEC.md) | Complete wire-format, combiner, AEAD, DRBG, and API specification |
 | [`CAPABILITY-MAP.md`](CAPABILITY-MAP.md) | Crate-by-crate architecture and capability boundaries |
 | [`docs/decisions/`](docs/decisions/) | Architecture Decision Records (`ADR-001` through `ADR-005`) |
-| [`docs/benchmarks-v0.1.md`](docs/benchmarks-v0.1.md) | Full benchmarks, `dudect` stats, and 6-gate verification log |
+| [`docs/benchmarks-v0.3.md`](docs/benchmarks-v0.3.md) | v0.3 high-frequency benchmarks (`0x05`/`0x07`, SIMD/multi-core speedups), 12-class `dudect` & 6-gate log ([v0.1 baseline](docs/benchmarks-v0.1.md)) |
 | [`docs/tier2-audit-checklist.md`](docs/tier2-audit-checklist.md) | Pre-v1.0 Tier-1 vs. Tier-2 external audit & FIPS 207 tracker |
 | [`formal/README.md`](formal/README.md) | ProVerif 2.05 symbolic verification model & modeling boundaries |
 | [`SECURITY.md`](SECURITY.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`CHANGELOG.md`](CHANGELOG.md) | Vulnerability disclosure, contributor guide, and release history |
