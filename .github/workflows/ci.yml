@@ -358,6 +358,11 @@ jobs:
           javac --release 22 -cp target/java-classes -d target/interop_ci target/interop_ci/CiInterop.java
           java --enable-native-access=ALL-UNNAMED -cp target/java-classes:target/interop_ci CiInterop
 
+      - name: Cross-Language Wire Interoperability (0x05 SessionChannel & 0x07 MerkleBatchSigned across Python <-> JS/WASM <-> Java FFM)
+        env:
+          PYTHONPATH: ${{ github.workspace }}/bindings/python
+        run: python3 ci/test_cross_lang_v03_interop.py
+
   cross-platform-smoke:
     name: Cross-Platform Build & FFI Smoke (${{ matrix.os }})
     strategy:

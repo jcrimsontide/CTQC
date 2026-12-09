@@ -36,7 +36,7 @@ export declare const RecipientMode: Readonly<{
 
 export type RecipientModeValue = (typeof RecipientMode)[keyof typeof RecipientMode];
 
-/** Wire envelope type identifiers (`0x01..0x04`). */
+/** Wire envelope type identifiers (`0x01..0x07`). */
 export declare const EnvelopeType: Readonly<{
   readonly SINGLE_RECIP: 0x01;
   readonly MULTI_RECIP: 0x02;
@@ -53,6 +53,10 @@ export declare const EnvelopeFlags: Readonly<{
   readonly NONE: 0x0000;
   readonly DETACHED_SIG: 0x0001;
   readonly ATTACHED_SIG: 0x0004;
+  readonly SESSION_KEY_PHASE: 0x0001;
+  readonly SESSION_HANDSHAKE: 0x0002;
+  readonly SESSION_REKEY: 0x0004;
+  readonly SESSION_HANDSHAKE_ACK: 0x0008;
 }>;
 
 /** Status codes matching `bindings/c/ctai.h` and Rust `CtaiError`. */
@@ -247,6 +251,90 @@ export interface HeaderInfo {
   keyEpoch: number;
 }
 
+export interface SessionInitiateOptions {
+  suiteId?: SuiteId;
+  suite?: SuiteId;
+  policy?: PolicyPreset;
+  minEpoch?: number;
+  /** Must be `false` or omitted (`0x05 SessionChannel` has no sender signature; `true` fails closed with `POLICY_VIOLATION`). */
+  requireSenderSignature?: boolean;
+  responderEk: Uint8Array;
+  aad?: ByteInput | null;
+}
+
+export interface SessionInitiateResult {
+  pending: SessionPending;
+  clientHello: Uint8Array;
+}
+
+export interface SessionAcceptExpandedOptions {
+  suiteId?: SuiteId;
+  suite?: SuiteId;
+  policy?: PolicyPreset;
+  minEpoch?: number;
+  /** Must be `false` or omitted (`0x05 SessionChannel` has no sender signature; `true` fails closed with `POLICY_VIOLATION`). */
+  requireSenderSignature?: boolean;
+  responderKey: ExpandedKemKey;
+  clientHello: Uint8Array;
+  aad?: ByteInput | null;
+}
+
+export interface SessionAcceptResult {
+  channel: SessionChannel;
+  serverHello: Uint8Array;
+}
+
+export interface SessionInitiatePqRekeyOptions {
+  policy?: PolicyPreset;
+  minEpoch?: number;
+  /** Must be `false` or omitted (`true` fails closed with `POLICY_VIOLATION`). */
+  requireSenderSignature?: boolean;
+  peerEk: Uint8Array;
+}
+
+export interface SessionInitiatePqRekeyResult {
+  pendingRekey: SessionPendingRekey;
+  rekeyWire: Uint8Array;
+}
+
+export interface SessionApplyPqRekeyExpandedOptions {
+  policy?: PolicyPreset;
+  minEpoch?: number;
+  /** Must be `false` or omitted (`true` fails closed with `POLICY_VIOLATION`). */
+  requireSenderSignature?: boolean;
+  ownKey: ExpandedKemKey;
+  rekeyWire: Uint8Array;
+}
+
+export interface SessionInfo {
+  suiteId: SuiteId;
+  pqRekeyEpoch: number;
+  txPhaseGeneration: number;
+  rxPhaseGeneration: number;
+}
+
+export interface MerkleSignBatchPreparedOptions {
+  suiteId?: SuiteId;
+  suite?: SuiteId;
+  policy?: PolicyPreset;
+  minEpoch?: number;
+  requireSenderSignature?: boolean;
+  signerKey: PreparedSigKey;
+  messages: ReadonlyArray<ByteInput>;
+  aad?: ByteInput | null;
+}
+
+export interface MerkleVerifyHeaderOptions {
+  suiteId?: SuiteId;
+  suite?: SuiteId;
+  policy?: PolicyPreset;
+  minEpoch?: number;
+  requireSenderSignature?: boolean;
+  senderVk: Uint8Array;
+  headerWire: Uint8Array;
+  aad?: ByteInput | null;
+}
+
 /**
  * Conditional `[Symbol.dispose]()` support when `Symbol.dispose` (`ESNext.Disposable`)
  * is enabled in the consumer's TypeScript `lib`, while staying compatible with standard
@@ -303,6 +391,73 @@ export type PreparedSigKey = {
   close(): void;
 } & MaybeDisposable;
 
+/**
+ * Half-open Flight 1 initiator handle for `0x05 SessionChannel`.
+ *
+ * Also implements `[Symbol.dispose]()` (or `Symbol.for('Symbol.dispose')` fallback)
+ * at runtime for Explicit Resource Management (`using`).
+ */
+export type SessionPending = {
+  finish(serverHello: Uint8Array): SessionChannel;
+  close(): void;
+} & MaybeDisposable;
+
+/**
+ * Pending async Triple-Hedge PQ PCS rekey handle for `0x05 SessionChannel`.
+ *
+ * Also implements `[Symbol.dispose]()` (or `Symbol.for('Symbol.dispose')` fallback)
+ * at runtime for Explicit Resource Management (`using`).
+ */
+export type SessionPendingRekey = {
+  close(): void;
+} & MaybeDisposable;
+
+/**
+ * Bidirectional high-frequency post-quantum `0x05 SessionChannel`.
+ *
+ * Also implements `[Symbol.dispose]()` (or `Symbol.for('Symbol.dispose')` fallback)
+ * at runtime for Explicit Resource Management (`using`).
+ */
+export type SessionChannel = {
+  setKeyPhaseLimit(limit: number | bigint): void;
+  frameWireLen(plaintextLen: number): number;
+  sealFrame(plaintext: ByteInput): Uint8Array;
+  sealFrameInto(plaintext: ByteInput, outBuf: Uint8Array): number;
+  openFrame(frame: Uint8Array): Uint8Array;
+  openFrameInto(frame: Uint8Array, outBuf: Uint8Array): number;
+  initiatePqRekey(options: SessionInitiatePqRekeyOptions): SessionInitiatePqRekeyResult;
+  applyPqRekeyExpanded(options: SessionApplyPqRekeyExpandedOptions): void;
+  activatePqRekey(pendingRekey: SessionPendingRekey): void;
+  cancelPendingPqRekey(): void;
+  info(): SessionInfo;
+  close(): void;
+} & MaybeDisposable;
+
+/**
+ * Signed `0x07 MerkleBatchSigned` batch handle enabling `$O(\log_2 N)$` proof extraction.
+ *
+ * Also implements `[Symbol.dispose]()` (or `Symbol.for('Symbol.dispose')` fallback)
+ * at runtime for Explicit Resource Management (`using`).
+ */
+export type MerkleBatch = {
+  headerWire(): Uint8Array;
+  leafCount(): number;
+  extractProof(index: number): Uint8Array;
+  close(): void;
+} & MaybeDisposable;
+
+/**
+ * Cryptographically authenticated `0x07 MerkleBatchSigned` root handle for `$O(\log_2 N)$`
+ * per-item inclusion proof verification.
+ *
+ * Also implements `[Symbol.dispose]()` (or `Symbol.for('Symbol.dispose')` fallback)
+ * at runtime for Explicit Resource Management (`using`).
+ */
+export type VerifiedMerkleRoot = {
+  verifyItemProof(message: ByteInput, proofWire: Uint8Array): void;
+  close(): void;
+} & MaybeDisposable;
+
 export interface CtaiClient {
   readonly version: string;
   kemKeygen(options?: KeygenOptions): KemKeypair;
@@ -323,6 +478,10 @@ export interface CtaiClient {
   createStreamSealer(options: StreamSealerOptions): StreamSealer;
   createStreamOpener(options: StreamOpenerOptions): StreamOpener;
   streamOpenerNewExpanded(options: StreamOpenerExpandedOptions): StreamOpener;
+  sessionInitiate(options: SessionInitiateOptions): SessionInitiateResult;
+  sessionAcceptExpanded(options: SessionAcceptExpandedOptions): SessionAcceptResult;
+  merkleSignBatchPrepared(options: MerkleSignBatchPreparedOptions): MerkleBatch;
+  merkleVerifyHeader(options: MerkleVerifyHeaderOptions): VerifiedMerkleRoot;
   inspectHeader(envelope: Uint8Array): HeaderInfo;
 }
 

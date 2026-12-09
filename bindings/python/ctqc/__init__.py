@@ -7,6 +7,8 @@ Zero-dependency ctypes bindings around the Rust ``ctai-ffi`` C ABI:
 * ``0x02 MultiRecip`` broadcast (``multi_seal`` / ``multi_open``)
 * ``0x03 Signed`` attached & detached signatures (``sign`` / ``verify``)
 * ``0x04 StreamChunk`` stateful streaming AEAD (``StreamSealer`` / ``StreamOpener``)
+* ``0x05 SessionChannel`` 1-RTT bidirectional PQ session channel (``SessionChannel`` / ``SessionPending`` / ``SessionPendingRekey``)
+* ``0x07 MerkleBatchSigned`` blinded RFC 9162 Merkle-batched dual-PQC signatures (``MerkleBatch`` / ``VerifiedMerkleRoot``)
 * Cleartext header metadata inspection (``inspect_header``)
 """
 
@@ -16,7 +18,7 @@ import ctypes
 import threading
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import Any, Callable, Dict, Iterable, Optional, Type, Union
+from typing import Any, Callable, Dict, Iterable, Optional, Sequence, Type, Union
 
 from ._ffi import (
     CTAI_ENV_MERKLE_BATCH_SIGNED,
@@ -39,6 +41,8 @@ from ._ffi import (
     CTAI_ERR_STREAM_STATE_VIOLATION,
     CTAI_FLAG_ATTACHED_SIG,
     CTAI_FLAG_DETACHED_SIG,
+    CTAI_MAX_MERKLE_AGGREGATE_BYTES,
+    CTAI_MAX_MERKLE_BATCH_LEAVES,
     CTAI_OK,
     CTAI_POLICY_CNSA2_STRICT_OPT_IN,
     CTAI_POLICY_INTEROP_XWING,
@@ -49,6 +53,8 @@ from ._ffi import (
     CTAI_RECIPIENT_ANONYMOUS,
     CTAI_RECIPIENT_ROUTING_HINT,
     CTAI_SEED_BYTES,
+    CTAI_SESSION_KEY_PHASE_MAX,
+    CTAI_SESSION_KEY_PHASE_MIN,
     CTAI_SUITE_CNSA2_STRICT,
     CTAI_SUITE_DEFAULT,
     CTAI_SUITE_INTEROP_XWING,
@@ -64,13 +70,19 @@ from ._ffi import (
     CtaiByteSlice,
     CtaiExpandedKemKeyHandle,
     CtaiHeaderInfo,
+    CtaiMerkleBatchHandle,
+    CtaiMerkleVerifiedRootHandle,
     CtaiPolicy,
     CtaiPreparedSigKeyHandle,
+    CtaiSessionChannelHandle,
+    CtaiSessionPendingHandle,
+    CtaiSessionPendingRekeyHandle,
     CtaiStreamOpenerHandle,
     CtaiStreamSealerHandle,
     EMPTY_SLICE_SENTINEL_PTR,
     ExclusiveOutBuffer,
     WritableBufferLike,
+    _WipeableCBuffer,
     buffer_to_bytes,
     get_lib,
     status_message_from_lib,
@@ -82,6 +94,10 @@ from ._ffi import (
 # ---------------------------------------------------------------------------
 
 SEED_BYTES: int = CTAI_SEED_BYTES
+SESSION_KEY_PHASE_MIN: int = CTAI_SESSION_KEY_PHASE_MIN
+SESSION_KEY_PHASE_MAX: int = CTAI_SESSION_KEY_PHASE_MAX
+MAX_MERKLE_BATCH_LEAVES: int = CTAI_MAX_MERKLE_BATCH_LEAVES
+MAX_MERKLE_AGGREGATE_BYTES: int = CTAI_MAX_MERKLE_AGGREGATE_BYTES
 FLAG_NONE: int = 0x0000
 FLAG_ATTACHED_SIG: int = CTAI_FLAG_ATTACHED_SIG
 FLAG_DETACHED_SIG: int = CTAI_FLAG_DETACHED_SIG
@@ -122,7 +138,7 @@ class RecipientMode(IntEnum):
 
 
 class EnvelopeType(IntEnum):
-    """Wire envelope type identifiers (``0x01..0x04``)."""
+    """Wire envelope type identifiers (``0x01..0x05``, ``0x07``)."""
 
     SINGLE_RECIP = CTAI_ENV_SINGLE_RECIP
     MULTI_RECIP = CTAI_ENV_MULTI_RECIP
@@ -219,6 +235,11 @@ class BufferTooSmallError(CtaiError):
     ) -> None:
         self.required_len: Optional[int] = required_len
         super().__init__(status_code, message)
+
+    @property
+    def required_length(self) -> Optional[int]:
+        """Alias for :attr:`required_len`."""
+        return self.required_len
 
 
 _ERROR_MAP: Dict[int, Type[CtaiError]] = {
@@ -1684,7 +1705,7 @@ def _collect_batch_items(
 
 
 def _build_byte_slices(
-    items: list[Any],
+    items: Sequence[Any],
     *,
     name: str,
     scope: CArgScope,
@@ -1902,6 +1923,904 @@ def inspect_header(envelope: BufferLike) -> HeaderInfo:
         )
 
 
+# ---------------------------------------------------------------------------
+# 0x05 Bidirectional Session Channel & 0x07 Merkle-Batched Signatures
+# ---------------------------------------------------------------------------
+
+
+class _OwnedHandle:
+    """Thread-safe native handle lifecycle container guarded by ``threading.RLock``."""
+
+    _lock: threading.RLock
+    _lib: ctypes.CDLL
+    _free_fn: Callable[[Any], None]
+    _handle: Optional[Any]
+
+    def __init__(self) -> None:
+        raise TypeError(
+            f"{type(self).__name__} cannot be instantiated directly; use its classmethod constructor"
+        )
+
+    @classmethod
+    def _from_handle(
+        cls,
+        handle: Any,
+        lib: ctypes.CDLL,
+        free_fn: Callable[[Any], None],
+    ) -> Any:
+        instance = cls.__new__(cls)
+        instance._lock = threading.RLock()
+        instance._lib = lib
+        instance._free_fn = free_fn
+        instance._handle = handle
+        return instance
+
+    @property
+    def closed(self) -> bool:
+        """Return ``True`` once the native handle has been released."""
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            return True
+        with lock:
+            return not self._handle
+
+    def close(self) -> None:
+        """Zeroize and release the native handle (idempotent, thread-safe)."""
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            return
+        with lock:
+            handle = getattr(self, "_handle", None)
+            free_fn = getattr(self, "_free_fn", None)
+            if handle and free_fn is not None:
+                self._handle = None
+                free_fn(handle)
+
+    def __enter__(self) -> Any:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}(closed={self.closed})"
+
+
+@dataclass(frozen=True)
+class SessionInfo:
+    """Live metadata snapshot returned by :meth:`SessionChannel.info`."""
+
+    suite_id: Union[Suite, int]
+    pq_rekey_epoch: int
+    tx_phase_generation: int
+    rx_phase_generation: int
+
+
+class SessionPending(_OwnedHandle):
+    """Half-open ``0x05 SessionChannel`` initiator handshake handle."""
+
+    def finish(self, server_hello: BufferLike) -> SessionChannel:
+        """Authenticate Flight 2 (``server_hello``) and return the active :class:`SessionChannel`.
+
+        Consumes and frees this pending handle regardless of whether authentication succeeds.
+        """
+        with self._lock:
+            if not self._handle:
+                raise StreamStateViolationError(
+                    CTAI_ERR_STREAM_STATE_VIOLATION,
+                    "session pending handle is closed",
+                )
+            with CArgScope() as scope:
+                sh_ptr, sh_len, sh_ka = to_c_bytes(server_hello, name="server_hello")
+                scope.track(sh_ka)
+                out_channel = ctypes.POINTER(CtaiSessionChannelHandle)()
+                owned_channel: Optional[Any] = None
+                try:
+                    try:
+                        status = self._lib.ctai_session_finish_initiator(
+                            self._handle,
+                            sh_ptr,
+                            sh_len,
+                            ctypes.byref(out_channel),
+                        )
+                        if status == CTAI_OK:
+                            owned_channel = out_channel
+                    finally:
+                        self.close()
+                    _check_status(self._lib, status)
+                    channel = SessionChannel._from_handle(
+                        owned_channel,
+                        self._lib,
+                        self._lib.ctai_session_channel_free,
+                    )
+                    owned_channel = None
+                    return channel
+                except BaseException:
+                    if owned_channel:
+                        self._lib.ctai_session_channel_free(owned_channel)
+                    raise
+
+    def __enter__(self) -> SessionPending:
+        return self
+
+
+class SessionPendingRekey(_OwnedHandle):
+    """Pending initiator-owned PQ PCS rekey handle for :class:`SessionChannel`."""
+
+    def __enter__(self) -> SessionPendingRekey:
+        return self
+
+
+class SessionChannel(_OwnedHandle):
+    """Bidirectional ``0x05 SessionChannel`` with Key Phase rotation and async PQ PCS rekey."""
+
+    @classmethod
+    def initiate(
+        cls,
+        responder_ek: BufferLike,
+        *,
+        suite_id: int = Suite.DEFAULT,
+        policy: Optional[Policy] = None,
+        aad: Optional[BufferLike] = b"",
+    ) -> tuple[SessionPending, bytes]:
+        """Initiate Flight 1 of a 1-RTT ``0x05 SessionChannel`` handshake."""
+        lib = get_lib()
+        suite_u16 = _validate_uint(suite_id, bits=16, name="suite_id")
+        c_policy = _to_c_policy(policy)
+
+        with CArgScope() as scope:
+            ek_ptr, ek_len, ek_ka = to_c_bytes(
+                responder_ek,
+                name="responder_ek",
+                empty_as_non_null=True,
+            )
+            scope.track(ek_ka)
+            aad_ptr, aad_len, aad_ka = to_c_bytes(aad, name="aad", allow_none=True)
+            scope.track(aad_ka)
+
+            out_pending = ctypes.POINTER(CtaiSessionPendingHandle)()
+            out_client_hello = CtaiBuffer()
+            owned_pending: Optional[Any] = None
+            try:
+                status = lib.ctai_session_initiate(
+                    suite_u16,
+                    ctypes.byref(c_policy),
+                    ek_ptr,
+                    ek_len,
+                    aad_ptr,
+                    aad_len,
+                    ctypes.byref(out_pending),
+                    ctypes.byref(out_client_hello),
+                )
+                _check_status(lib, status)
+                owned_pending = out_pending
+                client_hello = buffer_to_bytes(out_client_hello)
+                pending = SessionPending._from_handle(
+                    owned_pending,
+                    lib,
+                    lib.ctai_session_pending_free,
+                )
+                owned_pending = None
+                return pending, client_hello
+            except BaseException:
+                if owned_pending:
+                    lib.ctai_session_pending_free(owned_pending)
+                raise
+            finally:
+                lib.ctai_buffer_free(ctypes.byref(out_client_hello))
+
+    @classmethod
+    def accept_expanded(
+        cls,
+        responder_key: ExpandedKemKey,
+        client_hello: BufferLike,
+        *,
+        suite_id: Optional[int] = None,
+        policy: Optional[Policy] = None,
+        aad: Optional[BufferLike] = b"",
+    ) -> tuple[SessionChannel, bytes]:
+        """Accept Flight 1 (``client_hello``) using a cached :class:`ExpandedKemKey`."""
+        if not isinstance(responder_key, ExpandedKemKey):
+            raise TypeError(
+                f"responder_key must be an ExpandedKemKey, got {type(responder_key).__name__}"
+            )
+        lib = get_lib()
+        resolved_suite = responder_key.suite_id if suite_id is None else suite_id
+        suite_u16 = _validate_uint(resolved_suite, bits=16, name="suite_id")
+        c_policy = _to_c_policy(policy)
+
+        owned_channel: Optional[Any] = None
+        try:
+            key_handle = responder_key._acquire_handle()
+            try:
+                with CArgScope() as scope:
+                    ch_ptr, ch_len, ch_ka = to_c_bytes(client_hello, name="client_hello")
+                    scope.track(ch_ka)
+                    aad_ptr, aad_len, aad_ka = to_c_bytes(aad, name="aad", allow_none=True)
+                    scope.track(aad_ka)
+
+                    out_channel = ctypes.POINTER(CtaiSessionChannelHandle)()
+                    out_server_hello = CtaiBuffer()
+                    try:
+                        status = lib.ctai_session_accept_expanded(
+                            suite_u16,
+                            ctypes.byref(c_policy),
+                            key_handle,
+                            ch_ptr,
+                            ch_len,
+                            aad_ptr,
+                            aad_len,
+                            ctypes.byref(out_channel),
+                            ctypes.byref(out_server_hello),
+                        )
+                        _check_status(lib, status)
+                        owned_channel = out_channel
+                        server_hello = buffer_to_bytes(out_server_hello)
+                    finally:
+                        lib.ctai_buffer_free(ctypes.byref(out_server_hello))
+            finally:
+                responder_key._release_handle()
+
+            channel = cls._from_handle(owned_channel, lib, lib.ctai_session_channel_free)
+            owned_channel = None
+            return channel, server_hello
+        except BaseException:
+            if owned_channel:
+                lib.ctai_session_channel_free(owned_channel)
+            raise
+
+    def set_key_phase_limit(self, limit: int) -> None:
+        """Configure the symmetric Key Phase rotation threshold (``64..=1,048,576`` frames)."""
+        limit_u64 = _validate_uint(limit, bits=64, name="limit")
+        with self._lock:
+            if not self._handle:
+                raise StreamStateViolationError(
+                    CTAI_ERR_STREAM_STATE_VIOLATION,
+                    "session channel is closed",
+                )
+            status = self._lib.ctai_session_set_key_phase_limit(self._handle, limit_u64)
+            _check_status(self._lib, status)
+
+    def frame_wire_len(self, plaintext_len: int) -> int:
+        """Return the exact wire byte length produced when sealing ``plaintext_len`` bytes."""
+        pt_len = _validate_uint(
+            plaintext_len,
+            bits=ctypes.sizeof(ctypes.c_size_t) * 8,
+            name="plaintext_len",
+        )
+        with self._lock:
+            if not self._handle:
+                raise StreamStateViolationError(
+                    CTAI_ERR_STREAM_STATE_VIOLATION,
+                    "session channel is closed",
+                )
+            out_wire_len = ctypes.c_size_t(0)
+            status = self._lib.ctai_session_frame_wire_len(
+                self._handle,
+                pt_len,
+                ctypes.byref(out_wire_len),
+            )
+            _check_status(self._lib, status)
+            return int(out_wire_len.value)
+
+    def seal_frame_into(self, plaintext: BufferLike, out_buf: WritableBufferLike) -> int:
+        """Seal ``plaintext`` directly into ``out_buf``, returning written byte length."""
+        with self._lock:
+            if not self._handle:
+                raise StreamStateViolationError(
+                    CTAI_ERR_STREAM_STATE_VIOLATION,
+                    "session channel is closed",
+                )
+            with CArgScope() as scope, ExclusiveOutBuffer(out_buf, name="out_buf") as out:
+                pt_ptr, pt_len, pt_ka = to_c_bytes(plaintext, name="plaintext")
+                scope.track(pt_ka)
+                out_written = ctypes.c_size_t(0)
+                status = self._lib.ctai_session_seal_frame_into(
+                    self._handle,
+                    pt_ptr,
+                    pt_len,
+                    out.ptr,
+                    out.cap,
+                    ctypes.byref(out_written),
+                )
+                written = int(out_written.value)
+                if status == CTAI_OK:
+                    out.commit(written)
+            if status == CTAI_ERR_BUFFER_TOO_SMALL:
+                raise BufferTooSmallError(
+                    CTAI_ERR_BUFFER_TOO_SMALL,
+                    status_message_from_lib(self._lib, status),
+                    required_len=written,
+                )
+            _check_status(self._lib, status)
+            return written
+
+    def seal_frame(self, plaintext: BufferLike) -> bytes:
+        """Seal ``plaintext`` into a newly allocated ``0x05 SessionChannel`` frame."""
+        with self._lock:
+            if not self._handle:
+                raise StreamStateViolationError(
+                    CTAI_ERR_STREAM_STATE_VIOLATION,
+                    "session channel is closed",
+                )
+            with CArgScope() as scope:
+                pt_ptr, pt_len, pt_ka = to_c_bytes(plaintext, name="plaintext")
+                scope.track(pt_ka)
+                wire_len = ctypes.c_size_t(0)
+                status = self._lib.ctai_session_frame_wire_len(
+                    self._handle,
+                    pt_len,
+                    ctypes.byref(wire_len),
+                )
+                _check_status(self._lib, status)
+                cap = int(wire_len.value)
+                buf = (ctypes.c_uint8 * cap)()
+                scratch = _WipeableCBuffer(buf, cap)
+                scope.track(scratch)
+                out_ptr = (
+                    ctypes.cast(ctypes.addressof(buf), ctypes.POINTER(ctypes.c_uint8))
+                    if cap > 0
+                    else None
+                )
+                out_written = ctypes.c_size_t(0)
+                status = self._lib.ctai_session_seal_frame_into(
+                    self._handle,
+                    pt_ptr,
+                    pt_len,
+                    out_ptr,
+                    cap,
+                    ctypes.byref(out_written),
+                )
+                _check_status(self._lib, status)
+                written = int(out_written.value)
+                return ctypes.string_at(out_ptr, written) if written > 0 else b""
+
+    def open_frame_into(self, frame: BufferLike, out_buf: WritableBufferLike) -> int:
+        """Authenticate and decrypt ``frame`` into ``out_buf`` without provisional leakage."""
+        with self._lock:
+            if not self._handle:
+                raise StreamStateViolationError(
+                    CTAI_ERR_STREAM_STATE_VIOLATION,
+                    "session channel is closed",
+                )
+            with CArgScope() as scope, ExclusiveOutBuffer(out_buf, name="out_buf") as out:
+                frame_ptr, frame_len, frame_ka = to_c_bytes(frame, name="frame")
+                scope.track(frame_ka)
+                out_written = ctypes.c_size_t(0)
+                status = self._lib.ctai_session_open_frame_into(
+                    self._handle,
+                    frame_ptr,
+                    frame_len,
+                    out.ptr,
+                    out.cap,
+                    ctypes.byref(out_written),
+                )
+                written = int(out_written.value)
+                if status == CTAI_OK:
+                    out.commit(written)
+            if status == CTAI_ERR_BUFFER_TOO_SMALL:
+                raise BufferTooSmallError(
+                    CTAI_ERR_BUFFER_TOO_SMALL,
+                    status_message_from_lib(self._lib, status),
+                    required_len=written,
+                )
+            _check_status(self._lib, status)
+            return written
+
+    def open_frame(self, frame: BufferLike) -> bytes:
+        """Authenticate and decrypt a ``0x05 SessionChannel`` frame, returning plaintext bytes."""
+        with self._lock:
+            if not self._handle:
+                raise StreamStateViolationError(
+                    CTAI_ERR_STREAM_STATE_VIOLATION,
+                    "session channel is closed",
+                )
+            with CArgScope() as scope:
+                frame_ptr, frame_len, frame_ka = to_c_bytes(frame, name="frame")
+                scope.track(frame_ka)
+                out_written = ctypes.c_size_t(0)
+                status = self._lib.ctai_session_open_frame_into(
+                    self._handle,
+                    frame_ptr,
+                    frame_len,
+                    None,
+                    0,
+                    ctypes.byref(out_written),
+                )
+                if status == CTAI_OK:
+                    return b""
+                if status != CTAI_ERR_BUFFER_TOO_SMALL:
+                    _check_status(self._lib, status)
+                required = int(out_written.value)
+                buf = (ctypes.c_uint8 * required)()
+                scratch = _WipeableCBuffer(buf, required)
+                scope.track(scratch)
+                out_ptr = ctypes.cast(ctypes.addressof(buf), ctypes.POINTER(ctypes.c_uint8))
+                out_written.value = 0
+                status = self._lib.ctai_session_open_frame_into(
+                    self._handle,
+                    frame_ptr,
+                    frame_len,
+                    out_ptr,
+                    required,
+                    ctypes.byref(out_written),
+                )
+                _check_status(self._lib, status)
+                written = int(out_written.value)
+                return ctypes.string_at(out_ptr, written) if written > 0 else b""
+
+    def initiate_pq_rekey(
+        self,
+        peer_ek: BufferLike,
+        *,
+        policy: Optional[Policy] = None,
+    ) -> tuple[SessionPendingRekey, bytes]:
+        """Initiate an initiator-owned single-flight async PQ PCS rekey."""
+        c_policy = _to_c_policy(policy)
+        with self._lock:
+            if not self._handle:
+                raise StreamStateViolationError(
+                    CTAI_ERR_STREAM_STATE_VIOLATION,
+                    "session channel is closed",
+                )
+            with CArgScope() as scope:
+                ek_ptr, ek_len, ek_ka = to_c_bytes(
+                    peer_ek,
+                    name="peer_ek",
+                    empty_as_non_null=True,
+                )
+                scope.track(ek_ka)
+                out_pending_rekey = ctypes.POINTER(CtaiSessionPendingRekeyHandle)()
+                out_rekey_wire = CtaiBuffer()
+                owned_rekey: Optional[Any] = None
+                try:
+                    status = self._lib.ctai_session_initiate_pq_rekey(
+                        self._handle,
+                        ctypes.byref(c_policy),
+                        ek_ptr,
+                        ek_len,
+                        ctypes.byref(out_pending_rekey),
+                        ctypes.byref(out_rekey_wire),
+                    )
+                    _check_status(self._lib, status)
+                    owned_rekey = out_pending_rekey
+                    rekey_wire = buffer_to_bytes(out_rekey_wire)
+                    pending_rekey = SessionPendingRekey._from_handle(
+                        owned_rekey,
+                        self._lib,
+                        self._lib.ctai_session_pending_rekey_free,
+                    )
+                    owned_rekey = None
+                    return pending_rekey, rekey_wire
+                except BaseException:
+                    if owned_rekey:
+                        self._lib.ctai_session_pending_rekey_free(owned_rekey)
+                    raise
+                finally:
+                    self._lib.ctai_buffer_free(ctypes.byref(out_rekey_wire))
+
+    def apply_pq_rekey_expanded(
+        self,
+        own_key: ExpandedKemKey,
+        rekey_wire: BufferLike,
+        *,
+        policy: Optional[Policy] = None,
+    ) -> None:
+        """Apply an incoming ``0x05`` PQ PCS rekey control frame on the responder."""
+        if not isinstance(own_key, ExpandedKemKey):
+            raise TypeError(f"own_key must be an ExpandedKemKey, got {type(own_key).__name__}")
+        c_policy = _to_c_policy(policy)
+        with self._lock:
+            if not self._handle:
+                raise StreamStateViolationError(
+                    CTAI_ERR_STREAM_STATE_VIOLATION,
+                    "session channel is closed",
+                )
+            key_handle = own_key._acquire_handle()
+            try:
+                with CArgScope() as scope:
+                    wire_ptr, wire_len, wire_ka = to_c_bytes(rekey_wire, name="rekey_wire")
+                    scope.track(wire_ka)
+                    status = self._lib.ctai_session_apply_pq_rekey_expanded(
+                        self._handle,
+                        ctypes.byref(c_policy),
+                        key_handle,
+                        wire_ptr,
+                        wire_len,
+                    )
+                    _check_status(self._lib, status)
+            finally:
+                own_key._release_handle()
+
+    def activate_pq_rekey(self, pending_rekey: SessionPendingRekey) -> None:
+        """Atomically activate a prepared :class:`SessionPendingRekey` on the initiator."""
+        if not isinstance(pending_rekey, SessionPendingRekey):
+            raise TypeError(
+                f"pending_rekey must be a SessionPendingRekey, got {type(pending_rekey).__name__}"
+            )
+        with self._lock:
+            if not self._handle:
+                raise StreamStateViolationError(
+                    CTAI_ERR_STREAM_STATE_VIOLATION,
+                    "session channel is closed",
+                )
+            with pending_rekey._lock:
+                if not pending_rekey._handle:
+                    raise StreamStateViolationError(
+                        CTAI_ERR_STREAM_STATE_VIOLATION,
+                        "session pending rekey handle is closed",
+                    )
+                status = self._lib.ctai_session_activate_pq_rekey(
+                    self._handle,
+                    pending_rekey._handle,
+                )
+                # Rust takes inner state whenever suite matching succeeds (status != INVALID_ARGUMENT).
+                if status != CTAI_ERR_INVALID_ARGUMENT:
+                    pending_rekey.close()
+                _check_status(self._lib, status)
+
+    def cancel_pending_pq_rekey(self) -> None:
+        """Cancel an unactivated local PQ PCS rekey on the initiator."""
+        with self._lock:
+            if not self._handle:
+                raise StreamStateViolationError(
+                    CTAI_ERR_STREAM_STATE_VIOLATION,
+                    "session channel is closed",
+                )
+            status = self._lib.ctai_session_cancel_pending_pq_rekey(self._handle)
+            _check_status(self._lib, status)
+
+    def info(self) -> SessionInfo:
+        """Query live session metadata (suite, PQ rekey epoch, TX/RX phase generations)."""
+        with self._lock:
+            if not self._handle:
+                raise StreamStateViolationError(
+                    CTAI_ERR_STREAM_STATE_VIOLATION,
+                    "session channel is closed",
+                )
+            out_suite = ctypes.c_uint16(0)
+            out_epoch = ctypes.c_uint32(0)
+            out_tx = ctypes.c_uint64(0)
+            out_rx = ctypes.c_uint64(0)
+            status = self._lib.ctai_session_info(
+                self._handle,
+                ctypes.byref(out_suite),
+                ctypes.byref(out_epoch),
+                ctypes.byref(out_tx),
+                ctypes.byref(out_rx),
+            )
+            _check_status(self._lib, status)
+            return SessionInfo(
+                suite_id=_coerce_suite(int(out_suite.value)),
+                pq_rekey_epoch=int(out_epoch.value),
+                tx_phase_generation=int(out_tx.value),
+                rx_phase_generation=int(out_rx.value),
+            )
+
+    @property
+    def suite_id(self) -> Union[Suite, int]:
+        """Active session suite identifier."""
+        return self.info().suite_id
+
+    @property
+    def pq_rekey_epoch(self) -> int:
+        """Current PQ PCS rekey epoch."""
+        return self.info().pq_rekey_epoch
+
+    @property
+    def tx_phase_generation(self) -> int:
+        """Current transmit symmetric Key Phase generation."""
+        return self.info().tx_phase_generation
+
+    @property
+    def rx_phase_generation(self) -> int:
+        """Current receive symmetric Key Phase generation."""
+        return self.info().rx_phase_generation
+
+    def __enter__(self) -> SessionChannel:
+        return self
+
+
+def _snapshot_merkle_messages(messages: Iterable[BufferLike]) -> tuple[bytes, ...]:
+    if isinstance(messages, (bytes, bytearray, memoryview, str)):
+        raise TypeError(f"messages must be an iterable of buffers, not {type(messages).__name__}")
+    collected: list[bytes] = []
+    agg_bytes = 0
+    for idx, item in enumerate(messages):
+        if len(collected) >= CTAI_MAX_MERKLE_BATCH_LEAVES:
+            raise InvalidArgumentError(
+                CTAI_ERR_INVALID_ARGUMENT,
+                f"messages count exceeds maximum ({CTAI_MAX_MERKLE_BATCH_LEAVES})",
+            )
+        if type(item) is bytes:
+            raw = item
+        elif isinstance(item, (bytes, bytearray)):
+            raw = bytes(item)
+        elif isinstance(item, memoryview):
+            raw = item.tobytes()
+        else:
+            raise TypeError(
+                f"messages[{idx}] must be bytes, bytearray, or memoryview, got {type(item).__name__}"
+            )
+        agg_bytes += len(raw)
+        if agg_bytes > CTAI_MAX_MERKLE_AGGREGATE_BYTES:
+            raise InvalidArgumentError(
+                CTAI_ERR_INVALID_ARGUMENT,
+                f"messages aggregate size exceeds maximum ({CTAI_MAX_MERKLE_AGGREGATE_BYTES} bytes)",
+            )
+        collected.append(raw)
+    return tuple(collected)
+
+
+class MerkleBatch(_OwnedHandle):
+    """Signed ``0x07 MerkleBatchSigned`` batch handle holding blinded inclusion proofs."""
+
+    @classmethod
+    def sign_prepared(
+        cls,
+        signer_key: PreparedSigKey,
+        messages: Iterable[BufferLike],
+        *,
+        suite_id: Optional[int] = None,
+        policy: Optional[Policy] = None,
+        aad: Optional[BufferLike] = b"",
+    ) -> MerkleBatch:
+        """Sign ``1..=65,536`` messages in a single blinded RFC 9162 Merkle batch."""
+        if not isinstance(signer_key, PreparedSigKey):
+            raise TypeError(
+                f"signer_key must be a PreparedSigKey, got {type(signer_key).__name__}"
+            )
+        lib = get_lib()
+        resolved_suite = signer_key.suite_id if suite_id is None else suite_id
+        suite_u16 = _validate_uint(resolved_suite, bits=16, name="suite_id")
+        c_policy = _to_c_policy(policy)
+        msg_tuple = _snapshot_merkle_messages(messages)
+        msg_count = len(msg_tuple)
+
+        owned_batch: Optional[Any] = None
+        try:
+            key_handle = signer_key._acquire_handle()
+            try:
+                with CArgScope() as scope:
+                    if msg_count > 0:
+                        slices_array: Any = _build_byte_slices(
+                            msg_tuple,
+                            name="messages",
+                            scope=scope,
+                        )
+                    else:
+                        slices_array = EMPTY_SLICE_SENTINEL_PTR
+                    aad_ptr, aad_len, aad_ka = to_c_bytes(aad, name="aad", allow_none=True)
+                    scope.track(aad_ka)
+
+                    out_batch = ctypes.POINTER(CtaiMerkleBatchHandle)()
+                    status = lib.ctai_merkle_sign_batch_prepared(
+                        suite_u16,
+                        ctypes.byref(c_policy),
+                        key_handle,
+                        slices_array,
+                        msg_count,
+                        aad_ptr,
+                        aad_len,
+                        ctypes.byref(out_batch),
+                    )
+                    _check_status(lib, status)
+                    owned_batch = out_batch
+            finally:
+                signer_key._release_handle()
+
+            batch = cls._from_handle(owned_batch, lib, lib.ctai_merkle_batch_free)
+            owned_batch = None
+            return batch
+        except BaseException:
+            if owned_batch:
+                lib.ctai_merkle_batch_free(owned_batch)
+            raise
+
+    def header_wire(self) -> bytes:
+        """Return the canonical signed ``0x07`` wire batch header."""
+        with self._lock:
+            if not self._handle:
+                raise RuntimeError("MerkleBatch is closed")
+            out_buf = CtaiBuffer()
+            try:
+                status = self._lib.ctai_merkle_batch_header(self._handle, ctypes.byref(out_buf))
+                _check_status(self._lib, status)
+                return buffer_to_bytes(out_buf)
+            finally:
+                self._lib.ctai_buffer_free(ctypes.byref(out_buf))
+
+    def leaf_count(self) -> int:
+        """Return the number of leaves signed in this Merkle batch."""
+        with self._lock:
+            if not self._handle:
+                raise RuntimeError("MerkleBatch is closed")
+            out_count = ctypes.c_size_t(0)
+            status = self._lib.ctai_merkle_batch_leaf_count(
+                self._handle,
+                ctypes.byref(out_count),
+            )
+            _check_status(self._lib, status)
+            return int(out_count.value)
+
+    def __len__(self) -> int:
+        return self.leaf_count()
+
+    def extract_proof(self, leaf_index: int) -> bytes:
+        """Extract the canonical ``O(log2 N)`` inclusion proof for ``leaf_index``."""
+        leaf_idx = _validate_uint(
+            leaf_index,
+            bits=ctypes.sizeof(ctypes.c_size_t) * 8,
+            name="leaf_index",
+        )
+        with self._lock:
+            if not self._handle:
+                raise RuntimeError("MerkleBatch is closed")
+            out_buf = CtaiBuffer()
+            try:
+                status = self._lib.ctai_merkle_batch_extract_proof(
+                    self._handle,
+                    leaf_idx,
+                    ctypes.byref(out_buf),
+                )
+                _check_status(self._lib, status)
+                return buffer_to_bytes(out_buf)
+            finally:
+                self._lib.ctai_buffer_free(ctypes.byref(out_buf))
+
+    def __enter__(self) -> MerkleBatch:
+        return self
+
+
+class VerifiedMerkleRoot(_OwnedHandle):
+    """Authenticated ``0x07 MerkleBatchSigned`` root handle for per-item proof verification."""
+
+    @classmethod
+    def verify_header(
+        cls,
+        sender_vk: BufferLike,
+        header_wire: BufferLike,
+        *,
+        suite_id: int = Suite.DEFAULT,
+        policy: Optional[Policy] = None,
+        aad: Optional[BufferLike] = b"",
+    ) -> VerifiedMerkleRoot:
+        """Authenticate a ``0x07`` Merkle batch header once against ``sender_vk`` and ``policy``."""
+        lib = get_lib()
+        suite_u16 = _validate_uint(suite_id, bits=16, name="suite_id")
+        c_policy = _to_c_policy(policy)
+
+        owned_root: Optional[Any] = None
+        try:
+            with CArgScope() as scope:
+                vk_ptr, vk_len, vk_ka = to_c_bytes(
+                    sender_vk,
+                    name="sender_vk",
+                    empty_as_non_null=True,
+                )
+                scope.track(vk_ka)
+                hdr_ptr, hdr_len, hdr_ka = to_c_bytes(header_wire, name="header_wire")
+                scope.track(hdr_ka)
+                aad_ptr, aad_len, aad_ka = to_c_bytes(aad, name="aad", allow_none=True)
+                scope.track(aad_ka)
+
+                out_root = ctypes.POINTER(CtaiMerkleVerifiedRootHandle)()
+                status = lib.ctai_merkle_verify_header(
+                    suite_u16,
+                    ctypes.byref(c_policy),
+                    vk_ptr,
+                    vk_len,
+                    hdr_ptr,
+                    hdr_len,
+                    aad_ptr,
+                    aad_len,
+                    ctypes.byref(out_root),
+                )
+                _check_status(lib, status)
+                owned_root = out_root
+
+            root = cls._from_handle(owned_root, lib, lib.ctai_merkle_verified_root_free)
+            owned_root = None
+            return root
+        except BaseException:
+            if owned_root:
+                lib.ctai_merkle_verified_root_free(owned_root)
+            raise
+
+    def verify_item_proof(self, message: BufferLike, proof_wire: BufferLike) -> None:
+        """Verify ``message`` against this authenticated Merkle root using ``proof_wire``."""
+        with self._lock:
+            if not self._handle:
+                raise RuntimeError("VerifiedMerkleRoot is closed")
+            with CArgScope() as scope:
+                msg_ptr, msg_len, msg_ka = to_c_bytes(message, name="message")
+                scope.track(msg_ka)
+                proof_ptr, proof_len, proof_ka = to_c_bytes(proof_wire, name="proof_wire")
+                scope.track(proof_ka)
+                status = self._lib.ctai_merkle_verify_item_proof(
+                    self._handle,
+                    msg_ptr,
+                    msg_len,
+                    proof_ptr,
+                    proof_len,
+                )
+                _check_status(self._lib, status)
+
+    def __enter__(self) -> VerifiedMerkleRoot:
+        return self
+
+
+def session_initiate(
+    responder_ek: BufferLike,
+    *,
+    suite_id: int = Suite.DEFAULT,
+    policy: Optional[Policy] = None,
+    aad: Optional[BufferLike] = b"",
+) -> tuple[SessionPending, bytes]:
+    """Initiate Flight 1 of a 1-RTT ``0x05 SessionChannel`` handshake."""
+    return SessionChannel.initiate(responder_ek, suite_id=suite_id, policy=policy, aad=aad)
+
+
+def session_accept_expanded(
+    responder_key: ExpandedKemKey,
+    client_hello: BufferLike,
+    *,
+    suite_id: Optional[int] = None,
+    policy: Optional[Policy] = None,
+    aad: Optional[BufferLike] = b"",
+) -> tuple[SessionChannel, bytes]:
+    """Accept Flight 1 of a ``0x05 SessionChannel`` handshake using a cached :class:`ExpandedKemKey`."""
+    return SessionChannel.accept_expanded(
+        responder_key,
+        client_hello,
+        suite_id=suite_id,
+        policy=policy,
+        aad=aad,
+    )
+
+
+def merkle_sign_batch_prepared(
+    signer_key: PreparedSigKey,
+    messages: Iterable[BufferLike],
+    *,
+    suite_id: Optional[int] = None,
+    policy: Optional[Policy] = None,
+    aad: Optional[BufferLike] = b"",
+) -> MerkleBatch:
+    """Sign a ``0x07 MerkleBatchSigned`` batch using a cached :class:`PreparedSigKey`."""
+    return MerkleBatch.sign_prepared(
+        signer_key,
+        messages,
+        suite_id=suite_id,
+        policy=policy,
+        aad=aad,
+    )
+
+
+def merkle_verify_header(
+    sender_vk: BufferLike,
+    header_wire: BufferLike,
+    *,
+    suite_id: int = Suite.DEFAULT,
+    policy: Optional[Policy] = None,
+    aad: Optional[BufferLike] = b"",
+) -> VerifiedMerkleRoot:
+    """Authenticate a ``0x07 MerkleBatchSigned`` header once and return :class:`VerifiedMerkleRoot`."""
+    return VerifiedMerkleRoot.verify_header(
+        sender_vk,
+        header_wire,
+        suite_id=suite_id,
+        policy=policy,
+        aad=aad,
+    )
+
+
 __all__ = [
     "AuthenticationFailedError",
     "BufferTooSmallError",
@@ -1919,7 +2838,10 @@ __all__ = [
     "InvalidKeyLengthError",
     "KemKeypair",
     "KeyEpochExpiredError",
+    "MAX_MERKLE_AGGREGATE_BYTES",
+    "MAX_MERKLE_BATCH_LEAVES",
     "MalformedHeaderError",
+    "MerkleBatch",
     "NullPointerError",
     "Policy",
     "PolicyPreset",
@@ -1927,15 +2849,24 @@ __all__ = [
     "PreparedSigKey",
     "RecipientMode",
     "SEED_BYTES",
+    "SESSION_KEY_PHASE_MAX",
+    "SESSION_KEY_PHASE_MIN",
+    "SessionChannel",
+    "SessionInfo",
+    "SessionPending",
+    "SessionPendingRekey",
     "SigKeypair",
     "StatusCode",
     "StreamOpener",
     "StreamSealer",
     "StreamStateViolationError",
     "Suite",
+    "VerifiedMerkleRoot",
     "expand_kem_key",
     "inspect_header",
     "kem_keygen",
+    "merkle_sign_batch_prepared",
+    "merkle_verify_header",
     "multi_open",
     "multi_open_expanded",
     "multi_seal",
@@ -1946,6 +2877,8 @@ __all__ = [
     "prepare_sig_key",
     "seal",
     "seal_prepared",
+    "session_accept_expanded",
+    "session_initiate",
     "sig_keygen",
     "sign",
     "sign_prepared",

@@ -11,6 +11,12 @@
  *      premature `finish()` rejected with `CTAI_ERR_STREAM_STATE_VIOLATION`).
  *   5. 0x0301 CNSA 2.0 rejected by default policy and accepted with explicit
  *      `CTAI_POLICY_CNSA2_STRICT_OPT_IN`.
+ *   6. 0x05 SessionChannel (0x0114 cached Matrix A): 1-RTT PQ KEM handshake,
+ *      zero-alloc frame seal/open with BUFFER_TOO_SMALL probe, 64-frame key-phase
+ *      rotation, and async Triple-Hedge PQ PCS rekey.
+ *   7. 0x07 MerkleBatchSigned (0x0102): blinded RFC 9162 Merkle batch signing
+ *      with prepared signing key, one-time header verification, O(log2 N)
+ *      per-item proof verification, and tampered-leaf rejection.
  */
 
 #include "ctai.h"
@@ -606,15 +612,372 @@ cleanup:
     return ok;
 }
 
+/* 6. 0x05 SessionChannel (0x0114 cached Matrix A): 1-RTT + Key Phase + PQ PCS rekey */
+static int demo_session_channel(void) {
+    int ok = 0;
+    uint8_t resp_sk[CTAI_SEED_BYTES] = {0};
+    CtaiBuffer resp_ek = {NULL, 0, 0};
+    CtaiExpandedKemKey *resp_dk = NULL;
+    CtaiSessionPending *pending = NULL;
+    CtaiBuffer client_hello = {NULL, 0, 0};
+    CtaiSessionChannel *resp_ch = NULL;
+    CtaiBuffer server_hello = {NULL, 0, 0};
+    CtaiSessionChannel *init_ch = NULL;
+    CtaiSessionPendingRekey *pending_rekey = NULL;
+    CtaiBuffer rekey_wire = {NULL, 0, 0};
+    uint8_t frame_buf[256] = {0};
+    uint8_t pt_buf[128] = {0};
+
+    const CtaiPolicy pol = {CTAI_POLICY_SOVEREIGN_STREAM_HFT, 1u, 0u, {0, 0, 0}};
+    const char *aad = "session:hft-aegis-v1";
+    const char *msg = "order-book-tick-42";
+    const char *reply = "ack-tick-42";
+    const char *post_rekey_msg = "post-pcs-rekey-frame";
+    size_t wire_len = 0u;
+    size_t probed = 0u;
+    size_t written = 0u;
+    size_t opened_len = 0u;
+    uint16_t suite_out = 0u;
+    uint32_t rekey_epoch = 0u;
+    uint64_t tx_gen = 0u;
+    uint64_t rx_gen = 0u;
+    uint64_t i = 0u;
+
+    if (!expect_status("session kem_keygen(0x0114)",
+                       ctai_kem_keygen(CTAI_SUITE_SOVEREIGN_STREAM_AEGIS, 1u, resp_sk, &resp_ek),
+                       CTAI_OK) ||
+        !expect_status("session expand_cached_matrix_a(0x0114)",
+                       ctai_kem_key_expand_cached_matrix_a(CTAI_SUITE_SOVEREIGN_STREAM_AEGIS,
+                                                           resp_sk,
+                                                           1u,
+                                                           &resp_dk),
+                       CTAI_OK)) {
+        goto cleanup;
+    }
+
+    if (!expect_status("ctai_session_initiate",
+                       ctai_session_initiate(CTAI_SUITE_SOVEREIGN_STREAM_AEGIS,
+                                             &pol,
+                                             resp_ek.ptr,
+                                             resp_ek.len,
+                                             (const uint8_t *)aad,
+                                             strlen(aad),
+                                             &pending,
+                                             &client_hello),
+                       CTAI_OK) ||
+        !expect_status("ctai_session_accept_expanded",
+                       ctai_session_accept_expanded(CTAI_SUITE_SOVEREIGN_STREAM_AEGIS,
+                                                    &pol,
+                                                    resp_dk,
+                                                    client_hello.ptr,
+                                                    client_hello.len,
+                                                    (const uint8_t *)aad,
+                                                    strlen(aad),
+                                                    &resp_ch,
+                                                    &server_hello),
+                       CTAI_OK) ||
+        !expect_status("ctai_session_finish_initiator",
+                       ctai_session_finish_initiator(pending,
+                                                     server_hello.ptr,
+                                                     server_hello.len,
+                                                     &init_ch),
+                       CTAI_OK)) {
+        goto cleanup;
+    }
+
+    if (!expect_status("ctai_session_set_key_phase_limit(64)",
+                       ctai_session_set_key_phase_limit(init_ch, CTAI_SESSION_KEY_PHASE_MIN),
+                       CTAI_OK) ||
+        !expect_status("ctai_session_frame_wire_len",
+                       ctai_session_frame_wire_len(init_ch, strlen(msg), &wire_len),
+                       CTAI_OK)) {
+        goto cleanup;
+    }
+    if (wire_len > sizeof(frame_buf)) {
+        fprintf(stderr, "[FAIL] unexpected frame wire_len\n");
+        goto cleanup;
+    }
+
+    /* Probe required wire length with (NULL, 0) */
+    if (!expect_status("ctai_session_seal_frame_into probe",
+                       ctai_session_seal_frame_into(init_ch,
+                                                    (const uint8_t *)msg,
+                                                    strlen(msg),
+                                                    NULL,
+                                                    0u,
+                                                    &probed),
+                       CTAI_ERR_BUFFER_TOO_SMALL) ||
+        probed != wire_len) {
+        fprintf(stderr, "[FAIL] session seal probe mismatch\n");
+        goto cleanup;
+    }
+
+    /* Send 65 frames to trigger symmetric Key Phase rotation 0 -> 1 */
+    for (i = 0u; i <= CTAI_SESSION_KEY_PHASE_MIN; ++i) {
+        if (!expect_status("ctai_session_seal_frame_into",
+                           ctai_session_seal_frame_into(init_ch,
+                                                        (const uint8_t *)msg,
+                                                        strlen(msg),
+                                                        frame_buf,
+                                                        sizeof(frame_buf),
+                                                        &written),
+                           CTAI_OK) ||
+            !expect_status("ctai_session_open_frame_into",
+                           ctai_session_open_frame_into(resp_ch,
+                                                        frame_buf,
+                                                        written,
+                                                        pt_buf,
+                                                        sizeof(pt_buf),
+                                                        &opened_len),
+                           CTAI_OK) ||
+            !expect_bytes_eq("session frame roundtrip", pt_buf, opened_len, msg)) {
+            goto cleanup;
+        }
+    }
+
+    /* Verify bidirectional responder -> initiator frame */
+    if (!expect_status("ctai_session_seal_frame_into (s2c)",
+                       ctai_session_seal_frame_into(resp_ch,
+                                                    (const uint8_t *)reply,
+                                                    strlen(reply),
+                                                    frame_buf,
+                                                    sizeof(frame_buf),
+                                                    &written),
+                       CTAI_OK) ||
+        !expect_status("ctai_session_open_frame_into (s2c)",
+                       ctai_session_open_frame_into(init_ch,
+                                                    frame_buf,
+                                                    written,
+                                                    pt_buf,
+                                                    sizeof(pt_buf),
+                                                    &opened_len),
+                       CTAI_OK) ||
+        !expect_bytes_eq("session s2c roundtrip", pt_buf, opened_len, reply)) {
+        goto cleanup;
+    }
+
+    if (!expect_status("ctai_session_info (init)",
+                       ctai_session_info(init_ch, &suite_out, &rekey_epoch, &tx_gen, NULL),
+                       CTAI_OK) ||
+        !expect_status("ctai_session_info (resp)",
+                       ctai_session_info(resp_ch, NULL, NULL, NULL, &rx_gen),
+                       CTAI_OK)) {
+        goto cleanup;
+    }
+    if (suite_out != CTAI_SUITE_SOVEREIGN_STREAM_AEGIS ||
+        rekey_epoch != 0u ||
+        tx_gen != 1u ||
+        rx_gen != 1u) {
+        fprintf(stderr, "[FAIL] unexpected session info after key-phase rotation\n");
+        goto cleanup;
+    }
+
+    /* Async Triple-Hedge PQ PCS rekey */
+    if (!expect_status("ctai_session_initiate_pq_rekey",
+                       ctai_session_initiate_pq_rekey(init_ch,
+                                                      &pol,
+                                                      resp_ek.ptr,
+                                                      resp_ek.len,
+                                                      &pending_rekey,
+                                                      &rekey_wire),
+                       CTAI_OK) ||
+        !expect_status("ctai_session_apply_pq_rekey_expanded",
+                       ctai_session_apply_pq_rekey_expanded(resp_ch,
+                                                            &pol,
+                                                            resp_dk,
+                                                            rekey_wire.ptr,
+                                                            rekey_wire.len),
+                       CTAI_OK) ||
+        !expect_status("ctai_session_activate_pq_rekey",
+                       ctai_session_activate_pq_rekey(init_ch, pending_rekey),
+                       CTAI_OK)) {
+        goto cleanup;
+    }
+
+    if (!expect_status("ctai_session_info (post-rekey)",
+                       ctai_session_info(init_ch, NULL, &rekey_epoch, NULL, NULL),
+                       CTAI_OK) ||
+        rekey_epoch != 1u) {
+        fprintf(stderr, "[FAIL] expected pq_rekey_epoch == 1\n");
+        goto cleanup;
+    }
+
+    if (!expect_status("seal post-rekey frame",
+                       ctai_session_seal_frame_into(init_ch,
+                                                    (const uint8_t *)post_rekey_msg,
+                                                    strlen(post_rekey_msg),
+                                                    frame_buf,
+                                                    sizeof(frame_buf),
+                                                    &written),
+                       CTAI_OK) ||
+        !expect_status("open post-rekey frame",
+                       ctai_session_open_frame_into(resp_ch,
+                                                    frame_buf,
+                                                    written,
+                                                    pt_buf,
+                                                    sizeof(pt_buf),
+                                                    &opened_len),
+                       CTAI_OK) ||
+        !expect_bytes_eq("post-rekey frame", pt_buf, opened_len, post_rekey_msg)) {
+        goto cleanup;
+    }
+
+    printf("[OK] 6. SessionChannel (0x05, 0x0114 cached Matrix A): 1-RTT + Key Phase + PQ PCS rekey\n");
+    ok = 1;
+
+cleanup:
+    ctai_buffer_free(&rekey_wire);
+    ctai_session_pending_rekey_free(pending_rekey);
+    ctai_session_channel_free(init_ch);
+    ctai_session_channel_free(resp_ch);
+    ctai_buffer_free(&server_hello);
+    ctai_buffer_free(&client_hello);
+    ctai_session_pending_free(pending);
+    ctai_kem_key_free(resp_dk);
+    ctai_buffer_free(&resp_ek);
+    secure_wipe(resp_sk, sizeof(resp_sk));
+    return ok;
+}
+
+/* 7. 0x07 MerkleBatchSigned (0x0102): batch sign + header verify + per-item proofs */
+static int demo_merkle_batch_signed(void) {
+    int ok = 0;
+    uint8_t signer_sk[CTAI_SEED_BYTES] = {0};
+    CtaiBuffer signer_vk = {NULL, 0, 0};
+    CtaiPreparedSigKey *prep_sig = NULL;
+    CtaiMerkleBatch *batch = NULL;
+    CtaiBuffer header = {NULL, 0, 0};
+    CtaiMerkleVerifiedRoot *verified_root = NULL;
+    CtaiBuffer proof = {NULL, 0, 0};
+    CtaiHeaderInfo info = {0};
+    size_t leaf_count = 0u;
+    size_t idx = 0u;
+
+    const CtaiPolicy pol = {CTAI_POLICY_SOVEREIGN_MAX, 1u, 0u, {0, 0, 0}};
+    const char *aad = "audit-log:batch-2026-001";
+    const char *tampered = "tx-tampered-payload";
+    const char *items[5] = {
+        "tx-001:transfer:100",
+        "tx-002:mint:250",
+        "tx-003:settle:75",
+        "tx-004:audit:checkpoint",
+        "tx-005:close:epoch"
+    };
+    CtaiByteSlice leaves[5];
+
+    for (idx = 0u; idx < 5u; ++idx) {
+        leaves[idx].ptr = (const uint8_t *)items[idx];
+        leaves[idx].len = strlen(items[idx]);
+    }
+
+    if (!expect_status("merkle sig_keygen(0x0102)",
+                       ctai_sig_keygen(CTAI_SUITE_DEFAULT, 2u, signer_sk, &signer_vk),
+                       CTAI_OK) ||
+        !expect_status("merkle sig_key_prepare(0x0102)",
+                       ctai_sig_key_prepare(CTAI_SUITE_DEFAULT, signer_sk, 2u, &prep_sig),
+                       CTAI_OK) ||
+        !expect_status("ctai_merkle_sign_batch_prepared",
+                       ctai_merkle_sign_batch_prepared(CTAI_SUITE_DEFAULT,
+                                                       &pol,
+                                                       prep_sig,
+                                                       leaves,
+                                                       5u,
+                                                       (const uint8_t *)aad,
+                                                       strlen(aad),
+                                                       &batch),
+                       CTAI_OK)) {
+        goto cleanup;
+    }
+
+    if (!expect_status("ctai_merkle_batch_leaf_count",
+                       ctai_merkle_batch_leaf_count(batch, &leaf_count),
+                       CTAI_OK) ||
+        leaf_count != 5u) {
+        fprintf(stderr, "[FAIL] unexpected Merkle leaf count\n");
+        goto cleanup;
+    }
+
+    if (!expect_status("ctai_merkle_batch_header",
+                       ctai_merkle_batch_header(batch, &header),
+                       CTAI_OK) ||
+        !expect_status("ctai_inspect_header(0x07)",
+                       ctai_inspect_header(header.ptr, header.len, &info),
+                       CTAI_OK)) {
+        goto cleanup;
+    }
+    if (info.suite_id != CTAI_SUITE_DEFAULT ||
+        info.envelope_type != CTAI_ENV_MERKLE_BATCH_SIGNED ||
+        info.key_epoch != 2u) {
+        fprintf(stderr, "[FAIL] unexpected MerkleBatchSigned header metadata\n");
+        goto cleanup;
+    }
+
+    if (!expect_status("ctai_merkle_verify_header",
+                       ctai_merkle_verify_header(CTAI_SUITE_DEFAULT,
+                                                 &pol,
+                                                 signer_vk.ptr,
+                                                 signer_vk.len,
+                                                 header.ptr,
+                                                 header.len,
+                                                 (const uint8_t *)aad,
+                                                 strlen(aad),
+                                                 &verified_root),
+                       CTAI_OK)) {
+        goto cleanup;
+    }
+
+    for (idx = 0u; idx < 5u; ++idx) {
+        ctai_buffer_free(&proof);
+        if (!expect_status("ctai_merkle_batch_extract_proof",
+                           ctai_merkle_batch_extract_proof(batch, idx, &proof),
+                           CTAI_OK) ||
+            !expect_status("ctai_merkle_verify_item_proof",
+                           ctai_merkle_verify_item_proof(verified_root,
+                                                         leaves[idx].ptr,
+                                                         leaves[idx].len,
+                                                         proof.ptr,
+                                                         proof.len),
+                           CTAI_OK)) {
+            goto cleanup;
+        }
+    }
+
+    /* Tampered leaf must fail with CTAI_ERR_AUTHENTICATION_FAILED */
+    if (!expect_status("ctai_merkle_verify_item_proof (tampered leaf)",
+                       ctai_merkle_verify_item_proof(verified_root,
+                                                     (const uint8_t *)tampered,
+                                                     strlen(tampered),
+                                                     proof.ptr,
+                                                     proof.len),
+                       CTAI_ERR_AUTHENTICATION_FAILED)) {
+        goto cleanup;
+    }
+
+    printf("[OK] 7. MerkleBatchSigned (0x07, 0x0102): 5-leaf batch + header + proofs + tamper rejected\n");
+    ok = 1;
+
+cleanup:
+    ctai_buffer_free(&proof);
+    ctai_merkle_verified_root_free(verified_root);
+    ctai_buffer_free(&header);
+    ctai_merkle_batch_free(batch);
+    ctai_sig_key_free(prep_sig);
+    ctai_buffer_free(&signer_vk);
+    secure_wipe(signer_sk, sizeof(signer_sk));
+    return ok;
+}
+
 int main(void) {
     printf("CTQC C FFI Quickstart (library v%s)\n", ctai_version());
     if (!demo_single_recipient_ste() ||
         !demo_multi_recipient_anonymous() ||
         !demo_detached_signature() ||
         !demo_streaming() ||
-        !demo_cnsa2_opt_in()) {
+        !demo_cnsa2_opt_in() ||
+        !demo_session_channel() ||
+        !demo_merkle_batch_signed()) {
         return EXIT_FAILURE;
     }
-    printf("All 5 CTQC C FFI demos passed cleanly.\n");
+    printf("All 7 CTQC C FFI demos passed cleanly.\n");
     return EXIT_SUCCESS;
 }

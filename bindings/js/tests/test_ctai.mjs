@@ -1999,4 +1999,577 @@ describe('CTQC WebAssembly SDK', async () => {
     exp.ctai_wasm_dealloc_zeroize(slots, 16);
     exp.ctai_wasm_dealloc_zeroize(seedPtr, 64);
   });
+
+  it('supports 0x05 SessionChannel across 0x0102, 0x0112, 0x0113, 0x0114, and 0x0201 with key-phase rotation, PQ PCS rekey, cancel, and tamper rejection', () => {
+    const matrix = [
+      { suiteId: Suite.SOVEREIGN_MAX_FRODO, policy: Policy.SOVEREIGN_MAX, name: '0x0102' },
+      { suiteId: Suite.SOVEREIGN_TURBO_MRAE, policy: Policy.SOVEREIGN_MAX, name: '0x0112' },
+      { suiteId: Suite.SOVEREIGN_TURBO_SW_MRAE, policy: Policy.SOVEREIGN_MAX, name: '0x0113' },
+      { suiteId: Suite.SOVEREIGN_STREAM_AEGIS, policy: Policy.SOVEREIGN_STREAM_HFT, name: '0x0114' },
+      { suiteId: Suite.INTEROP_XWING, policy: Policy.INTEROP_XWING, name: '0x0201' },
+    ];
+
+    for (const { suiteId, policy, name } of matrix) {
+      const resp = ctai.kemKeygen({ suite: suiteId, epoch: 4 });
+      const respExpanded = ctai.expandKemKey({
+        suite: suiteId,
+        epoch: 4,
+        seed: resp.seed,
+        cacheMatrixA: true,
+      });
+      const aad = `session-aad-${name}`;
+
+      try {
+        // requireSenderSignature: true fails closed with POLICY_VIOLATION
+        assertCtaiStatus(
+          () =>
+            ctai.sessionInitiate({
+              suiteId,
+              policy,
+              minEpoch: 4,
+              requireSenderSignature: true,
+              responderEk: resp.ek,
+              aad,
+            }),
+          Status.POLICY_VIOLATION,
+          `${name} sessionInitiate rejects requireSenderSignature`,
+        );
+
+        // Flight 1 & Flight 2 handshake
+        const { pending, clientHello } = ctai.sessionInitiate({
+          suiteId,
+          policy,
+          minEpoch: 4,
+          responderEk: resp.ek,
+          aad,
+        });
+        const chHdr = ctai.inspectHeader(clientHello);
+        assert.equal(chHdr.suite, suiteId);
+        assert.equal(chHdr.envelopeType, EnvelopeType.SESSION_CHANNEL);
+        assert.equal(chHdr.flags, EnvelopeFlags.SESSION_HANDSHAKE);
+        assert.equal(chHdr.keyEpoch, 4);
+
+        // Wrong AAD on accept causes initiator finish MAC check to fail
+        const wrongAccept = ctai.sessionAcceptExpanded({
+          suiteId,
+          policy,
+          minEpoch: 4,
+          responderKey: respExpanded,
+          clientHello,
+          aad: 'wrong-aad',
+        });
+        wrongAccept.channel.close();
+
+        const { channel: responder, serverHello } = ctai.sessionAcceptExpanded({
+          suiteId,
+          policy,
+          minEpoch: 4,
+          responderKey: respExpanded,
+          clientHello,
+          aad,
+        });
+        const shHdr = ctai.inspectHeader(serverHello);
+        assert.equal(shHdr.suite, suiteId);
+        assert.equal(shHdr.envelopeType, EnvelopeType.SESSION_CHANNEL);
+        assert.equal(shHdr.flags, EnvelopeFlags.SESSION_HANDSHAKE_ACK);
+
+        // Malformed serverHello preserves pending for subsequent valid finish
+        assertCtaiStatus(
+          () => pending.finish(new Uint8Array(16)),
+          Status.MALFORMED_HEADER,
+          `${name} malformed serverHello rejected`,
+        );
+
+        const initiator = pending.finish(serverHello);
+        // pending was consumed on finish; close() is a safe idempotent no-op
+        pending.close();
+        assertCtaiStatus(
+          () => pending.finish(serverHello),
+          Status.STREAM_STATE_VIOLATION,
+          `${name} consumed pending cannot finish twice`,
+        );
+
+        try {
+          const initInfo0 = initiator.info();
+          assert.equal(initInfo0.suiteId, suiteId);
+          assert.equal(initInfo0.pqRekeyEpoch, 0);
+          assert.equal(initInfo0.txPhaseGeneration, 0);
+          assert.equal(initInfo0.rxPhaseGeneration, 0);
+
+          // Invalid key-phase limits fail without corrupting channel; 64 succeeds
+          assertCtaiStatus(
+            () => initiator.setKeyPhaseLimit(63),
+            Status.MALFORMED_HEADER,
+            `${name} key-phase limit < 64 rejected`,
+          );
+          initiator.setKeyPhaseLimit(64);
+          responder.setKeyPhaseLimit(64);
+
+          // Bidirectional frame roundtrip + frameWireLen + sealFrameInto / openFrameInto + BUFFER_TOO_SMALL
+          const msg0 = encoder.encode(`c2s-frame-0-${name}`);
+          const expectedWireLen = initiator.frameWireLen(msg0.byteLength);
+          const tinyOut = new Uint8Array(8);
+          assertCtaiStatus(
+            () => initiator.sealFrameInto(msg0, tinyOut),
+            Status.BUFFER_TOO_SMALL,
+            `${name} sealFrameInto BUFFER_TOO_SMALL`,
+          );
+
+          const frameBuf = new Uint8Array(expectedWireLen);
+          const sealedLen = initiator.sealFrameInto(msg0, frameBuf);
+          assert.equal(sealedLen, expectedWireLen);
+
+          assertCtaiStatus(
+            () => responder.openFrameInto(frameBuf, new Uint8Array(4)),
+            Status.BUFFER_TOO_SMALL,
+            `${name} openFrameInto BUFFER_TOO_SMALL leaves replay window clean`,
+          );
+
+          // Tampered frame fails closed without mutating replay window
+          const tampered = frameBuf.slice();
+          tampered[tampered.byteLength - 1] ^= 0x80;
+          assertCtaiStatus(
+            () => responder.openFrame(tampered),
+            Status.AUTHENTICATION_FAILED,
+            `${name} tampered data frame rejected`,
+          );
+
+          const openBuf = new Uint8Array(msg0.byteLength);
+          const openedLen = responder.openFrameInto(frameBuf, openBuf);
+          assert.equal(openedLen, msg0.byteLength);
+          assert.deepEqual(openBuf, msg0);
+
+          // Replay rejected
+          assertCtaiStatus(
+            () => responder.openFrame(frameBuf),
+            Status.STREAM_STATE_VIOLATION,
+            `${name} replayed data frame rejected`,
+          );
+
+          // Reverse direction (responder -> initiator) with string input
+          const s2cFrame = responder.sealFrame(`s2c-reply-${name}`);
+          assert.equal(decoder.decode(initiator.openFrame(s2cFrame)), `s2c-reply-${name}`);
+
+          // Large >64 KiB frame exercises fallback allocation path
+          const largePt = new Uint8Array(70_000).fill(0x5a);
+          const largeFrame = initiator.sealFrame(largePt);
+          assert.deepEqual(responder.openFrame(largeFrame), largePt);
+
+          // Symmetric Key Phase rotation after 64 frames (tx_seq already at 2, send 64 more -> gen 1)
+          for (let i = 0; i < 64; i += 1) {
+            const f = initiator.sealFrame(`phase-frame-${i}`);
+            const p = responder.openFrame(f);
+            assert.equal(decoder.decode(p), `phase-frame-${i}`);
+          }
+          assert.equal(initiator.info().txPhaseGeneration, 1, `${name} txPhaseGeneration rotated to 1`);
+          assert.equal(responder.info().rxPhaseGeneration, 1, `${name} rxPhaseGeneration rotated to 1`);
+
+          // Responder cannot initiate PQ PCS rekey
+          assertCtaiStatus(
+            () =>
+              responder.initiatePqRekey({
+                policy,
+                minEpoch: 4,
+                peerEk: resp.ek,
+              }),
+            Status.STREAM_STATE_VIOLATION,
+            `${name} responder initiatePqRekey rejected`,
+          );
+
+          // Initiator initiates PQ PCS rekey -> cancelPendingPqRekey -> stale activate fails
+          const cancelled = initiator.initiatePqRekey({
+            policy,
+            minEpoch: 4,
+            peerEk: resp.ek,
+          });
+          const rkHdr = ctai.inspectHeader(cancelled.rekeyWire);
+          assert.equal(rkHdr.envelopeType, EnvelopeType.SESSION_CHANNEL);
+          assert.equal(rkHdr.flags, EnvelopeFlags.SESSION_REKEY);
+
+          initiator.cancelPendingPqRekey();
+          assertCtaiStatus(
+            () => initiator.activatePqRekey(cancelled.pendingRekey),
+            Status.STREAM_STATE_VIOLATION,
+            `${name} cancelled pendingRekey activation rejected`,
+          );
+          cancelled.pendingRekey.close();
+
+          // Fresh PQ PCS rekey -> tampered rekeyWire rejected -> valid apply + activate
+          const { pendingRekey, rekeyWire } = initiator.initiatePqRekey({
+            policy,
+            minEpoch: 4,
+            peerEk: resp.ek,
+          });
+          const badRekey = rekeyWire.slice();
+          badRekey[badRekey.byteLength - 1] ^= 0x01;
+          assertCtaiStatus(
+            () =>
+              responder.applyPqRekeyExpanded({
+                policy,
+                minEpoch: 4,
+                ownKey: respExpanded,
+                rekeyWire: badRekey,
+              }),
+            Status.AUTHENTICATION_FAILED,
+            `${name} tampered rekeyWire rejected`,
+          );
+
+          responder.applyPqRekeyExpanded({
+            policy,
+            minEpoch: 4,
+            ownKey: respExpanded,
+            rekeyWire,
+          });
+          initiator.activatePqRekey(pendingRekey);
+          pendingRekey.close(); // idempotent after consumption
+
+          assert.equal(initiator.info().pqRekeyEpoch, 1, `${name} initiator pqRekeyEpoch == 1`);
+          assert.equal(responder.info().pqRekeyEpoch, 1, `${name} responder pqRekeyEpoch == 1`);
+
+          // Post-rekey bidirectional traffic succeeds under epoch 1
+          const postC2s = initiator.sealFrame(`post-rekey-c2s-${name}`);
+          assert.equal(decoder.decode(responder.openFrame(postC2s)), `post-rekey-c2s-${name}`);
+          const postS2c = responder.sealFrame(`post-rekey-s2c-${name}`);
+          assert.equal(decoder.decode(initiator.openFrame(postS2c)), `post-rekey-s2c-${name}`);
+        } finally {
+          initiator.close();
+          initiator.close();
+          responder.close();
+        }
+
+        // Closed channel rejects operations
+        assertCtaiStatus(
+          () => initiator.info(),
+          Status.STREAM_STATE_VIOLATION,
+          `${name} closed channel info rejected`,
+        );
+
+        // Tampered serverHello MAC fails with AUTHENTICATION_FAILED
+        const t = ctai.sessionInitiate({
+          suiteId,
+          policy,
+          minEpoch: 4,
+          responderEk: resp.ek,
+          aad,
+        });
+        try {
+          const acc = ctai.sessionAcceptExpanded({
+            suiteId,
+            policy,
+            minEpoch: 4,
+            responderKey: respExpanded,
+            clientHello: t.clientHello,
+            aad,
+          });
+          acc.channel.close();
+          const badSh = acc.serverHello.slice();
+          badSh[badSh.byteLength - 1] ^= 0xff;
+          assertCtaiStatus(
+            () => t.pending.finish(badSh),
+            Status.AUTHENTICATION_FAILED,
+            `${name} tampered serverHello MAC rejected`,
+          );
+        } finally {
+          t.pending.close();
+        }
+      } finally {
+        respExpanded.close();
+        resp.zeroize();
+      }
+    }
+  });
+
+  it('proves SessionChannel sealFrame/sealFrameInto/openFrame/openFrameInto make zero per-frame WASM heap allocs on scratch fast path and zeroize scratch', async () => {
+    const wasmUrl = new URL('../../../target/wasm32-unknown-unknown/release/ctai_wasm.wasm', import.meta.url);
+    const wasmBytes = await readFile(wasmUrl);
+
+    let allocCount = 0;
+    let deallocCount = 0;
+    let scratchZeroizeCount = 0;
+    let capturedExports = null;
+
+    const origInstantiate = WebAssembly.instantiate;
+    WebAssembly.instantiate = async function spyInstantiate(src, importObj) {
+      const result = await origInstantiate.call(this, src, importObj);
+      const rawExports = result.instance.exports;
+      capturedExports = rawExports;
+      const wrappedExports = {
+        ...rawExports,
+        ctai_wasm_alloc: (...args) => {
+          allocCount += 1;
+          return rawExports.ctai_wasm_alloc(...args);
+        },
+        ctai_wasm_dealloc_zeroize: (...args) => {
+          deallocCount += 1;
+          return rawExports.ctai_wasm_dealloc_zeroize(...args);
+        },
+        ctai_wasm_scratch_zeroize: (...args) => {
+          scratchZeroizeCount += 1;
+          return rawExports.ctai_wasm_scratch_zeroize(...args);
+        },
+      };
+      return {
+        module: result.module,
+        instance: Object.create(WebAssembly.Instance.prototype, {
+          exports: { value: wrappedExports, enumerable: true },
+        }),
+      };
+    };
+
+    let spyClient;
+    try {
+      spyClient = await initCtai(wasmBytes);
+    } finally {
+      WebAssembly.instantiate = origInstantiate;
+    }
+
+    const resp = spyClient.kemKeygen({ suite: Suite.INTEROP_XWING, epoch: 1 });
+    const respKey = spyClient.expandKemKey(resp);
+    const { pending, clientHello } = spyClient.sessionInitiate({
+      suiteId: Suite.INTEROP_XWING,
+      policy: Policy.INTEROP_XWING,
+      minEpoch: 1,
+      responderEk: resp.ek,
+      aad: 'zero-alloc-session',
+    });
+    const { channel: responder, serverHello } = spyClient.sessionAcceptExpanded({
+      suiteId: Suite.INTEROP_XWING,
+      policy: Policy.INTEROP_XWING,
+      minEpoch: 1,
+      responderKey: respKey,
+      clientHello,
+      aad: 'zero-alloc-session',
+    });
+    const initiator = pending.finish(serverHello);
+
+    const scratchPtr = capturedExports.ctai_wasm_scratch_ptr() >>> 0;
+    const scratchLen = capturedExports.ctai_wasm_scratch_len() >>> 0;
+    const assertScratchZeroed = (label) => {
+      const view = new Uint8Array(capturedExports.memory.buffer, scratchPtr, scratchLen);
+      assert.ok(view.every((b) => b === 0), `${label}: scratch buffer was not zeroized`);
+    };
+
+    try {
+      const ptA = new Uint8Array(2048).fill(0x33);
+      const ptB = new Uint8Array(1024).fill(0x77);
+      const frameOut = new Uint8Array(initiator.frameWireLen(ptB.byteLength));
+      const openOut = new Uint8Array(ptB.byteLength);
+
+      // Reset counters before hot-path frame sealing/opening
+      allocCount = 0;
+      deallocCount = 0;
+      scratchZeroizeCount = 0;
+
+      const fA = initiator.sealFrame(ptA);
+      const lenB = initiator.sealFrameInto(ptB, frameOut);
+      assert.equal(lenB, frameOut.byteLength);
+
+      assert.equal(allocCount, 0, 'SessionChannel seal fast path must make 0 ctai_wasm_alloc calls');
+      assert.equal(deallocCount, 0, 'SessionChannel seal fast path must make 0 ctai_wasm_dealloc_zeroize calls');
+      assert.equal(scratchZeroizeCount, 2, 'SessionChannel seal fast path must zeroize scratch on every call');
+      assertScratchZeroed('after session seal');
+
+      allocCount = 0;
+      deallocCount = 0;
+      scratchZeroizeCount = 0;
+
+      assert.deepEqual(responder.openFrame(fA), ptA);
+
+      // Tampered frame must still zeroize scratch in finally
+      const badB = frameOut.slice();
+      badB[badB.byteLength - 1] ^= 0xff;
+      assertCtaiStatus(
+        () => responder.openFrameInto(badB, openOut),
+        Status.AUTHENTICATION_FAILED,
+        'Tampered session frame fails closed',
+      );
+      assertScratchZeroed('after failed openFrameInto');
+
+      const openedB = responder.openFrameInto(frameOut, openOut);
+      assert.equal(openedB, ptB.byteLength);
+      assert.deepEqual(openOut, ptB);
+
+      assert.equal(allocCount, 0, 'SessionChannel open fast path must make 0 ctai_wasm_alloc calls');
+      assert.equal(deallocCount, 0, 'SessionChannel open fast path must make 0 ctai_wasm_dealloc_zeroize calls');
+      assert.equal(scratchZeroizeCount, 3, 'SessionChannel open fast path must zeroize scratch on success & failure');
+      assertScratchZeroed('after session open');
+    } finally {
+      initiator.close();
+      responder.close();
+      respKey.close();
+      resp.zeroize();
+    }
+  });
+
+  it('supports 0x07 MerkleBatchSigned across 0x0102 and 0x0201 with 32-leaf batch, proof verification, and tamper rejection', () => {
+    const matrix = [
+      { suiteId: Suite.SOVEREIGN_MAX_FRODO, policy: Policy.SOVEREIGN_MAX, name: '0x0102' },
+      { suiteId: Suite.INTEROP_XWING, policy: Policy.INTEROP_XWING, name: '0x0201' },
+    ];
+
+    for (const { suiteId, policy, name } of matrix) {
+      const signer = ctai.sigKeygen({ suite: suiteId, epoch: 5 });
+      const other = ctai.sigKeygen({ suite: suiteId, epoch: 5 });
+      const prepared = ctai.prepareSigKey(signer);
+      const aad = `merkle-aad-${name}`;
+
+      // 32 leaves including empty 0-byte payload, UTF-8 strings, and binary Uint8Array leaves
+      const messages = Array.from({ length: 32 }, (_, i) => {
+        if (i === 0) return new Uint8Array(0);
+        if (i % 2 === 1) return `leaf-${name}-index-${i}`;
+        return new Uint8Array(64).fill((i * 7 + 3) & 0xff);
+      });
+
+      try {
+        // Empty messages array rejected early
+        assertCtaiStatus(
+          () =>
+            ctai.merkleSignBatchPrepared({
+              suiteId,
+              policy,
+              minEpoch: 5,
+              signerKey: prepared,
+              messages: [],
+              aad,
+            }),
+          Status.MALFORMED_HEADER,
+          `${name} empty merkle batch rejected`,
+        );
+
+        const batch = ctai.merkleSignBatchPrepared({
+          suiteId,
+          policy,
+          minEpoch: 5,
+          signerKey: prepared,
+          messages,
+          aad,
+        });
+
+        try {
+          assert.equal(batch.leafCount(), 32);
+          const headerWire = batch.headerWire();
+          const hdr = ctai.inspectHeader(headerWire);
+          assert.equal(hdr.suite, suiteId);
+          assert.equal(hdr.envelopeType, EnvelopeType.MERKLE_BATCH_SIGNED);
+          assert.equal(hdr.flags, EnvelopeFlags.NONE);
+          assert.equal(hdr.keyEpoch, 5);
+
+          // Out-of-bounds leaf proof extraction rejected
+          assertCtaiStatus(
+            () => batch.extractProof(32),
+            Status.MALFORMED_HEADER,
+            `${name} out-of-bounds extractProof rejected`,
+          );
+
+          // Wrong AAD / wrong VK / tampered header rejected on merkleVerifyHeader
+          assertCtaiStatus(
+            () =>
+              ctai.merkleVerifyHeader({
+                suiteId,
+                policy,
+                minEpoch: 5,
+                senderVk: signer.vk,
+                headerWire,
+                aad: 'tampered-aad',
+              }),
+            Status.AUTHENTICATION_FAILED,
+            `${name} merkleVerifyHeader tampered AAD rejected`,
+          );
+          assertCtaiStatus(
+            () =>
+              ctai.merkleVerifyHeader({
+                suiteId,
+                policy,
+                minEpoch: 5,
+                senderVk: other.vk,
+                headerWire,
+                aad,
+              }),
+            Status.AUTHENTICATION_FAILED,
+            `${name} merkleVerifyHeader wrong VK rejected`,
+          );
+          const badHeader = headerWire.slice();
+          badHeader[badHeader.byteLength - 1] ^= 0x01;
+          assertCtaiStatus(
+            () =>
+              ctai.merkleVerifyHeader({
+                suiteId,
+                policy,
+                minEpoch: 5,
+                senderVk: signer.vk,
+                headerWire: badHeader,
+                aad,
+              }),
+            Status.AUTHENTICATION_FAILED,
+            `${name} tampered merkle header rejected`,
+          );
+
+          // Authenticate header once and verify all 32 item proofs
+          const root = ctai.merkleVerifyHeader({
+            suiteId,
+            policy,
+            minEpoch: 5,
+            senderVk: signer.vk,
+            headerWire,
+            aad,
+          });
+          try {
+            const proofs = [];
+            for (let i = 0; i < messages.length; i += 1) {
+              const proof = batch.extractProof(i);
+              proofs.push(proof);
+              root.verifyItemProof(messages[i], proof);
+            }
+
+            // Tampered message rejected
+            assertCtaiStatus(
+              () => root.verifyItemProof('tampered-leaf-content', proofs[1]),
+              Status.AUTHENTICATION_FAILED,
+              `${name} tampered leaf message rejected`,
+            );
+
+            // Swapped proof for wrong leaf rejected
+            assertCtaiStatus(
+              () => root.verifyItemProof(messages[2], proofs[3]),
+              Status.AUTHENTICATION_FAILED,
+              `${name} swapped leaf proof rejected`,
+            );
+
+            // Tampered proof byte rejected
+            const badProof = proofs[5].slice();
+            badProof[badProof.byteLength - 1] ^= 0x40;
+            assertCtaiStatus(
+              () => root.verifyItemProof(messages[5], badProof),
+              Status.AUTHENTICATION_FAILED,
+              `${name} tampered proof bytes rejected`,
+            );
+          } finally {
+            root.close();
+            root.close();
+          }
+
+          // Closed root rejects verification
+          assertCtaiStatus(
+            () => root.verifyItemProof(messages[0], batch.extractProof(0)),
+            Status.INVALID_ARGUMENT,
+            `${name} closed VerifiedMerkleRoot rejected`,
+          );
+        } finally {
+          batch.close();
+          batch.close();
+        }
+
+        // Closed batch rejects operations
+        assertCtaiStatus(
+          () => batch.leafCount(),
+          Status.INVALID_ARGUMENT,
+          `${name} closed MerkleBatch rejected`,
+        );
+      } finally {
+        prepared.close();
+        signer.zeroize();
+        other.zeroize();
+      }
+    }
+  });
 });

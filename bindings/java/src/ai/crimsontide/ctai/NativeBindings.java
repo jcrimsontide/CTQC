@@ -38,8 +38,11 @@ final class NativeBindings {
 
     static final int MAX_RECIPIENTS = 64;
     static final int MAX_BATCH_COUNT = 65_536;
+    static final int MAX_MERKLE_BATCH_LEAVES = Ctqc.MAX_MERKLE_BATCH_LEAVES;
+    static final int MAX_MERKLE_AGGREGATE_BYTES = Ctqc.MAX_MERKLE_AGGREGATE_BYTES;
 
     private static final int SCRATCH_BYTES = 64 * 1024;
+    private static final int OPEN_FRAME_SCRATCH_FAST_LIMIT = 32 * 1024;
     private static final ThreadLocal<ScratchSlot> THREAD_SCRATCH = ThreadLocal.withInitial(ScratchSlot::new);
 
     private static final Linker LINKER = Linker.nativeLinker();
@@ -122,6 +125,29 @@ final class NativeBindings {
     private final MethodHandle ctaiStreamOpenerOpenChunkInto;
     private final MethodHandle ctaiOpenBatchExpanded;
     private final MethodHandle ctaiVerifyBatch;
+    private final MethodHandle ctaiSessionInitiate;
+    private final MethodHandle ctaiSessionAcceptExpanded;
+    private final MethodHandle ctaiSessionFinishInitiator;
+    private final MethodHandle ctaiSessionSetKeyPhaseLimit;
+    private final MethodHandle ctaiSessionFrameWireLen;
+    private final MethodHandle ctaiSessionSealFrameInto;
+    private final MethodHandle ctaiSessionOpenFrameInto;
+    private final MethodHandle ctaiSessionInitiatePqRekey;
+    private final MethodHandle ctaiSessionApplyPqRekeyExpanded;
+    private final MethodHandle ctaiSessionActivatePqRekey;
+    private final MethodHandle ctaiSessionCancelPendingPqRekey;
+    private final MethodHandle ctaiSessionInfo;
+    private final MethodHandle ctaiSessionPendingFree;
+    private final MethodHandle ctaiSessionChannelFree;
+    private final MethodHandle ctaiSessionPendingRekeyFree;
+    private final MethodHandle ctaiMerkleSignBatchPrepared;
+    private final MethodHandle ctaiMerkleBatchHeader;
+    private final MethodHandle ctaiMerkleBatchLeafCount;
+    private final MethodHandle ctaiMerkleBatchExtractProof;
+    private final MethodHandle ctaiMerkleVerifyHeader;
+    private final MethodHandle ctaiMerkleVerifyItemProof;
+    private final MethodHandle ctaiMerkleBatchFree;
+    private final MethodHandle ctaiMerkleVerifiedRootFree;
 
     private NativeBindings(SymbolLookup lookup) {
         this.ctaiVersion = downcall(lookup, "ctai_version", FunctionDescriptor.of(ValueLayout.ADDRESS));
@@ -418,6 +444,161 @@ final class NativeBindings {
                 ValueLayout.ADDRESS,
                 SIZE_T_LAYOUT,
                 ValueLayout.ADDRESS));
+
+        this.ctaiSessionInitiate = downcall(lookup, "ctai_session_initiate", FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.JAVA_SHORT,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS));
+
+        this.ctaiSessionAcceptExpanded = downcall(lookup, "ctai_session_accept_expanded", FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.JAVA_SHORT,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS));
+
+        this.ctaiSessionFinishInitiator = downcall(lookup, "ctai_session_finish_initiator", FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
+                ValueLayout.ADDRESS));
+
+        this.ctaiSessionSetKeyPhaseLimit = downcall(lookup, "ctai_session_set_key_phase_limit", FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.JAVA_LONG));
+
+        this.ctaiSessionFrameWireLen = downcall(lookup, "ctai_session_frame_wire_len", FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
+                ValueLayout.ADDRESS));
+
+        this.ctaiSessionSealFrameInto = downcall(lookup, "ctai_session_seal_frame_into", FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
+                ValueLayout.ADDRESS));
+
+        this.ctaiSessionOpenFrameInto = downcall(lookup, "ctai_session_open_frame_into", FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
+                ValueLayout.ADDRESS));
+
+        this.ctaiSessionInitiatePqRekey = downcall(lookup, "ctai_session_initiate_pq_rekey", FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS));
+
+        this.ctaiSessionApplyPqRekeyExpanded = downcall(lookup, "ctai_session_apply_pq_rekey_expanded",
+                FunctionDescriptor.of(
+                        ValueLayout.JAVA_INT,
+                        ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS,
+                        ValueLayout.ADDRESS,
+                        SIZE_T_LAYOUT));
+
+        this.ctaiSessionActivatePqRekey = downcall(lookup, "ctai_session_activate_pq_rekey", FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS));
+
+        this.ctaiSessionCancelPendingPqRekey = downcall(lookup, "ctai_session_cancel_pending_pq_rekey",
+                FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
+
+        this.ctaiSessionInfo = downcall(lookup, "ctai_session_info", FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS));
+
+        this.ctaiSessionPendingFree = downcall(lookup, "ctai_session_pending_free",
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
+
+        this.ctaiSessionChannelFree = downcall(lookup, "ctai_session_channel_free",
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
+
+        this.ctaiSessionPendingRekeyFree = downcall(lookup, "ctai_session_pending_rekey_free",
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
+
+        this.ctaiMerkleSignBatchPrepared = downcall(lookup, "ctai_merkle_sign_batch_prepared", FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.JAVA_SHORT,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
+                ValueLayout.ADDRESS));
+
+        this.ctaiMerkleBatchHeader = downcall(lookup, "ctai_merkle_batch_header", FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS));
+
+        this.ctaiMerkleBatchLeafCount = downcall(lookup, "ctai_merkle_batch_leaf_count", FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS));
+
+        this.ctaiMerkleBatchExtractProof = downcall(lookup, "ctai_merkle_batch_extract_proof", FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
+                ValueLayout.ADDRESS));
+
+        this.ctaiMerkleVerifyHeader = downcall(lookup, "ctai_merkle_verify_header", FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.JAVA_SHORT,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
+                ValueLayout.ADDRESS));
+
+        this.ctaiMerkleVerifyItemProof = downcall(lookup, "ctai_merkle_verify_item_proof", FunctionDescriptor.of(
+                ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT));
+
+        this.ctaiMerkleBatchFree = downcall(lookup, "ctai_merkle_batch_free",
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
+
+        this.ctaiMerkleVerifiedRootFree = downcall(lookup, "ctai_merkle_verified_root_free",
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
     }
 
     static NativeBindings fromPath(Path libraryPath) {
@@ -1514,6 +1695,645 @@ final class NativeBindings {
             } catch (Throwable t) {
                 throw rethrowUnchecked(t);
             }
+        }
+    }
+
+    SessionInitiateResult sessionInitiate(Suite suite, Policy policy, byte[] responderEk, byte[] aad) {
+        Objects.requireNonNull(suite, "suite");
+        Objects.requireNonNull(policy, "policy");
+        Objects.requireNonNull(responderEk, "responderEk");
+
+        try (ScratchArena scratch = ScratchArena.acquire()) {
+            MemorySegment policySeg = writePolicy(scratch, policy);
+            SliceArg ekArg = requiredSlice(scratch, responderEk);
+            SliceArg aadArg = slice(scratch, aad);
+            MemorySegment outPendingPtr = allocateOutPointer(scratch);
+            MemorySegment outClientHello = allocateOutBuffer(scratch);
+            MemorySegment pendingHandle = MemorySegment.NULL;
+            try {
+                int status = (int) ctaiSessionInitiate.invokeExact(
+                        suite.id(),
+                        policySeg,
+                        ekArg.ptr(),
+                        ekArg.len(),
+                        aadArg.ptr(),
+                        aadArg.len(),
+                        outPendingPtr,
+                        outClientHello);
+                checkStatus(status, "ctai_session_initiate");
+                pendingHandle = outPendingPtr.get(ValueLayout.ADDRESS, 0L);
+                byte[] clientHello = copyBuffer(outClientHello);
+                SessionPending pending = new SessionPending(this, pendingHandle);
+                pendingHandle = MemorySegment.NULL;
+                return new SessionInitiateResult(pending, clientHello);
+            } catch (Throwable t) {
+                if (pendingHandle != null && pendingHandle.address() != 0L) {
+                    try {
+                        sessionPendingFree(pendingHandle);
+                    } catch (Throwable freeError) {
+                        t.addSuppressed(freeError);
+                    }
+                }
+                throw rethrowUnchecked(t);
+            } finally {
+                freeBuffer(outClientHello);
+            }
+        }
+    }
+
+    SessionAcceptResult sessionAcceptExpanded(
+            Suite suite,
+            Policy policy,
+            ExpandedKemKey responderDk,
+            byte[] clientHello,
+            byte[] aad) {
+        Objects.requireNonNull(suite, "suite");
+        Objects.requireNonNull(policy, "policy");
+        Objects.requireNonNull(responderDk, "responderDk");
+        Objects.requireNonNull(clientHello, "clientHello");
+
+        return responderDk.withHandle(dkHandle -> {
+            try (ScratchArena scratch = ScratchArena.acquire()) {
+                MemorySegment policySeg = writePolicy(scratch, policy);
+                SliceArg chArg = slice(scratch, clientHello);
+                SliceArg aadArg = slice(scratch, aad);
+                MemorySegment outChanPtr = allocateOutPointer(scratch);
+                MemorySegment outServerHello = allocateOutBuffer(scratch);
+                MemorySegment chanHandle = MemorySegment.NULL;
+                try {
+                    int status = (int) ctaiSessionAcceptExpanded.invokeExact(
+                            suite.id(),
+                            policySeg,
+                            dkHandle,
+                            chArg.ptr(),
+                            chArg.len(),
+                            aadArg.ptr(),
+                            aadArg.len(),
+                            outChanPtr,
+                            outServerHello);
+                    checkStatus(status, "ctai_session_accept_expanded");
+                    chanHandle = outChanPtr.get(ValueLayout.ADDRESS, 0L);
+                    byte[] serverHello = copyBuffer(outServerHello);
+                    SessionChannel channel = new SessionChannel(this, chanHandle);
+                    chanHandle = MemorySegment.NULL;
+                    return new SessionAcceptResult(channel, serverHello);
+                } catch (Throwable t) {
+                    if (chanHandle != null && chanHandle.address() != 0L) {
+                        try {
+                            sessionChannelFree(chanHandle);
+                        } catch (Throwable freeError) {
+                            t.addSuppressed(freeError);
+                        }
+                    }
+                    throw rethrowUnchecked(t);
+                } finally {
+                    freeBuffer(outServerHello);
+                }
+            }
+        });
+    }
+
+    SessionChannel sessionFinishInitiator(MemorySegment pendingHandle, byte[] serverHello) {
+        try (ScratchArena scratch = ScratchArena.acquire()) {
+            SliceArg shArg = slice(scratch, serverHello);
+            MemorySegment outChanPtr = allocateOutPointer(scratch);
+            MemorySegment chanHandle = MemorySegment.NULL;
+            try {
+                int status = (int) ctaiSessionFinishInitiator.invokeExact(
+                        pendingHandle,
+                        shArg.ptr(),
+                        shArg.len(),
+                        outChanPtr);
+                checkStatus(status, "ctai_session_finish_initiator");
+                chanHandle = outChanPtr.get(ValueLayout.ADDRESS, 0L);
+                SessionChannel channel = new SessionChannel(this, chanHandle);
+                chanHandle = MemorySegment.NULL;
+                return channel;
+            } catch (Throwable t) {
+                if (chanHandle != null && chanHandle.address() != 0L) {
+                    try {
+                        sessionChannelFree(chanHandle);
+                    } catch (Throwable freeError) {
+                        t.addSuppressed(freeError);
+                    }
+                }
+                throw rethrowUnchecked(t);
+            }
+        }
+    }
+
+    void sessionSetKeyPhaseLimit(MemorySegment channelHandle, long limit) {
+        try {
+            int status = (int) ctaiSessionSetKeyPhaseLimit.invokeExact(channelHandle, limit);
+            checkStatus(status, "ctai_session_set_key_phase_limit");
+        } catch (Throwable t) {
+            throw rethrowUnchecked(t);
+        }
+    }
+
+    int sessionFrameWireLen(MemorySegment channelHandle, int plaintextLen) {
+        if (plaintextLen < 0) {
+            throw new IllegalArgumentException("plaintextLen must be non-negative: " + plaintextLen);
+        }
+        try (ScratchArena scratch = ScratchArena.acquire()) {
+            MemorySegment outLenSeg = scratch.allocate(SIZE_T_LAYOUT);
+            writeSizeT(outLenSeg, 0L, 0L);
+            try {
+                int status = (int) ctaiSessionFrameWireLen.invokeExact(
+                        channelHandle,
+                        (long) plaintextLen,
+                        outLenSeg);
+                checkStatus(status, "ctai_session_frame_wire_len");
+                return Math.toIntExact(readSizeT(outLenSeg, 0L));
+            } catch (Throwable t) {
+                throw rethrowUnchecked(t);
+            }
+        }
+    }
+
+    int sessionSealFrameInto(
+            MemorySegment channelHandle,
+            byte[] plaintext,
+            byte[] outBuf,
+            int outOffset,
+            int outLen) {
+        try (ScratchArena scratch = ScratchArena.acquire()) {
+            MemorySegment outWrittenSeg = scratch.allocate(SIZE_T_LAYOUT);
+            writeSizeT(outWrittenSeg, 0L, 0L);
+            SliceArg ptArg = null;
+            MemorySegment outSeg = null;
+            try {
+                ptArg = slice(scratch, plaintext);
+                outSeg = outLen == 0 ? MemorySegment.NULL : scratch.allocate(outLen, 1L);
+                int status = (int) ctaiSessionSealFrameInto.invokeExact(
+                        channelHandle,
+                        ptArg.ptr(),
+                        ptArg.len(),
+                        outSeg,
+                        (long) outLen,
+                        outWrittenSeg);
+                long written = readSizeT(outWrittenSeg, 0L);
+                checkChunkIntoStatus(status, "ctai_session_seal_frame_into", written, outLen);
+                int n = Math.toIntExact(written);
+                if (n > 0) {
+                    MemorySegment.copy(outSeg, ValueLayout.JAVA_BYTE, 0L, outBuf, outOffset, n);
+                }
+                return n;
+            } catch (Throwable t) {
+                throw rethrowUnchecked(t);
+            } finally {
+                if (ptArg != null) {
+                    zeroizeSegment(ptArg.ptr());
+                }
+                zeroizeSegment(outSeg);
+            }
+        }
+    }
+
+    int sessionOpenFrameInto(
+            MemorySegment channelHandle,
+            byte[] frame,
+            byte[] outBuf,
+            int outOffset,
+            int outLen) {
+        try (ScratchArena scratch = ScratchArena.acquire()) {
+            MemorySegment outWrittenSeg = scratch.allocate(SIZE_T_LAYOUT);
+            writeSizeT(outWrittenSeg, 0L, 0L);
+            SliceArg frameArg = null;
+            MemorySegment outSeg = null;
+            try {
+                frameArg = slice(scratch, frame);
+                outSeg = outLen == 0 ? MemorySegment.NULL : scratch.allocate(outLen, 1L);
+                int status = (int) ctaiSessionOpenFrameInto.invokeExact(
+                        channelHandle,
+                        frameArg.ptr(),
+                        frameArg.len(),
+                        outSeg,
+                        (long) outLen,
+                        outWrittenSeg);
+                long written = readSizeT(outWrittenSeg, 0L);
+                checkChunkIntoStatus(status, "ctai_session_open_frame_into", written, outLen);
+                int n = Math.toIntExact(written);
+                if (n > 0) {
+                    MemorySegment.copy(outSeg, ValueLayout.JAVA_BYTE, 0L, outBuf, outOffset, n);
+                }
+                return n;
+            } catch (Throwable t) {
+                throw rethrowUnchecked(t);
+            } finally {
+                zeroizeSegment(outSeg);
+            }
+        }
+    }
+
+    byte[] sessionOpenFrame(MemorySegment channelHandle, byte[] frame) {
+        try (ScratchArena scratch = ScratchArena.acquire()) {
+            MemorySegment outWrittenSeg = scratch.allocate(SIZE_T_LAYOUT);
+            writeSizeT(outWrittenSeg, 0L, 0L);
+            SliceArg frameArg = null;
+            MemorySegment outSeg = null;
+            try {
+                frameArg = slice(scratch, frame);
+                if (frame.length <= OPEN_FRAME_SCRATCH_FAST_LIMIT) {
+                    outSeg = frame.length == 0 ? MemorySegment.NULL : scratch.allocate(frame.length, 1L);
+                    int status = (int) ctaiSessionOpenFrameInto.invokeExact(
+                            channelHandle,
+                            frameArg.ptr(),
+                            frameArg.len(),
+                            outSeg,
+                            (long) frame.length,
+                            outWrittenSeg);
+                    checkStatus(status, "ctai_session_open_frame_into");
+                    int n = Math.toIntExact(readSizeT(outWrittenSeg, 0L));
+                    if (n == 0) {
+                        return new byte[0];
+                    }
+                    byte[] result = new byte[n];
+                    MemorySegment.copy(outSeg, ValueLayout.JAVA_BYTE, 0L, result, 0, n);
+                    return result;
+                }
+
+                // For large frames (> 32 KiB), probe exact plaintext length before allocating off-heap output
+                // so malformed or oversized frames fail cleanly without a large temporary allocation.
+                int probeStatus = (int) ctaiSessionOpenFrameInto.invokeExact(
+                        channelHandle,
+                        frameArg.ptr(),
+                        frameArg.len(),
+                        MemorySegment.NULL,
+                        0L,
+                        outWrittenSeg);
+                if (probeStatus == CtaiException.OK) {
+                    return new byte[0];
+                }
+                if (probeStatus != CtaiException.ERR_BUFFER_TOO_SMALL) {
+                    checkStatus(probeStatus, "ctai_session_open_frame_into");
+                }
+                long required = readSizeT(outWrittenSeg, 0L);
+                int requiredInt = Math.toIntExact(required);
+                outSeg = requiredInt == 0 ? MemorySegment.NULL : scratch.allocate(requiredInt, 1L);
+                writeSizeT(outWrittenSeg, 0L, 0L);
+                int status = (int) ctaiSessionOpenFrameInto.invokeExact(
+                        channelHandle,
+                        frameArg.ptr(),
+                        frameArg.len(),
+                        outSeg,
+                        required,
+                        outWrittenSeg);
+                checkStatus(status, "ctai_session_open_frame_into");
+                int n = Math.toIntExact(readSizeT(outWrittenSeg, 0L));
+                if (n == 0) {
+                    return new byte[0];
+                }
+                byte[] result = new byte[n];
+                MemorySegment.copy(outSeg, ValueLayout.JAVA_BYTE, 0L, result, 0, n);
+                return result;
+            } catch (Throwable t) {
+                throw rethrowUnchecked(t);
+            } finally {
+                zeroizeSegment(outSeg);
+            }
+        }
+    }
+
+    SessionRekeyResult sessionInitiatePqRekey(MemorySegment channelHandle, Policy policy, byte[] peerEk) {
+        try (ScratchArena scratch = ScratchArena.acquire()) {
+            MemorySegment policySeg = writePolicy(scratch, policy);
+            SliceArg ekArg = requiredSlice(scratch, peerEk);
+            MemorySegment outPendingPtr = allocateOutPointer(scratch);
+            MemorySegment outRekeyWire = allocateOutBuffer(scratch);
+            MemorySegment pendingRekeyHandle = MemorySegment.NULL;
+            try {
+                int status = (int) ctaiSessionInitiatePqRekey.invokeExact(
+                        channelHandle,
+                        policySeg,
+                        ekArg.ptr(),
+                        ekArg.len(),
+                        outPendingPtr,
+                        outRekeyWire);
+                checkStatus(status, "ctai_session_initiate_pq_rekey");
+                pendingRekeyHandle = outPendingPtr.get(ValueLayout.ADDRESS, 0L);
+                byte[] rekeyWire = copyBuffer(outRekeyWire);
+                SessionPendingRekey pendingRekey = new SessionPendingRekey(this, pendingRekeyHandle);
+                pendingRekeyHandle = MemorySegment.NULL;
+                return new SessionRekeyResult(pendingRekey, rekeyWire);
+            } catch (Throwable t) {
+                if (pendingRekeyHandle != null && pendingRekeyHandle.address() != 0L) {
+                    try {
+                        sessionPendingRekeyFree(pendingRekeyHandle);
+                    } catch (Throwable freeError) {
+                        t.addSuppressed(freeError);
+                    }
+                }
+                throw rethrowUnchecked(t);
+            } finally {
+                freeBuffer(outRekeyWire);
+            }
+        }
+    }
+
+    void sessionApplyPqRekeyExpanded(
+            MemorySegment channelHandle,
+            Policy policy,
+            ExpandedKemKey ownDk,
+            byte[] rekeyWire) {
+        ownDk.withHandle(dkHandle -> {
+            try (ScratchArena scratch = ScratchArena.acquire()) {
+                MemorySegment policySeg = writePolicy(scratch, policy);
+                SliceArg wireArg = slice(scratch, rekeyWire);
+                try {
+                    int status = (int) ctaiSessionApplyPqRekeyExpanded.invokeExact(
+                            channelHandle,
+                            policySeg,
+                            dkHandle,
+                            wireArg.ptr(),
+                            wireArg.len());
+                    checkStatus(status, "ctai_session_apply_pq_rekey_expanded");
+                    return null;
+                } catch (Throwable t) {
+                    throw rethrowUnchecked(t);
+                }
+            }
+        });
+    }
+
+    void sessionActivatePqRekey(MemorySegment channelHandle, MemorySegment pendingRekeyHandle) {
+        try {
+            int status = (int) ctaiSessionActivatePqRekey.invokeExact(channelHandle, pendingRekeyHandle);
+            checkStatus(status, "ctai_session_activate_pq_rekey");
+        } catch (Throwable t) {
+            throw rethrowUnchecked(t);
+        }
+    }
+
+    void sessionCancelPendingPqRekey(MemorySegment channelHandle) {
+        try {
+            int status = (int) ctaiSessionCancelPendingPqRekey.invokeExact(channelHandle);
+            checkStatus(status, "ctai_session_cancel_pending_pq_rekey");
+        } catch (Throwable t) {
+            throw rethrowUnchecked(t);
+        }
+    }
+
+    SessionInfo sessionInfo(MemorySegment channelHandle) {
+        try (ScratchArena scratch = ScratchArena.acquire()) {
+            MemorySegment outSuiteId = scratch.allocate(ValueLayout.JAVA_SHORT);
+            MemorySegment outPqRekeyEpoch = scratch.allocate(ValueLayout.JAVA_INT);
+            MemorySegment outTxPhaseGen = scratch.allocate(ValueLayout.JAVA_LONG);
+            MemorySegment outRxPhaseGen = scratch.allocate(ValueLayout.JAVA_LONG);
+            outSuiteId.set(ValueLayout.JAVA_SHORT, 0L, (short) 0);
+            outPqRekeyEpoch.set(ValueLayout.JAVA_INT, 0L, 0);
+            outTxPhaseGen.set(ValueLayout.JAVA_LONG, 0L, 0L);
+            outRxPhaseGen.set(ValueLayout.JAVA_LONG, 0L, 0L);
+            try {
+                int status = (int) ctaiSessionInfo.invokeExact(
+                        channelHandle,
+                        outSuiteId,
+                        outPqRekeyEpoch,
+                        outTxPhaseGen,
+                        outRxPhaseGen);
+                checkStatus(status, "ctai_session_info");
+                int suiteId = Short.toUnsignedInt(outSuiteId.get(ValueLayout.JAVA_SHORT, 0L));
+                long pqRekeyEpoch = Integer.toUnsignedLong(outPqRekeyEpoch.get(ValueLayout.JAVA_INT, 0L));
+                long txPhaseGen = outTxPhaseGen.get(ValueLayout.JAVA_LONG, 0L);
+                long rxPhaseGen = outRxPhaseGen.get(ValueLayout.JAVA_LONG, 0L);
+                return new SessionInfo(suiteId, pqRekeyEpoch, txPhaseGen, rxPhaseGen);
+            } catch (Throwable t) {
+                throw rethrowUnchecked(t);
+            }
+        }
+    }
+
+    void sessionPendingFree(MemorySegment handle) {
+        if (handle == null || handle.address() == 0L) {
+            return;
+        }
+        try {
+            ctaiSessionPendingFree.invokeExact(handle);
+        } catch (Throwable t) {
+            throw rethrowUnchecked(t);
+        }
+    }
+
+    void sessionChannelFree(MemorySegment handle) {
+        if (handle == null || handle.address() == 0L) {
+            return;
+        }
+        try {
+            ctaiSessionChannelFree.invokeExact(handle);
+        } catch (Throwable t) {
+            throw rethrowUnchecked(t);
+        }
+    }
+
+    void sessionPendingRekeyFree(MemorySegment handle) {
+        if (handle == null || handle.address() == 0L) {
+            return;
+        }
+        try {
+            ctaiSessionPendingRekeyFree.invokeExact(handle);
+        } catch (Throwable t) {
+            throw rethrowUnchecked(t);
+        }
+    }
+
+    MerkleBatch merkleSignBatchPrepared(
+            Suite suite,
+            Policy policy,
+            PreparedSigKey signerKey,
+            List<byte[]> messages,
+            byte[] aad) {
+        Objects.requireNonNull(suite, "suite");
+        Objects.requireNonNull(policy, "policy");
+        Objects.requireNonNull(signerKey, "signerKey");
+        Objects.requireNonNull(messages, "messages");
+
+        byte[][] msgSnapshot = messages.toArray(new byte[0][]);
+        int count = msgSnapshot.length;
+        if (count == 0 || count > MAX_MERKLE_BATCH_LEAVES) {
+            int code = CtaiException.ERR_INVALID_ARGUMENT;
+            throw new CtaiException(code, statusMessage(code), "ctai_merkle_sign_batch_prepared");
+        }
+        long aggregateBytes = 0L;
+        for (int i = 0; i < count; i++) {
+            byte[] msg = Objects.requireNonNull(msgSnapshot[i], "messages[" + i + "]");
+            aggregateBytes += msg.length;
+            if (aggregateBytes > MAX_MERKLE_AGGREGATE_BYTES) {
+                int code = CtaiException.ERR_INVALID_ARGUMENT;
+                throw new CtaiException(code, statusMessage(code), "ctai_merkle_sign_batch_prepared");
+            }
+        }
+
+        return signerKey.withHandle(keyHandle -> {
+            try (ScratchArena scratch = ScratchArena.acquire()) {
+                MemorySegment policySeg = writePolicy(scratch, policy);
+                SliceArg msgSlices = buildDataSliceArray(scratch, msgSnapshot, "messages", false);
+                SliceArg aadArg = slice(scratch, aad);
+                MemorySegment outBatchPtr = allocateOutPointer(scratch);
+                MemorySegment batchHandle = MemorySegment.NULL;
+                try {
+                    int status = (int) ctaiMerkleSignBatchPrepared.invokeExact(
+                            suite.id(),
+                            policySeg,
+                            keyHandle,
+                            msgSlices.ptr(),
+                            msgSlices.len(),
+                            aadArg.ptr(),
+                            aadArg.len(),
+                            outBatchPtr);
+                    checkStatus(status, "ctai_merkle_sign_batch_prepared");
+                    batchHandle = outBatchPtr.get(ValueLayout.ADDRESS, 0L);
+                    MerkleBatch batch = new MerkleBatch(this, batchHandle);
+                    batchHandle = MemorySegment.NULL;
+                    return batch;
+                } catch (Throwable t) {
+                    if (batchHandle != null && batchHandle.address() != 0L) {
+                        try {
+                            merkleBatchFree(batchHandle);
+                        } catch (Throwable freeError) {
+                            t.addSuppressed(freeError);
+                        }
+                    }
+                    throw rethrowUnchecked(t);
+                }
+            }
+        });
+    }
+
+    byte[] merkleBatchHeader(MemorySegment batchHandle) {
+        try (ScratchArena scratch = ScratchArena.acquire()) {
+            MemorySegment outHeader = allocateOutBuffer(scratch);
+            try {
+                int status = (int) ctaiMerkleBatchHeader.invokeExact(batchHandle, outHeader);
+                checkStatus(status, "ctai_merkle_batch_header");
+                return copyBuffer(outHeader);
+            } catch (Throwable t) {
+                throw rethrowUnchecked(t);
+            } finally {
+                freeBuffer(outHeader);
+            }
+        }
+    }
+
+    int merkleBatchLeafCount(MemorySegment batchHandle) {
+        try (ScratchArena scratch = ScratchArena.acquire()) {
+            MemorySegment outCountSeg = scratch.allocate(SIZE_T_LAYOUT);
+            writeSizeT(outCountSeg, 0L, 0L);
+            try {
+                int status = (int) ctaiMerkleBatchLeafCount.invokeExact(batchHandle, outCountSeg);
+                checkStatus(status, "ctai_merkle_batch_leaf_count");
+                return Math.toIntExact(readSizeT(outCountSeg, 0L));
+            } catch (Throwable t) {
+                throw rethrowUnchecked(t);
+            }
+        }
+    }
+
+    byte[] merkleBatchExtractProof(MemorySegment batchHandle, int leafIndex) {
+        if (leafIndex < 0) {
+            int code = CtaiException.ERR_INVALID_ARGUMENT;
+            throw new CtaiException(code, statusMessage(code), "ctai_merkle_batch_extract_proof");
+        }
+        try (ScratchArena scratch = ScratchArena.acquire()) {
+            MemorySegment outProof = allocateOutBuffer(scratch);
+            try {
+                int status = (int) ctaiMerkleBatchExtractProof.invokeExact(
+                        batchHandle,
+                        (long) leafIndex,
+                        outProof);
+                checkStatus(status, "ctai_merkle_batch_extract_proof");
+                return copyBuffer(outProof);
+            } catch (Throwable t) {
+                throw rethrowUnchecked(t);
+            } finally {
+                freeBuffer(outProof);
+            }
+        }
+    }
+
+    VerifiedMerkleRoot merkleVerifyHeader(
+            Suite suite,
+            Policy policy,
+            byte[] senderVk,
+            byte[] headerWire,
+            byte[] aad) {
+        Objects.requireNonNull(suite, "suite");
+        Objects.requireNonNull(policy, "policy");
+        Objects.requireNonNull(senderVk, "senderVk");
+        Objects.requireNonNull(headerWire, "headerWire");
+
+        try (ScratchArena scratch = ScratchArena.acquire()) {
+            MemorySegment policySeg = writePolicy(scratch, policy);
+            SliceArg vkArg = requiredSlice(scratch, senderVk);
+            SliceArg hdrArg = slice(scratch, headerWire);
+            SliceArg aadArg = slice(scratch, aad);
+            MemorySegment outRootPtr = allocateOutPointer(scratch);
+            MemorySegment rootHandle = MemorySegment.NULL;
+            try {
+                int status = (int) ctaiMerkleVerifyHeader.invokeExact(
+                        suite.id(),
+                        policySeg,
+                        vkArg.ptr(),
+                        vkArg.len(),
+                        hdrArg.ptr(),
+                        hdrArg.len(),
+                        aadArg.ptr(),
+                        aadArg.len(),
+                        outRootPtr);
+                checkStatus(status, "ctai_merkle_verify_header");
+                rootHandle = outRootPtr.get(ValueLayout.ADDRESS, 0L);
+                VerifiedMerkleRoot root = new VerifiedMerkleRoot(this, rootHandle);
+                rootHandle = MemorySegment.NULL;
+                return root;
+            } catch (Throwable t) {
+                if (rootHandle != null && rootHandle.address() != 0L) {
+                    try {
+                        merkleVerifiedRootFree(rootHandle);
+                    } catch (Throwable freeError) {
+                        t.addSuppressed(freeError);
+                    }
+                }
+                throw rethrowUnchecked(t);
+            }
+        }
+    }
+
+    void merkleVerifyItemProof(MemorySegment verifiedRootHandle, byte[] message, byte[] proofWire) {
+        try (ScratchArena scratch = ScratchArena.acquire()) {
+            SliceArg msgArg = slice(scratch, message);
+            SliceArg proofArg = slice(scratch, proofWire);
+            try {
+                int status = (int) ctaiMerkleVerifyItemProof.invokeExact(
+                        verifiedRootHandle,
+                        msgArg.ptr(),
+                        msgArg.len(),
+                        proofArg.ptr(),
+                        proofArg.len());
+                checkStatus(status, "ctai_merkle_verify_item_proof");
+            } catch (Throwable t) {
+                throw rethrowUnchecked(t);
+            }
+        }
+    }
+
+    void merkleBatchFree(MemorySegment handle) {
+        if (handle == null || handle.address() == 0L) {
+            return;
+        }
+        try {
+            ctaiMerkleBatchFree.invokeExact(handle);
+        } catch (Throwable t) {
+            throw rethrowUnchecked(t);
+        }
+    }
+
+    void merkleVerifiedRootFree(MemorySegment handle) {
+        if (handle == null || handle.address() == 0L) {
+            return;
+        }
+        try {
+            ctaiMerkleVerifiedRootFree.invokeExact(handle);
+        } catch (Throwable t) {
+            throw rethrowUnchecked(t);
         }
     }
 

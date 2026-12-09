@@ -1,14 +1,25 @@
 import ai.crimsontide.ctai.CtaiException;
 import ai.crimsontide.ctai.Ctqc;
 import ai.crimsontide.ctai.EnvelopeType;
+import ai.crimsontide.ctai.ExpandedKemKey;
 import ai.crimsontide.ctai.HeaderInfo;
 import ai.crimsontide.ctai.KemKeypair;
+import ai.crimsontide.ctai.MerkleBatch;
 import ai.crimsontide.ctai.Policy;
+import ai.crimsontide.ctai.PreparedSigKey;
 import ai.crimsontide.ctai.RecipientMode;
+import ai.crimsontide.ctai.SessionAcceptResult;
+import ai.crimsontide.ctai.SessionChannel;
+import ai.crimsontide.ctai.SessionInfo;
+import ai.crimsontide.ctai.SessionInitiateResult;
+import ai.crimsontide.ctai.SessionPending;
+import ai.crimsontide.ctai.SessionPendingRekey;
+import ai.crimsontide.ctai.SessionRekeyResult;
 import ai.crimsontide.ctai.SigKeypair;
 import ai.crimsontide.ctai.StreamOpener;
 import ai.crimsontide.ctai.StreamSealer;
 import ai.crimsontide.ctai.Suite;
+import ai.crimsontide.ctai.VerifiedMerkleRoot;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
@@ -144,9 +155,61 @@ public final class Quickstart {
                 System.out.println("[0x04 StreamChunk] Verified 3 sequential chunks + finish(): \""
                         + reassembled + "\"");
             }
+
+            // 5. 0x05 SessionChannel (1-RTT PQ KEM, caller-buffer Into hot path, async PQ PCS rekey)
+            byte[] sessionAad = "session:orderbook".getBytes(StandardCharsets.UTF_8);
+            try (ExpandedKemKey bobDk = ctai.expandKemKeyCachedMatrixA(Suite.DEFAULT, bob)) {
+                SessionInitiateResult init = ctai.sessionInitiate(Suite.DEFAULT, sigPolicy, bob.ek(), sessionAad);
+                try (SessionPending pending = init.pending()) {
+                    SessionAcceptResult acc = ctai.sessionAcceptExpanded(
+                            Suite.DEFAULT, sigPolicy, bobDk, init.clientHello(), sessionAad);
+                    try (SessionChannel server = acc.channel();
+                         SessionChannel client = pending.finish(acc.serverHello())) {
+                        byte[] orderMsg = "BUY 500 CTAI @ 142.50".getBytes(StandardCharsets.UTF_8);
+                        byte[] wireBuf = new byte[client.frameWireLen(orderMsg.length)];
+                        byte[] ptBuf = new byte[orderMsg.length];
+                        int wireLen = client.sealFrameInto(orderMsg, wireBuf, 0, wireBuf.length);
+                        int ptLen = server.openFrameInto(wireBuf, ptBuf, 0, ptBuf.length);
+                        if (ptLen != orderMsg.length || !Arrays.equals(orderMsg, ptBuf)) {
+                            throw new AssertionError("SessionChannel frame mismatch");
+                        }
+
+                        // Async initiator-owned Triple-Hedge PQ PCS rekey
+                        SessionRekeyResult rekey = client.initiatePqRekey(sigPolicy, bob.ek());
+                        try (SessionPendingRekey pendingRekey = rekey.pendingRekey()) {
+                            server.applyPqRekeyExpanded(sigPolicy, bobDk, rekey.rekeyWire());
+                            client.activatePqRekey(pendingRekey);
+                        }
+                        SessionInfo info = client.info();
+                        System.out.println("[0x05 SessionChannel] 1-RTT frame (" + wireLen
+                                + " B) + PQ PCS rekey (epoch=" + info.pqRekeyEpoch() + "): \""
+                                + new String(ptBuf, 0, ptLen, StandardCharsets.UTF_8) + "\"");
+                    }
+                }
+            }
+
+            // 6. 0x07 MerkleBatchSigned (one dual-PQC signature over many independent items)
+            byte[] merkleAad = "audit:settlement-batch".getBytes(StandardCharsets.UTF_8);
+            List<byte[]> records = List.of(
+                    "tx-001:debit:100".getBytes(StandardCharsets.UTF_8),
+                    "tx-002:credit:250".getBytes(StandardCharsets.UTF_8),
+                    "tx-003:settle:350".getBytes(StandardCharsets.UTF_8),
+                    "tx-004:audit-close".getBytes(StandardCharsets.UTF_8));
+            try (PreparedSigKey alicePrep = ctai.prepareSigKey(Suite.DEFAULT, alice);
+                 MerkleBatch batch = ctai.merkleSignBatchPrepared(
+                         Suite.DEFAULT, sigPolicy, alicePrep, records, merkleAad);
+                 VerifiedMerkleRoot root = ctai.merkleVerifyHeader(
+                         Suite.DEFAULT, sigPolicy, alice.vk(), batch.headerWire(), merkleAad)) {
+                for (int i = 0; i < batch.leafCount(); i++) {
+                    byte[] proof = batch.extractProof(i);
+                    root.verifyItemProof(records.get(i), proof);
+                }
+                System.out.println("[0x07 MerkleBatchSigned] Signed & verified " + batch.leafCount()
+                        + " leaves with 1 dual-PQC header (" + batch.headerWire().length + " B)");
+            }
         }
 
-        // 5. Explicit opt-in policy enforcement for CNSA 2.0 (0x0301)
+        // 7. Explicit opt-in policy enforcement for CNSA 2.0 (0x0301)
         try (KemKeypair cnsaBob = ctai.kemKeygen(Suite.CNSA2_STRICT, 1)) {
             byte[] payload = "CNSA 2.0 payload".getBytes(StandardCharsets.UTF_8);
             try {

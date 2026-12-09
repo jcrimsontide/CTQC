@@ -165,6 +165,123 @@ async function main() {
     } finally {
       opener.close();
     }
+
+    // 7. Bidirectional high-frequency PQ session channel (0x05 SessionChannel) with async PQ PCS rekey.
+    const bobExpanded = ctai.expandKemKey({
+      suite: Suite.DEFAULT,
+      epoch: bob.epoch,
+      seed: bob.seed,
+      cacheMatrixA: true,
+    });
+    try {
+      const { pending, clientHello } = ctai.sessionInitiate({
+        suiteId: Suite.DEFAULT,
+        policy: Policy.SOVEREIGN_MAX,
+        minEpoch: 1,
+        responderEk: bob.ek,
+        aad: 'session:order-router',
+      });
+      let initiator;
+      let responder;
+      try {
+        const accepted = ctai.sessionAcceptExpanded({
+          suiteId: Suite.DEFAULT,
+          policy: Policy.SOVEREIGN_MAX,
+          minEpoch: 1,
+          responderKey: bobExpanded,
+          clientHello,
+          aad: 'session:order-router',
+        });
+        responder = accepted.channel;
+        initiator = pending.finish(accepted.serverHello);
+      } finally {
+        pending.close();
+      }
+
+      try {
+        const pingFrame = initiator.sealFrame('ping:seq=0');
+        const pingPt = responder.openFrame(pingFrame);
+        assert.equal(decoder.decode(pingPt), 'ping:seq=0');
+        zeroize(pingPt);
+
+        // Async Triple-Hedge PQ PCS rekey (epoch 0 -> 1)
+        const { pendingRekey, rekeyWire } = initiator.initiatePqRekey({
+          policy: Policy.SOVEREIGN_MAX,
+          minEpoch: 1,
+          peerEk: bob.ek,
+        });
+        try {
+          responder.applyPqRekeyExpanded({
+            policy: Policy.SOVEREIGN_MAX,
+            minEpoch: 1,
+            ownKey: bobExpanded,
+            rekeyWire,
+          });
+          initiator.activatePqRekey(pendingRekey);
+        } finally {
+          pendingRekey.close();
+        }
+
+        const postRekeyFrame = responder.sealFrame('pong:epoch=1');
+        const postRekeyPt = initiator.openFrame(postRekeyFrame);
+        assert.equal(decoder.decode(postRekeyPt), 'pong:epoch=1');
+        zeroize(postRekeyPt);
+        const info = initiator.info();
+        assert.equal(info.pqRekeyEpoch, 1);
+        console.log(
+          `[0x05 SessionChannel] 1-RTT handshake + bidirectional frames + PQ PCS rekey (epoch=${info.pqRekeyEpoch})`,
+        );
+      } finally {
+        initiator?.close();
+        responder?.close();
+      }
+    } finally {
+      bobExpanded.close();
+    }
+
+    // 8. Blinded RFC 9162 Merkle-batched Dual-PQC signatures (0x07 MerkleBatchSigned).
+    const alicePrepared = ctai.prepareSigKey({
+      suite: Suite.DEFAULT,
+      epoch: alice.epoch,
+      seed: alice.seed,
+    });
+    try {
+      const orders = ['order-0:BUY:100', 'order-1:SELL:250', 'order-2:BUY:50', 'order-3:SELL:75'];
+      const batch = ctai.merkleSignBatchPrepared({
+        suiteId: Suite.DEFAULT,
+        policy: Policy.SOVEREIGN_MAX,
+        minEpoch: 1,
+        signerKey: alicePrepared,
+        messages: orders,
+        aad: 'batch:matching-engine',
+      });
+      try {
+        const headerWire = batch.headerWire();
+        const root = ctai.merkleVerifyHeader({
+          suiteId: Suite.DEFAULT,
+          policy: Policy.SOVEREIGN_MAX,
+          minEpoch: 1,
+          senderVk: alice.vk,
+          headerWire,
+          aad: 'batch:matching-engine',
+        });
+        try {
+          for (let i = 0; i < orders.length; i += 1) {
+            const proof = batch.extractProof(i);
+            root.verifyItemProof(orders[i], proof);
+          }
+          console.log(
+            `[0x07 MerkleBatchSigned] Signed & verified ${batch.leafCount()}-leaf batch (header ${headerWire.byteLength} B)`,
+          );
+        } finally {
+          root.close();
+        }
+      } finally {
+        batch.close();
+      }
+    } finally {
+      alicePrepared.close();
+    }
   } finally {
     bob.zeroize();
     alice.zeroize();

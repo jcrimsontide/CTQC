@@ -18,15 +18,19 @@ pub use types::{
     CTAI_ERR_INTERNAL_PANIC, CTAI_ERR_INVALID_ARGUMENT, CTAI_ERR_INVALID_KEY_LENGTH,
     CTAI_ERR_KEY_EPOCH_EXPIRED, CTAI_ERR_MALFORMED_HEADER, CTAI_ERR_NULL_POINTER,
     CTAI_ERR_POLICY_VIOLATION, CTAI_ERR_STREAM_STATE_VIOLATION, CTAI_FLAG_ATTACHED_SIG,
-    CTAI_FLAG_DETACHED_SIG, CTAI_OK, CTAI_POLICY_CNSA2_STRICT_OPT_IN, CTAI_POLICY_INTEROP_XWING,
+    CTAI_FLAG_DETACHED_SIG, CTAI_MAX_MERKLE_AGGREGATE_BYTES, CTAI_MAX_MERKLE_BATCH_LEAVES, CTAI_OK,
+    CTAI_POLICY_CNSA2_STRICT_OPT_IN, CTAI_POLICY_INTEROP_XWING,
     CTAI_POLICY_SOVEREIGN_BALANCED_NON_MRAE, CTAI_POLICY_SOVEREIGN_MAX,
     CTAI_POLICY_SOVEREIGN_MAX_NON_LATTICE, CTAI_POLICY_SOVEREIGN_STREAM_HFT,
     CTAI_RECIPIENT_ANONYMOUS, CTAI_RECIPIENT_ROUTING_HINT, CTAI_SEED_BYTES,
-    CTAI_SUITE_CNSA2_STRICT, CTAI_SUITE_DEFAULT, CTAI_SUITE_INTEROP_XWING,
-    CTAI_SUITE_SOVEREIGN_BALANCED, CTAI_SUITE_SOVEREIGN_MAX_FRODO, CTAI_SUITE_SOVEREIGN_MAX_HQC,
+    CTAI_SESSION_KEY_PHASE_MAX, CTAI_SESSION_KEY_PHASE_MIN, CTAI_SUITE_CNSA2_STRICT,
+    CTAI_SUITE_DEFAULT, CTAI_SUITE_INTEROP_XWING, CTAI_SUITE_SOVEREIGN_BALANCED,
+    CTAI_SUITE_SOVEREIGN_MAX_FRODO, CTAI_SUITE_SOVEREIGN_MAX_HQC,
     CTAI_SUITE_SOVEREIGN_STREAM_AEGIS, CTAI_SUITE_SOVEREIGN_TURBO_MRAE,
     CTAI_SUITE_SOVEREIGN_TURBO_SW_MRAE, CtaiBuffer, CtaiByteSlice, CtaiExpandedKemKey,
-    CtaiHeaderInfo, CtaiPolicy, CtaiPreparedSigKey, CtaiStreamOpener, CtaiStreamSealer,
+    CtaiHeaderInfo, CtaiMerkleBatch, CtaiMerkleVerifiedRoot, CtaiPolicy, CtaiPreparedSigKey,
+    CtaiSessionChannel, CtaiSessionPending, CtaiSessionPendingRekey, CtaiStreamOpener,
+    CtaiStreamSealer,
 };
 
 #[allow(unsafe_code)]
@@ -40,12 +44,15 @@ mod boundary {
     use zeroize::Zeroizing;
 
     use crate::dispatch::{
-        dispatch_kem_keygen, dispatch_multi_open, dispatch_multi_open_expanded,
+        MerkleBatchState, MerkleVerifiedRootState, SessionChannelState, SessionPendingRekeyState,
+        SessionPendingState, dispatch_kem_keygen, dispatch_merkle_sign_batch_prepared,
+        dispatch_merkle_verify_header, dispatch_multi_open, dispatch_multi_open_expanded,
         dispatch_multi_seal, dispatch_multi_seal_prepared, dispatch_open,
         dispatch_open_batch_expanded, dispatch_open_expanded, dispatch_seal,
-        dispatch_seal_prepared, dispatch_sig_keygen, dispatch_sign, dispatch_sign_prepared,
-        dispatch_stream_opener_new, dispatch_stream_sealer_new, dispatch_verify,
-        dispatch_verify_batch, inspect_header_impl, is_known_suite,
+        dispatch_seal_prepared, dispatch_session_accept_expanded, dispatch_session_initiate,
+        dispatch_sig_keygen, dispatch_sign, dispatch_sign_prepared, dispatch_stream_opener_new,
+        dispatch_stream_sealer_new, dispatch_verify, dispatch_verify_batch, inspect_header_impl,
+        is_known_suite,
     };
     use crate::keys::{ExpandedKemState, PreparedSigState};
     use crate::stream::{OpenerState, SealerState};
@@ -53,10 +60,12 @@ mod boundary {
         CTAI_ERR_AUTHENTICATION_FAILED, CTAI_ERR_BUFFER_TOO_SMALL, CTAI_ERR_ENTROPY_FAILURE,
         CTAI_ERR_FAULT_DETECTED, CTAI_ERR_INTERNAL_PANIC, CTAI_ERR_INVALID_ARGUMENT,
         CTAI_ERR_INVALID_KEY_LENGTH, CTAI_ERR_KEY_EPOCH_EXPIRED, CTAI_ERR_MALFORMED_HEADER,
-        CTAI_ERR_NULL_POINTER, CTAI_ERR_POLICY_VIOLATION, CTAI_ERR_STREAM_STATE_VIOLATION, CTAI_OK,
-        CTAI_SEED_BYTES, CtaiBuffer, CtaiByteSlice, CtaiExpandedKemKey, CtaiHeaderInfo, CtaiPolicy,
-        CtaiPreparedSigKey, CtaiStreamOpener, CtaiStreamSealer, parse_policy, parse_recipient_mode,
-        zeroize_full_vec,
+        CTAI_ERR_NULL_POINTER, CTAI_ERR_POLICY_VIOLATION, CTAI_ERR_STREAM_STATE_VIOLATION,
+        CTAI_MAX_MERKLE_AGGREGATE_BYTES, CTAI_MAX_MERKLE_BATCH_LEAVES, CTAI_OK, CTAI_SEED_BYTES,
+        CtaiBuffer, CtaiByteSlice, CtaiExpandedKemKey, CtaiHeaderInfo, CtaiMerkleBatch,
+        CtaiMerkleVerifiedRoot, CtaiPolicy, CtaiPreparedSigKey, CtaiSessionChannel,
+        CtaiSessionPending, CtaiSessionPendingRekey, CtaiStreamOpener, CtaiStreamSealer,
+        parse_policy, parse_recipient_mode, zeroize_full_vec,
     };
 
     const MAX_BATCH_COUNT: usize = 65_536;
@@ -1557,13 +1566,837 @@ mod boundary {
             Ok(())
         })
     }
+
+    fn opt_checked_range<T>(ptr: *const T, count: usize) -> Result<(usize, usize), i32> {
+        if ptr.is_null() {
+            Ok((0, 0))
+        } else {
+            checked_range(ptr, count)
+        }
+    }
+
+    fn check_ranges_disjoint(a: &[(usize, usize)], b: &[(usize, usize)]) -> Result<(), i32> {
+        for &(a_start, a_len) in a {
+            for &(b_start, b_len) in b {
+                if ranges_overlap(a_start, a_len, b_start, b_len) {
+                    return Err(CTAI_ERR_INVALID_ARGUMENT);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_pairwise_disjoint(ranges: &[(usize, usize)]) -> Result<(), i32> {
+        for (i, &(a_start, a_len)) in ranges.iter().enumerate() {
+            if let Some(rest) = ranges.get(i.saturating_add(1)..) {
+                for &(b_start, b_len) in rest {
+                    if ranges_overlap(a_start, a_len, b_start, b_len) {
+                        return Err(CTAI_ERR_INVALID_ARGUMENT);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /* ----------------------------------------------------------------------
+     * 0x05 SessionChannel C99 FFI Exports
+     * ---------------------------------------------------------------------- */
+
+    /// Initiates Flight 1 of a 2-flight 1-RTT `0x05 = SessionChannel` handshake.
+    ///
+    /// # Safety
+    /// Pointer arguments must satisfy the null, disjointness, and length contract in `ctai.h`.
+    #[unsafe(no_mangle)]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe extern "C" fn ctai_session_initiate(
+        suite_id: u16,
+        policy: *const CtaiPolicy,
+        responder_ek: *const u8,
+        responder_ek_len: usize,
+        aad_opt: *const u8,
+        aad_len: usize,
+        out_pending: *mut *mut CtaiSessionPending,
+        out_client_hello: *mut CtaiBuffer,
+    ) -> i32 {
+        run_ffi_i32(|| {
+            // SAFETY: Output/input ranges and alignment are validated before any reads or writes.
+            unsafe {
+                let pend_rng = opt_checked_range(out_pending, 1)?;
+                let hello_rng = opt_checked_range(out_client_hello, 1)?;
+                let pol_rng = opt_checked_range(policy, 1)?;
+                let ek_rng = opt_checked_range(responder_ek, responder_ek_len)?;
+                let aad_rng = opt_checked_range(aad_opt, aad_len)?;
+                check_pairwise_disjoint(&[pend_rng, hello_rng])?;
+                check_ranges_disjoint(&[pend_rng, hello_rng], &[pol_rng, ek_rng, aad_rng])?;
+
+                if !out_pending.is_null() {
+                    *out_pending = ptr::null_mut();
+                }
+                if !out_client_hello.is_null() {
+                    *out_client_hello = CtaiBuffer::empty();
+                }
+                if out_pending.is_null() || out_client_hello.is_null() {
+                    return Err(CTAI_ERR_NULL_POINTER);
+                }
+                let pol = read_policy(policy)?;
+                if !is_known_suite(suite_id) {
+                    return Err(CTAI_ERR_INVALID_ARGUMENT);
+                }
+                let ek = read_required_bytes(responder_ek, responder_ek_len)?;
+                let aad = read_bytes(aad_opt, aad_len)?;
+                let (pending_state, client_hello) =
+                    dispatch_session_initiate(suite_id, &pol, ek, aad)?;
+                *out_pending = Box::into_raw(Box::new(pending_state)).cast::<CtaiSessionPending>();
+                *out_client_hello = CtaiBuffer::from_vec(client_hello);
+            }
+            Ok(())
+        })
+    }
+
+    /// Accepts Flight 1 (`client_hello`) of a `0x05 = SessionChannel` handshake using a cached
+    /// `CtaiExpandedKemKey` matching `suite_id`.
+    ///
+    /// # Safety
+    /// Pointer arguments must satisfy the null, disjointness, and length contract in `ctai.h`.
+    #[unsafe(no_mangle)]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe extern "C" fn ctai_session_accept_expanded(
+        suite_id: u16,
+        policy: *const CtaiPolicy,
+        responder_dk: *const CtaiExpandedKemKey,
+        client_hello: *const u8,
+        client_hello_len: usize,
+        aad_opt: *const u8,
+        aad_len: usize,
+        out_channel: *mut *mut CtaiSessionChannel,
+        out_server_hello: *mut CtaiBuffer,
+    ) -> i32 {
+        run_ffi_i32(|| {
+            // SAFETY: Output/input ranges and alignment are validated before any reads or writes.
+            unsafe {
+                let chan_rng = opt_checked_range(out_channel, 1)?;
+                let sh_rng = opt_checked_range(out_server_hello, 1)?;
+                let pol_rng = opt_checked_range(policy, 1)?;
+                let dk_rng = opt_checked_range(responder_dk.cast::<ExpandedKemState>(), 1)?;
+                let ch_rng = opt_checked_range(client_hello, client_hello_len)?;
+                let aad_rng = opt_checked_range(aad_opt, aad_len)?;
+                check_pairwise_disjoint(&[chan_rng, sh_rng])?;
+                check_ranges_disjoint(&[chan_rng, sh_rng], &[pol_rng, dk_rng, ch_rng, aad_rng])?;
+
+                if !out_channel.is_null() {
+                    *out_channel = ptr::null_mut();
+                }
+                if !out_server_hello.is_null() {
+                    *out_server_hello = CtaiBuffer::empty();
+                }
+                if out_channel.is_null() || out_server_hello.is_null() || responder_dk.is_null() {
+                    return Err(CTAI_ERR_NULL_POINTER);
+                }
+                let pol = read_policy(policy)?;
+                if !is_known_suite(suite_id) {
+                    return Err(CTAI_ERR_INVALID_ARGUMENT);
+                }
+                let ch_bytes = read_bytes(client_hello, client_hello_len)?;
+                let aad = read_bytes(aad_opt, aad_len)?;
+                let dk_state = &*responder_dk.cast::<ExpandedKemState>();
+                let (chan_state, server_hello) =
+                    dispatch_session_accept_expanded(suite_id, &pol, dk_state, ch_bytes, aad)?;
+                *out_channel = Box::into_raw(Box::new(chan_state)).cast::<CtaiSessionChannel>();
+                *out_server_hello = CtaiBuffer::from_vec(server_hello);
+            }
+            Ok(())
+        })
+    }
+
+    /// Completes the initiator 1-RTT handshake by authenticating `server_hello` and producing
+    /// `*out_channel`. Callers MUST still free `pending` via `ctai_session_pending_free`.
+    ///
+    /// # Safety
+    /// `pending` must be a live handle from `ctai_session_initiate`; `out_channel` must be non-null.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ctai_session_finish_initiator(
+        pending: *mut CtaiSessionPending,
+        server_hello: *const u8,
+        server_hello_len: usize,
+        out_channel: *mut *mut CtaiSessionChannel,
+    ) -> i32 {
+        run_ffi_i32(|| {
+            // SAFETY: Output/input ranges and alignment are validated before any reads or writes.
+            unsafe {
+                let out_rng = checked_range(out_channel, 1)?;
+                let pend_rng = opt_checked_range(pending.cast::<SessionPendingState>(), 1)?;
+                let sh_rng = opt_checked_range(server_hello, server_hello_len)?;
+                check_ranges_disjoint(&[out_rng], &[pend_rng, sh_rng])?;
+
+                *out_channel = ptr::null_mut();
+                if pending.is_null() {
+                    return Err(CTAI_ERR_NULL_POINTER);
+                }
+                let sh_bytes = read_bytes(server_hello, server_hello_len)?;
+                let state = &mut *pending.cast::<SessionPendingState>();
+                let chan_state = state.finish(sh_bytes)?;
+                *out_channel = Box::into_raw(Box::new(chan_state)).cast::<CtaiSessionChannel>();
+            }
+            Ok(())
+        })
+    }
+
+    /// Sets the symmetric `Key Phase` frame rotation threshold (`64..=1,048,576`) on `channel`.
+    ///
+    /// # Safety
+    /// `channel` must be an active `CtaiSessionChannel` handle.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ctai_session_set_key_phase_limit(
+        channel: *mut CtaiSessionChannel,
+        limit: u64,
+    ) -> i32 {
+        run_ffi_i32(|| {
+            if channel.is_null() {
+                return Err(CTAI_ERR_NULL_POINTER);
+            }
+            // SAFETY: `channel` is a valid aligned `SessionChannelState` allocation.
+            let state = unsafe { &mut *channel.cast::<SessionChannelState>() };
+            state.set_key_phase_limit(limit)
+        })
+    }
+
+    /// Computes the exact wire byte length produced when sealing `plaintext_len` bytes on `channel`.
+    ///
+    /// # Safety
+    /// `channel` and `out_wire_len` must be valid, non-null, and disjoint.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ctai_session_frame_wire_len(
+        channel: *const CtaiSessionChannel,
+        plaintext_len: usize,
+        out_wire_len: *mut usize,
+    ) -> i32 {
+        run_ffi_i32(|| {
+            // SAFETY: Output/input ranges validated before writing.
+            unsafe {
+                let out_rng = checked_range(out_wire_len, 1)?;
+                let ch_rng = opt_checked_range(channel.cast::<SessionChannelState>(), 1)?;
+                check_ranges_disjoint(&[out_rng], &[ch_rng])?;
+                *out_wire_len = 0;
+                if channel.is_null() {
+                    return Err(CTAI_ERR_NULL_POINTER);
+                }
+                let state = &*channel.cast::<SessionChannelState>();
+                let len = state.frame_wire_len(plaintext_len)?;
+                *out_wire_len = len;
+            }
+            Ok(())
+        })
+    }
+
+    /// Zero-allocation caller-buffer `0x05` data frame seal.
+    ///
+    /// # Safety
+    /// `channel` and `out_written` must be non-null; `plaintext`, `out_buf`, `out_written`, and
+    /// `channel` must point to valid, mutually disjoint, non-wrapping memory ranges.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ctai_session_seal_frame_into(
+        channel: *mut CtaiSessionChannel,
+        plaintext: *const u8,
+        plaintext_len: usize,
+        out_buf: *mut u8,
+        out_cap: usize,
+        out_written: *mut usize,
+    ) -> i32 {
+        run_ffi_i32(|| {
+            if out_written.is_null() {
+                return Err(CTAI_ERR_NULL_POINTER);
+            }
+            let out_w_rng = checked_range(out_written, 1)?;
+            check_into_disjoint(plaintext, plaintext_len, out_buf, out_cap, out_written)?;
+            let out_buf_rng = if out_cap == 0 {
+                (0, 0)
+            } else {
+                checked_range(out_buf, out_cap)?
+            };
+            let ch_rng = opt_checked_range(channel.cast::<SessionChannelState>(), 1)?;
+            check_ranges_disjoint(&[out_buf_rng, out_w_rng], &[ch_rng])?;
+            // SAFETY: `out_written` validated non-null, aligned, and disjoint from all inputs/outputs.
+            unsafe {
+                *out_written = 0;
+            }
+            if channel.is_null() {
+                return Err(CTAI_ERR_NULL_POINTER);
+            }
+            // SAFETY: Pointers, disjointness, and bounds validated before slice creation.
+            unsafe {
+                let pt = read_bytes(plaintext, plaintext_len)?;
+                let dst = read_mut_bytes(out_buf, out_cap)?;
+                let state = &mut *channel.cast::<SessionChannelState>();
+                match state.seal_frame_into(pt, dst) {
+                    Ok(written) => {
+                        *out_written = written;
+                        Ok(())
+                    }
+                    Err((code, required)) => {
+                        *out_written = required;
+                        Err(code)
+                    }
+                }
+            }
+        })
+    }
+
+    /// Zero-allocation caller-buffer `0x05` data frame open.
+    ///
+    /// # Safety
+    /// `channel` and `out_written` must be non-null; `frame`, `out_buf`, `out_written`, and
+    /// `channel` must point to valid, mutually disjoint, non-wrapping memory ranges.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ctai_session_open_frame_into(
+        channel: *mut CtaiSessionChannel,
+        frame: *const u8,
+        frame_len: usize,
+        out_buf: *mut u8,
+        out_cap: usize,
+        out_written: *mut usize,
+    ) -> i32 {
+        run_ffi_i32(|| {
+            if out_written.is_null() {
+                return Err(CTAI_ERR_NULL_POINTER);
+            }
+            let out_w_rng = checked_range(out_written, 1)?;
+            check_into_disjoint(frame, frame_len, out_buf, out_cap, out_written)?;
+            let out_buf_rng = if out_cap == 0 {
+                (0, 0)
+            } else {
+                checked_range(out_buf, out_cap)?
+            };
+            let ch_rng = opt_checked_range(channel.cast::<SessionChannelState>(), 1)?;
+            check_ranges_disjoint(&[out_buf_rng, out_w_rng], &[ch_rng])?;
+            // SAFETY: `out_written` validated non-null, aligned, and disjoint from all inputs/outputs.
+            unsafe {
+                *out_written = 0;
+            }
+            if channel.is_null() {
+                return Err(CTAI_ERR_NULL_POINTER);
+            }
+            // SAFETY: Pointers, disjointness, and bounds validated before slice creation.
+            unsafe {
+                let frame_bytes = read_bytes(frame, frame_len)?;
+                let dst = read_mut_bytes(out_buf, out_cap)?;
+                let state = &mut *channel.cast::<SessionChannelState>();
+                match state.open_frame_into(frame_bytes, dst) {
+                    Ok(written) => {
+                        *out_written = written;
+                        Ok(())
+                    }
+                    Err((code, required)) => {
+                        *out_written = required;
+                        Err(code)
+                    }
+                }
+            }
+        })
+    }
+
+    /// Initiates an initiator-owned single-flight async Triple-Hedge PQ PCS rekey on `channel`.
+    ///
+    /// # Safety
+    /// Pointer arguments must satisfy the null, disjointness, and length contract in `ctai.h`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ctai_session_initiate_pq_rekey(
+        channel: *mut CtaiSessionChannel,
+        policy: *const CtaiPolicy,
+        peer_ek: *const u8,
+        peer_ek_len: usize,
+        out_pending_rekey: *mut *mut CtaiSessionPendingRekey,
+        out_rekey_wire: *mut CtaiBuffer,
+    ) -> i32 {
+        run_ffi_i32(|| {
+            // SAFETY: Output/input ranges and alignment validated before reads/writes.
+            unsafe {
+                let rk_rng = opt_checked_range(out_pending_rekey, 1)?;
+                let wire_rng = opt_checked_range(out_rekey_wire, 1)?;
+                let ch_rng = opt_checked_range(channel.cast::<SessionChannelState>(), 1)?;
+                let pol_rng = opt_checked_range(policy, 1)?;
+                let ek_rng = opt_checked_range(peer_ek, peer_ek_len)?;
+                check_pairwise_disjoint(&[rk_rng, wire_rng])?;
+                check_ranges_disjoint(&[rk_rng, wire_rng], &[ch_rng, pol_rng, ek_rng])?;
+
+                if !out_pending_rekey.is_null() {
+                    *out_pending_rekey = ptr::null_mut();
+                }
+                if !out_rekey_wire.is_null() {
+                    *out_rekey_wire = CtaiBuffer::empty();
+                }
+                if out_pending_rekey.is_null() || out_rekey_wire.is_null() || channel.is_null() {
+                    return Err(CTAI_ERR_NULL_POINTER);
+                }
+                let pol = read_policy(policy)?;
+                let ek = read_required_bytes(peer_ek, peer_ek_len)?;
+                let state = &mut *channel.cast::<SessionChannelState>();
+                let (pending_state, wire) = state.initiate_pq_rekey(&pol, ek)?;
+                *out_pending_rekey =
+                    Box::into_raw(Box::new(pending_state)).cast::<CtaiSessionPendingRekey>();
+                *out_rekey_wire = CtaiBuffer::from_vec(wire);
+            }
+            Ok(())
+        })
+    }
+
+    /// Applies an incoming `0x05` PQ PCS rekey control frame on the session responder using
+    /// a cached `CtaiExpandedKemKey`.
+    ///
+    /// # Safety
+    /// Pointer arguments must satisfy the null and length contract in `ctai.h`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ctai_session_apply_pq_rekey_expanded(
+        channel: *mut CtaiSessionChannel,
+        policy: *const CtaiPolicy,
+        own_dk: *const CtaiExpandedKemKey,
+        rekey_wire: *const u8,
+        rekey_wire_len: usize,
+    ) -> i32 {
+        run_ffi_i32(|| {
+            // SAFETY: Pointers, alignment, disjointness, and slice bounds validated before dereference.
+            unsafe {
+                if channel.is_null() || own_dk.is_null() {
+                    return Err(CTAI_ERR_NULL_POINTER);
+                }
+                let ch_rng = checked_range(channel.cast::<SessionChannelState>(), 1)?;
+                let pol_rng = opt_checked_range(policy, 1)?;
+                let dk_rng = checked_range(own_dk.cast::<ExpandedKemState>(), 1)?;
+                let wire_rng = opt_checked_range(rekey_wire, rekey_wire_len)?;
+                check_ranges_disjoint(&[ch_rng], &[pol_rng, dk_rng, wire_rng])?;
+
+                let pol = read_policy(policy)?;
+                let wire = read_bytes(rekey_wire, rekey_wire_len)?;
+                let state = &mut *channel.cast::<SessionChannelState>();
+                let dk_state = &*own_dk.cast::<ExpandedKemState>();
+                state.apply_pq_rekey_expanded(&pol, dk_state, wire)
+            }
+        })
+    }
+
+    /// Atomically activates a previously prepared `CtaiSessionPendingRekey` on `channel`.
+    /// Callers MUST still free `pending_rekey` via `ctai_session_pending_rekey_free`.
+    ///
+    /// # Safety
+    /// `channel` and `pending_rekey` must be live handles returned by `ctai-ffi`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ctai_session_activate_pq_rekey(
+        channel: *mut CtaiSessionChannel,
+        pending_rekey: *mut CtaiSessionPendingRekey,
+    ) -> i32 {
+        run_ffi_i32(|| {
+            if channel.is_null() || pending_rekey.is_null() {
+                return Err(CTAI_ERR_NULL_POINTER);
+            }
+            let ch_rng = checked_range(channel.cast::<SessionChannelState>(), 1)?;
+            let rk_rng = checked_range(pending_rekey.cast::<SessionPendingRekeyState>(), 1)?;
+            check_ranges_disjoint(&[ch_rng], &[rk_rng])?;
+            // SAFETY: Both handles are validated non-null, aligned, and disjoint.
+            unsafe {
+                let state = &mut *channel.cast::<SessionChannelState>();
+                let pend_state = &mut *pending_rekey.cast::<SessionPendingRekeyState>();
+                state.activate_pq_rekey(pend_state)
+            }
+        })
+    }
+
+    /// Cancels an unactivated local PQ PCS rekey on the session initiator.
+    ///
+    /// # Safety
+    /// `channel` must be a live `CtaiSessionChannel` handle.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ctai_session_cancel_pending_pq_rekey(
+        channel: *mut CtaiSessionChannel,
+    ) -> i32 {
+        run_ffi_i32(|| {
+            if channel.is_null() {
+                return Err(CTAI_ERR_NULL_POINTER);
+            }
+            // SAFETY: `channel` is a valid aligned `SessionChannelState` allocation.
+            let state = unsafe { &mut *channel.cast::<SessionChannelState>() };
+            state.cancel_pending_pq_rekey()
+        })
+    }
+
+    /// Queries live session metadata. Every `out_*` pointer is optional (`NULL` skips that field).
+    ///
+    /// # Safety
+    /// `channel` must be non-null; non-null `out_*` pointers must be aligned and mutually disjoint.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ctai_session_info(
+        channel: *const CtaiSessionChannel,
+        out_suite_id: *mut u16,
+        out_pq_rekey_epoch: *mut u32,
+        out_tx_phase_gen: *mut u64,
+        out_rx_phase_gen: *mut u64,
+    ) -> i32 {
+        run_ffi_i32(|| {
+            // SAFETY: All non-null pointers are validated for alignment, wraparound, and disjointness.
+            unsafe {
+                let s_rng = opt_checked_range(out_suite_id, 1)?;
+                let e_rng = opt_checked_range(out_pq_rekey_epoch, 1)?;
+                let tx_rng = opt_checked_range(out_tx_phase_gen, 1)?;
+                let rx_rng = opt_checked_range(out_rx_phase_gen, 1)?;
+                let ch_rng = opt_checked_range(channel.cast::<SessionChannelState>(), 1)?;
+                let outs = [s_rng, e_rng, tx_rng, rx_rng];
+                check_pairwise_disjoint(&outs)?;
+                check_ranges_disjoint(&outs, &[ch_rng])?;
+
+                if channel.is_null() {
+                    return Err(CTAI_ERR_NULL_POINTER);
+                }
+                let state = &*channel.cast::<SessionChannelState>();
+                let (suite_id, rekey_epoch, tx_gen, rx_gen) = state.info()?;
+                if !out_suite_id.is_null() {
+                    *out_suite_id = suite_id;
+                }
+                if !out_pq_rekey_epoch.is_null() {
+                    *out_pq_rekey_epoch = rekey_epoch;
+                }
+                if !out_tx_phase_gen.is_null() {
+                    *out_tx_phase_gen = tx_gen;
+                }
+                if !out_rx_phase_gen.is_null() {
+                    *out_rx_phase_gen = rx_gen;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Zeroizes and frees a `CtaiSessionPending` handle. Safe on `NULL`.
+    ///
+    /// # Safety
+    /// `pending` must be `NULL` or a handle returned by `ctai_session_initiate` not yet freed.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ctai_session_pending_free(pending: *mut CtaiSessionPending) {
+        let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+            if !pending.is_null() {
+                // SAFETY: `pending` originated from `Box::into_raw(Box::new(SessionPendingState))`.
+                unsafe {
+                    drop(Box::from_raw(pending.cast::<SessionPendingState>()));
+                }
+            }
+        }));
+    }
+
+    /// Zeroizes and frees a `CtaiSessionChannel` handle. Safe on `NULL`.
+    ///
+    /// # Safety
+    /// `channel` must be `NULL` or a handle returned by `ctai_session_*` not yet freed.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ctai_session_channel_free(channel: *mut CtaiSessionChannel) {
+        let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+            if !channel.is_null() {
+                // SAFETY: `channel` originated from `Box::into_raw(Box::new(SessionChannelState))`.
+                unsafe {
+                    drop(Box::from_raw(channel.cast::<SessionChannelState>()));
+                }
+            }
+        }));
+    }
+
+    /// Zeroizes and frees a `CtaiSessionPendingRekey` handle. Safe on `NULL`.
+    ///
+    /// # Safety
+    /// `pending_rekey` must be `NULL` or a handle returned by `ctai_session_initiate_pq_rekey`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ctai_session_pending_rekey_free(
+        pending_rekey: *mut CtaiSessionPendingRekey,
+    ) {
+        let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+            if !pending_rekey.is_null() {
+                // SAFETY: `pending_rekey` originated from `Box::into_raw(Box::new(SessionPendingRekeyState))`.
+                unsafe {
+                    drop(Box::from_raw(
+                        pending_rekey.cast::<SessionPendingRekeyState>(),
+                    ));
+                }
+            }
+        }));
+    }
+
+    /* ----------------------------------------------------------------------
+     * 0x07 MerkleBatchSigned C99 FFI Exports
+     * ---------------------------------------------------------------------- */
+
+    /// Signs `1..=65,536` independent messages (up to `256 MiB` aggregate leaf bytes) in a single
+    /// blinded RFC 9162 Merkle batch using a cached `CtaiPreparedSigKey` matching `suite_id`.
+    ///
+    /// # Safety
+    /// Pointer arguments must satisfy the null, wraparound, and disjointness contract in `ctai.h`.
+    #[unsafe(no_mangle)]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe extern "C" fn ctai_merkle_sign_batch_prepared(
+        suite_id: u16,
+        policy: *const CtaiPolicy,
+        signer_key: *const CtaiPreparedSigKey,
+        messages: *const CtaiByteSlice,
+        msg_count: usize,
+        aad_opt: *const u8,
+        aad_len: usize,
+        out_batch: *mut *mut CtaiMerkleBatch,
+    ) -> i32 {
+        run_ffi_i32(|| {
+            // SAFETY: All pointer, count, wraparound, and disjointness invariants are validated
+            // before reading descriptor arrays, initializing `*out_batch`, or creating Rust slices.
+            unsafe {
+                let out_rng = checked_range(out_batch, 1)?;
+                let pol_rng = opt_checked_range(policy, 1)?;
+                let key_rng = opt_checked_range(signer_key.cast::<PreparedSigState>(), 1)?;
+                let aad_rng = opt_checked_range(aad_opt, aad_len)?;
+                check_ranges_disjoint(&[out_rng], &[pol_rng, key_rng, aad_rng])?;
+
+                if msg_count == 0 || msg_count > CTAI_MAX_MERKLE_BATCH_LEAVES {
+                    *out_batch = ptr::null_mut();
+                    return Err(CTAI_ERR_INVALID_ARGUMENT);
+                }
+                if messages.is_null() {
+                    *out_batch = ptr::null_mut();
+                    return Err(CTAI_ERR_NULL_POINTER);
+                }
+
+                let msg_arr_rng = checked_range(messages, msg_count)?;
+                check_ranges_disjoint(&[out_rng], &[msg_arr_rng])?;
+
+                let outputs = [out_rng];
+                let mut msg_slices: Vec<&[u8]> = Vec::with_capacity(msg_count);
+                let mut agg_bytes: usize = 0;
+                let mut cap_exceeded = false;
+                for s in core::slice::from_raw_parts(messages, msg_count) {
+                    check_disjoint_from_outputs(s.ptr, s.len, &outputs)?;
+                    let slice = read_bytes(s.ptr, s.len)?;
+                    match agg_bytes.checked_add(slice.len()) {
+                        Some(total) if total <= CTAI_MAX_MERKLE_AGGREGATE_BYTES => {
+                            agg_bytes = total;
+                        }
+                        _ => cap_exceeded = true,
+                    }
+                    msg_slices.push(slice);
+                }
+
+                *out_batch = ptr::null_mut();
+                if cap_exceeded {
+                    return Err(CTAI_ERR_INVALID_ARGUMENT);
+                }
+                if signer_key.is_null() {
+                    return Err(CTAI_ERR_NULL_POINTER);
+                }
+                let pol = read_policy(policy)?;
+                if !is_known_suite(suite_id) {
+                    return Err(CTAI_ERR_INVALID_ARGUMENT);
+                }
+                let aad = read_bytes(aad_opt, aad_len)?;
+                let key = &*signer_key.cast::<PreparedSigState>();
+                let batch_state =
+                    dispatch_merkle_sign_batch_prepared(suite_id, &pol, key, &msg_slices, aad)?;
+                *out_batch = Box::into_raw(Box::new(batch_state)).cast::<CtaiMerkleBatch>();
+            }
+            Ok(())
+        })
+    }
+
+    /// Copies the signed `0x07` canonical wire header from `batch` into `out_header`.
+    ///
+    /// # Safety
+    /// `batch` and `out_header` must be valid, non-null, and disjoint.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ctai_merkle_batch_header(
+        batch: *const CtaiMerkleBatch,
+        out_header: *mut CtaiBuffer,
+    ) -> i32 {
+        run_ffi_i32(|| {
+            // SAFETY: Output/input ranges validated before writes.
+            unsafe {
+                let out_rng = checked_range(out_header, 1)?;
+                let batch_rng = opt_checked_range(batch.cast::<MerkleBatchState>(), 1)?;
+                check_ranges_disjoint(&[out_rng], &[batch_rng])?;
+                *out_header = CtaiBuffer::empty();
+                if batch.is_null() {
+                    return Err(CTAI_ERR_NULL_POINTER);
+                }
+                let state = &*batch.cast::<MerkleBatchState>();
+                *out_header = CtaiBuffer::from_vec(state.header_wire());
+            }
+            Ok(())
+        })
+    }
+
+    /// Stores the number of leaves signed in `batch` into `*out_count`.
+    ///
+    /// # Safety
+    /// `batch` and `out_count` must be valid, non-null, and disjoint.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ctai_merkle_batch_leaf_count(
+        batch: *const CtaiMerkleBatch,
+        out_count: *mut usize,
+    ) -> i32 {
+        run_ffi_i32(|| {
+            // SAFETY: Output/input ranges validated before writes.
+            unsafe {
+                let out_rng = checked_range(out_count, 1)?;
+                let batch_rng = opt_checked_range(batch.cast::<MerkleBatchState>(), 1)?;
+                check_ranges_disjoint(&[out_rng], &[batch_rng])?;
+                *out_count = 0;
+                if batch.is_null() {
+                    return Err(CTAI_ERR_NULL_POINTER);
+                }
+                let state = &*batch.cast::<MerkleBatchState>();
+                *out_count = state.leaf_count();
+            }
+            Ok(())
+        })
+    }
+
+    /// Extracts the canonical wire inclusion proof for `leaf_index` (`0..leaf_count`).
+    ///
+    /// # Safety
+    /// `batch` and `out_proof` must be valid, non-null, and disjoint.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ctai_merkle_batch_extract_proof(
+        batch: *const CtaiMerkleBatch,
+        leaf_index: usize,
+        out_proof: *mut CtaiBuffer,
+    ) -> i32 {
+        run_ffi_i32(|| {
+            // SAFETY: Output/input ranges validated before writes.
+            unsafe {
+                let out_rng = checked_range(out_proof, 1)?;
+                let batch_rng = opt_checked_range(batch.cast::<MerkleBatchState>(), 1)?;
+                check_ranges_disjoint(&[out_rng], &[batch_rng])?;
+                *out_proof = CtaiBuffer::empty();
+                if batch.is_null() {
+                    return Err(CTAI_ERR_NULL_POINTER);
+                }
+                let state = &*batch.cast::<MerkleBatchState>();
+                let proof_bytes = state.extract_proof_bytes(leaf_index)?;
+                *out_proof = CtaiBuffer::from_vec(proof_bytes);
+            }
+            Ok(())
+        })
+    }
+
+    /// Authenticates a `0x07` Merkle batch header once against `sender_vk` and `policy`.
+    ///
+    /// # Safety
+    /// Pointer arguments must satisfy the null, disjointness, and length contract in `ctai.h`.
+    #[unsafe(no_mangle)]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe extern "C" fn ctai_merkle_verify_header(
+        suite_id: u16,
+        policy: *const CtaiPolicy,
+        sender_vk: *const u8,
+        sender_vk_len: usize,
+        header_wire: *const u8,
+        header_wire_len: usize,
+        aad_opt: *const u8,
+        aad_len: usize,
+        out_verified_root: *mut *mut CtaiMerkleVerifiedRoot,
+    ) -> i32 {
+        run_ffi_i32(|| {
+            // SAFETY: Output/input ranges validated before reads/writes.
+            unsafe {
+                let out_rng = checked_range(out_verified_root, 1)?;
+                let pol_rng = opt_checked_range(policy, 1)?;
+                let vk_rng = opt_checked_range(sender_vk, sender_vk_len)?;
+                let hdr_rng = opt_checked_range(header_wire, header_wire_len)?;
+                let aad_rng = opt_checked_range(aad_opt, aad_len)?;
+                check_ranges_disjoint(&[out_rng], &[pol_rng, vk_rng, hdr_rng, aad_rng])?;
+
+                *out_verified_root = ptr::null_mut();
+                let pol = read_policy(policy)?;
+                if !is_known_suite(suite_id) {
+                    return Err(CTAI_ERR_INVALID_ARGUMENT);
+                }
+                let vk = read_required_bytes(sender_vk, sender_vk_len)?;
+                let hdr = read_bytes(header_wire, header_wire_len)?;
+                let aad = read_bytes(aad_opt, aad_len)?;
+                let root_state = dispatch_merkle_verify_header(suite_id, &pol, vk, hdr, aad)?;
+                *out_verified_root =
+                    Box::into_raw(Box::new(root_state)).cast::<CtaiMerkleVerifiedRoot>();
+            }
+            Ok(())
+        })
+    }
+
+    /// Verifies a single item's canonical wire inclusion proof against an authenticated
+    /// `CtaiMerkleVerifiedRoot`.
+    ///
+    /// # Safety
+    /// `verified_root` must be non-null; `message` and `proof_wire` follow `ctai.h` slice rules.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ctai_merkle_verify_item_proof(
+        verified_root: *const CtaiMerkleVerifiedRoot,
+        message: *const u8,
+        message_len: usize,
+        proof_wire: *const u8,
+        proof_wire_len: usize,
+    ) -> i32 {
+        run_ffi_i32(|| {
+            if verified_root.is_null() {
+                return Err(CTAI_ERR_NULL_POINTER);
+            }
+            // SAFETY: Pointers and slice lengths validated before dereference.
+            unsafe {
+                let msg = read_bytes(message, message_len)?;
+                let proof = read_bytes(proof_wire, proof_wire_len)?;
+                let state = &*verified_root.cast::<MerkleVerifiedRootState>();
+                state.verify_item_proof(msg, proof)
+            }
+        })
+    }
+
+    /// Zeroizes leaf blinds and frees a `CtaiMerkleBatch` handle. Safe on `NULL`.
+    ///
+    /// # Safety
+    /// `batch` must be `NULL` or a handle returned by `ctai_merkle_sign_batch_prepared`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ctai_merkle_batch_free(batch: *mut CtaiMerkleBatch) {
+        let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+            if !batch.is_null() {
+                // SAFETY: `batch` originated from `Box::into_raw(Box::new(MerkleBatchState))`.
+                unsafe {
+                    drop(Box::from_raw(batch.cast::<MerkleBatchState>()));
+                }
+            }
+        }));
+    }
+
+    /// Frees a `CtaiMerkleVerifiedRoot` handle. Safe on `NULL`.
+    ///
+    /// # Safety
+    /// `verified_root` must be `NULL` or a handle returned by `ctai_merkle_verify_header`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ctai_merkle_verified_root_free(
+        verified_root: *mut CtaiMerkleVerifiedRoot,
+    ) {
+        let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+            if !verified_root.is_null() {
+                // SAFETY: `verified_root` originated from `Box::into_raw(Box::new(MerkleVerifiedRootState))`.
+                unsafe {
+                    drop(Box::from_raw(
+                        verified_root.cast::<MerkleVerifiedRootState>(),
+                    ));
+                }
+            }
+        }));
+    }
 }
 
 pub use boundary::{
     ctai_buffer_free, ctai_inspect_header, ctai_kem_key_expand,
-    ctai_kem_key_expand_cached_matrix_a, ctai_kem_key_free, ctai_kem_keygen, ctai_multi_open,
+    ctai_kem_key_expand_cached_matrix_a, ctai_kem_key_free, ctai_kem_keygen,
+    ctai_merkle_batch_extract_proof, ctai_merkle_batch_free, ctai_merkle_batch_header,
+    ctai_merkle_batch_leaf_count, ctai_merkle_sign_batch_prepared, ctai_merkle_verified_root_free,
+    ctai_merkle_verify_header, ctai_merkle_verify_item_proof, ctai_multi_open,
     ctai_multi_open_expanded, ctai_multi_seal, ctai_multi_seal_prepared, ctai_open,
-    ctai_open_batch_expanded, ctai_open_expanded, ctai_seal, ctai_seal_prepared, ctai_sig_key_free,
+    ctai_open_batch_expanded, ctai_open_expanded, ctai_seal, ctai_seal_prepared,
+    ctai_session_accept_expanded, ctai_session_activate_pq_rekey,
+    ctai_session_apply_pq_rekey_expanded, ctai_session_cancel_pending_pq_rekey,
+    ctai_session_channel_free, ctai_session_finish_initiator, ctai_session_frame_wire_len,
+    ctai_session_info, ctai_session_initiate, ctai_session_initiate_pq_rekey,
+    ctai_session_open_frame_into, ctai_session_pending_free, ctai_session_pending_rekey_free,
+    ctai_session_seal_frame_into, ctai_session_set_key_phase_limit, ctai_sig_key_free,
     ctai_sig_key_prepare, ctai_sig_keygen, ctai_sign, ctai_sign_prepared, ctai_status_message,
     ctai_stream_opener_finish, ctai_stream_opener_free, ctai_stream_opener_new,
     ctai_stream_opener_new_expanded, ctai_stream_opener_open_chunk,

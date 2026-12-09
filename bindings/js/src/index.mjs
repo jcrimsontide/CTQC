@@ -34,7 +34,7 @@ export const RecipientMode = Object.freeze({
   ANONYMOUS: 1,
 });
 
-/** Wire envelope type identifiers (`0x01..0x04`). */
+/** Wire envelope type identifiers (`0x01..0x07`). */
 export const EnvelopeType = Object.freeze({
   SINGLE_RECIP: 0x01,
   MULTI_RECIP: 0x02,
@@ -49,6 +49,10 @@ export const EnvelopeFlags = Object.freeze({
   NONE: 0x0000,
   DETACHED_SIG: 0x0001,
   ATTACHED_SIG: 0x0004,
+  SESSION_KEY_PHASE: 0x0001,
+  SESSION_HANDSHAKE: 0x0002,
+  SESSION_REKEY: 0x0004,
+  SESSION_HANDSHAKE_ACK: 0x0008,
 });
 
 /** Status codes matching `bindings/c/ctai.h` and Rust `CtaiError`. */
@@ -151,6 +155,8 @@ const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 const DISPOSE_SYMBOL = Symbol.dispose ?? Symbol.for('Symbol.dispose');
 const MAX_RECIPIENTS = 64;
+const MAX_MERKLE_BATCH_ITEMS = 65536;
+const MAX_MERKLE_BATCH_AGGREGATE_BYTES = 256 * 1024 * 1024;
 const MAX_WEBCRYPTO_BYTES = 65536;
 
 /**
@@ -219,11 +225,41 @@ function assertU32(value, label) {
   return value >>> 0;
 }
 
+function assertU64BigInt(value, label) {
+  if (typeof value === 'bigint') {
+    if (value < 0n || value > 0xffffffffffffffffn) {
+      throw new CtaiError(Status.INVALID_ARGUMENT, `${label} must be a uint64 integer`);
+    }
+    return value;
+  }
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new CtaiError(
+      Status.INVALID_ARGUMENT,
+      `${label} must be a non-negative safe integer or bigint`,
+    );
+  }
+  return BigInt(value);
+}
+
 function assertSuite(value) {
   if (!Number.isInteger(value) || value < 0 || value > 0xffff) {
     throw new CtaiError(Status.INVALID_ARGUMENT, 'suite must be a uint16 suite identifier');
   }
   return value & 0xffff;
+}
+
+function resolveSuiteOption(options, fallbackSuite = Suite.DEFAULT) {
+  if (
+    options.suiteId !== undefined &&
+    options.suite !== undefined &&
+    options.suiteId !== options.suite
+  ) {
+    throw new CtaiError(
+      Status.INVALID_ARGUMENT,
+      'suiteId and suite must match when both are provided',
+    );
+  }
+  return assertSuite(options.suiteId ?? options.suite ?? fallbackSuite);
 }
 
 function assertPolicy(value) {
@@ -448,6 +484,12 @@ export async function initCtai(source) {
     typeof wasmScratchZeroize === 'function' &&
     typeof exports.ctai_wasm_stream_sealer_seal_chunk_into === 'function' &&
     typeof exports.ctai_wasm_stream_opener_open_chunk_into === 'function';
+  const hasSessionScratch =
+    scratchBasePtr !== 0 &&
+    scratchTotalLen > 8 &&
+    typeof wasmScratchZeroize === 'function' &&
+    typeof exports.ctai_wasm_session_seal_frame_into === 'function' &&
+    typeof exports.ctai_wasm_session_open_frame_into === 'function';
 
   const versionPtr = exports.ctai_wasm_version_ptr() >>> 0;
   const versionLen = exports.ctai_wasm_version_len() >>> 0;
@@ -623,7 +665,48 @@ export async function initCtai(source) {
       })
     : null;
 
+  const sessionPendingRegistry = typeof FinalizationRegistry === 'function'
+    ? new FinalizationRegistry((handle) => {
+        if (handle !== 0) {
+          exports.ctai_wasm_session_pending_free(handle);
+        }
+      })
+    : null;
+
+  const sessionChannelRegistry = typeof FinalizationRegistry === 'function'
+    ? new FinalizationRegistry((handle) => {
+        if (handle !== 0) {
+          exports.ctai_wasm_session_channel_free(handle);
+        }
+      })
+    : null;
+
+  const sessionPendingRekeyRegistry = typeof FinalizationRegistry === 'function'
+    ? new FinalizationRegistry((handle) => {
+        if (handle !== 0) {
+          exports.ctai_wasm_session_pending_rekey_free(handle);
+        }
+      })
+    : null;
+
+  const merkleBatchRegistry = typeof FinalizationRegistry === 'function'
+    ? new FinalizationRegistry((handle) => {
+        if (handle !== 0) {
+          exports.ctai_wasm_merkle_batch_free(handle);
+        }
+      })
+    : null;
+
+  const merkleRootRegistry = typeof FinalizationRegistry === 'function'
+    ? new FinalizationRegistry((handle) => {
+        if (handle !== 0) {
+          exports.ctai_wasm_merkle_verified_root_free(handle);
+        }
+      })
+    : null;
+
   const GET_HANDLE = Symbol('ctai.handle');
+  const CONSUME_HANDLE = Symbol('ctai.consumeHandle');
 
   class ExpandedKemKey {
     #handle;
@@ -941,6 +1024,853 @@ export async function initCtai(source) {
           openerRegistry.unregister(this.#token);
         }
         exports.ctai_wasm_stream_opener_free(this.#handle);
+        this.#handle = 0;
+      }
+    }
+
+    [DISPOSE_SYMBOL]() {
+      this.close();
+    }
+  }
+
+  class SessionPending {
+    #handle;
+    #token;
+
+    constructor(handle) {
+      this.#handle = handle;
+      this.#token = {};
+      if (sessionPendingRegistry) {
+        sessionPendingRegistry.register(this, handle, this.#token);
+      }
+    }
+
+    /**
+     * Completes Flight 2 of a 1-RTT `0x05 SessionChannel` handshake by verifying the
+     * responder's 88-byte `serverHello` and returning the active initiator `SessionChannel`.
+     * Consumes this pending handle on success.
+     * @param {Uint8Array} serverHello
+     * @returns {SessionChannel}
+     */
+    finish(serverHello) {
+      if (this.#handle === 0) {
+        throw new CtaiError(
+          Status.STREAM_STATE_VIOLATION,
+          'SessionPending is already closed or finished',
+        );
+      }
+      const serverHelloBytes = assertUint8Array(serverHello, 'serverHello');
+      const chHandle = withScope((s) => {
+        const helloMem = s.allocBytes(serverHelloBytes);
+        const chHandleSlot = s.allocRaw(4);
+        const rc = exports.ctai_wasm_session_finish_initiator(
+          this.#handle,
+          helloMem.ptr,
+          helloMem.len,
+          chHandleSlot,
+        );
+        if (rc !== Status.OK) {
+          throw new CtaiError(rc);
+        }
+        return s.readU32(chHandleSlot);
+      });
+      if (sessionPendingRegistry) {
+        sessionPendingRegistry.unregister(this.#token);
+      }
+      this.#handle = 0;
+      return new SessionChannel(chHandle);
+    }
+
+    /** Zeroizes and releases the half-open `SessionPending` handle. Idempotent. */
+    close() {
+      if (this.#handle !== 0) {
+        if (sessionPendingRegistry) {
+          sessionPendingRegistry.unregister(this.#token);
+        }
+        exports.ctai_wasm_session_pending_free(this.#handle);
+        this.#handle = 0;
+      }
+    }
+
+    [DISPOSE_SYMBOL]() {
+      this.close();
+    }
+  }
+
+  class SessionPendingRekey {
+    #handle;
+    #token;
+
+    constructor(handle) {
+      this.#handle = handle;
+      this.#token = {};
+      if (sessionPendingRekeyRegistry) {
+        sessionPendingRekeyRegistry.register(this, handle, this.#token);
+      }
+    }
+
+    [GET_HANDLE]() {
+      return this.#handle;
+    }
+
+    [CONSUME_HANDLE]() {
+      if (this.#handle !== 0) {
+        if (sessionPendingRekeyRegistry) {
+          sessionPendingRekeyRegistry.unregister(this.#token);
+        }
+        this.#handle = 0;
+      }
+    }
+
+    /** Zeroizes and releases the unactivated `SessionPendingRekey` handle. Idempotent. */
+    close() {
+      if (this.#handle !== 0) {
+        if (sessionPendingRekeyRegistry) {
+          sessionPendingRekeyRegistry.unregister(this.#token);
+        }
+        exports.ctai_wasm_session_pending_rekey_free(this.#handle);
+        this.#handle = 0;
+      }
+    }
+
+    [DISPOSE_SYMBOL]() {
+      this.close();
+    }
+  }
+
+  class SessionChannel {
+    #handle;
+    #token;
+
+    constructor(handle) {
+      this.#handle = handle;
+      this.#token = {};
+      if (sessionChannelRegistry) {
+        sessionChannelRegistry.register(this, handle, this.#token);
+      }
+    }
+
+    /**
+     * Configures the symmetric `Key Phase` rotation threshold (`64..=1_048_576` frames).
+     * @param {number | bigint} limit
+     */
+    setKeyPhaseLimit(limit) {
+      if (this.#handle === 0) {
+        throw new CtaiError(Status.STREAM_STATE_VIOLATION, 'SessionChannel is already closed');
+      }
+      const limitU64 = assertU64BigInt(limit, 'limit');
+      const rc = exports.ctai_wasm_session_set_key_phase_limit(this.#handle, limitU64);
+      if (rc !== Status.OK) {
+        throw new CtaiError(rc);
+      }
+    }
+
+    /**
+     * Returns the exact wire length in bytes produced when sealing `plaintextLen` bytes.
+     * @param {number} plaintextLen
+     * @returns {number}
+     */
+    frameWireLen(plaintextLen) {
+      if (this.#handle === 0) {
+        throw new CtaiError(Status.STREAM_STATE_VIOLATION, 'SessionChannel is already closed');
+      }
+      const ptLen = assertU32(plaintextLen, 'plaintextLen');
+      return withScope((s) => {
+        const wireLenSlot = s.allocRaw(4);
+        const rc = exports.ctai_wasm_session_frame_wire_len(this.#handle, ptLen, wireLenSlot);
+        if (rc !== Status.OK) {
+          throw new CtaiError(rc);
+        }
+        return s.readU32(wireLenSlot);
+      });
+    }
+
+    /**
+     * Seals a frame and returns a newly allocated `Uint8Array`.
+     * Uses the reusable 64 KiB WASM scratch buffer on the hot path (zero WASM heap allocs),
+     * unconditionally zeroizing scratch in `finally`.
+     * @param {Uint8Array | ArrayBuffer | string} plaintext
+     * @returns {Uint8Array}
+     */
+    sealFrame(plaintext) {
+      if (this.#handle === 0) {
+        throw new CtaiError(Status.STREAM_STATE_VIOLATION, 'SessionChannel is already closed');
+      }
+      let ptTemp = null;
+      try {
+        let pt;
+        if (typeof plaintext === 'string') {
+          ptTemp = textEncoder.encode(plaintext);
+          pt = ptTemp;
+        } else {
+          pt = toByteSlice(plaintext, 'plaintext');
+        }
+
+        let requiredLen = null;
+        const avail = scratchTotalLen - 8;
+        if (hasSessionScratch && pt.byteLength < avail) {
+          const inPtr = pt.byteLength > 0 ? scratchBasePtr + 8 : 0;
+          const outPtr = scratchBasePtr + 8 + pt.byteLength;
+          const outCap = avail - pt.byteLength;
+          let rc;
+          try {
+            if (pt.byteLength > 0) {
+              new Uint8Array(memory.buffer, inPtr, pt.byteLength).set(pt);
+            }
+            rc = exports.ctai_wasm_session_seal_frame_into(
+              this.#handle,
+              inPtr,
+              pt.byteLength,
+              outCap > 0 ? outPtr : 0,
+              outCap,
+              scratchBasePtr,
+            );
+            const writtenOrReq = new DataView(memory.buffer).getUint32(scratchBasePtr, true);
+            if (rc === Status.OK) {
+              return writtenOrReq > 0
+                ? new Uint8Array(memory.buffer, outPtr, writtenOrReq).slice()
+                : new Uint8Array(0);
+            }
+            if (rc === Status.BUFFER_TOO_SMALL) {
+              requiredLen = writtenOrReq;
+            }
+          } finally {
+            wasmScratchZeroize();
+          }
+          if (rc !== Status.BUFFER_TOO_SMALL) {
+            throw new CtaiError(rc);
+          }
+        }
+
+        return withScope((s) => {
+          const writtenSlot = s.allocRaw(4);
+          let wireLen = requiredLen;
+          if (wireLen === null) {
+            const ptLen = assertU32(pt.byteLength, 'plaintext.byteLength');
+            const lenRc = exports.ctai_wasm_session_frame_wire_len(
+              this.#handle,
+              ptLen,
+              writtenSlot,
+            );
+            if (lenRc !== Status.OK) {
+              throw new CtaiError(lenRc);
+            }
+            wireLen = s.readU32(writtenSlot);
+          }
+          const ptMem = s.allocBytes(pt);
+          const outPtr = wireLen > 0 ? s.allocRaw(wireLen) : 0;
+          const rc = exports.ctai_wasm_session_seal_frame_into(
+            this.#handle,
+            ptMem.ptr,
+            ptMem.len,
+            outPtr,
+            wireLen,
+            writtenSlot,
+          );
+          if (rc !== Status.OK) {
+            throw new CtaiError(rc);
+          }
+          const written = s.readU32(writtenSlot);
+          return written > 0
+            ? new Uint8Array(memory.buffer, outPtr, written).slice()
+            : new Uint8Array(0);
+        });
+      } finally {
+        if (ptTemp !== null) {
+          ptTemp.fill(0);
+        }
+      }
+    }
+
+    /**
+     * Zero-allocation hot-path frame seal writing into caller-provided `outBuf`, returning the
+     * number of bytes written. Throws `CtaiError(Status.BUFFER_TOO_SMALL)` without advancing
+     * session state if `outBuf` is too small.
+     * @param {Uint8Array | ArrayBuffer | string} plaintext
+     * @param {Uint8Array} outBuf
+     * @returns {number}
+     */
+    sealFrameInto(plaintext, outBuf) {
+      if (this.#handle === 0) {
+        throw new CtaiError(Status.STREAM_STATE_VIOLATION, 'SessionChannel is already closed');
+      }
+      const dst = assertUint8Array(outBuf, 'outBuf');
+      let ptTemp = null;
+      try {
+        let pt;
+        if (typeof plaintext === 'string') {
+          ptTemp = textEncoder.encode(plaintext);
+          pt = ptTemp;
+        } else {
+          pt = toByteSlice(plaintext, 'plaintext');
+        }
+
+        let requiredLen = null;
+        const avail = scratchTotalLen - 8;
+        if (hasSessionScratch && pt.byteLength < avail) {
+          const inPtr = pt.byteLength > 0 ? scratchBasePtr + 8 : 0;
+          const outPtr = scratchBasePtr + 8 + pt.byteLength;
+          const scratchCap = avail - pt.byteLength;
+          const effectiveCap = Math.min(dst.byteLength, scratchCap);
+          let rc;
+          let writtenOrReq = 0;
+          try {
+            if (pt.byteLength > 0) {
+              new Uint8Array(memory.buffer, inPtr, pt.byteLength).set(pt);
+            }
+            rc = exports.ctai_wasm_session_seal_frame_into(
+              this.#handle,
+              inPtr,
+              pt.byteLength,
+              effectiveCap > 0 ? outPtr : 0,
+              effectiveCap,
+              scratchBasePtr,
+            );
+            writtenOrReq = new DataView(memory.buffer).getUint32(scratchBasePtr, true);
+            if (rc === Status.OK) {
+              if (writtenOrReq > 0) {
+                dst.set(new Uint8Array(memory.buffer, outPtr, writtenOrReq), 0);
+              }
+              return writtenOrReq;
+            }
+          } finally {
+            wasmScratchZeroize();
+          }
+          if (rc === Status.BUFFER_TOO_SMALL) {
+            if (dst.byteLength < writtenOrReq) {
+              throw new CtaiError(
+                Status.BUFFER_TOO_SMALL,
+                `outBuf requires ${writtenOrReq} bytes (got ${dst.byteLength})`,
+              );
+            }
+            requiredLen = writtenOrReq;
+          } else {
+            throw new CtaiError(rc);
+          }
+        }
+
+        return withScope((s) => {
+          const writtenSlot = s.allocRaw(4);
+          let wireLen = requiredLen;
+          if (wireLen === null) {
+            const ptLen = assertU32(pt.byteLength, 'plaintext.byteLength');
+            const lenRc = exports.ctai_wasm_session_frame_wire_len(
+              this.#handle,
+              ptLen,
+              writtenSlot,
+            );
+            if (lenRc !== Status.OK) {
+              throw new CtaiError(lenRc);
+            }
+            wireLen = s.readU32(writtenSlot);
+          }
+          if (dst.byteLength < wireLen) {
+            throw new CtaiError(
+              Status.BUFFER_TOO_SMALL,
+              `outBuf requires ${wireLen} bytes (got ${dst.byteLength})`,
+            );
+          }
+          const ptMem = s.allocBytes(pt);
+          const outPtr = wireLen > 0 ? s.allocRaw(wireLen) : 0;
+          const rc = exports.ctai_wasm_session_seal_frame_into(
+            this.#handle,
+            ptMem.ptr,
+            ptMem.len,
+            outPtr,
+            wireLen,
+            writtenSlot,
+          );
+          if (rc !== Status.OK) {
+            throw new CtaiError(rc);
+          }
+          const written = s.readU32(writtenSlot);
+          if (written > 0) {
+            dst.set(new Uint8Array(memory.buffer, outPtr, written), 0);
+          }
+          return written;
+        });
+      } finally {
+        if (ptTemp !== null) {
+          ptTemp.fill(0);
+        }
+      }
+    }
+
+    /**
+     * Authenticates and decrypts an incoming frame, returning a newly allocated `Uint8Array`.
+     * Uses the reusable 64 KiB WASM scratch buffer on the hot path (zero WASM heap allocs),
+     * unconditionally zeroizing scratch in `finally`.
+     * @param {Uint8Array} frame
+     * @returns {Uint8Array}
+     */
+    openFrame(frame) {
+      if (this.#handle === 0) {
+        throw new CtaiError(Status.STREAM_STATE_VIOLATION, 'SessionChannel is already closed');
+      }
+      const frameBytes = assertUint8Array(frame, 'frame');
+      let neededLen = null;
+      const avail = scratchTotalLen - 8;
+      if (hasSessionScratch && frameBytes.byteLength <= avail) {
+        const inPtr = frameBytes.byteLength > 0 ? scratchBasePtr + 8 : 0;
+        const outPtr = scratchBasePtr + 8 + frameBytes.byteLength;
+        const outCap = avail - frameBytes.byteLength;
+        let rc;
+        try {
+          if (frameBytes.byteLength > 0) {
+            new Uint8Array(memory.buffer, inPtr, frameBytes.byteLength).set(frameBytes);
+          }
+          rc = exports.ctai_wasm_session_open_frame_into(
+            this.#handle,
+            inPtr,
+            frameBytes.byteLength,
+            outCap > 0 ? outPtr : 0,
+            outCap,
+            scratchBasePtr,
+          );
+          const writtenOrReq = new DataView(memory.buffer).getUint32(scratchBasePtr, true);
+          if (rc === Status.OK) {
+            return writtenOrReq > 0
+              ? new Uint8Array(memory.buffer, outPtr, writtenOrReq).slice()
+              : new Uint8Array(0);
+          }
+          if (rc === Status.BUFFER_TOO_SMALL) {
+            neededLen = writtenOrReq;
+          }
+        } finally {
+          wasmScratchZeroize();
+        }
+        if (rc !== Status.BUFFER_TOO_SMALL) {
+          throw new CtaiError(rc);
+        }
+      }
+
+      return withScope((s) => {
+        const frameMem = s.allocBytes(frameBytes);
+        const cap = neededLen !== null ? neededLen : frameBytes.byteLength;
+        const outPtr = cap > 0 ? s.allocRaw(cap) : 0;
+        const writtenSlot = s.allocRaw(4);
+        const rc = exports.ctai_wasm_session_open_frame_into(
+          this.#handle,
+          frameMem.ptr,
+          frameMem.len,
+          outPtr,
+          cap,
+          writtenSlot,
+        );
+        if (rc !== Status.OK) {
+          throw new CtaiError(rc);
+        }
+        const written = s.readU32(writtenSlot);
+        return written > 0
+          ? new Uint8Array(memory.buffer, outPtr, written).slice()
+          : new Uint8Array(0);
+      });
+    }
+
+    /**
+     * Zero-allocation hot-path frame open authenticating and decrypting into caller-provided
+     * `outBuf`, returning the number of plaintext bytes written. Throws
+     * `CtaiError(Status.BUFFER_TOO_SMALL)` without mutating the replay window if `outBuf` is
+     * too small.
+     * @param {Uint8Array} frame
+     * @param {Uint8Array} outBuf
+     * @returns {number}
+     */
+    openFrameInto(frame, outBuf) {
+      if (this.#handle === 0) {
+        throw new CtaiError(Status.STREAM_STATE_VIOLATION, 'SessionChannel is already closed');
+      }
+      const frameBytes = assertUint8Array(frame, 'frame');
+      const dst = assertUint8Array(outBuf, 'outBuf');
+      let neededLen = null;
+      const avail = scratchTotalLen - 8;
+      if (hasSessionScratch && frameBytes.byteLength <= avail) {
+        const inPtr = frameBytes.byteLength > 0 ? scratchBasePtr + 8 : 0;
+        const outPtr = scratchBasePtr + 8 + frameBytes.byteLength;
+        const scratchCap = avail - frameBytes.byteLength;
+        const effectiveCap = Math.min(dst.byteLength, scratchCap);
+        let rc;
+        let writtenOrReq = 0;
+        try {
+          if (frameBytes.byteLength > 0) {
+            new Uint8Array(memory.buffer, inPtr, frameBytes.byteLength).set(frameBytes);
+          }
+          rc = exports.ctai_wasm_session_open_frame_into(
+            this.#handle,
+            inPtr,
+            frameBytes.byteLength,
+            effectiveCap > 0 ? outPtr : 0,
+            effectiveCap,
+            scratchBasePtr,
+          );
+          writtenOrReq = new DataView(memory.buffer).getUint32(scratchBasePtr, true);
+          if (rc === Status.OK) {
+            if (writtenOrReq > 0) {
+              dst.set(new Uint8Array(memory.buffer, outPtr, writtenOrReq), 0);
+            }
+            return writtenOrReq;
+          }
+        } finally {
+          wasmScratchZeroize();
+        }
+        if (rc === Status.BUFFER_TOO_SMALL) {
+          if (dst.byteLength < writtenOrReq) {
+            throw new CtaiError(
+              Status.BUFFER_TOO_SMALL,
+              `outBuf requires ${writtenOrReq} bytes (got ${dst.byteLength})`,
+            );
+          }
+          neededLen = writtenOrReq;
+        } else {
+          throw new CtaiError(rc);
+        }
+      }
+
+      return withScope((s) => {
+        const frameMem = s.allocBytes(frameBytes);
+        const cap = neededLen !== null
+          ? neededLen
+          : Math.min(dst.byteLength, frameBytes.byteLength);
+        const outPtr = cap > 0 ? s.allocRaw(cap) : 0;
+        const writtenSlot = s.allocRaw(4);
+        const rc = exports.ctai_wasm_session_open_frame_into(
+          this.#handle,
+          frameMem.ptr,
+          frameMem.len,
+          outPtr,
+          cap,
+          writtenSlot,
+        );
+        if (rc !== Status.OK) {
+          throw new CtaiError(rc);
+        }
+        const written = s.readU32(writtenSlot);
+        if (written > 0) {
+          dst.set(new Uint8Array(memory.buffer, outPtr, written), 0);
+        }
+        return written;
+      });
+    }
+
+    /**
+     * Initiates an authenticated async Triple-Hedge PQ PCS rekey on an initiator channel.
+     * @param {{ policy?: number, minEpoch?: number, requireSenderSignature?: boolean, peerEk: Uint8Array }} options
+     * @returns {{ pendingRekey: SessionPendingRekey, rekeyWire: Uint8Array }}
+     */
+    initiatePqRekey(options) {
+      if (this.#handle === 0) {
+        throw new CtaiError(Status.STREAM_STATE_VIOLATION, 'SessionChannel is already closed');
+      }
+      if (!options || typeof options !== 'object') {
+        throw new CtaiError(
+          Status.INVALID_ARGUMENT,
+          'initiatePqRekey(options) requires an options object',
+        );
+      }
+      const policy = assertPolicy(options.policy ?? Policy.SOVEREIGN_MAX);
+      const minEpoch = assertU32(options.minEpoch ?? 1, 'minEpoch');
+      const reqSig = options.requireSenderSignature ? 1 : 0;
+      const peerEk = assertUint8Array(options.peerEk, 'peerEk');
+
+      return withScope((s) => {
+        const ekMem = s.allocNonNullBytes(peerEk);
+        const rekeyHandleSlot = s.allocRaw(4);
+        const wirePair = s.allocOutPair();
+        const rc = exports.ctai_wasm_session_initiate_pq_rekey(
+          this.#handle,
+          policy,
+          minEpoch,
+          reqSig,
+          ekMem.ptr,
+          ekMem.len,
+          rekeyHandleSlot,
+          wirePair.ptrSlot,
+          wirePair.lenSlot,
+        );
+        if (rc !== Status.OK) {
+          throw new CtaiError(rc);
+        }
+        const pendingHandle = s.readU32(rekeyHandleSlot);
+        try {
+          const rekeyWire = s.takeOutBuffer(wirePair);
+          return { pendingRekey: new SessionPendingRekey(pendingHandle), rekeyWire };
+        } catch (err) {
+          exports.ctai_wasm_session_pending_rekey_free(pendingHandle);
+          exports.ctai_wasm_session_cancel_pending_pq_rekey(this.#handle);
+          s.freeOutPair(wirePair);
+          throw err;
+        }
+      });
+    }
+
+    /**
+     * Applies an authenticated PQ PCS rekey control frame on a responder channel using a cached
+     * `ExpandedKemKey`.
+     * @param {{ policy?: number, minEpoch?: number, requireSenderSignature?: boolean, ownKey: ExpandedKemKey, rekeyWire: Uint8Array }} options
+     */
+    applyPqRekeyExpanded(options) {
+      if (this.#handle === 0) {
+        throw new CtaiError(Status.STREAM_STATE_VIOLATION, 'SessionChannel is already closed');
+      }
+      if (!options || typeof options !== 'object') {
+        throw new CtaiError(
+          Status.INVALID_ARGUMENT,
+          'applyPqRekeyExpanded(options) requires an options object',
+        );
+      }
+      const policy = assertPolicy(options.policy ?? Policy.SOVEREIGN_MAX);
+      const minEpoch = assertU32(options.minEpoch ?? 1, 'minEpoch');
+      const reqSig = options.requireSenderSignature ? 1 : 0;
+      const ownKeyHandle = requireKemKeyHandle(options.ownKey, 'ownKey');
+      const rekeyWire = assertUint8Array(options.rekeyWire, 'rekeyWire');
+
+      withScope((s) => {
+        const wireMem = s.allocBytes(rekeyWire);
+        const rc = exports.ctai_wasm_session_apply_pq_rekey_expanded(
+          this.#handle,
+          policy,
+          minEpoch,
+          reqSig,
+          ownKeyHandle,
+          wireMem.ptr,
+          wireMem.len,
+        );
+        if (rc !== Status.OK) {
+          throw new CtaiError(rc);
+        }
+      });
+    }
+
+    /**
+     * Activates a previously prepared `SessionPendingRekey` on the initiator channel.
+     * Consumes `pendingRekey` on success.
+     * @param {SessionPendingRekey} pendingRekey
+     */
+    activatePqRekey(pendingRekey) {
+      if (this.#handle === 0) {
+        throw new CtaiError(Status.STREAM_STATE_VIOLATION, 'SessionChannel is already closed');
+      }
+      if (!(pendingRekey instanceof SessionPendingRekey)) {
+        throw new CtaiError(
+          Status.INVALID_ARGUMENT,
+          'pendingRekey must be a SessionPendingRekey created by this CTAI client',
+        );
+      }
+      const pendingHandle = pendingRekey[GET_HANDLE]();
+      if (pendingHandle === 0) {
+        throw new CtaiError(
+          Status.STREAM_STATE_VIOLATION,
+          'SessionPendingRekey is already closed or activated',
+        );
+      }
+      const rc = exports.ctai_wasm_session_activate_pq_rekey(this.#handle, pendingHandle);
+      if (rc !== Status.OK) {
+        throw new CtaiError(rc);
+      }
+      pendingRekey[CONSUME_HANDLE]();
+    }
+
+    /** Abandons an unactivated local PQ PCS rekey on the initiator channel. */
+    cancelPendingPqRekey() {
+      if (this.#handle === 0) {
+        throw new CtaiError(Status.STREAM_STATE_VIOLATION, 'SessionChannel is already closed');
+      }
+      const rc = exports.ctai_wasm_session_cancel_pending_pq_rekey(this.#handle);
+      if (rc !== Status.OK) {
+        throw new CtaiError(rc);
+      }
+    }
+
+    /**
+     * Returns live session metadata `(suiteId, pqRekeyEpoch, txPhaseGeneration, rxPhaseGeneration)`.
+     * @returns {{ suiteId: number, pqRekeyEpoch: number, txPhaseGeneration: number, rxPhaseGeneration: number }}
+     */
+    info() {
+      if (this.#handle === 0) {
+        throw new CtaiError(Status.STREAM_STATE_VIOLATION, 'SessionChannel is already closed');
+      }
+      return withScope((s) => {
+        const outBuf = s.allocRaw(24);
+        const suitePtr = outBuf;
+        const epochPtr = outBuf + 4;
+        const txGenPtr = outBuf + 8;
+        const rxGenPtr = outBuf + 16;
+        const rc = exports.ctai_wasm_session_info(
+          this.#handle,
+          suitePtr,
+          epochPtr,
+          txGenPtr,
+          rxGenPtr,
+        );
+        if (rc !== Status.OK) {
+          throw new CtaiError(rc);
+        }
+        const dv = new DataView(memory.buffer);
+        return {
+          suiteId: dv.getUint32(suitePtr, true),
+          pqRekeyEpoch: dv.getUint32(epochPtr, true),
+          txPhaseGeneration: Number(dv.getBigUint64(txGenPtr, true)),
+          rxPhaseGeneration: Number(dv.getBigUint64(rxGenPtr, true)),
+        };
+      });
+    }
+
+    /** Zeroizes and releases the underlying WASM `SessionChannel`. Idempotent. */
+    close() {
+      if (this.#handle !== 0) {
+        if (sessionChannelRegistry) {
+          sessionChannelRegistry.unregister(this.#token);
+        }
+        exports.ctai_wasm_session_channel_free(this.#handle);
+        this.#handle = 0;
+      }
+    }
+
+    [DISPOSE_SYMBOL]() {
+      this.close();
+    }
+  }
+
+  class MerkleBatch {
+    #handle;
+    #token;
+
+    constructor(handle) {
+      this.#handle = handle;
+      this.#token = {};
+      if (merkleBatchRegistry) {
+        merkleBatchRegistry.register(this, handle, this.#token);
+      }
+    }
+
+    /**
+     * Returns the canonical signed `0x07 MerkleBatchSigned` wire header.
+     * @returns {Uint8Array}
+     */
+    headerWire() {
+      if (this.#handle === 0) {
+        throw new CtaiError(Status.INVALID_ARGUMENT, 'MerkleBatch is already closed');
+      }
+      return withScope((s) => {
+        const outPair = s.allocOutPair();
+        const rc = exports.ctai_wasm_merkle_batch_header(
+          this.#handle,
+          outPair.ptrSlot,
+          outPair.lenSlot,
+        );
+        if (rc !== Status.OK) {
+          throw new CtaiError(rc);
+        }
+        return s.takeOutBuffer(outPair);
+      });
+    }
+
+    /**
+     * Returns the number of signed messages in this batch (`1..=65,536`).
+     * @returns {number}
+     */
+    leafCount() {
+      if (this.#handle === 0) {
+        throw new CtaiError(Status.INVALID_ARGUMENT, 'MerkleBatch is already closed');
+      }
+      return withScope((s) => {
+        const countSlot = s.allocRaw(4);
+        const rc = exports.ctai_wasm_merkle_batch_leaf_count(this.#handle, countSlot);
+        if (rc !== Status.OK) {
+          throw new CtaiError(rc);
+        }
+        return s.readU32(countSlot);
+      });
+    }
+
+    /**
+     * Extracts the canonical serialized blinded inclusion proof for leaf `index`.
+     * @param {number} index
+     * @returns {Uint8Array}
+     */
+    extractProof(index) {
+      if (this.#handle === 0) {
+        throw new CtaiError(Status.INVALID_ARGUMENT, 'MerkleBatch is already closed');
+      }
+      const leafIndex = assertU32(index, 'index');
+      return withScope((s) => {
+        const outPair = s.allocOutPair();
+        const rc = exports.ctai_wasm_merkle_batch_extract_proof(
+          this.#handle,
+          leafIndex,
+          outPair.ptrSlot,
+          outPair.lenSlot,
+        );
+        if (rc !== Status.OK) {
+          throw new CtaiError(rc);
+        }
+        return s.takeOutBuffer(outPair);
+      });
+    }
+
+    /** Zeroizes and releases the underlying WASM `MerkleBatch` (including leaf blinds). Idempotent. */
+    close() {
+      if (this.#handle !== 0) {
+        if (merkleBatchRegistry) {
+          merkleBatchRegistry.unregister(this.#token);
+        }
+        exports.ctai_wasm_merkle_batch_free(this.#handle);
+        this.#handle = 0;
+      }
+    }
+
+    [DISPOSE_SYMBOL]() {
+      this.close();
+    }
+  }
+
+  class VerifiedMerkleRoot {
+    #handle;
+    #token;
+
+    constructor(handle) {
+      this.#handle = handle;
+      this.#token = {};
+      if (merkleRootRegistry) {
+        merkleRootRegistry.register(this, handle, this.#token);
+      }
+    }
+
+    /**
+     * Verifies a single item's blinded RFC 9162 inclusion proof against this authenticated root.
+     * Throws `CtaiError` on tamper, mismatch, or malformed proof.
+     * @param {Uint8Array | ArrayBuffer | string} message
+     * @param {Uint8Array} proofWire
+     */
+    verifyItemProof(message, proofWire) {
+      if (this.#handle === 0) {
+        throw new CtaiError(Status.INVALID_ARGUMENT, 'VerifiedMerkleRoot is already closed');
+      }
+      const proofBytes = assertUint8Array(proofWire, 'proofWire');
+      withScope((s) => {
+        const msg = s.toByteSlice(message, 'message');
+        const msgMem = s.allocBytes(msg);
+        const proofMem = s.allocBytes(proofBytes);
+        const rc = exports.ctai_wasm_merkle_verify_item_proof(
+          this.#handle,
+          msgMem.ptr,
+          msgMem.len,
+          proofMem.ptr,
+          proofMem.len,
+        );
+        if (rc !== Status.OK) {
+          throw new CtaiError(rc);
+        }
+      });
+    }
+
+    /** Releases the underlying WASM `VerifiedMerkleRoot` handle. Idempotent. */
+    close() {
+      if (this.#handle !== 0) {
+        if (merkleRootRegistry) {
+          merkleRootRegistry.unregister(this.#token);
+        }
+        exports.ctai_wasm_merkle_verified_root_free(this.#handle);
         this.#handle = 0;
       }
     }
@@ -1779,6 +2709,244 @@ export async function initCtai(source) {
           keyEpoch: s.readU32(epochPtr),
         };
       });
+    },
+
+    /**
+     * Initiates Flight 1 of a 2-flight 1-RTT `0x05 SessionChannel` handshake to `responderEk`.
+     */
+    sessionInitiate(options) {
+      if (!options || typeof options !== 'object') {
+        throw new CtaiError(
+          Status.INVALID_ARGUMENT,
+          'sessionInitiate(options) requires an options object',
+        );
+      }
+      const suite = resolveSuiteOption(options, Suite.DEFAULT);
+      const policy = assertPolicy(options.policy ?? Policy.SOVEREIGN_MAX);
+      const minEpoch = assertU32(options.minEpoch ?? 1, 'minEpoch');
+      const reqSig = options.requireSenderSignature ? 1 : 0;
+      const responderEk = assertUint8Array(options.responderEk, 'responderEk');
+
+      return withScope((s) => {
+        const aad = s.toOptionalByteSlice(options.aad, 'aad');
+        const ekMem = s.allocNonNullBytes(responderEk);
+        const aadMem = s.allocBytes(aad);
+        const pendingHandleSlot = s.allocRaw(4);
+        const helloPair = s.allocOutPair();
+
+        const rc = exports.ctai_wasm_session_initiate(
+          suite,
+          policy,
+          minEpoch,
+          reqSig,
+          ekMem.ptr,
+          ekMem.len,
+          aadMem.ptr,
+          aadMem.len,
+          pendingHandleSlot,
+          helloPair.ptrSlot,
+          helloPair.lenSlot,
+        );
+        if (rc !== Status.OK) {
+          throw new CtaiError(rc);
+        }
+        const pendingHandle = s.readU32(pendingHandleSlot);
+        try {
+          const clientHello = s.takeOutBuffer(helloPair);
+          return { pending: new SessionPending(pendingHandle), clientHello };
+        } catch (err) {
+          exports.ctai_wasm_session_pending_free(pendingHandle);
+          s.freeOutPair(helloPair);
+          throw err;
+        }
+      });
+    },
+
+    /**
+     * Accepts Flight 1 (`clientHello`) of a 1-RTT `0x05 SessionChannel` handshake using a cached
+     * `ExpandedKemKey`, returning `{ channel, serverHello }`.
+     */
+    sessionAcceptExpanded(options) {
+      if (!options || typeof options !== 'object') {
+        throw new CtaiError(
+          Status.INVALID_ARGUMENT,
+          'sessionAcceptExpanded(options) requires an options object',
+        );
+      }
+      const responderKeyHandle = requireKemKeyHandle(options.responderKey, 'responderKey');
+      const suite = resolveSuiteOption(options, options.responderKey.suite);
+      const policy = assertPolicy(options.policy ?? Policy.SOVEREIGN_MAX);
+      const minEpoch = assertU32(options.minEpoch ?? 1, 'minEpoch');
+      const reqSig = options.requireSenderSignature ? 1 : 0;
+      const clientHello = assertUint8Array(options.clientHello, 'clientHello');
+
+      return withScope((s) => {
+        const aad = s.toOptionalByteSlice(options.aad, 'aad');
+        const helloMem = s.allocBytes(clientHello);
+        const aadMem = s.allocBytes(aad);
+        const chHandleSlot = s.allocRaw(4);
+        const serverHelloPair = s.allocOutPair();
+
+        const rc = exports.ctai_wasm_session_accept_expanded(
+          suite,
+          policy,
+          minEpoch,
+          reqSig,
+          responderKeyHandle,
+          helloMem.ptr,
+          helloMem.len,
+          aadMem.ptr,
+          aadMem.len,
+          chHandleSlot,
+          serverHelloPair.ptrSlot,
+          serverHelloPair.lenSlot,
+        );
+        if (rc !== Status.OK) {
+          throw new CtaiError(rc);
+        }
+        const chHandle = s.readU32(chHandleSlot);
+        try {
+          const serverHello = s.takeOutBuffer(serverHelloPair);
+          return { channel: new SessionChannel(chHandle), serverHello };
+        } catch (err) {
+          exports.ctai_wasm_session_channel_free(chHandle);
+          s.freeOutPair(serverHelloPair);
+          throw err;
+        }
+      });
+    },
+
+    /**
+     * Signs `1..=65,536` messages (`<= 256 MiB` aggregate) in a single blinded RFC 9162
+     * `0x07 MerkleBatchSigned` batch using a cached `PreparedSigKey`.
+     */
+    merkleSignBatchPrepared(options) {
+      if (!options || typeof options !== 'object') {
+        throw new CtaiError(
+          Status.INVALID_ARGUMENT,
+          'merkleSignBatchPrepared(options) requires an options object',
+        );
+      }
+      const sigHandle = requireSigKeyHandle(options.signerKey, 'signerKey');
+      const suite = resolveSuiteOption(options, options.signerKey.suite);
+      const policy = assertPolicy(options.policy ?? Policy.SOVEREIGN_MAX);
+      const minEpoch = assertU32(options.minEpoch ?? 1, 'minEpoch');
+      const reqSig = options.requireSenderSignature ? 1 : 0;
+      if (!Array.isArray(options.messages)) {
+        throw new CtaiError(Status.INVALID_ARGUMENT, 'messages must be an array');
+      }
+      const count = options.messages.length;
+      if (count === 0 || count > MAX_MERKLE_BATCH_ITEMS) {
+        throw new CtaiError(
+          Status.MALFORMED_HEADER,
+          `messages must contain between 1 and ${MAX_MERKLE_BATCH_ITEMS} items (got ${count})`,
+        );
+      }
+
+      const handle = withScope((s) => {
+        /** @type {Uint8Array[]} */
+        const slices = new Array(count);
+        let totalBytes = 0;
+        for (let i = 0; i < count; i += 1) {
+          const item = s.toByteSlice(options.messages[i], `messages[${i}]`);
+          totalBytes += item.byteLength;
+          if (totalBytes > MAX_MERKLE_BATCH_AGGREGATE_BYTES) {
+            throw new CtaiError(
+              Status.INVALID_ARGUMENT,
+              `aggregate batch leaf bytes exceed ${MAX_MERKLE_BATCH_AGGREGATE_BYTES}`,
+            );
+          }
+          slices[i] = item;
+        }
+
+        const slabPtr = totalBytes > 0 ? s.allocRaw(totalBytes) : 0;
+        const ptrsPtr = s.allocRaw(count * 4);
+        const lensPtr = s.allocRaw(count * 4);
+        const slabView = totalBytes > 0 ? new Uint8Array(memory.buffer, slabPtr, totalBytes) : null;
+        const dv = new DataView(memory.buffer);
+        let offset = 0;
+        for (let i = 0; i < count; i += 1) {
+          const item = slices[i];
+          const len = item.byteLength;
+          if (len > 0 && slabView !== null) {
+            slabView.set(item, offset);
+            dv.setUint32(ptrsPtr + i * 4, (slabPtr + offset) >>> 0, true);
+            offset += len;
+          } else {
+            dv.setUint32(ptrsPtr + i * 4, 0, true);
+          }
+          dv.setUint32(lensPtr + i * 4, len >>> 0, true);
+        }
+
+        const aad = s.toOptionalByteSlice(options.aad, 'aad');
+        const aadMem = s.allocBytes(aad);
+        const batchHandleSlot = s.allocRaw(4);
+
+        const rc = exports.ctai_wasm_merkle_sign_batch_prepared(
+          suite,
+          policy,
+          minEpoch,
+          reqSig,
+          sigHandle,
+          ptrsPtr,
+          lensPtr,
+          count,
+          aadMem.ptr,
+          aadMem.len,
+          batchHandleSlot,
+        );
+        if (rc !== Status.OK) {
+          throw new CtaiError(rc);
+        }
+        return s.readU32(batchHandleSlot);
+      });
+      return new MerkleBatch(handle);
+    },
+
+    /**
+     * Authenticates a `0x07 MerkleBatchSigned` wire header ONCE against `senderVk` and returns a
+     * reusable `VerifiedMerkleRoot` handle for `$O(\log_2 N)$` per-item proof verification.
+     */
+    merkleVerifyHeader(options) {
+      if (!options || typeof options !== 'object') {
+        throw new CtaiError(
+          Status.INVALID_ARGUMENT,
+          'merkleVerifyHeader(options) requires an options object',
+        );
+      }
+      const suite = resolveSuiteOption(options, Suite.DEFAULT);
+      const policy = assertPolicy(options.policy ?? Policy.SOVEREIGN_MAX);
+      const minEpoch = assertU32(options.minEpoch ?? 1, 'minEpoch');
+      const reqSig = options.requireSenderSignature ? 1 : 0;
+      const senderVk = assertUint8Array(options.senderVk, 'senderVk');
+      const headerWire = assertUint8Array(options.headerWire, 'headerWire');
+
+      const handle = withScope((s) => {
+        const aad = s.toOptionalByteSlice(options.aad, 'aad');
+        const vkMem = s.allocNonNullBytes(senderVk);
+        const hdrMem = s.allocBytes(headerWire);
+        const aadMem = s.allocBytes(aad);
+        const rootHandleSlot = s.allocRaw(4);
+
+        const rc = exports.ctai_wasm_merkle_verify_header(
+          suite,
+          policy,
+          minEpoch,
+          reqSig,
+          vkMem.ptr,
+          vkMem.len,
+          hdrMem.ptr,
+          hdrMem.len,
+          aadMem.ptr,
+          aadMem.len,
+          rootHandleSlot,
+        );
+        if (rc !== Status.OK) {
+          throw new CtaiError(rc);
+        }
+        return s.readU32(rootHandleSlot);
+      });
+      return new VerifiedMerkleRoot(handle);
     },
   });
 }

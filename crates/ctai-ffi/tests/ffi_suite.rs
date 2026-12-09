@@ -7,24 +7,37 @@ use core::mem::{align_of, offset_of, size_of};
 use core::ptr;
 
 use ctai_ffi::{
-    CTAI_ENV_MULTI_RECIP, CTAI_ENV_SIGNED, CTAI_ENV_SINGLE_RECIP, CTAI_ENV_STREAM_CHUNK,
-    CTAI_ERR_AUTHENTICATION_FAILED, CTAI_ERR_BUFFER_TOO_SMALL, CTAI_ERR_ENTROPY_FAILURE,
-    CTAI_ERR_FAULT_DETECTED, CTAI_ERR_INTERNAL_PANIC, CTAI_ERR_INVALID_ARGUMENT,
-    CTAI_ERR_INVALID_KEY_LENGTH, CTAI_ERR_KEY_EPOCH_EXPIRED, CTAI_ERR_MALFORMED_HEADER,
-    CTAI_ERR_NULL_POINTER, CTAI_ERR_POLICY_VIOLATION, CTAI_ERR_STREAM_STATE_VIOLATION,
-    CTAI_FLAG_ATTACHED_SIG, CTAI_FLAG_DETACHED_SIG, CTAI_OK, CTAI_POLICY_CNSA2_STRICT_OPT_IN,
-    CTAI_POLICY_INTEROP_XWING, CTAI_POLICY_SOVEREIGN_BALANCED_NON_MRAE, CTAI_POLICY_SOVEREIGN_MAX,
+    CTAI_ENV_MERKLE_BATCH_SIGNED, CTAI_ENV_MULTI_RECIP, CTAI_ENV_SESSION_CHANNEL, CTAI_ENV_SIGNED,
+    CTAI_ENV_SINGLE_RECIP, CTAI_ENV_STREAM_CHUNK, CTAI_ERR_AUTHENTICATION_FAILED,
+    CTAI_ERR_BUFFER_TOO_SMALL, CTAI_ERR_ENTROPY_FAILURE, CTAI_ERR_FAULT_DETECTED,
+    CTAI_ERR_INTERNAL_PANIC, CTAI_ERR_INVALID_ARGUMENT, CTAI_ERR_INVALID_KEY_LENGTH,
+    CTAI_ERR_KEY_EPOCH_EXPIRED, CTAI_ERR_MALFORMED_HEADER, CTAI_ERR_NULL_POINTER,
+    CTAI_ERR_POLICY_VIOLATION, CTAI_ERR_STREAM_STATE_VIOLATION, CTAI_FLAG_ATTACHED_SIG,
+    CTAI_FLAG_DETACHED_SIG, CTAI_MAX_MERKLE_AGGREGATE_BYTES, CTAI_MAX_MERKLE_BATCH_LEAVES, CTAI_OK,
+    CTAI_POLICY_CNSA2_STRICT_OPT_IN, CTAI_POLICY_INTEROP_XWING,
+    CTAI_POLICY_SOVEREIGN_BALANCED_NON_MRAE, CTAI_POLICY_SOVEREIGN_MAX,
     CTAI_POLICY_SOVEREIGN_MAX_NON_LATTICE, CTAI_POLICY_SOVEREIGN_STREAM_HFT,
     CTAI_RECIPIENT_ANONYMOUS, CTAI_RECIPIENT_ROUTING_HINT, CTAI_SEED_BYTES,
-    CTAI_SUITE_CNSA2_STRICT, CTAI_SUITE_DEFAULT, CTAI_SUITE_INTEROP_XWING,
-    CTAI_SUITE_SOVEREIGN_BALANCED, CTAI_SUITE_SOVEREIGN_MAX_FRODO, CTAI_SUITE_SOVEREIGN_MAX_HQC,
+    CTAI_SESSION_KEY_PHASE_MAX, CTAI_SESSION_KEY_PHASE_MIN, CTAI_SUITE_CNSA2_STRICT,
+    CTAI_SUITE_DEFAULT, CTAI_SUITE_INTEROP_XWING, CTAI_SUITE_SOVEREIGN_BALANCED,
+    CTAI_SUITE_SOVEREIGN_MAX_FRODO, CTAI_SUITE_SOVEREIGN_MAX_HQC,
     CTAI_SUITE_SOVEREIGN_STREAM_AEGIS, CTAI_SUITE_SOVEREIGN_TURBO_MRAE,
     CTAI_SUITE_SOVEREIGN_TURBO_SW_MRAE, CtaiBuffer, CtaiByteSlice, CtaiExpandedKemKey,
-    CtaiHeaderInfo, CtaiPolicy, CtaiPreparedSigKey, CtaiStreamOpener, CtaiStreamSealer,
-    MAX_BATCH_AGGREGATE_BYTES, ctai_buffer_free, ctai_inspect_header, ctai_kem_key_expand,
-    ctai_kem_key_expand_cached_matrix_a, ctai_kem_key_free, ctai_kem_keygen, ctai_multi_open,
+    CtaiHeaderInfo, CtaiMerkleBatch, CtaiMerkleVerifiedRoot, CtaiPolicy, CtaiPreparedSigKey,
+    CtaiSessionChannel, CtaiSessionPending, CtaiSessionPendingRekey, CtaiStreamOpener,
+    CtaiStreamSealer, MAX_BATCH_AGGREGATE_BYTES, ctai_buffer_free, ctai_inspect_header,
+    ctai_kem_key_expand, ctai_kem_key_expand_cached_matrix_a, ctai_kem_key_free, ctai_kem_keygen,
+    ctai_merkle_batch_extract_proof, ctai_merkle_batch_free, ctai_merkle_batch_header,
+    ctai_merkle_batch_leaf_count, ctai_merkle_sign_batch_prepared, ctai_merkle_verified_root_free,
+    ctai_merkle_verify_header, ctai_merkle_verify_item_proof, ctai_multi_open,
     ctai_multi_open_expanded, ctai_multi_seal, ctai_multi_seal_prepared, ctai_open,
-    ctai_open_batch_expanded, ctai_open_expanded, ctai_seal, ctai_seal_prepared, ctai_sig_key_free,
+    ctai_open_batch_expanded, ctai_open_expanded, ctai_seal, ctai_seal_prepared,
+    ctai_session_accept_expanded, ctai_session_activate_pq_rekey,
+    ctai_session_apply_pq_rekey_expanded, ctai_session_cancel_pending_pq_rekey,
+    ctai_session_channel_free, ctai_session_finish_initiator, ctai_session_frame_wire_len,
+    ctai_session_info, ctai_session_initiate, ctai_session_initiate_pq_rekey,
+    ctai_session_open_frame_into, ctai_session_pending_free, ctai_session_pending_rekey_free,
+    ctai_session_seal_frame_into, ctai_session_set_key_phase_limit, ctai_sig_key_free,
     ctai_sig_key_prepare, ctai_sig_keygen, ctai_sign, ctai_sign_prepared, ctai_status_message,
     ctai_stream_opener_finish, ctai_stream_opener_free, ctai_stream_opener_new,
     ctai_stream_opener_new_expanded, ctai_stream_opener_open_chunk,
@@ -4299,5 +4312,1748 @@ fn batch_rejects_aggregate_byte_amplification_above_cap() {
 
     unsafe {
         ctai_kem_key_free(exp_kem);
+    }
+}
+
+#[test]
+fn session_channel_handshake_frames_probe_tamper_wipe_and_info_across_suites() {
+    let cases = [
+        (
+            CTAI_SUITE_SOVEREIGN_MAX_FRODO,
+            CTAI_POLICY_SOVEREIGN_MAX,
+            true,
+        ),
+        (
+            CTAI_SUITE_SOVEREIGN_TURBO_MRAE,
+            CTAI_POLICY_SOVEREIGN_MAX,
+            true,
+        ),
+        (
+            CTAI_SUITE_SOVEREIGN_TURBO_SW_MRAE,
+            CTAI_POLICY_SOVEREIGN_MAX,
+            true,
+        ),
+        (
+            CTAI_SUITE_SOVEREIGN_STREAM_AEGIS,
+            CTAI_POLICY_SOVEREIGN_STREAM_HFT,
+            true,
+        ),
+        (CTAI_SUITE_INTEROP_XWING, CTAI_POLICY_INTEROP_XWING, false),
+        (
+            CTAI_SUITE_CNSA2_STRICT,
+            CTAI_POLICY_CNSA2_STRICT_OPT_IN,
+            false,
+        ),
+    ];
+
+    // Wrong-suite expanded key used to check suite mismatch rejection on accept_expanded.
+    let mut mismatch_sk = [0u8; CTAI_SEED_BYTES];
+    let mut mismatch_ek = OwnedBuf::new();
+    assert_eq!(
+        unsafe {
+            ctai_kem_keygen(
+                CTAI_SUITE_SOVEREIGN_MAX_HQC,
+                1,
+                mismatch_sk.as_mut_ptr(),
+                &mut mismatch_ek.0,
+            )
+        },
+        CTAI_OK
+    );
+    let mut mismatch_dk: *mut CtaiExpandedKemKey = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            ctai_kem_key_expand(
+                CTAI_SUITE_SOVEREIGN_MAX_HQC,
+                mismatch_sk.as_ptr(),
+                1,
+                &mut mismatch_dk,
+            )
+        },
+        CTAI_OK
+    );
+
+    for (suite_id, preset, use_cached_matrix_a) in cases {
+        let pol = policy(preset, 1, 0);
+        let pol_sig_req = policy(preset, 1, 1);
+        let aad = b"session:channel-aad-v1";
+
+        let mut resp_sk = [0u8; CTAI_SEED_BYTES];
+        let mut resp_ek = OwnedBuf::new();
+        assert_eq!(
+            unsafe { ctai_kem_keygen(suite_id, 3, resp_sk.as_mut_ptr(), &mut resp_ek.0) },
+            CTAI_OK
+        );
+
+        let mut resp_dk: *mut CtaiExpandedKemKey = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                if use_cached_matrix_a {
+                    ctai_kem_key_expand_cached_matrix_a(suite_id, resp_sk.as_ptr(), 3, &mut resp_dk)
+                } else {
+                    ctai_kem_key_expand(suite_id, resp_sk.as_ptr(), 3, &mut resp_dk)
+                }
+            },
+            CTAI_OK
+        );
+        assert!(!resp_dk.is_null());
+
+        // require_sender_signature != 0 rejected on initiate and wipes outputs to NULL/empty
+        let mut bad_pending: *mut CtaiSessionPending = 0x10 as *mut CtaiSessionPending;
+        let mut bad_hello = OwnedBuf::new();
+        bad_hello.0.len = 99;
+        assert_eq!(
+            unsafe {
+                ctai_session_initiate(
+                    suite_id,
+                    &pol_sig_req,
+                    resp_ek.0.ptr,
+                    resp_ek.0.len,
+                    aad.as_ptr(),
+                    aad.len(),
+                    &mut bad_pending,
+                    &mut bad_hello.0,
+                )
+            },
+            CTAI_ERR_POLICY_VIOLATION
+        );
+        assert!(bad_pending.is_null());
+        assert!(bad_hello.0.ptr.is_null());
+        assert_eq!(bad_hello.0.len, 0);
+
+        // Flight 1: initiate
+        let mut pending: *mut CtaiSessionPending = ptr::null_mut();
+        let mut client_hello = OwnedBuf::new();
+        assert_eq!(
+            unsafe {
+                ctai_session_initiate(
+                    suite_id,
+                    &pol,
+                    resp_ek.0.ptr,
+                    resp_ek.0.len,
+                    aad.as_ptr(),
+                    aad.len(),
+                    &mut pending,
+                    &mut client_hello.0,
+                )
+            },
+            CTAI_OK
+        );
+        assert!(!pending.is_null());
+        assert!(!client_hello.as_slice().is_empty());
+
+        let mut hdr_info = CtaiHeaderInfo::zeroed();
+        assert_eq!(
+            unsafe { ctai_inspect_header(client_hello.0.ptr, client_hello.0.len, &mut hdr_info) },
+            CTAI_OK
+        );
+        assert_eq!(hdr_info.suite_id, suite_id);
+        assert_eq!(hdr_info.envelope_type, CTAI_ENV_SESSION_CHANNEL);
+        assert_eq!(hdr_info.key_epoch, 3);
+
+        // Suite mismatch between suite_id and responder_dk rejected with INVALID_ARGUMENT
+        let mut bad_resp_ch: *mut CtaiSessionChannel = 0x10 as *mut CtaiSessionChannel;
+        let mut bad_sh = OwnedBuf::new();
+        assert_eq!(
+            unsafe {
+                ctai_session_accept_expanded(
+                    suite_id,
+                    &pol,
+                    mismatch_dk,
+                    client_hello.0.ptr,
+                    client_hello.0.len,
+                    aad.as_ptr(),
+                    aad.len(),
+                    &mut bad_resp_ch,
+                    &mut bad_sh.0,
+                )
+            },
+            CTAI_ERR_INVALID_ARGUMENT
+        );
+        assert!(bad_resp_ch.is_null());
+        assert!(bad_sh.0.ptr.is_null());
+
+        // require_sender_signature != 0 rejected on accept_expanded
+        assert_eq!(
+            unsafe {
+                ctai_session_accept_expanded(
+                    suite_id,
+                    &pol_sig_req,
+                    resp_dk,
+                    client_hello.0.ptr,
+                    client_hello.0.len,
+                    aad.as_ptr(),
+                    aad.len(),
+                    &mut bad_resp_ch,
+                    &mut bad_sh.0,
+                )
+            },
+            CTAI_ERR_POLICY_VIOLATION
+        );
+        assert!(bad_resp_ch.is_null());
+
+        // Flight 2: accept_expanded
+        let mut resp_ch: *mut CtaiSessionChannel = ptr::null_mut();
+        let mut server_hello = OwnedBuf::new();
+        assert_eq!(
+            unsafe {
+                ctai_session_accept_expanded(
+                    suite_id,
+                    &pol,
+                    resp_dk,
+                    client_hello.0.ptr,
+                    client_hello.0.len,
+                    aad.as_ptr(),
+                    aad.len(),
+                    &mut resp_ch,
+                    &mut server_hello.0,
+                )
+            },
+            CTAI_OK
+        );
+        assert!(!resp_ch.is_null());
+        assert_eq!(server_hello.0.len, 88);
+
+        // Finish initiator
+        let mut init_ch: *mut CtaiSessionChannel = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                ctai_session_finish_initiator(
+                    pending,
+                    server_hello.0.ptr,
+                    server_hello.0.len,
+                    &mut init_ch,
+                )
+            },
+            CTAI_OK
+        );
+        assert!(!init_ch.is_null());
+
+        // Spent pending handle rejects second finish cleanly; caller still frees pending once
+        let mut second_ch: *mut CtaiSessionChannel = 0x10 as *mut CtaiSessionChannel;
+        assert_eq!(
+            unsafe {
+                ctai_session_finish_initiator(
+                    pending,
+                    server_hello.0.ptr,
+                    server_hello.0.len,
+                    &mut second_ch,
+                )
+            },
+            CTAI_ERR_STREAM_STATE_VIOLATION
+        );
+        assert!(second_ch.is_null());
+        unsafe { ctai_session_pending_free(pending) };
+
+        // Inspect session info (full + optional NULL outputs)
+        let mut info_suite: u16 = 0;
+        let mut info_epoch: u32 = 99;
+        let mut info_tx_gen: u64 = 99;
+        let mut info_rx_gen: u64 = 99;
+        assert_eq!(
+            unsafe {
+                ctai_session_info(
+                    init_ch,
+                    &mut info_suite,
+                    &mut info_epoch,
+                    &mut info_tx_gen,
+                    &mut info_rx_gen,
+                )
+            },
+            CTAI_OK
+        );
+        assert_eq!(info_suite, suite_id);
+        assert_eq!(info_epoch, 0);
+        assert_eq!(info_tx_gen, 0);
+        assert_eq!(info_rx_gen, 0);
+        assert_eq!(
+            unsafe {
+                ctai_session_info(
+                    resp_ch,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            },
+            CTAI_OK
+        );
+
+        // Frame wire len + BUFFER_TOO_SMALL probe on seal_frame_into and open_frame_into
+        let msg_c2s = b"HFT telemetry frame client->server";
+        let mut wire_len: usize = 0;
+        assert_eq!(
+            unsafe { ctai_session_frame_wire_len(init_ch, msg_c2s.len(), &mut wire_len) },
+            CTAI_OK
+        );
+        assert!(wire_len > msg_c2s.len() + 40);
+
+        let mut probed: usize = 0;
+        assert_eq!(
+            unsafe {
+                ctai_session_seal_frame_into(
+                    init_ch,
+                    msg_c2s.as_ptr(),
+                    msg_c2s.len(),
+                    ptr::null_mut(),
+                    0,
+                    &mut probed,
+                )
+            },
+            CTAI_ERR_BUFFER_TOO_SMALL
+        );
+        assert_eq!(probed, wire_len);
+
+        // Short buffer probe must not touch out_buf or mutate channel state
+        let mut tiny_wire = vec![0xEEu8; wire_len - 1];
+        let tiny_snap = tiny_wire.clone();
+        probed = 0;
+        assert_eq!(
+            unsafe {
+                ctai_session_seal_frame_into(
+                    init_ch,
+                    msg_c2s.as_ptr(),
+                    msg_c2s.len(),
+                    tiny_wire.as_mut_ptr(),
+                    tiny_wire.len(),
+                    &mut probed,
+                )
+            },
+            CTAI_ERR_BUFFER_TOO_SMALL
+        );
+        assert_eq!(probed, wire_len);
+        assert_eq!(tiny_wire, tiny_snap);
+
+        // Actual seal into exact-sized buffer
+        let mut frame_buf = vec![0u8; wire_len];
+        let mut written: usize = 0;
+        assert_eq!(
+            unsafe {
+                ctai_session_seal_frame_into(
+                    init_ch,
+                    msg_c2s.as_ptr(),
+                    msg_c2s.len(),
+                    frame_buf.as_mut_ptr(),
+                    frame_buf.len(),
+                    &mut written,
+                )
+            },
+            CTAI_OK
+        );
+        assert_eq!(written, wire_len);
+
+        // Open BUFFER_TOO_SMALL probe must report exact pt_len without mutating replay window
+        let mut open_probed: usize = 0;
+        assert_eq!(
+            unsafe {
+                ctai_session_open_frame_into(
+                    resp_ch,
+                    frame_buf.as_ptr(),
+                    written,
+                    ptr::null_mut(),
+                    0,
+                    &mut open_probed,
+                )
+            },
+            CTAI_ERR_BUFFER_TOO_SMALL
+        );
+        assert_eq!(open_probed, msg_c2s.len());
+
+        // Tampered frame must wipe out_buf[..pt_len], set *out_written = 0, and NOT advance replay window
+        let mut tampered_frame = frame_buf.clone();
+        if let Some(last) = tampered_frame.last_mut() {
+            *last ^= 0x01;
+        }
+        let mut tamper_out = vec![0xA5u8; msg_c2s.len() + 8];
+        let mut tamper_written: usize = 777;
+        assert_eq!(
+            unsafe {
+                ctai_session_open_frame_into(
+                    resp_ch,
+                    tampered_frame.as_ptr(),
+                    tampered_frame.len(),
+                    tamper_out.as_mut_ptr(),
+                    tamper_out.len(),
+                    &mut tamper_written,
+                )
+            },
+            CTAI_ERR_AUTHENTICATION_FAILED
+        );
+        assert_eq!(tamper_written, 0);
+        assert!(
+            tamper_out
+                .get(..msg_c2s.len())
+                .is_some_and(|s| s.iter().all(|&b| b == 0)),
+            "out_buf[..pt_len] must be wiped on auth failure"
+        );
+        assert!(
+            tamper_out
+                .get(msg_c2s.len()..)
+                .is_some_and(|s| s.iter().all(|&b| b == 0xA5)),
+            "tail bytes beyond pt_len must remain untouched"
+        );
+
+        // Untampered frame still opens cleanly afterwards
+        let mut opened = vec![0u8; msg_c2s.len()];
+        let mut opened_len: usize = 0;
+        assert_eq!(
+            unsafe {
+                ctai_session_open_frame_into(
+                    resp_ch,
+                    frame_buf.as_ptr(),
+                    written,
+                    opened.as_mut_ptr(),
+                    opened.len(),
+                    &mut opened_len,
+                )
+            },
+            CTAI_OK
+        );
+        assert_eq!(opened_len, msg_c2s.len());
+        assert_eq!(opened.as_slice(), msg_c2s);
+
+        // Replay of the exact same frame is rejected
+        assert_eq!(
+            unsafe {
+                ctai_session_open_frame_into(
+                    resp_ch,
+                    frame_buf.as_ptr(),
+                    written,
+                    opened.as_mut_ptr(),
+                    opened.len(),
+                    &mut opened_len,
+                )
+            },
+            CTAI_ERR_STREAM_STATE_VIOLATION
+        );
+        assert_eq!(opened_len, 0);
+
+        // Reverse direction (responder -> initiator) + 0-byte empty plaintext frame
+        let msg_s2c = b"ACK server->client";
+        let mut s2c_wire_len: usize = 0;
+        assert_eq!(
+            unsafe { ctai_session_frame_wire_len(resp_ch, msg_s2c.len(), &mut s2c_wire_len) },
+            CTAI_OK
+        );
+        let mut s2c_frame = vec![0u8; s2c_wire_len];
+        let mut s2c_written: usize = 0;
+        assert_eq!(
+            unsafe {
+                ctai_session_seal_frame_into(
+                    resp_ch,
+                    msg_s2c.as_ptr(),
+                    msg_s2c.len(),
+                    s2c_frame.as_mut_ptr(),
+                    s2c_frame.len(),
+                    &mut s2c_written,
+                )
+            },
+            CTAI_OK
+        );
+        let mut s2c_pt = vec![0u8; msg_s2c.len()];
+        let mut s2c_pt_len: usize = 0;
+        assert_eq!(
+            unsafe {
+                ctai_session_open_frame_into(
+                    init_ch,
+                    s2c_frame.as_ptr(),
+                    s2c_written,
+                    s2c_pt.as_mut_ptr(),
+                    s2c_pt.len(),
+                    &mut s2c_pt_len,
+                )
+            },
+            CTAI_OK
+        );
+        assert_eq!(s2c_pt.as_slice(), msg_s2c);
+
+        // Empty 0-byte plaintext frame with (NULL, 0) input and (NULL, 0) open output
+        let mut empty_wire_len: usize = 0;
+        assert_eq!(
+            unsafe { ctai_session_frame_wire_len(init_ch, 0, &mut empty_wire_len) },
+            CTAI_OK
+        );
+        let mut empty_frame = vec![0u8; empty_wire_len];
+        let mut empty_written: usize = 0;
+        assert_eq!(
+            unsafe {
+                ctai_session_seal_frame_into(
+                    init_ch,
+                    ptr::null(),
+                    0,
+                    empty_frame.as_mut_ptr(),
+                    empty_frame.len(),
+                    &mut empty_written,
+                )
+            },
+            CTAI_OK
+        );
+        let mut empty_opened_len: usize = 99;
+        assert_eq!(
+            unsafe {
+                ctai_session_open_frame_into(
+                    resp_ch,
+                    empty_frame.as_ptr(),
+                    empty_written,
+                    ptr::null_mut(),
+                    0,
+                    &mut empty_opened_len,
+                )
+            },
+            CTAI_OK
+        );
+        assert_eq!(empty_opened_len, 0);
+
+        unsafe {
+            ctai_session_channel_free(init_ch);
+            ctai_session_channel_free(resp_ch);
+            ctai_kem_key_free(resp_dk);
+        }
+    }
+
+    unsafe {
+        ctai_kem_key_free(mismatch_dk);
+    }
+}
+
+#[test]
+fn session_channel_key_phase_rotation_and_pq_pcs_rekey_cancel_and_responder_rejection() {
+    for (suite_id, preset, cached_a) in [
+        (
+            CTAI_SUITE_SOVEREIGN_STREAM_AEGIS,
+            CTAI_POLICY_SOVEREIGN_STREAM_HFT,
+            true,
+        ),
+        (CTAI_SUITE_INTEROP_XWING, CTAI_POLICY_INTEROP_XWING, false),
+    ] {
+        let pol = policy(preset, 1, 0);
+        let aad = b"session:rekey-phase";
+
+        let mut resp_sk = [0u8; CTAI_SEED_BYTES];
+        let mut resp_ek = OwnedBuf::new();
+        assert_eq!(
+            unsafe { ctai_kem_keygen(suite_id, 2, resp_sk.as_mut_ptr(), &mut resp_ek.0) },
+            CTAI_OK
+        );
+        let mut resp_dk: *mut CtaiExpandedKemKey = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                if cached_a {
+                    ctai_kem_key_expand_cached_matrix_a(suite_id, resp_sk.as_ptr(), 2, &mut resp_dk)
+                } else {
+                    ctai_kem_key_expand(suite_id, resp_sk.as_ptr(), 2, &mut resp_dk)
+                }
+            },
+            CTAI_OK
+        );
+
+        let mut pending: *mut CtaiSessionPending = ptr::null_mut();
+        let mut ch_wire = OwnedBuf::new();
+        assert_eq!(
+            unsafe {
+                ctai_session_initiate(
+                    suite_id,
+                    &pol,
+                    resp_ek.0.ptr,
+                    resp_ek.0.len,
+                    aad.as_ptr(),
+                    aad.len(),
+                    &mut pending,
+                    &mut ch_wire.0,
+                )
+            },
+            CTAI_OK
+        );
+        let mut resp_ch: *mut CtaiSessionChannel = ptr::null_mut();
+        let mut sh_wire = OwnedBuf::new();
+        assert_eq!(
+            unsafe {
+                ctai_session_accept_expanded(
+                    suite_id,
+                    &pol,
+                    resp_dk,
+                    ch_wire.0.ptr,
+                    ch_wire.0.len,
+                    aad.as_ptr(),
+                    aad.len(),
+                    &mut resp_ch,
+                    &mut sh_wire.0,
+                )
+            },
+            CTAI_OK
+        );
+        let mut init_ch: *mut CtaiSessionChannel = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                ctai_session_finish_initiator(pending, sh_wire.0.ptr, sh_wire.0.len, &mut init_ch)
+            },
+            CTAI_OK
+        );
+        unsafe { ctai_session_pending_free(pending) };
+
+        // Key-phase limit bounds check without corrupting channel
+        assert_eq!(
+            unsafe { ctai_session_set_key_phase_limit(init_ch, 0) },
+            CTAI_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            unsafe { ctai_session_set_key_phase_limit(init_ch, CTAI_SESSION_KEY_PHASE_MIN - 1) },
+            CTAI_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            unsafe { ctai_session_set_key_phase_limit(init_ch, CTAI_SESSION_KEY_PHASE_MAX + 1) },
+            CTAI_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            unsafe { ctai_session_set_key_phase_limit(init_ch, CTAI_SESSION_KEY_PHASE_MIN) },
+            CTAI_OK
+        );
+
+        // Send 65 frames so frame #65 (index 64) triggers key-phase rotation 0 -> 1
+        let payload = b"phase-rot-msg";
+        let mut wire_len: usize = 0;
+        assert_eq!(
+            unsafe { ctai_session_frame_wire_len(init_ch, payload.len(), &mut wire_len) },
+            CTAI_OK
+        );
+        let mut frame = vec![0u8; wire_len];
+        let mut pt_out = vec![0u8; payload.len()];
+        for _ in 0..=CTAI_SESSION_KEY_PHASE_MIN {
+            let mut w: usize = 0;
+            assert_eq!(
+                unsafe {
+                    ctai_session_seal_frame_into(
+                        init_ch,
+                        payload.as_ptr(),
+                        payload.len(),
+                        frame.as_mut_ptr(),
+                        frame.len(),
+                        &mut w,
+                    )
+                },
+                CTAI_OK
+            );
+            let mut r: usize = 0;
+            assert_eq!(
+                unsafe {
+                    ctai_session_open_frame_into(
+                        resp_ch,
+                        frame.as_ptr(),
+                        w,
+                        pt_out.as_mut_ptr(),
+                        pt_out.len(),
+                        &mut r,
+                    )
+                },
+                CTAI_OK
+            );
+            assert_eq!(pt_out.as_slice(), payload);
+        }
+
+        let mut init_tx_gen: u64 = 0;
+        let mut resp_rx_gen: u64 = 0;
+        assert_eq!(
+            unsafe {
+                ctai_session_info(
+                    init_ch,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    &mut init_tx_gen,
+                    ptr::null_mut(),
+                )
+            },
+            CTAI_OK
+        );
+        assert_eq!(
+            unsafe {
+                ctai_session_info(
+                    resp_ch,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    &mut resp_rx_gen,
+                )
+            },
+            CTAI_OK
+        );
+        assert_eq!(init_tx_gen, 1);
+        assert_eq!(resp_rx_gen, 1);
+
+        // Responder cannot initiate PQ PCS rekey (initiator-owned single-flight)
+        let mut bad_rekey: *mut CtaiSessionPendingRekey = ptr::null_mut();
+        let mut bad_rekey_wire = OwnedBuf::new();
+        assert_eq!(
+            unsafe {
+                ctai_session_initiate_pq_rekey(
+                    resp_ch,
+                    &pol,
+                    resp_ek.0.ptr,
+                    resp_ek.0.len,
+                    &mut bad_rekey,
+                    &mut bad_rekey_wire.0,
+                )
+            },
+            CTAI_ERR_STREAM_STATE_VIOLATION
+        );
+        assert!(bad_rekey.is_null());
+        assert!(bad_rekey_wire.0.ptr.is_null());
+
+        // Initiator prepares first rekey, concurrent second rekey rejected, then cancels first
+        let mut pending_rk1: *mut CtaiSessionPendingRekey = ptr::null_mut();
+        let mut rk_wire1 = OwnedBuf::new();
+        assert_eq!(
+            unsafe {
+                ctai_session_initiate_pq_rekey(
+                    init_ch,
+                    &pol,
+                    resp_ek.0.ptr,
+                    resp_ek.0.len,
+                    &mut pending_rk1,
+                    &mut rk_wire1.0,
+                )
+            },
+            CTAI_OK
+        );
+        assert!(!pending_rk1.is_null());
+
+        assert_eq!(
+            unsafe {
+                ctai_session_initiate_pq_rekey(
+                    init_ch,
+                    &pol,
+                    resp_ek.0.ptr,
+                    resp_ek.0.len,
+                    &mut bad_rekey,
+                    &mut bad_rekey_wire.0,
+                )
+            },
+            CTAI_ERR_STREAM_STATE_VIOLATION
+        );
+
+        assert_eq!(
+            unsafe { ctai_session_cancel_pending_pq_rekey(init_ch) },
+            CTAI_OK
+        );
+        assert_eq!(
+            unsafe { ctai_session_activate_pq_rekey(init_ch, pending_rk1) },
+            CTAI_ERR_STREAM_STATE_VIOLATION
+        );
+        unsafe { ctai_session_pending_rekey_free(pending_rk1) };
+
+        // Fresh PQ PCS rekey after cancel succeeds
+        let mut pending_rk2: *mut CtaiSessionPendingRekey = ptr::null_mut();
+        let mut rk_wire2 = OwnedBuf::new();
+        assert_eq!(
+            unsafe {
+                ctai_session_initiate_pq_rekey(
+                    init_ch,
+                    &pol,
+                    resp_ek.0.ptr,
+                    resp_ek.0.len,
+                    &mut pending_rk2,
+                    &mut rk_wire2.0,
+                )
+            },
+            CTAI_OK
+        );
+
+        // Initiator cannot apply incoming rekey
+        assert_eq!(
+            unsafe {
+                ctai_session_apply_pq_rekey_expanded(
+                    init_ch,
+                    &pol,
+                    resp_dk,
+                    rk_wire2.0.ptr,
+                    rk_wire2.0.len,
+                )
+            },
+            CTAI_ERR_STREAM_STATE_VIOLATION
+        );
+
+        // Tampered rekey wire rejected on responder with AUTHENTICATION_FAILED
+        let mut bad_rk_bytes = rk_wire2.as_slice().to_vec();
+        if let Some(last) = bad_rk_bytes.last_mut() {
+            *last ^= 0xFF;
+        }
+        assert_eq!(
+            unsafe {
+                ctai_session_apply_pq_rekey_expanded(
+                    resp_ch,
+                    &pol,
+                    resp_dk,
+                    bad_rk_bytes.as_ptr(),
+                    bad_rk_bytes.len(),
+                )
+            },
+            CTAI_ERR_AUTHENTICATION_FAILED
+        );
+
+        // Valid rekey applied on responder, then activated on initiator
+        assert_eq!(
+            unsafe {
+                ctai_session_apply_pq_rekey_expanded(
+                    resp_ch,
+                    &pol,
+                    resp_dk,
+                    rk_wire2.0.ptr,
+                    rk_wire2.0.len,
+                )
+            },
+            CTAI_OK
+        );
+
+        // Seal an in-flight epoch-0 frame before activating epoch-1 on initiator
+        let inflight_msg = b"in-flight-ep0";
+        let mut inflight_wlen: usize = 0;
+        assert_eq!(
+            unsafe { ctai_session_frame_wire_len(init_ch, inflight_msg.len(), &mut inflight_wlen) },
+            CTAI_OK
+        );
+        let mut inflight_frame = vec![0u8; inflight_wlen];
+        let mut inflight_w: usize = 0;
+        assert_eq!(
+            unsafe {
+                ctai_session_seal_frame_into(
+                    init_ch,
+                    inflight_msg.as_ptr(),
+                    inflight_msg.len(),
+                    inflight_frame.as_mut_ptr(),
+                    inflight_frame.len(),
+                    &mut inflight_w,
+                )
+            },
+            CTAI_OK
+        );
+
+        assert_eq!(
+            unsafe { ctai_session_activate_pq_rekey(init_ch, pending_rk2) },
+            CTAI_OK
+        );
+        // Spent pending_rekey rejects second activation; caller still frees once
+        assert_eq!(
+            unsafe { ctai_session_activate_pq_rekey(init_ch, pending_rk2) },
+            CTAI_ERR_STREAM_STATE_VIOLATION
+        );
+        unsafe { ctai_session_pending_rekey_free(pending_rk2) };
+
+        let mut init_epoch: u32 = 0;
+        let mut resp_epoch: u32 = 0;
+        assert_eq!(
+            unsafe {
+                ctai_session_info(
+                    init_ch,
+                    ptr::null_mut(),
+                    &mut init_epoch,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            },
+            CTAI_OK
+        );
+        assert_eq!(
+            unsafe {
+                ctai_session_info(
+                    resp_ch,
+                    ptr::null_mut(),
+                    &mut resp_epoch,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            },
+            CTAI_OK
+        );
+        assert_eq!(init_epoch, 1);
+        assert_eq!(resp_epoch, 1);
+
+        // Post-rekey epoch-1 frame + delayed in-flight epoch-0 frame both open cleanly
+        let post_msg = b"post-pcs-ep1!";
+        let mut post_frame = vec![0u8; inflight_wlen];
+        let mut post_w: usize = 0;
+        assert_eq!(
+            unsafe {
+                ctai_session_seal_frame_into(
+                    init_ch,
+                    post_msg.as_ptr(),
+                    post_msg.len(),
+                    post_frame.as_mut_ptr(),
+                    post_frame.len(),
+                    &mut post_w,
+                )
+            },
+            CTAI_OK
+        );
+        let mut recv_buf = vec![0u8; post_msg.len()];
+        let mut recv_len: usize = 0;
+        assert_eq!(
+            unsafe {
+                ctai_session_open_frame_into(
+                    resp_ch,
+                    post_frame.as_ptr(),
+                    post_w,
+                    recv_buf.as_mut_ptr(),
+                    recv_buf.len(),
+                    &mut recv_len,
+                )
+            },
+            CTAI_OK
+        );
+        assert_eq!(recv_buf.as_slice(), post_msg);
+
+        assert_eq!(
+            unsafe {
+                ctai_session_open_frame_into(
+                    resp_ch,
+                    inflight_frame.as_ptr(),
+                    inflight_w,
+                    recv_buf.as_mut_ptr(),
+                    recv_buf.len(),
+                    &mut recv_len,
+                )
+            },
+            CTAI_OK
+        );
+        assert_eq!(recv_buf.as_slice(), inflight_msg);
+
+        unsafe {
+            ctai_session_channel_free(init_ch);
+            ctai_session_channel_free(resp_ch);
+            ctai_kem_key_free(resp_dk);
+        }
+    }
+}
+
+#[test]
+fn session_channel_rejects_overlap_wraparound_cross_suite_and_null_pointers() {
+    let suite = CTAI_SUITE_INTEROP_XWING;
+    let pol = policy(CTAI_POLICY_INTEROP_XWING, 1, 0);
+
+    let mut resp_sk = [0u8; CTAI_SEED_BYTES];
+    let mut resp_ek = OwnedBuf::new();
+    assert_eq!(
+        unsafe { ctai_kem_keygen(suite, 1, resp_sk.as_mut_ptr(), &mut resp_ek.0) },
+        CTAI_OK
+    );
+    let mut resp_dk: *mut CtaiExpandedKemKey = ptr::null_mut();
+    assert_eq!(
+        unsafe { ctai_kem_key_expand(suite, resp_sk.as_ptr(), 1, &mut resp_dk) },
+        CTAI_OK
+    );
+
+    let mut pending: *mut CtaiSessionPending = ptr::null_mut();
+    let mut ch_wire = OwnedBuf::new();
+    assert_eq!(
+        unsafe {
+            ctai_session_initiate(
+                suite,
+                &pol,
+                resp_ek.0.ptr,
+                resp_ek.0.len,
+                ptr::null(),
+                0,
+                &mut pending,
+                &mut ch_wire.0,
+            )
+        },
+        CTAI_OK
+    );
+    let mut resp_ch: *mut CtaiSessionChannel = ptr::null_mut();
+    let mut sh_wire = OwnedBuf::new();
+    assert_eq!(
+        unsafe {
+            ctai_session_accept_expanded(
+                suite,
+                &pol,
+                resp_dk,
+                ch_wire.0.ptr,
+                ch_wire.0.len,
+                ptr::null(),
+                0,
+                &mut resp_ch,
+                &mut sh_wire.0,
+            )
+        },
+        CTAI_OK
+    );
+    let mut init_ch: *mut CtaiSessionChannel = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            ctai_session_finish_initiator(pending, sh_wire.0.ptr, sh_wire.0.len, &mut init_ch)
+        },
+        CTAI_OK
+    );
+    unsafe { ctai_session_pending_free(pending) };
+
+    // Overlapping plaintext/out_buf and out_written on seal_frame_into
+    let mut shared = vec![0x5Au8; 256];
+    let shared_snap = shared.clone();
+    let mut out_w: usize = 0x1234;
+    assert_eq!(
+        unsafe {
+            ctai_session_seal_frame_into(
+                init_ch,
+                shared.as_ptr(),
+                32,
+                shared.as_mut_ptr(),
+                shared.len(),
+                &mut out_w,
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(shared, shared_snap);
+    assert_eq!(out_w, 0x1234);
+
+    // out_written overlaps out_buf on seal_frame_into
+    let mut aligned_out = [0xA5A5_A5A5_A5A5_A5A5usize; 32];
+    let aligned_snap = aligned_out;
+    let msg = b"disjoint-session-frame";
+    assert_eq!(
+        unsafe {
+            ctai_session_seal_frame_into(
+                init_ch,
+                msg.as_ptr(),
+                msg.len(),
+                aligned_out.as_mut_ptr().cast::<u8>(),
+                size_of_val(&aligned_out),
+                aligned_out.as_mut_ptr(),
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(aligned_out, aligned_snap);
+
+    // Wraparound pointers rejected cleanly on seal_frame_into
+    assert_eq!(
+        unsafe {
+            ctai_session_seal_frame_into(
+                init_ch,
+                usize::MAX as *const u8,
+                2,
+                shared.as_mut_ptr(),
+                shared.len(),
+                &mut out_w,
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(
+        unsafe {
+            ctai_session_seal_frame_into(
+                init_ch,
+                msg.as_ptr(),
+                msg.len(),
+                usize::MAX as *mut u8,
+                2,
+                &mut out_w,
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+
+    // Seal a real frame to test open_frame_into overlap & wraparound
+    let mut wlen: usize = 0;
+    assert_eq!(
+        unsafe { ctai_session_frame_wire_len(init_ch, msg.len(), &mut wlen) },
+        CTAI_OK
+    );
+    let mut frame_words = vec![0usize; wlen.div_ceil(size_of::<usize>()) + 4];
+    let frame_ptr = frame_words.as_mut_ptr().cast::<u8>();
+    let mut written: usize = 0;
+    assert_eq!(
+        unsafe {
+            ctai_session_seal_frame_into(
+                init_ch,
+                msg.as_ptr(),
+                msg.len(),
+                frame_ptr,
+                wlen,
+                &mut written,
+            )
+        },
+        CTAI_OK
+    );
+    let frame_snap = frame_words.clone();
+
+    // open_frame_into: frame overlaps out_buf
+    assert_eq!(
+        unsafe {
+            ctai_session_open_frame_into(
+                resp_ch, frame_ptr, written, frame_ptr, written, &mut out_w,
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(frame_words, frame_snap);
+
+    // open_frame_into: out_written overlaps frame
+    assert_eq!(
+        unsafe {
+            ctai_session_open_frame_into(
+                resp_ch,
+                frame_ptr,
+                written,
+                shared.as_mut_ptr(),
+                shared.len(),
+                frame_words.as_mut_ptr(),
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(frame_words, frame_snap);
+
+    // open_frame_into: wraparound rejected
+    assert_eq!(
+        unsafe {
+            ctai_session_open_frame_into(
+                resp_ch,
+                usize::MAX as *const u8,
+                2,
+                shared.as_mut_ptr(),
+                shared.len(),
+                &mut out_w,
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+
+    // Overlapping out pointers in ctai_session_info rejected
+    let mut dup_gen: u64 = 0xDEAD;
+    assert_eq!(
+        unsafe {
+            ctai_session_info(
+                init_ch,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut dup_gen,
+                &mut dup_gen,
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(dup_gen, 0xDEAD);
+
+    // Cross-suite activate_pq_rekey rejected with INVALID_ARGUMENT without spending pending_rekey
+    let cnsa_pol = policy(CTAI_POLICY_CNSA2_STRICT_OPT_IN, 1, 0);
+    let mut cnsa_sk = [0u8; CTAI_SEED_BYTES];
+    let mut cnsa_ek = OwnedBuf::new();
+    assert_eq!(
+        unsafe {
+            ctai_kem_keygen(
+                CTAI_SUITE_CNSA2_STRICT,
+                1,
+                cnsa_sk.as_mut_ptr(),
+                &mut cnsa_ek.0,
+            )
+        },
+        CTAI_OK
+    );
+    let mut cnsa_dk: *mut CtaiExpandedKemKey = ptr::null_mut();
+    assert_eq!(
+        unsafe { ctai_kem_key_expand(CTAI_SUITE_CNSA2_STRICT, cnsa_sk.as_ptr(), 1, &mut cnsa_dk) },
+        CTAI_OK
+    );
+    let mut cnsa_pend: *mut CtaiSessionPending = ptr::null_mut();
+    let mut cnsa_ch_wire = OwnedBuf::new();
+    assert_eq!(
+        unsafe {
+            ctai_session_initiate(
+                CTAI_SUITE_CNSA2_STRICT,
+                &cnsa_pol,
+                cnsa_ek.0.ptr,
+                cnsa_ek.0.len,
+                ptr::null(),
+                0,
+                &mut cnsa_pend,
+                &mut cnsa_ch_wire.0,
+            )
+        },
+        CTAI_OK
+    );
+    let mut cnsa_resp: *mut CtaiSessionChannel = ptr::null_mut();
+    let mut cnsa_sh_wire = OwnedBuf::new();
+    assert_eq!(
+        unsafe {
+            ctai_session_accept_expanded(
+                CTAI_SUITE_CNSA2_STRICT,
+                &cnsa_pol,
+                cnsa_dk,
+                cnsa_ch_wire.0.ptr,
+                cnsa_ch_wire.0.len,
+                ptr::null(),
+                0,
+                &mut cnsa_resp,
+                &mut cnsa_sh_wire.0,
+            )
+        },
+        CTAI_OK
+    );
+    let mut cnsa_init: *mut CtaiSessionChannel = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            ctai_session_finish_initiator(
+                cnsa_pend,
+                cnsa_sh_wire.0.ptr,
+                cnsa_sh_wire.0.len,
+                &mut cnsa_init,
+            )
+        },
+        CTAI_OK
+    );
+    unsafe { ctai_session_pending_free(cnsa_pend) };
+
+    let mut xwing_rekey: *mut CtaiSessionPendingRekey = ptr::null_mut();
+    let mut xwing_rk_wire = OwnedBuf::new();
+    assert_eq!(
+        unsafe {
+            ctai_session_initiate_pq_rekey(
+                init_ch,
+                &pol,
+                resp_ek.0.ptr,
+                resp_ek.0.len,
+                &mut xwing_rekey,
+                &mut xwing_rk_wire.0,
+            )
+        },
+        CTAI_OK
+    );
+    // Passing X-Wing pending_rekey to CNSA channel fails INVALID_ARGUMENT without spending it
+    assert_eq!(
+        unsafe { ctai_session_activate_pq_rekey(cnsa_init, xwing_rekey) },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    // Passing X-Wing own_dk to CNSA responder apply_pq_rekey_expanded fails INVALID_ARGUMENT
+    assert_eq!(
+        unsafe {
+            ctai_session_apply_pq_rekey_expanded(
+                cnsa_resp,
+                &cnsa_pol,
+                resp_dk,
+                xwing_rk_wire.0.ptr,
+                xwing_rk_wire.0.len,
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    // Original X-Wing pending_rekey is still unspent and activates cleanly on init_ch
+    assert_eq!(
+        unsafe { ctai_session_activate_pq_rekey(init_ch, xwing_rekey) },
+        CTAI_OK
+    );
+    unsafe {
+        ctai_session_pending_rekey_free(xwing_rekey);
+        ctai_session_channel_free(cnsa_init);
+        ctai_session_channel_free(cnsa_resp);
+        ctai_kem_key_free(cnsa_dk);
+    }
+
+    // Null pointer & safe NULL free checks
+    assert_eq!(
+        unsafe {
+            ctai_session_initiate(
+                suite,
+                ptr::null(),
+                resp_ek.0.ptr,
+                resp_ek.0.len,
+                ptr::null(),
+                0,
+                &mut pending,
+                &mut ch_wire.0,
+            )
+        },
+        CTAI_ERR_NULL_POINTER
+    );
+    assert_eq!(
+        unsafe {
+            ctai_session_finish_initiator(
+                ptr::null_mut(),
+                sh_wire.0.ptr,
+                sh_wire.0.len,
+                &mut init_ch,
+            )
+        },
+        CTAI_ERR_NULL_POINTER
+    );
+    assert_eq!(
+        unsafe { ctai_session_set_key_phase_limit(ptr::null_mut(), 64) },
+        CTAI_ERR_NULL_POINTER
+    );
+    assert_eq!(
+        unsafe { ctai_session_frame_wire_len(ptr::null(), 16, &mut wlen) },
+        CTAI_ERR_NULL_POINTER
+    );
+    assert_eq!(
+        unsafe { ctai_session_frame_wire_len(init_ch, 16, ptr::null_mut()) },
+        CTAI_ERR_NULL_POINTER
+    );
+    assert_eq!(
+        unsafe { ctai_session_cancel_pending_pq_rekey(ptr::null_mut()) },
+        CTAI_ERR_NULL_POINTER
+    );
+    assert_eq!(
+        unsafe {
+            ctai_session_info(
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        },
+        CTAI_ERR_NULL_POINTER
+    );
+
+    unsafe {
+        ctai_session_pending_free(ptr::null_mut());
+        ctai_session_channel_free(ptr::null_mut());
+        ctai_session_pending_rekey_free(ptr::null_mut());
+        ctai_session_channel_free(init_ch);
+        ctai_session_channel_free(resp_ch);
+        ctai_kem_key_free(resp_dk);
+    }
+}
+
+#[test]
+fn merkle_batch_sign_verify_proofs_and_tamper_rejection() {
+    for (suite_id, preset) in [
+        (CTAI_SUITE_SOVEREIGN_MAX_FRODO, CTAI_POLICY_SOVEREIGN_MAX),
+        (CTAI_SUITE_INTEROP_XWING, CTAI_POLICY_INTEROP_XWING),
+    ] {
+        let pol = policy(preset, 1, 0);
+        let aad = b"merkle:audit-log-v1";
+
+        let mut sig_sk = [0u8; CTAI_SEED_BYTES];
+        let mut sig_vk = OwnedBuf::new();
+        assert_eq!(
+            unsafe { ctai_sig_keygen(suite_id, 4, sig_sk.as_mut_ptr(), &mut sig_vk.0) },
+            CTAI_OK
+        );
+        let mut prep_sig: *mut CtaiPreparedSigKey = ptr::null_mut();
+        assert_eq!(
+            unsafe { ctai_sig_key_prepare(suite_id, sig_sk.as_ptr(), 4, &mut prep_sig) },
+            CTAI_OK
+        );
+
+        for leaf_count in [1usize, 17, 64] {
+            let owned_msgs: Vec<Vec<u8>> = (0..leaf_count)
+                .map(|i| {
+                    if i == 0 && leaf_count > 1 {
+                        Vec::new() // exercise 0-byte leaf via (NULL, 0)
+                    } else {
+                        format!("merkle-leaf-item-{i}-suite-{suite_id:#06x}").into_bytes()
+                    }
+                })
+                .collect();
+            let slices: Vec<CtaiByteSlice> = owned_msgs
+                .iter()
+                .map(|m| {
+                    if m.is_empty() {
+                        CtaiByteSlice {
+                            ptr: ptr::null(),
+                            len: 0,
+                        }
+                    } else {
+                        CtaiByteSlice {
+                            ptr: m.as_ptr(),
+                            len: m.len(),
+                        }
+                    }
+                })
+                .collect();
+
+            let mut batch: *mut CtaiMerkleBatch = ptr::null_mut();
+            assert_eq!(
+                unsafe {
+                    ctai_merkle_sign_batch_prepared(
+                        suite_id,
+                        &pol,
+                        prep_sig,
+                        slices.as_ptr(),
+                        slices.len(),
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut batch,
+                    )
+                },
+                CTAI_OK
+            );
+            assert!(!batch.is_null());
+
+            let mut got_count: usize = 0;
+            assert_eq!(
+                unsafe { ctai_merkle_batch_leaf_count(batch, &mut got_count) },
+                CTAI_OK
+            );
+            assert_eq!(got_count, leaf_count);
+
+            let mut header = OwnedBuf::new();
+            assert_eq!(
+                unsafe { ctai_merkle_batch_header(batch, &mut header.0) },
+                CTAI_OK
+            );
+            assert!(!header.as_slice().is_empty());
+
+            let mut info = CtaiHeaderInfo::zeroed();
+            assert_eq!(
+                unsafe { ctai_inspect_header(header.0.ptr, header.0.len, &mut info) },
+                CTAI_OK
+            );
+            assert_eq!(info.suite_id, suite_id);
+            assert_eq!(info.envelope_type, CTAI_ENV_MERKLE_BATCH_SIGNED);
+            assert_eq!(info.flags, 0);
+            assert_eq!(info.key_epoch, 4);
+
+            // Tampered AAD rejected on header verify
+            let mut bad_root: *mut CtaiMerkleVerifiedRoot = 0x10 as *mut CtaiMerkleVerifiedRoot;
+            let wrong_aad = b"merkle:wrong-aad";
+            assert_eq!(
+                unsafe {
+                    ctai_merkle_verify_header(
+                        suite_id,
+                        &pol,
+                        sig_vk.0.ptr,
+                        sig_vk.0.len,
+                        header.0.ptr,
+                        header.0.len,
+                        wrong_aad.as_ptr(),
+                        wrong_aad.len(),
+                        &mut bad_root,
+                    )
+                },
+                CTAI_ERR_AUTHENTICATION_FAILED
+            );
+            assert!(bad_root.is_null());
+
+            // Valid header verify
+            let mut verified_root: *mut CtaiMerkleVerifiedRoot = ptr::null_mut();
+            assert_eq!(
+                unsafe {
+                    ctai_merkle_verify_header(
+                        suite_id,
+                        &pol,
+                        sig_vk.0.ptr,
+                        sig_vk.0.len,
+                        header.0.ptr,
+                        header.0.len,
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut verified_root,
+                    )
+                },
+                CTAI_OK
+            );
+            assert!(!verified_root.is_null());
+
+            // Extract & verify proof for every single leaf
+            for (idx, msg) in owned_msgs.iter().enumerate() {
+                let mut proof = OwnedBuf::new();
+                assert_eq!(
+                    unsafe { ctai_merkle_batch_extract_proof(batch, idx, &mut proof.0) },
+                    CTAI_OK
+                );
+                let (m_ptr, m_len) = if msg.is_empty() {
+                    (ptr::null(), 0)
+                } else {
+                    (msg.as_ptr(), msg.len())
+                };
+                assert_eq!(
+                    unsafe {
+                        ctai_merkle_verify_item_proof(
+                            verified_root,
+                            m_ptr,
+                            m_len,
+                            proof.0.ptr,
+                            proof.0.len,
+                        )
+                    },
+                    CTAI_OK
+                );
+
+                // Tampered leaf content rejected
+                let tampered_msg = b"tampered-leaf-content";
+                assert_eq!(
+                    unsafe {
+                        ctai_merkle_verify_item_proof(
+                            verified_root,
+                            tampered_msg.as_ptr(),
+                            tampered_msg.len(),
+                            proof.0.ptr,
+                            proof.0.len,
+                        )
+                    },
+                    CTAI_ERR_AUTHENTICATION_FAILED
+                );
+
+                // Tampered proof blind byte rejected
+                if idx == 0 {
+                    let mut bad_proof = proof.as_slice().to_vec();
+                    if let Some(b) = bad_proof.get_mut(8) {
+                        *b ^= 0x80;
+                    }
+                    assert_eq!(
+                        unsafe {
+                            ctai_merkle_verify_item_proof(
+                                verified_root,
+                                m_ptr,
+                                m_len,
+                                bad_proof.as_ptr(),
+                                bad_proof.len(),
+                            )
+                        },
+                        CTAI_ERR_AUTHENTICATION_FAILED
+                    );
+
+                    // Truncated proof rejected with MALFORMED_HEADER
+                    assert_eq!(
+                        unsafe {
+                            ctai_merkle_verify_item_proof(
+                                verified_root,
+                                m_ptr,
+                                m_len,
+                                proof.0.ptr,
+                                proof.0.len.saturating_sub(1),
+                            )
+                        },
+                        CTAI_ERR_MALFORMED_HEADER
+                    );
+                }
+            }
+
+            // Out-of-range leaf_index rejected
+            let mut oob_proof = OwnedBuf::new();
+            assert_eq!(
+                unsafe { ctai_merkle_batch_extract_proof(batch, leaf_count, &mut oob_proof.0) },
+                CTAI_ERR_INVALID_ARGUMENT
+            );
+            assert!(oob_proof.0.ptr.is_null());
+
+            unsafe {
+                ctai_merkle_verified_root_free(verified_root);
+                ctai_merkle_batch_free(batch);
+            }
+        }
+
+        unsafe { ctai_sig_key_free(prep_sig) };
+    }
+}
+
+#[test]
+fn merkle_batch_bounds_aggregate_cap_suite_mismatch_overlap_and_nulls() {
+    assert_eq!(CTAI_SESSION_KEY_PHASE_MIN, 64);
+    assert_eq!(CTAI_SESSION_KEY_PHASE_MAX, 1_048_576);
+    assert_eq!(CTAI_MAX_MERKLE_BATCH_LEAVES, 65_536);
+    assert_eq!(CTAI_MAX_MERKLE_AGGREGATE_BYTES, 256 * 1024 * 1024);
+    assert_eq!(CTAI_ENV_SESSION_CHANNEL, 0x05);
+    assert_eq!(CTAI_ENV_MERKLE_BATCH_SIGNED, 0x07);
+
+    let suite = CTAI_SUITE_INTEROP_XWING;
+    let pol = policy(CTAI_POLICY_INTEROP_XWING, 1, 0);
+    let mut sig_sk = [0u8; CTAI_SEED_BYTES];
+    let mut sig_vk = OwnedBuf::new();
+    assert_eq!(
+        unsafe { ctai_sig_keygen(suite, 1, sig_sk.as_mut_ptr(), &mut sig_vk.0) },
+        CTAI_OK
+    );
+    let mut prep_sig: *mut CtaiPreparedSigKey = ptr::null_mut();
+    assert_eq!(
+        unsafe { ctai_sig_key_prepare(suite, sig_sk.as_ptr(), 1, &mut prep_sig) },
+        CTAI_OK
+    );
+
+    let msg = b"leaf";
+    let one_slice = [CtaiByteSlice {
+        ptr: msg.as_ptr(),
+        len: msg.len(),
+    }];
+
+    // msg_count == 0 rejected
+    let mut batch: *mut CtaiMerkleBatch = 0x10 as *mut CtaiMerkleBatch;
+    assert_eq!(
+        unsafe {
+            ctai_merkle_sign_batch_prepared(
+                suite,
+                &pol,
+                prep_sig,
+                one_slice.as_ptr(),
+                0,
+                ptr::null(),
+                0,
+                &mut batch,
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert!(batch.is_null());
+
+    // msg_count > CTAI_MAX_MERKLE_BATCH_LEAVES (65_537) rejected
+    assert_eq!(
+        unsafe {
+            ctai_merkle_sign_batch_prepared(
+                suite,
+                &pol,
+                prep_sig,
+                one_slice.as_ptr(),
+                CTAI_MAX_MERKLE_BATCH_LEAVES + 1,
+                ptr::null(),
+                0,
+                &mut batch,
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert!(batch.is_null());
+
+    // Aggregate leaf bytes > 256 MiB rejected (300 x 1 MiB = 300 MiB)
+    let one_mib = vec![0u8; 1024 * 1024];
+    let big_slices = vec![
+        CtaiByteSlice {
+            ptr: one_mib.as_ptr(),
+            len: one_mib.len(),
+        };
+        300
+    ];
+    assert_eq!(
+        unsafe {
+            ctai_merkle_sign_batch_prepared(
+                suite,
+                &pol,
+                prep_sig,
+                big_slices.as_ptr(),
+                big_slices.len(),
+                ptr::null(),
+                0,
+                &mut batch,
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert!(batch.is_null());
+
+    // Suite mismatch between suite_id and signer_key rejected
+    assert_eq!(
+        unsafe {
+            ctai_merkle_sign_batch_prepared(
+                CTAI_SUITE_SOVEREIGN_MAX_FRODO,
+                &pol,
+                prep_sig,
+                one_slice.as_ptr(),
+                1,
+                ptr::null(),
+                0,
+                &mut batch,
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert!(batch.is_null());
+
+    // Overlap: out_batch aliases messages descriptor array -> rejected without clobbering
+    let mut alias_desc = one_slice;
+    assert_eq!(
+        unsafe {
+            ctai_merkle_sign_batch_prepared(
+                suite,
+                &pol,
+                prep_sig,
+                alias_desc.as_ptr(),
+                1,
+                ptr::null(),
+                0,
+                alias_desc.as_mut_ptr().cast::<*mut CtaiMerkleBatch>(),
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(
+        alias_desc.first().map(|s| (s.ptr, s.len)),
+        Some((msg.as_ptr(), msg.len()))
+    );
+
+    // Overlap: out_batch aliases leaf bytes -> rejected without clobbering
+    let mut aligned_leaf = [0x7777_7777_7777_7777usize; 4];
+    let leaf_snap = aligned_leaf;
+    let alias_leaf = [CtaiByteSlice {
+        ptr: aligned_leaf.as_ptr().cast::<u8>(),
+        len: size_of_val(&aligned_leaf),
+    }];
+    assert_eq!(
+        unsafe {
+            ctai_merkle_sign_batch_prepared(
+                suite,
+                &pol,
+                prep_sig,
+                alias_leaf.as_ptr(),
+                1,
+                ptr::null(),
+                0,
+                aligned_leaf.as_mut_ptr().cast::<*mut CtaiMerkleBatch>(),
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(aligned_leaf, leaf_snap);
+
+    // Wraparound pointers rejected cleanly
+    let wrap_slice = [CtaiByteSlice {
+        ptr: usize::MAX as *const u8,
+        len: 2,
+    }];
+    assert_eq!(
+        unsafe {
+            ctai_merkle_sign_batch_prepared(
+                suite,
+                &pol,
+                prep_sig,
+                wrap_slice.as_ptr(),
+                1,
+                ptr::null(),
+                0,
+                &mut batch,
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(
+        unsafe {
+            ctai_merkle_sign_batch_prepared(
+                suite,
+                &pol,
+                prep_sig,
+                usize::MAX as *const CtaiByteSlice,
+                1,
+                ptr::null(),
+                0,
+                &mut batch,
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+
+    // NULL pointers & safe NULL frees
+    let mut cnt: usize = 99;
+    let mut buf = OwnedBuf::new();
+    assert_eq!(
+        unsafe { ctai_merkle_batch_header(ptr::null(), &mut buf.0) },
+        CTAI_ERR_NULL_POINTER
+    );
+    assert_eq!(
+        unsafe { ctai_merkle_batch_leaf_count(ptr::null(), &mut cnt) },
+        CTAI_ERR_NULL_POINTER
+    );
+    assert_eq!(cnt, 0);
+    assert_eq!(
+        unsafe { ctai_merkle_batch_extract_proof(ptr::null(), 0, &mut buf.0) },
+        CTAI_ERR_NULL_POINTER
+    );
+    assert_eq!(
+        unsafe {
+            ctai_merkle_verify_item_proof(ptr::null(), msg.as_ptr(), msg.len(), ptr::null(), 0)
+        },
+        CTAI_ERR_NULL_POINTER
+    );
+    unsafe {
+        ctai_merkle_batch_free(ptr::null_mut());
+        ctai_merkle_verified_root_free(ptr::null_mut());
+        ctai_sig_key_free(prep_sig);
     }
 }

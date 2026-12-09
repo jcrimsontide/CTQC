@@ -66,6 +66,14 @@ pub const CTAI_FLAG_DETACHED_SIG: u16 = 0x0001;
 
 /// Fixed private seed length in bytes for both KEM and signature seeds.
 pub const CTAI_SEED_BYTES: usize = 64;
+/// Minimum symmetric `Key Phase` rotation threshold for `0x05 = SessionChannel` (`64` frames).
+pub const CTAI_SESSION_KEY_PHASE_MIN: u64 = 64;
+/// Maximum symmetric `Key Phase` rotation threshold for `0x05 = SessionChannel` (`1,048,576` frames).
+pub const CTAI_SESSION_KEY_PHASE_MAX: u64 = 1_048_576;
+/// Maximum number of leaves signed in a single `0x07 = MerkleBatchSigned` batch (`65,536`).
+pub const CTAI_MAX_MERKLE_BATCH_LEAVES: usize = 65_536;
+/// Maximum aggregate leaf byte length across a single `0x07 = MerkleBatchSigned` batch (`256 MiB`).
+pub const CTAI_MAX_MERKLE_AGGREGATE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Operation succeeded.
 pub const CTAI_OK: i32 = 0;
@@ -217,6 +225,41 @@ pub struct CtaiExpandedKemKey {
 /// Opaque pre-prepared signing key handle (immutable, thread-safe, `ZeroizeOnDrop`).
 #[repr(C)]
 pub struct CtaiPreparedSigKey {
+    _private: [u8; 0],
+    _pinned: PhantomData<(*mut u8, PhantomPinned)>,
+}
+
+/// Opaque half-open `0x05 = SessionChannel` initiator handshake handle (`ZeroizeOnDrop`).
+#[repr(C)]
+pub struct CtaiSessionPending {
+    _private: [u8; 0],
+    _pinned: PhantomData<(*mut u8, PhantomPinned)>,
+}
+
+/// Opaque bidirectional `0x05 = SessionChannel` handle (`ZeroizeOnDrop`).
+#[repr(C)]
+pub struct CtaiSessionChannel {
+    _private: [u8; 0],
+    _pinned: PhantomData<(*mut u8, PhantomPinned)>,
+}
+
+/// Opaque pending async PQ PCS rekey handle for `0x05 = SessionChannel` (`ZeroizeOnDrop`).
+#[repr(C)]
+pub struct CtaiSessionPendingRekey {
+    _private: [u8; 0],
+    _pinned: PhantomData<(*mut u8, PhantomPinned)>,
+}
+
+/// Opaque signed `0x07 = MerkleBatchSigned` batch handle (`ZeroizeOnDrop`).
+#[repr(C)]
+pub struct CtaiMerkleBatch {
+    _private: [u8; 0],
+    _pinned: PhantomData<(*mut u8, PhantomPinned)>,
+}
+
+/// Opaque authenticated `0x07 = MerkleBatchSigned` Merkle root handle.
+#[repr(C)]
+pub struct CtaiMerkleVerifiedRoot {
     _private: [u8; 0],
     _pinned: PhantomData<(*mut u8, PhantomPinned)>,
 }
