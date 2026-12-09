@@ -5,8 +5,36 @@
  * Links against `libctai_ffi` (`bindings/c/ctai.h`):
  *   - When compiled with `-DCTAI_TIMECOP_VALGRIND`, uses `<valgrind/memcheck.h>` to taint
  *     secret seeds, keys, and plaintexts (`VALGRIND_MAKE_MEM_UNDEFINED`) before invoking
- *     `ctai_kem_keygen`, `ctai_seal`, `ctai_open`, `ctai_multi_open` (anonymous `0x02`),
- *     and `ctai_sign`, then explicitly untaints public outputs (`VALGRIND_MAKE_MEM_DEFINED`).
+ *     `ctai_kem_keygen`, `ctai_seal`, `ctai_open`, `ctai_kem_key_expand_cached_matrix_a`,
+ *     `ctai_open_expanded`, `ctai_multi_open`, `ctai_multi_open_expanded` (anonymous `0x02`),
+ *     `0x04` streaming (`ctai_stream_sealer_new` / `ctai_stream_sealer_seal_chunk_into` /
+ *     `ctai_stream_opener_new_expanded` / `ctai_stream_opener_open_chunk_into` /
+ *     `ctai_stream_opener_finish`), and `ctai_sign`, then explicitly untaints public outputs
+ *     (`VALGRIND_MAKE_MEM_DEFINED`).
+ *   - Exercises 5 suites: `0x0102` (default Frodo/XChaCha-SIV), `0x0201` (X-Wing/AES-GCM-SIV),
+ *     `0x0112` (Turbo MRAE AES-GCM-SIV + TurboSHAKE256), `0x0113` (Turbo SW MRAE), and
+ *     `0x0114` (AEGIS-256 + TurboSHAKE256 CTX-384).
+ *   - CLI modes (default: `--mode=taint-all`):
+ *       `--mode=strict-seal`  Taints secret plaintext on all seal / multi_seal / stream_seal
+ *                             paths across all 5 suites (zero-suppression 0-error Valgrind gate)
+ *                             and runs open/expanded/stream roundtrips untainted for memory safety.
+ *       `--mode=taint-open`   Adds secret KEM seed taint across `ctai_open`, cached Matrix A
+ *                             `ctai_kem_key_expand_cached_matrix_a`, `ctai_open_expanded`,
+ *                             `ctai_multi_open`, `ctai_multi_open_expanded` (enrolled & absent),
+ *                             and `0x04` streaming open. Because `ctai-ffi` is a black-box C ABI
+ *                             over `#[forbid(unsafe_code)]` Rust crates without internal Valgrind
+ *                             declassification annotations, Valgrind reports only 4 public-boundary
+ *                             declassification sites: (1) FIPS 203 `SampleNTT` on public seed `rho`
+ *                             derived from tainted `sk_seed`, (2) `libcrux-ml-kem` portable
+ *                             `cond_subtract_3329` (explicitly `.declassify()`ing public `ek` in
+ *                             `dk`), (3) `EncapsulationKey::from_validated_parts` public-key
+ *                             self-digest verification, and (4) the single final boolean AEAD /
+ *                             MultiRecip authentication verdict branch (`Ok` vs `AuthenticationFailed`).
+ *       `--mode=taint-all`    Also taints signing seeds & messages into `ctai_sign`, which
+ *                             additionally exercises NIST FIPS 204 ML-DSA rejection sampling
+ *                             (`libcrux-ml-dsa`), FIPS 205 SLH-DSA public-digest-derived FORS/XMSS/
+ *                             WOTS indices, and mandatory post-sign public verification
+ *                             (`fault_guard::verify_after_sign`).
  *   - Exports unmangled `ctai_binsec_target_*` functions and global secret/public buffers
  *     consumed by `ci/binsec_ct.ini` under `binsec -sse -checkct`.
  */
@@ -171,7 +199,15 @@ CTAI_NOINLINE int32_t ctai_binsec_target_multi_open(void) {
  * Valgrind TIMECOP Execution Suite
  * -------------------------------------------------------------------------- */
 
-static int run_timecop_suite(uint16_t suite_id, uint32_t preset) {
+typedef enum CtaiTimecopMode {
+    CTAI_MODE_TAINT_ALL = 0,
+    CTAI_MODE_STRICT_SEAL = 1,
+    CTAI_MODE_TAINT_OPEN = 2
+} CtaiTimecopMode;
+
+static int run_timecop_suite(uint16_t suite_id, uint32_t preset, CtaiTimecopMode mode) {
+    const int taint_kem_sk = (mode == CTAI_MODE_TAINT_OPEN || mode == CTAI_MODE_TAINT_ALL);
+    const int run_sign = (mode == CTAI_MODE_TAINT_ALL);
     CtaiPolicy pol = { preset, 1u, 0u, { 0u, 0u, 0u } };
     uint8_t recip1_sk[CTAI_SEED_BYTES];
     uint8_t recip2_sk[CTAI_SEED_BYTES];
@@ -183,10 +219,26 @@ static int run_timecop_suite(uint16_t suite_id, uint32_t preset) {
     CtaiBuffer sender_vk = { NULL, 0u, 0u };
     CtaiBuffer sealed_env = { NULL, 0u, 0u };
     CtaiBuffer opened_pt = { NULL, 0u, 0u };
+    CtaiBuffer opened_exp_pt = { NULL, 0u, 0u };
     CtaiBuffer multi_env = { NULL, 0u, 0u };
     CtaiBuffer multi_pt_enrolled = { NULL, 0u, 0u };
     CtaiBuffer multi_pt_absent = { NULL, 0u, 0u };
+    CtaiBuffer multi_exp_enrolled = { NULL, 0u, 0u };
+    CtaiBuffer multi_exp_absent = { NULL, 0u, 0u };
     CtaiBuffer signed_env = { NULL, 0u, 0u };
+    CtaiExpandedKemKey *recip1_exp = NULL;
+    CtaiExpandedKemKey *recip2_exp = NULL;
+    CtaiExpandedKemKey *absent_exp = NULL;
+    CtaiStreamSealer *sealer = NULL;
+    CtaiStreamOpener *opener = NULL;
+    uint8_t *stream_chunk0 = NULL;
+    uint8_t *stream_chunk1 = NULL;
+    size_t chunk0_req = 0u;
+    size_t chunk0_len = 0u;
+    size_t chunk1_req = 0u;
+    size_t chunk1_len = 0u;
+    uint8_t stream_pt_out[64];
+    size_t stream_pt_len = 0u;
     uint8_t plaintext[64];
     CtaiByteSlice recips[2];
     const uint8_t aad[] = "ctai-timecop-aad";
@@ -230,14 +282,16 @@ static int run_timecop_suite(uint16_t suite_id, uint32_t preset) {
     }
     CTAI_UNTAINT(absent_ek.ptr, absent_ek.len);
 
-    CTAI_TAINT(sender_sk, sizeof(sender_sk));
-    rc = ctai_sig_keygen(suite_id, 1u, sender_sk, &sender_vk);
-    if (rc != CTAI_OK) {
-        fprintf(stderr, "ctai_sig_keygen failed: %d\n", rc);
-        status = 1;
-        goto cleanup;
+    if (run_sign) {
+        CTAI_TAINT(sender_sk, sizeof(sender_sk));
+        rc = ctai_sig_keygen(suite_id, 1u, sender_sk, &sender_vk);
+        if (rc != CTAI_OK) {
+            fprintf(stderr, "ctai_sig_keygen failed: %d\n", rc);
+            status = 1;
+            goto cleanup;
+        }
+        CTAI_UNTAINT(sender_vk.ptr, sender_vk.len);
     }
-    CTAI_UNTAINT(sender_vk.ptr, sender_vk.len);
 
     /* 2. SingleRecip ctai_seal with tainted secret plaintext; untaint public envelope */
     CTAI_TAINT(plaintext, sizeof(plaintext));
@@ -262,7 +316,9 @@ static int run_timecop_suite(uint16_t suite_id, uint32_t preset) {
     CTAI_UNTAINT(sealed_env.ptr, sealed_env.len);
 
     /* 3. SingleRecip ctai_open with tainted secret seed */
-    CTAI_TAINT(recip1_sk, sizeof(recip1_sk));
+    if (taint_kem_sk) {
+        CTAI_TAINT(recip1_sk, sizeof(recip1_sk));
+    }
     rc = ctai_open(
         suite_id,
         &pol,
@@ -282,6 +338,35 @@ static int run_timecop_suite(uint16_t suite_id, uint32_t preset) {
         goto cleanup;
     }
     ctai_buffer_free(&opened_pt);
+
+    /* 3b. Cached Matrix A key expansion + ctai_open_expanded with tainted secret seed */
+    if (taint_kem_sk) {
+        CTAI_TAINT(recip1_sk, sizeof(recip1_sk));
+    }
+    rc = ctai_kem_key_expand_cached_matrix_a(suite_id, recip1_sk, 1u, &recip1_exp);
+    if (rc != CTAI_OK) {
+        fprintf(stderr, "ctai_kem_key_expand_cached_matrix_a(1) failed (0x%04x): %d\n", suite_id, rc);
+        status = 1;
+        goto cleanup;
+    }
+
+    rc = ctai_open_expanded(
+        recip1_exp,
+        &pol,
+        NULL,
+        0u,
+        sealed_env.ptr,
+        sealed_env.len,
+        aad,
+        aad_len,
+        &opened_exp_pt
+    );
+    if (rc != CTAI_OK) {
+        fprintf(stderr, "ctai_open_expanded failed (0x%04x): %d\n", suite_id, rc);
+        status = 1;
+        goto cleanup;
+    }
+    ctai_buffer_free(&opened_exp_pt);
 
     /* 4. Anonymous MultiRecip seal & ctai_multi_open (enrolled & absent) with tainted seeds */
     recips[0].ptr = recip1_ek.ptr;
@@ -305,13 +390,15 @@ static int run_timecop_suite(uint16_t suite_id, uint32_t preset) {
         &multi_env
     );
     if (rc != CTAI_OK) {
-        fprintf(stderr, "ctai_multi_seal failed: %d\n", rc);
+        fprintf(stderr, "ctai_multi_seal failed (0x%04x): %d\n", suite_id, rc);
         status = 1;
         goto cleanup;
     }
     CTAI_UNTAINT(multi_env.ptr, multi_env.len);
 
-    CTAI_TAINT(recip2_sk, sizeof(recip2_sk));
+    if (taint_kem_sk) {
+        CTAI_TAINT(recip2_sk, sizeof(recip2_sk));
+    }
     rc = ctai_multi_open(
         suite_id,
         &pol,
@@ -326,13 +413,15 @@ static int run_timecop_suite(uint16_t suite_id, uint32_t preset) {
         &multi_pt_enrolled
     );
     if (rc != CTAI_OK) {
-        fprintf(stderr, "ctai_multi_open(enrolled) failed: %d\n", rc);
+        fprintf(stderr, "ctai_multi_open(enrolled) failed (0x%04x): %d\n", suite_id, rc);
         status = 1;
         goto cleanup;
     }
     ctai_buffer_free(&multi_pt_enrolled);
 
-    CTAI_TAINT(absent_sk, sizeof(absent_sk));
+    if (taint_kem_sk) {
+        CTAI_TAINT(absent_sk, sizeof(absent_sk));
+    }
     rc = ctai_multi_open(
         suite_id,
         &pol,
@@ -347,38 +436,222 @@ static int run_timecop_suite(uint16_t suite_id, uint32_t preset) {
         &multi_pt_absent
     );
     if (rc != CTAI_ERR_AUTHENTICATION_FAILED) {
-        fprintf(stderr, "ctai_multi_open(absent) unexpected rc: %d\n", rc);
+        fprintf(stderr, "ctai_multi_open(absent) unexpected rc (0x%04x): %d\n", suite_id, rc);
         status = 1;
         goto cleanup;
     }
 
-    /* 5. Signed container ctai_sign with tainted signing seed & message; untaint public output */
-    CTAI_TAINT(sender_sk, sizeof(sender_sk));
-    CTAI_TAINT(plaintext, sizeof(plaintext));
-    rc = ctai_sign(
-        suite_id,
-        &pol,
-        sender_sk,
-        1u,
-        plaintext,
-        sizeof(plaintext),
-        aad,
-        aad_len,
-        1u,
-        &signed_env
-    );
+    /* 4b. Cached Matrix A ctai_multi_open_expanded (enrolled & absent) under tainted seeds */
+    if (taint_kem_sk) {
+        CTAI_TAINT(recip2_sk, sizeof(recip2_sk));
+    }
+    rc = ctai_kem_key_expand_cached_matrix_a(suite_id, recip2_sk, 1u, &recip2_exp);
     if (rc != CTAI_OK) {
-        fprintf(stderr, "ctai_sign failed: %d\n", rc);
+        fprintf(stderr, "ctai_kem_key_expand_cached_matrix_a(2) failed (0x%04x): %d\n", suite_id, rc);
         status = 1;
         goto cleanup;
     }
-    CTAI_UNTAINT(signed_env.ptr, signed_env.len);
+
+    rc = ctai_multi_open_expanded(
+        recip2_exp,
+        &pol,
+        NULL,
+        0u,
+        multi_env.ptr,
+        multi_env.len,
+        aad,
+        aad_len,
+        &multi_exp_enrolled
+    );
+    if (rc != CTAI_OK) {
+        fprintf(stderr, "ctai_multi_open_expanded(enrolled) failed (0x%04x): %d\n", suite_id, rc);
+        status = 1;
+        goto cleanup;
+    }
+    ctai_buffer_free(&multi_exp_enrolled);
+
+    if (taint_kem_sk) {
+        CTAI_TAINT(absent_sk, sizeof(absent_sk));
+    }
+    rc = ctai_kem_key_expand_cached_matrix_a(suite_id, absent_sk, 1u, &absent_exp);
+    if (rc != CTAI_OK) {
+        fprintf(stderr, "ctai_kem_key_expand_cached_matrix_a(absent) failed (0x%04x): %d\n", suite_id, rc);
+        status = 1;
+        goto cleanup;
+    }
+
+    rc = ctai_multi_open_expanded(
+        absent_exp,
+        &pol,
+        NULL,
+        0u,
+        multi_env.ptr,
+        multi_env.len,
+        aad,
+        aad_len,
+        &multi_exp_absent
+    );
+    if (rc != CTAI_ERR_AUTHENTICATION_FAILED) {
+        fprintf(stderr, "ctai_multi_open_expanded(absent) unexpected rc (0x%04x): %d\n", suite_id, rc);
+        status = 1;
+        goto cleanup;
+    }
+    ctai_buffer_free(&multi_exp_absent);
+
+    /* 5. 0x04 Streaming (seal_chunk_into -> opener_new_expanded -> open_chunk_into -> finish) */
+    rc = ctai_stream_sealer_new(
+        suite_id,
+        &pol,
+        recip1_ek.ptr,
+        recip1_ek.len,
+        aad,
+        aad_len,
+        &sealer
+    );
+    if (rc != CTAI_OK) {
+        fprintf(stderr, "ctai_stream_sealer_new failed (0x%04x): %d\n", suite_id, rc);
+        status = 1;
+        goto cleanup;
+    }
+
+    CTAI_TAINT(plaintext, sizeof(plaintext));
+    rc = ctai_stream_sealer_seal_chunk_into(sealer, plaintext, 32u, 0u, NULL, 0u, &chunk0_req);
+    if (rc != CTAI_ERR_BUFFER_TOO_SMALL || chunk0_req == 0u) {
+        fprintf(stderr, "ctai_stream_sealer_seal_chunk_into(probe 0) failed (0x%04x): %d\n", suite_id, rc);
+        status = 1;
+        goto cleanup;
+    }
+    stream_chunk0 = (uint8_t *)malloc(chunk0_req);
+    if (stream_chunk0 == NULL) {
+        fprintf(stderr, "malloc(chunk0_req) failed (0x%04x)\n", suite_id);
+        status = 1;
+        goto cleanup;
+    }
+    rc = ctai_stream_sealer_seal_chunk_into(
+        sealer,
+        plaintext,
+        32u,
+        0u,
+        stream_chunk0,
+        chunk0_req,
+        &chunk0_len
+    );
+    if (rc != CTAI_OK) {
+        fprintf(stderr, "ctai_stream_sealer_seal_chunk_into(0) failed (0x%04x): %d\n", suite_id, rc);
+        status = 1;
+        goto cleanup;
+    }
+    CTAI_UNTAINT(stream_chunk0, chunk0_len);
+
+    rc = ctai_stream_sealer_seal_chunk_into(sealer, plaintext + 32u, 32u, 1u, NULL, 0u, &chunk1_req);
+    if (rc != CTAI_ERR_BUFFER_TOO_SMALL || chunk1_req == 0u) {
+        fprintf(stderr, "ctai_stream_sealer_seal_chunk_into(probe 1) failed (0x%04x): %d\n", suite_id, rc);
+        status = 1;
+        goto cleanup;
+    }
+    stream_chunk1 = (uint8_t *)malloc(chunk1_req);
+    if (stream_chunk1 == NULL) {
+        fprintf(stderr, "malloc(chunk1_req) failed (0x%04x)\n", suite_id);
+        status = 1;
+        goto cleanup;
+    }
+    rc = ctai_stream_sealer_seal_chunk_into(
+        sealer,
+        plaintext + 32u,
+        32u,
+        1u,
+        stream_chunk1,
+        chunk1_req,
+        &chunk1_len
+    );
+    if (rc != CTAI_OK) {
+        fprintf(stderr, "ctai_stream_sealer_seal_chunk_into(1) failed (0x%04x): %d\n", suite_id, rc);
+        status = 1;
+        goto cleanup;
+    }
+    CTAI_UNTAINT(stream_chunk1, chunk1_len);
+
+    rc = ctai_stream_opener_new_expanded(recip1_exp, &pol, aad, aad_len, &opener);
+    if (rc != CTAI_OK) {
+        fprintf(stderr, "ctai_stream_opener_new_expanded failed (0x%04x): %d\n", suite_id, rc);
+        status = 1;
+        goto cleanup;
+    }
+
+    rc = ctai_stream_opener_open_chunk_into(
+        opener,
+        stream_chunk0,
+        chunk0_len,
+        stream_pt_out,
+        sizeof(stream_pt_out),
+        &stream_pt_len
+    );
+    if (rc != CTAI_OK || stream_pt_len != 32u) {
+        fprintf(stderr, "ctai_stream_opener_open_chunk_into(0) failed (0x%04x): %d\n", suite_id, rc);
+        status = 1;
+        goto cleanup;
+    }
+
+    rc = ctai_stream_opener_open_chunk_into(
+        opener,
+        stream_chunk1,
+        chunk1_len,
+        stream_pt_out,
+        sizeof(stream_pt_out),
+        &stream_pt_len
+    );
+    if (rc != CTAI_OK || stream_pt_len != 32u) {
+        fprintf(stderr, "ctai_stream_opener_open_chunk_into(1) failed (0x%04x): %d\n", suite_id, rc);
+        status = 1;
+        goto cleanup;
+    }
+
+    rc = ctai_stream_opener_finish(opener);
+    if (rc != CTAI_OK) {
+        fprintf(stderr, "ctai_stream_opener_finish failed (0x%04x): %d\n", suite_id, rc);
+        status = 1;
+        goto cleanup;
+    }
+
+    /* 6. Signed container ctai_sign with tainted signing seed & message; untaint public output */
+    if (run_sign) {
+        CTAI_TAINT(sender_sk, sizeof(sender_sk));
+        CTAI_TAINT(plaintext, sizeof(plaintext));
+        rc = ctai_sign(
+            suite_id,
+            &pol,
+            sender_sk,
+            1u,
+            plaintext,
+            sizeof(plaintext),
+            aad,
+            aad_len,
+            1u,
+            &signed_env
+        );
+        if (rc != CTAI_OK) {
+            fprintf(stderr, "ctai_sign failed (0x%04x): %d\n", suite_id, rc);
+            status = 1;
+            goto cleanup;
+        }
+        CTAI_UNTAINT(signed_env.ptr, signed_env.len);
+    }
 
 cleanup:
     ctai_buffer_free(&signed_env);
+    ctai_stream_opener_free(opener);
+    ctai_stream_sealer_free(sealer);
+    free(stream_chunk1);
+    free(stream_chunk0);
+    ctai_buffer_free(&multi_exp_absent);
+    ctai_buffer_free(&multi_exp_enrolled);
+    ctai_kem_key_free(absent_exp);
+    ctai_kem_key_free(recip2_exp);
     ctai_buffer_free(&multi_pt_absent);
     ctai_buffer_free(&multi_pt_enrolled);
     ctai_buffer_free(&multi_env);
+    ctai_buffer_free(&opened_exp_pt);
+    ctai_kem_key_free(recip1_exp);
     ctai_buffer_free(&opened_pt);
     ctai_buffer_free(&sealed_env);
     ctai_buffer_free(&sender_vk);
@@ -388,7 +661,37 @@ cleanup:
     return status;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    CtaiTimecopMode mode = CTAI_MODE_TAINT_ALL;
+    const char *mode_label = "taint-all";
+
+    if (argc == 2) {
+        if (strcmp(argv[1], "--mode=strict-seal") == 0) {
+            mode = CTAI_MODE_STRICT_SEAL;
+            mode_label = "strict-seal";
+        } else if (strcmp(argv[1], "--mode=taint-open") == 0) {
+            mode = CTAI_MODE_TAINT_OPEN;
+            mode_label = "taint-open";
+        } else if (strcmp(argv[1], "--mode=taint-all") == 0) {
+            mode = CTAI_MODE_TAINT_ALL;
+            mode_label = "taint-all";
+        } else {
+            fprintf(
+                stderr,
+                "usage: %s [--mode=strict-seal|--mode=taint-open|--mode=taint-all]\n",
+                argv[0]
+            );
+            return 2;
+        }
+    } else if (argc > 2) {
+        fprintf(
+            stderr,
+            "usage: %s [--mode=strict-seal|--mode=taint-open|--mode=taint-all]\n",
+            argv[0]
+        );
+        return 2;
+    }
+
     /* Sanity-check BINSEC entrypoints reach post-header cryptographic paths cleanly */
     if (ctai_binsec_target_open() != CTAI_ERR_AUTHENTICATION_FAILED) {
         fprintf(stderr, "binsec_target_open unexpected status: %d\n", ctai_binsec_public_status);
@@ -403,13 +706,22 @@ int main(void) {
         return 1;
     }
 
-    if (run_timecop_suite(CTAI_SUITE_DEFAULT, CTAI_POLICY_SOVEREIGN_MAX) != 0) {
+    if (run_timecop_suite(CTAI_SUITE_DEFAULT, CTAI_POLICY_SOVEREIGN_MAX, mode) != 0) {
         return 1;
     }
-    if (run_timecop_suite(CTAI_SUITE_INTEROP_XWING, CTAI_POLICY_INTEROP_XWING) != 0) {
+    if (run_timecop_suite(CTAI_SUITE_INTEROP_XWING, CTAI_POLICY_INTEROP_XWING, mode) != 0) {
+        return 1;
+    }
+    if (run_timecop_suite(CTAI_SUITE_SOVEREIGN_TURBO_MRAE, CTAI_POLICY_SOVEREIGN_MAX, mode) != 0) {
+        return 1;
+    }
+    if (run_timecop_suite(CTAI_SUITE_SOVEREIGN_TURBO_SW_MRAE, CTAI_POLICY_SOVEREIGN_MAX, mode) != 0) {
+        return 1;
+    }
+    if (run_timecop_suite(CTAI_SUITE_SOVEREIGN_STREAM_AEGIS, CTAI_POLICY_SOVEREIGN_STREAM_HFT, mode) != 0) {
         return 1;
     }
 
-    printf("timecop_harness: Valgrind TIMECOP + BINSEC target smoke completed OK\n");
+    printf("timecop_harness: Valgrind TIMECOP (%s) + BINSEC target smoke completed OK\n", mode_label);
     return 0;
 }

@@ -1,0 +1,45 @@
+[workspace]
+
+[package]
+name = "ctai-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Standalone cargo-fuzz / libFuzzer targets for CTQC wire parsers, keys, SessionChannel, and Merkle proofs"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ctai-primitives = { path = "../crates/ctai-primitives" }
+ctai-combiners = { path = "../crates/ctai-combiners" }
+ctai-envelope = { path = "../crates/ctai-envelope" }
+
+[[bin]]
+name = "fuzz_envelope_parse"
+path = "fuzz_targets/fuzz_envelope_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_keys_and_tlv"
+path = "fuzz_targets/fuzz_keys_and_tlv.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_session_channel"
+path = "fuzz_targets/fuzz_session_channel.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_merkle_proof"
+path = "fuzz_targets/fuzz_merkle_proof.rs"
+test = false
+doc = false
+bench = false
