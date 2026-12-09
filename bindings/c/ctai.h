@@ -104,6 +104,14 @@ extern "C" {
 #define CTAI_MAX_BATCH_COUNT           ((size_t)65536u)
 /** Maximum aggregate byte length summed across envelopes (and detached messages) in a batch call (256 MiB). */
 #define CTAI_MAX_BATCH_AGGREGATE_BYTES ((size_t)(256u * 1024u * 1024u))
+/** Minimum symmetric Key Phase rotation threshold for 0x05 SessionChannel (64 frames). */
+#define CTAI_SESSION_KEY_PHASE_MIN     ((uint64_t)64u)
+/** Maximum symmetric Key Phase rotation threshold for 0x05 SessionChannel (1,048,576 frames). */
+#define CTAI_SESSION_KEY_PHASE_MAX     ((uint64_t)1048576u)
+/** Maximum number of leaves signed in a single 0x07 MerkleBatchSigned batch (65,536). */
+#define CTAI_MAX_MERKLE_BATCH_LEAVES   ((size_t)65536u)
+/** Maximum aggregate leaf byte length summed across a single 0x07 MerkleBatchSigned batch (256 MiB). */
+#define CTAI_MAX_MERKLE_AGGREGATE_BYTES ((size_t)(256u * 1024u * 1024u))
 
 /* --------------------------------------------------------------------------
  * Status Codes (1-to-1 with Rust `CtaiError`)
@@ -169,6 +177,21 @@ typedef struct CtaiExpandedKemKey CtaiExpandedKemKey;
 
 /** Opaque pre-prepared signing key handle (immutable, thread-safe, zeroized on free). */
 typedef struct CtaiPreparedSigKey CtaiPreparedSigKey;
+
+/** Opaque half-open `0x05 = SessionChannel` initiator handshake handle (zeroized on free). */
+typedef struct CtaiSessionPending CtaiSessionPending;
+
+/** Opaque bidirectional `0x05 = SessionChannel` handle (zeroized on free). */
+typedef struct CtaiSessionChannel CtaiSessionChannel;
+
+/** Opaque pending async PQ PCS rekey handle for `0x05 = SessionChannel` (zeroized on free). */
+typedef struct CtaiSessionPendingRekey CtaiSessionPendingRekey;
+
+/** Opaque signed `0x07 = MerkleBatchSigned` batch handle (zeroized on free). */
+typedef struct CtaiMerkleBatch CtaiMerkleBatch;
+
+/** Opaque authenticated `0x07 = MerkleBatchSigned` Merkle root handle. */
+typedef struct CtaiMerkleVerifiedRoot CtaiMerkleVerifiedRoot;
 
 /* --------------------------------------------------------------------------
  * Metadata & Memory Lifecycle
@@ -592,6 +615,274 @@ int32_t ctai_verify_batch(
     size_t count,
     int32_t *out_statuses
 );
+
+/* --------------------------------------------------------------------------
+ * 0x05 Bidirectional Session Channel (1-RTT PQ KEM, Key Phase, Async PCS Rekey)
+ * -------------------------------------------------------------------------- */
+
+/**
+ * Initiates Flight 1 of a 2-flight 1-RTT `0x05 = SessionChannel` handshake.
+ *
+ * Rejects `policy->require_sender_signature != 0` with `CTAI_ERR_POLICY_VIOLATION`.
+ * Callers MUST release `*out_pending` via `ctai_session_pending_free` and
+ * `*out_client_hello` via `ctai_buffer_free`.
+ */
+int32_t ctai_session_initiate(
+    uint16_t suite_id,
+    const CtaiPolicy *policy,
+    const uint8_t *responder_ek,
+    size_t responder_ek_len,
+    const uint8_t *aad_opt,
+    size_t aad_len,
+    CtaiSessionPending **out_pending,
+    CtaiBuffer *out_client_hello
+);
+
+/**
+ * Accepts Flight 1 (`client_hello`) using a cached `CtaiExpandedKemKey` whose
+ * suite MUST match `suite_id` (`CTAI_ERR_INVALID_ARGUMENT` on mismatch),
+ * returning the active responder channel and Flight 2 confirmation (`out_server_hello`).
+ */
+int32_t ctai_session_accept_expanded(
+    uint16_t suite_id,
+    const CtaiPolicy *policy,
+    const CtaiExpandedKemKey *responder_dk,
+    const uint8_t *client_hello,
+    size_t client_hello_len,
+    const uint8_t *aad_opt,
+    size_t aad_len,
+    CtaiSessionChannel **out_channel,
+    CtaiBuffer *out_server_hello
+);
+
+/**
+ * Completes the initiator 1-RTT handshake by authenticating `server_hello` and
+ * producing `*out_channel`.
+ *
+ * Ownership Contract:
+ *   - Consumes the internal pending handshake state (subsequent calls on the
+ *     same `pending` handle return `CTAI_ERR_STREAM_STATE_VIOLATION`).
+ *   - Callers MUST ALWAYS free `pending` via `ctai_session_pending_free(pending)`
+ *     regardless of whether this function succeeds or fails.
+ */
+int32_t ctai_session_finish_initiator(
+    CtaiSessionPending *pending,
+    const uint8_t *server_hello,
+    size_t server_hello_len,
+    CtaiSessionChannel **out_channel
+);
+
+/**
+ * Configures the symmetric `Key Phase` frame rotation threshold in
+ * `[CTAI_SESSION_KEY_PHASE_MIN ..= CTAI_SESSION_KEY_PHASE_MAX]` (`64..=1,048,576`).
+ * Out-of-range values return `CTAI_ERR_INVALID_ARGUMENT` without modifying `channel`.
+ */
+int32_t ctai_session_set_key_phase_limit(
+    CtaiSessionChannel *channel,
+    uint64_t limit
+);
+
+/**
+ * Computes the exact wire byte length produced when sealing `plaintext_len`
+ * bytes on `channel`.
+ */
+int32_t ctai_session_frame_wire_len(
+    const CtaiSessionChannel *channel,
+    size_t plaintext_len,
+    size_t *out_wire_len
+);
+
+/**
+ * Zero-allocation caller-buffer `0x05` data frame seal.
+ *
+ * Required-Size Probe & Disjointness Contract:
+ *   - If `out_cap` is smaller than required (including probing with
+ *     `out_buf == NULL, out_cap == 0`), stores the exact required wire length
+ *     into `*out_written`, leaves channel state and `out_buf` unchanged, and
+ *     returns `CTAI_ERR_BUFFER_TOO_SMALL`.
+ *   - `plaintext`, `out_buf`, `out_written`, and `channel` MUST NOT overlap or
+ *     wrap the address space (`CTAI_ERR_INVALID_ARGUMENT`).
+ */
+int32_t ctai_session_seal_frame_into(
+    CtaiSessionChannel *channel,
+    const uint8_t *plaintext,
+    size_t plaintext_len,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_written
+);
+
+/**
+ * Zero-allocation caller-buffer `0x05` data frame open.
+ *
+ * Required-Size Probe, Failure Wipe & Disjointness Contract:
+ *   - Parses the 40-byte frame header and `pt_len` before writing; if
+ *     `out_cap < pt_len`, stores `pt_len` into `*out_written`, leaves replay
+ *     window, channel state, and `out_buf` unchanged, and returns
+ *     `CTAI_ERR_BUFFER_TOO_SMALL`.
+ *   - On authentication failure, zeroizes `out_buf[0..pt_len]`, sets
+ *     `*out_written = 0`, and returns `CTAI_ERR_AUTHENTICATION_FAILED`.
+ *   - `frame`, `out_buf`, `out_written`, and `channel` MUST NOT overlap or
+ *     wrap the address space (`CTAI_ERR_INVALID_ARGUMENT`).
+ */
+int32_t ctai_session_open_frame_into(
+    CtaiSessionChannel *channel,
+    const uint8_t *frame,
+    size_t frame_len,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_written
+);
+
+/**
+ * Initiates an initiator-owned single-flight async Triple-Hedge PQ PCS rekey.
+ * Callers MUST free `*out_pending_rekey` via `ctai_session_pending_rekey_free`
+ * and `*out_rekey_wire` via `ctai_buffer_free`.
+ */
+int32_t ctai_session_initiate_pq_rekey(
+    CtaiSessionChannel *channel,
+    const CtaiPolicy *policy,
+    const uint8_t *peer_ek,
+    size_t peer_ek_len,
+    CtaiSessionPendingRekey **out_pending_rekey,
+    CtaiBuffer *out_rekey_wire
+);
+
+/**
+ * Applies an incoming `0x05` PQ PCS rekey control message on the session
+ * responder using a cached `CtaiExpandedKemKey` matching `channel`'s suite.
+ */
+int32_t ctai_session_apply_pq_rekey_expanded(
+    CtaiSessionChannel *channel,
+    const CtaiPolicy *policy,
+    const CtaiExpandedKemKey *own_dk,
+    const uint8_t *rekey_wire,
+    size_t rekey_wire_len
+);
+
+/**
+ * Atomically activates a previously prepared `CtaiSessionPendingRekey` on the
+ * session initiator.
+ *
+ * Ownership Contract:
+ *   - Consumes the internal pending rekey state once suite matching succeeds
+ *     (subsequent calls return `CTAI_ERR_STREAM_STATE_VIOLATION`).
+ *   - Callers MUST ALWAYS free `pending_rekey` via
+ *     `ctai_session_pending_rekey_free(pending_rekey)`.
+ */
+int32_t ctai_session_activate_pq_rekey(
+    CtaiSessionChannel *channel,
+    CtaiSessionPendingRekey *pending_rekey
+);
+
+/**
+ * Cancels an unactivated local PQ PCS rekey on the session initiator so a fresh
+ * rekey may be initiated.
+ */
+int32_t ctai_session_cancel_pending_pq_rekey(
+    CtaiSessionChannel *channel
+);
+
+/**
+ * Queries live metadata on `channel`. Every `out_*` pointer is optional (`NULL`
+ * skips writing that field); non-`NULL` output pointers MUST be mutually disjoint.
+ */
+int32_t ctai_session_info(
+    const CtaiSessionChannel *channel,
+    uint16_t *out_suite_id,
+    uint32_t *out_pq_rekey_epoch,
+    uint64_t *out_tx_phase_gen,
+    uint64_t *out_rx_phase_gen
+);
+
+/** Zeroizes and frees a `CtaiSessionPending` handle. Safe on `NULL`. */
+void ctai_session_pending_free(CtaiSessionPending *pending);
+
+/** Zeroizes and frees a `CtaiSessionChannel` handle. Safe on `NULL`. */
+void ctai_session_channel_free(CtaiSessionChannel *channel);
+
+/** Zeroizes and frees a `CtaiSessionPendingRekey` handle. Safe on `NULL`. */
+void ctai_session_pending_rekey_free(CtaiSessionPendingRekey *pending_rekey);
+
+/* --------------------------------------------------------------------------
+ * 0x07 Blinded RFC 9162 Merkle-Batched Dual-PQC Signatures
+ * -------------------------------------------------------------------------- */
+
+/**
+ * Signs `1..=CTAI_MAX_MERKLE_BATCH_LEAVES` (65,536) independent messages (up to
+ * `CTAI_MAX_MERKLE_AGGREGATE_BYTES`, 256 MiB summed across leaves) in a single
+ * blinded RFC 9162 Merkle batch using a cached `CtaiPreparedSigKey` whose suite
+ * MUST match `suite_id`.
+ *
+ * Callers MUST release `*out_batch` via `ctai_merkle_batch_free`.
+ */
+int32_t ctai_merkle_sign_batch_prepared(
+    uint16_t suite_id,
+    const CtaiPolicy *policy,
+    const CtaiPreparedSigKey *signer_key,
+    const CtaiByteSlice *messages,
+    size_t msg_count,
+    const uint8_t *aad_opt,
+    size_t aad_len,
+    CtaiMerkleBatch **out_batch
+);
+
+/** Copies the signed `0x07` canonical wire header from `batch` into `out_header`. */
+int32_t ctai_merkle_batch_header(
+    const CtaiMerkleBatch *batch,
+    CtaiBuffer *out_header
+);
+
+/** Stores the number of leaves signed in `batch` into `*out_count`. */
+int32_t ctai_merkle_batch_leaf_count(
+    const CtaiMerkleBatch *batch,
+    size_t *out_count
+);
+
+/**
+ * Extracts the canonical wire inclusion proof (`O(log2 N)`) for `leaf_index`
+ * (`0..leaf_count`). Out-of-range `leaf_index` returns `CTAI_ERR_INVALID_ARGUMENT`.
+ */
+int32_t ctai_merkle_batch_extract_proof(
+    const CtaiMerkleBatch *batch,
+    size_t leaf_index,
+    CtaiBuffer *out_proof
+);
+
+/**
+ * Authenticates a `0x07` Merkle batch header ONCE against `sender_vk` and
+ * `policy`, returning an immutable `*out_verified_root` handle for `O(log2 N)`
+ * per-item verification. Release via `ctai_merkle_verified_root_free`.
+ */
+int32_t ctai_merkle_verify_header(
+    uint16_t suite_id,
+    const CtaiPolicy *policy,
+    const uint8_t *sender_vk,
+    size_t sender_vk_len,
+    const uint8_t *header_wire,
+    size_t header_wire_len,
+    const uint8_t *aad_opt,
+    size_t aad_len,
+    CtaiMerkleVerifiedRoot **out_verified_root
+);
+
+/**
+ * Parses a canonical wire inclusion proof and verifies `message` against an
+ * authenticated `CtaiMerkleVerifiedRoot` in constant time.
+ */
+int32_t ctai_merkle_verify_item_proof(
+    const CtaiMerkleVerifiedRoot *verified_root,
+    const uint8_t *message,
+    size_t message_len,
+    const uint8_t *proof_wire,
+    size_t proof_wire_len
+);
+
+/** Zeroizes leaf blinds and frees a `CtaiMerkleBatch` handle. Safe on `NULL`. */
+void ctai_merkle_batch_free(CtaiMerkleBatch *batch);
+
+/** Frees a `CtaiMerkleVerifiedRoot` handle. Safe on `NULL`. */
+void ctai_merkle_verified_root_free(CtaiMerkleVerifiedRoot *verified_root);
 
 #ifdef __cplusplus
 }

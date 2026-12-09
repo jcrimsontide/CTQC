@@ -59,6 +59,10 @@ CTAI_FLAG_ATTACHED_SIG: int = 0x0004
 CTAI_FLAG_DETACHED_SIG: int = 0x0001
 
 CTAI_SEED_BYTES: int = 64
+CTAI_SESSION_KEY_PHASE_MIN: int = 64
+CTAI_SESSION_KEY_PHASE_MAX: int = 1_048_576
+CTAI_MAX_MERKLE_BATCH_LEAVES: int = 65_536
+CTAI_MAX_MERKLE_AGGREGATE_BYTES: int = 256 * 1024 * 1024
 
 # ---------------------------------------------------------------------------
 # Status Codes (1-to-1 with bindings/c/ctai.h and Rust CtaiError)
@@ -140,6 +144,26 @@ class CtaiExpandedKemKeyHandle(ctypes.Structure):
 
 class CtaiPreparedSigKeyHandle(ctypes.Structure):
     """Opaque handle type for ``CtaiPreparedSigKey``."""
+
+
+class CtaiSessionPendingHandle(ctypes.Structure):
+    """Opaque handle type for ``CtaiSessionPending``."""
+
+
+class CtaiSessionChannelHandle(ctypes.Structure):
+    """Opaque handle type for ``CtaiSessionChannel``."""
+
+
+class CtaiSessionPendingRekeyHandle(ctypes.Structure):
+    """Opaque handle type for ``CtaiSessionPendingRekey``."""
+
+
+class CtaiMerkleBatchHandle(ctypes.Structure):
+    """Opaque handle type for ``CtaiMerkleBatch``."""
+
+
+class CtaiMerkleVerifiedRootHandle(ctypes.Structure):
+    """Opaque handle type for ``CtaiMerkleVerifiedRoot``."""
 
 
 # Non-null 1-byte sentinel used solely with ``len == 0`` for ``*_opt`` and required-key
@@ -248,6 +272,9 @@ def _repo_root_from_package() -> Optional[Path]:
 
 def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
     u8_ptr = ctypes.POINTER(ctypes.c_uint8)
+    u16_ptr = ctypes.POINTER(ctypes.c_uint16)
+    u32_ptr = ctypes.POINTER(ctypes.c_uint32)
+    u64_ptr = ctypes.POINTER(ctypes.c_uint64)
     size_t_ptr = ctypes.POINTER(ctypes.c_size_t)
     i32_ptr = ctypes.POINTER(ctypes.c_int32)
     buf_ptr = ctypes.POINTER(CtaiBuffer)
@@ -262,6 +289,16 @@ def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
     expanded_kem_ptr_ptr = ctypes.POINTER(expanded_kem_ptr)
     prepared_sig_ptr = ctypes.POINTER(CtaiPreparedSigKeyHandle)
     prepared_sig_ptr_ptr = ctypes.POINTER(prepared_sig_ptr)
+    session_pending_ptr = ctypes.POINTER(CtaiSessionPendingHandle)
+    session_pending_ptr_ptr = ctypes.POINTER(session_pending_ptr)
+    session_channel_ptr = ctypes.POINTER(CtaiSessionChannelHandle)
+    session_channel_ptr_ptr = ctypes.POINTER(session_channel_ptr)
+    session_pending_rekey_ptr = ctypes.POINTER(CtaiSessionPendingRekeyHandle)
+    session_pending_rekey_ptr_ptr = ctypes.POINTER(session_pending_rekey_ptr)
+    merkle_batch_ptr = ctypes.POINTER(CtaiMerkleBatchHandle)
+    merkle_batch_ptr_ptr = ctypes.POINTER(merkle_batch_ptr)
+    merkle_verified_root_ptr = ctypes.POINTER(CtaiMerkleVerifiedRootHandle)
+    merkle_verified_root_ptr_ptr = ctypes.POINTER(merkle_verified_root_ptr)
 
     # Metadata & Memory Lifecycle
     lib.ctai_version.argtypes = []
@@ -577,6 +614,173 @@ def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
         i32_ptr,
     ]
     lib.ctai_verify_batch.restype = ctypes.c_int32
+
+    # 0x05 Bidirectional Session Channel
+    lib.ctai_session_initiate.argtypes = [
+        ctypes.c_uint16,
+        policy_ptr,
+        u8_ptr,
+        ctypes.c_size_t,
+        u8_ptr,
+        ctypes.c_size_t,
+        session_pending_ptr_ptr,
+        buf_ptr,
+    ]
+    lib.ctai_session_initiate.restype = ctypes.c_int32
+
+    lib.ctai_session_accept_expanded.argtypes = [
+        ctypes.c_uint16,
+        policy_ptr,
+        expanded_kem_ptr,
+        u8_ptr,
+        ctypes.c_size_t,
+        u8_ptr,
+        ctypes.c_size_t,
+        session_channel_ptr_ptr,
+        buf_ptr,
+    ]
+    lib.ctai_session_accept_expanded.restype = ctypes.c_int32
+
+    lib.ctai_session_finish_initiator.argtypes = [
+        session_pending_ptr,
+        u8_ptr,
+        ctypes.c_size_t,
+        session_channel_ptr_ptr,
+    ]
+    lib.ctai_session_finish_initiator.restype = ctypes.c_int32
+
+    lib.ctai_session_set_key_phase_limit.argtypes = [
+        session_channel_ptr,
+        ctypes.c_uint64,
+    ]
+    lib.ctai_session_set_key_phase_limit.restype = ctypes.c_int32
+
+    lib.ctai_session_frame_wire_len.argtypes = [
+        session_channel_ptr,
+        ctypes.c_size_t,
+        size_t_ptr,
+    ]
+    lib.ctai_session_frame_wire_len.restype = ctypes.c_int32
+
+    lib.ctai_session_seal_frame_into.argtypes = [
+        session_channel_ptr,
+        u8_ptr,
+        ctypes.c_size_t,
+        u8_ptr,
+        ctypes.c_size_t,
+        size_t_ptr,
+    ]
+    lib.ctai_session_seal_frame_into.restype = ctypes.c_int32
+
+    lib.ctai_session_open_frame_into.argtypes = [
+        session_channel_ptr,
+        u8_ptr,
+        ctypes.c_size_t,
+        u8_ptr,
+        ctypes.c_size_t,
+        size_t_ptr,
+    ]
+    lib.ctai_session_open_frame_into.restype = ctypes.c_int32
+
+    lib.ctai_session_initiate_pq_rekey.argtypes = [
+        session_channel_ptr,
+        policy_ptr,
+        u8_ptr,
+        ctypes.c_size_t,
+        session_pending_rekey_ptr_ptr,
+        buf_ptr,
+    ]
+    lib.ctai_session_initiate_pq_rekey.restype = ctypes.c_int32
+
+    lib.ctai_session_apply_pq_rekey_expanded.argtypes = [
+        session_channel_ptr,
+        policy_ptr,
+        expanded_kem_ptr,
+        u8_ptr,
+        ctypes.c_size_t,
+    ]
+    lib.ctai_session_apply_pq_rekey_expanded.restype = ctypes.c_int32
+
+    lib.ctai_session_activate_pq_rekey.argtypes = [
+        session_channel_ptr,
+        session_pending_rekey_ptr,
+    ]
+    lib.ctai_session_activate_pq_rekey.restype = ctypes.c_int32
+
+    lib.ctai_session_cancel_pending_pq_rekey.argtypes = [session_channel_ptr]
+    lib.ctai_session_cancel_pending_pq_rekey.restype = ctypes.c_int32
+
+    lib.ctai_session_info.argtypes = [
+        session_channel_ptr,
+        u16_ptr,
+        u32_ptr,
+        u64_ptr,
+        u64_ptr,
+    ]
+    lib.ctai_session_info.restype = ctypes.c_int32
+
+    lib.ctai_session_pending_free.argtypes = [session_pending_ptr]
+    lib.ctai_session_pending_free.restype = None
+
+    lib.ctai_session_channel_free.argtypes = [session_channel_ptr]
+    lib.ctai_session_channel_free.restype = None
+
+    lib.ctai_session_pending_rekey_free.argtypes = [session_pending_rekey_ptr]
+    lib.ctai_session_pending_rekey_free.restype = None
+
+    # 0x07 Blinded RFC 9162 Merkle-Batched Dual-PQC Signatures
+    lib.ctai_merkle_sign_batch_prepared.argtypes = [
+        ctypes.c_uint16,
+        policy_ptr,
+        prepared_sig_ptr,
+        slice_ptr,
+        ctypes.c_size_t,
+        u8_ptr,
+        ctypes.c_size_t,
+        merkle_batch_ptr_ptr,
+    ]
+    lib.ctai_merkle_sign_batch_prepared.restype = ctypes.c_int32
+
+    lib.ctai_merkle_batch_header.argtypes = [merkle_batch_ptr, buf_ptr]
+    lib.ctai_merkle_batch_header.restype = ctypes.c_int32
+
+    lib.ctai_merkle_batch_leaf_count.argtypes = [merkle_batch_ptr, size_t_ptr]
+    lib.ctai_merkle_batch_leaf_count.restype = ctypes.c_int32
+
+    lib.ctai_merkle_batch_extract_proof.argtypes = [
+        merkle_batch_ptr,
+        ctypes.c_size_t,
+        buf_ptr,
+    ]
+    lib.ctai_merkle_batch_extract_proof.restype = ctypes.c_int32
+
+    lib.ctai_merkle_verify_header.argtypes = [
+        ctypes.c_uint16,
+        policy_ptr,
+        u8_ptr,
+        ctypes.c_size_t,
+        u8_ptr,
+        ctypes.c_size_t,
+        u8_ptr,
+        ctypes.c_size_t,
+        merkle_verified_root_ptr_ptr,
+    ]
+    lib.ctai_merkle_verify_header.restype = ctypes.c_int32
+
+    lib.ctai_merkle_verify_item_proof.argtypes = [
+        merkle_verified_root_ptr,
+        u8_ptr,
+        ctypes.c_size_t,
+        u8_ptr,
+        ctypes.c_size_t,
+    ]
+    lib.ctai_merkle_verify_item_proof.restype = ctypes.c_int32
+
+    lib.ctai_merkle_batch_free.argtypes = [merkle_batch_ptr]
+    lib.ctai_merkle_batch_free.restype = None
+
+    lib.ctai_merkle_verified_root_free.argtypes = [merkle_verified_root_ptr]
+    lib.ctai_merkle_verified_root_free.restype = None
 
     return lib
 

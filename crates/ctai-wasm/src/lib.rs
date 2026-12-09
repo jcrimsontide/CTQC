@@ -6,7 +6,8 @@
 //! - Reusable 64 KiB scratch buffer and zero-allocation streaming (`*_into`) exports
 //! - Cached expanded KEM and prepared signing key handles for amortized decapsulation/signing
 //! - Key generation (`0x0101..0x0301`), single-recipient (`0x01`), multi-recipient (`0x02`),
-//!   attached/detached signatures (`0x03`), stateful streaming (`0x04`), and header inspection.
+//!   attached/detached signatures (`0x03`), stateful streaming (`0x04`), bidirectional session
+//!   channels (`0x05`), Merkle-batched signatures (`0x07`), and header inspection.
 
 use std::cell::{Cell, RefCell};
 #[cfg(not(target_arch = "wasm32"))]
@@ -24,13 +25,18 @@ use ctai_combiners::{
     parse_verifying_key, sig_keygen_from_seed,
 };
 use ctai_envelope::wire::{
-    EnvelopeType, MAGIC, MAX_HEADER_EXT_BYTES, MAX_RECIPIENTS, VERSION_V1, parse_tlvs,
+    EnvelopeType, FLAG_SESSION_HANDSHAKE_ACK, MAGIC, MAX_HEADER_EXT_BYTES, MAX_RECIPIENTS,
+    VERSION_V1, parse_header, parse_tlvs,
 };
 use ctai_envelope::{
-    EnvelopeSuite, RecipientMode, StreamOpener, StreamSealer, open_envelope,
-    open_envelope_expanded, open_multi_recipient, open_multi_recipient_expanded, seal_envelope,
-    seal_envelope_prepared, seal_multi_recipient, seal_multi_recipient_prepared, sign_envelope,
-    sign_envelope_prepared, verify_signed_envelope,
+    EnvelopeSuite, MAX_MERKLE_BATCH_ITEMS, MAX_SESSION_KEY_PHASE_FRAMES,
+    MIN_SESSION_KEY_PHASE_FRAMES, MerkleBatchResult, MerkleInclusionProof, PendingPqRekey,
+    PendingSessionInitiator, RecipientMode, SESSION_ID_BYTES, SessionChannel, StreamOpener,
+    StreamSealer, VerifiedMerkleRoot, open_envelope, open_envelope_expanded, open_multi_recipient,
+    open_multi_recipient_expanded, seal_envelope, seal_envelope_prepared, seal_multi_recipient,
+    seal_multi_recipient_prepared, sign_envelope, sign_envelope_prepared,
+    sign_merkle_batch_prepared, verify_merkle_batch_header, verify_merkle_item_proof,
+    verify_signed_envelope,
 };
 use ctai_primitives::drbg::{CtaiFastDrbg, CtaiRng, EntropySource};
 use ctai_primitives::{
@@ -39,7 +45,7 @@ use ctai_primitives::{
     CtaiSovereignTurboSwMrae, DecapsulationSeed, EncapsulationKey, MinimumPolicy, SigningSeed,
     SuiteId,
 };
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Success status code (`CTAI_OK`).
 pub const CTAI_OK: i32 = 0;
@@ -70,6 +76,8 @@ pub const CTAI_ERR_BUFFER_TOO_SMALL: i32 = -12;
 
 const SEED_BYTES: usize = 64;
 const SCRATCH_BYTES: usize = 65_536;
+const MAX_MERKLE_BATCH_AGGREGATE_BYTES: usize = 256 * 1024 * 1024;
+const SESSION_SERVER_FINISH_BYTES: usize = 16 + SESSION_ID_BYTES + 32 + 32;
 const PKG_VERSION_BYTES: &[u8] = env!("CARGO_PKG_VERSION").as_bytes();
 
 #[cfg(target_arch = "wasm32")]
@@ -825,6 +833,19 @@ impl ExpandedKemState {
             _ => Err(CTAI_ERR_INVALID_ARGUMENT),
         }
     }
+
+    const fn suite_id(&self) -> u16 {
+        match self {
+            Self::Hqc(_) => 0x0101,
+            Self::Frodo(_) => 0x0102,
+            Self::Balanced(_) => 0x0103,
+            Self::TurboMrae(_) => 0x0112,
+            Self::TurboSwMrae(_) => 0x0113,
+            Self::StreamAegis(_) => 0x0114,
+            Self::XWing(_) => 0x0201,
+            Self::Cnsa2(_) => 0x0301,
+        }
+    }
 }
 
 enum PreparedSigState {
@@ -882,6 +903,19 @@ impl PreparedSigState {
                 Ok(Self::Cnsa2(pk))
             }
             _ => Err(CTAI_ERR_INVALID_ARGUMENT),
+        }
+    }
+
+    const fn suite_id(&self) -> u16 {
+        match self {
+            Self::Hqc(_) => 0x0101,
+            Self::Frodo(_) => 0x0102,
+            Self::Balanced(_) => 0x0103,
+            Self::TurboMrae(_) => 0x0112,
+            Self::TurboSwMrae(_) => 0x0113,
+            Self::StreamAegis(_) => 0x0114,
+            Self::XWing(_) => 0x0201,
+            Self::Cnsa2(_) => 0x0301,
         }
     }
 }
@@ -1876,6 +1910,1256 @@ fn stream_opener_new_expanded_state(
         ),
     };
     Ok(opener)
+}
+
+// ---------------------------------------------------------------------------
+// 0x05 SessionChannel & 0x07 MerkleBatchSigned State Enums & Handle Tables
+// ---------------------------------------------------------------------------
+
+macro_rules! match_suite_enum {
+    ($enum_ty:ident, $val:expr, $inner:ident => $body:expr) => {
+        match $val {
+            $enum_ty::Hqc($inner) => $body,
+            $enum_ty::Frodo($inner) => $body,
+            $enum_ty::Balanced($inner) => $body,
+            $enum_ty::TurboMrae($inner) => $body,
+            $enum_ty::TurboSwMrae($inner) => $body,
+            $enum_ty::StreamAegis($inner) => $body,
+            $enum_ty::XWing($inner) => $body,
+            $enum_ty::Cnsa2($inner) => $body,
+        }
+    };
+}
+
+macro_rules! match_suite_pair {
+    ($a_ty:ident, $a:expr, $b_ty:ident, $b:expr, ($va:ident, $vb:ident) => $body:expr, _ => $mismatch:expr) => {
+        match ($a, $b) {
+            ($a_ty::Hqc($va), $b_ty::Hqc($vb)) => $body,
+            ($a_ty::Frodo($va), $b_ty::Frodo($vb)) => $body,
+            ($a_ty::Balanced($va), $b_ty::Balanced($vb)) => $body,
+            ($a_ty::TurboMrae($va), $b_ty::TurboMrae($vb)) => $body,
+            ($a_ty::TurboSwMrae($va), $b_ty::TurboSwMrae($vb)) => $body,
+            ($a_ty::StreamAegis($va), $b_ty::StreamAegis($vb)) => $body,
+            ($a_ty::XWing($va), $b_ty::XWing($vb)) => $body,
+            ($a_ty::Cnsa2($va), $b_ty::Cnsa2($vb)) => $body,
+            _ => $mismatch,
+        }
+    };
+}
+
+enum SessionPendingState {
+    Hqc(PendingSessionInitiator<CtaiSovereignMaxHqc>),
+    Frodo(PendingSessionInitiator<CtaiSovereignMaxFrodo>),
+    Balanced(PendingSessionInitiator<CtaiSovereignBalanced>),
+    TurboMrae(PendingSessionInitiator<CtaiSovereignTurboMrae>),
+    TurboSwMrae(PendingSessionInitiator<CtaiSovereignTurboSwMrae>),
+    StreamAegis(PendingSessionInitiator<CtaiSovereignStreamAegis>),
+    XWing(PendingSessionInitiator<CtaiInteropXWing>),
+    Cnsa2(PendingSessionInitiator<Cnsa2Strict>),
+}
+
+impl ZeroizeOnDrop for SessionPendingState {}
+
+struct SessionPendingEntry {
+    state: SessionPendingState,
+    key_epoch: u32,
+    max_envelope_bytes: usize,
+}
+
+impl ZeroizeOnDrop for SessionPendingEntry {}
+
+enum SessionChannelState {
+    Hqc(SessionChannel<CtaiSovereignMaxHqc>),
+    Frodo(SessionChannel<CtaiSovereignMaxFrodo>),
+    Balanced(SessionChannel<CtaiSovereignBalanced>),
+    TurboMrae(SessionChannel<CtaiSovereignTurboMrae>),
+    TurboSwMrae(SessionChannel<CtaiSovereignTurboSwMrae>),
+    StreamAegis(SessionChannel<CtaiSovereignStreamAegis>),
+    XWing(SessionChannel<CtaiInteropXWing>),
+    Cnsa2(SessionChannel<Cnsa2Strict>),
+}
+
+impl ZeroizeOnDrop for SessionChannelState {}
+
+struct SessionChannelEntry {
+    state: Option<SessionChannelState>,
+    is_initiator: bool,
+}
+
+impl ZeroizeOnDrop for SessionChannelEntry {}
+
+enum SessionPendingRekeyState {
+    Hqc(PendingPqRekey<CtaiSovereignMaxHqc>),
+    Frodo(PendingPqRekey<CtaiSovereignMaxFrodo>),
+    Balanced(PendingPqRekey<CtaiSovereignBalanced>),
+    TurboMrae(PendingPqRekey<CtaiSovereignTurboMrae>),
+    TurboSwMrae(PendingPqRekey<CtaiSovereignTurboSwMrae>),
+    StreamAegis(PendingPqRekey<CtaiSovereignStreamAegis>),
+    XWing(PendingPqRekey<CtaiInteropXWing>),
+    Cnsa2(PendingPqRekey<Cnsa2Strict>),
+}
+
+impl ZeroizeOnDrop for SessionPendingRekeyState {}
+
+struct SessionPendingRekeyEntry {
+    state: SessionPendingRekeyState,
+    session_id: Zeroizing<[u8; SESSION_ID_BYTES]>,
+}
+
+impl ZeroizeOnDrop for SessionPendingRekeyEntry {}
+
+enum MerkleBatchState {
+    Hqc(MerkleBatchResult<CtaiSovereignMaxHqc>),
+    Frodo(MerkleBatchResult<CtaiSovereignMaxFrodo>),
+    Balanced(MerkleBatchResult<CtaiSovereignBalanced>),
+    TurboMrae(MerkleBatchResult<CtaiSovereignTurboMrae>),
+    TurboSwMrae(MerkleBatchResult<CtaiSovereignTurboSwMrae>),
+    StreamAegis(MerkleBatchResult<CtaiSovereignStreamAegis>),
+    XWing(MerkleBatchResult<CtaiInteropXWing>),
+    Cnsa2(MerkleBatchResult<Cnsa2Strict>),
+}
+
+impl ZeroizeOnDrop for MerkleBatchState {}
+
+enum MerkleVerifiedRootState {
+    Hqc(VerifiedMerkleRoot<CtaiSovereignMaxHqc>),
+    Frodo(VerifiedMerkleRoot<CtaiSovereignMaxFrodo>),
+    Balanced(VerifiedMerkleRoot<CtaiSovereignBalanced>),
+    TurboMrae(VerifiedMerkleRoot<CtaiSovereignTurboMrae>),
+    TurboSwMrae(VerifiedMerkleRoot<CtaiSovereignTurboSwMrae>),
+    StreamAegis(VerifiedMerkleRoot<CtaiSovereignStreamAegis>),
+    XWing(VerifiedMerkleRoot<CtaiInteropXWing>),
+    Cnsa2(VerifiedMerkleRoot<Cnsa2Strict>),
+}
+
+fn precheck_server_hello_typed<S: EnvelopeSuite>(
+    pending: &PendingSessionInitiator<S>,
+    key_epoch: u32,
+    max_envelope_bytes: usize,
+    server_hello: &[u8],
+) -> Result<(), i32> {
+    if server_hello.len() != SESSION_SERVER_FINISH_BYTES || server_hello.len() > max_envelope_bytes
+    {
+        return Err(CTAI_ERR_MALFORMED_HEADER);
+    }
+    let mut cursor = server_hello;
+    let header = parse_header::<S>(&mut cursor).map_err(error_to_code)?;
+    if header.envelope_type != EnvelopeType::SessionChannel
+        || header.flags != FLAG_SESSION_HANDSHAKE_ACK
+        || header.header_len != 16
+    {
+        return Err(CTAI_ERR_MALFORMED_HEADER);
+    }
+    if header.key_epoch != key_epoch {
+        return Err(CTAI_ERR_KEY_EPOCH_EXPIRED);
+    }
+    let sid_slice = cursor
+        .get(..SESSION_ID_BYTES)
+        .ok_or(CTAI_ERR_MALFORMED_HEADER)?;
+    if sid_slice != pending.session_id().as_slice() {
+        return Err(CTAI_ERR_STREAM_STATE_VIOLATION);
+    }
+    Ok(())
+}
+
+impl SessionPendingEntry {
+    fn precheck_server_hello(&self, server_hello: &[u8]) -> Result<(), i32> {
+        match_suite_enum!(
+            SessionPendingState,
+            &self.state,
+            p => precheck_server_hello_typed(p, self.key_epoch, self.max_envelope_bytes, server_hello)
+        )
+    }
+
+    fn finish(self, server_hello: &[u8]) -> Result<SessionChannelEntry, i32> {
+        let state = match self.state {
+            SessionPendingState::Hqc(p) => {
+                SessionChannelState::Hqc(p.finish(server_hello).map_err(error_to_code)?)
+            }
+            SessionPendingState::Frodo(p) => {
+                SessionChannelState::Frodo(p.finish(server_hello).map_err(error_to_code)?)
+            }
+            SessionPendingState::Balanced(p) => {
+                SessionChannelState::Balanced(p.finish(server_hello).map_err(error_to_code)?)
+            }
+            SessionPendingState::TurboMrae(p) => {
+                SessionChannelState::TurboMrae(p.finish(server_hello).map_err(error_to_code)?)
+            }
+            SessionPendingState::TurboSwMrae(p) => {
+                SessionChannelState::TurboSwMrae(p.finish(server_hello).map_err(error_to_code)?)
+            }
+            SessionPendingState::StreamAegis(p) => {
+                SessionChannelState::StreamAegis(p.finish(server_hello).map_err(error_to_code)?)
+            }
+            SessionPendingState::XWing(p) => {
+                SessionChannelState::XWing(p.finish(server_hello).map_err(error_to_code)?)
+            }
+            SessionPendingState::Cnsa2(p) => {
+                SessionChannelState::Cnsa2(p.finish(server_hello).map_err(error_to_code)?)
+            }
+        };
+        Ok(SessionChannelEntry {
+            state: Some(state),
+            is_initiator: true,
+        })
+    }
+}
+
+fn seal_frame_into_typed<S: EnvelopeSuite>(
+    ch: &mut SessionChannel<S>,
+    pt: &[u8],
+    out: &mut [u8],
+) -> Result<usize, (i32, usize)> {
+    match ch.seal_frame_into(pt, out) {
+        Ok(written) => Ok(written),
+        Err(CtaiError::InvalidKeyLength) => {
+            if let Ok(needed) = SessionChannel::<S>::frame_wire_len(pt.len())
+                && out.len() < needed
+            {
+                return Err((CTAI_ERR_BUFFER_TOO_SMALL, needed));
+            }
+            Err((CTAI_ERR_INVALID_KEY_LENGTH, 0))
+        }
+        Err(err) => Err((error_to_code(err), 0)),
+    }
+}
+
+fn open_frame_into_typed<S: EnvelopeSuite>(
+    ch: &mut SessionChannel<S>,
+    frame: &[u8],
+    out: &mut [u8],
+) -> Result<usize, (i32, usize)> {
+    match ch.open_frame_into(frame, out) {
+        Ok(written) => Ok(written),
+        Err(CtaiError::InvalidKeyLength) => {
+            if let Some(pt_len_bytes) = frame.get(36..40)
+                && let Ok(arr) = <[u8; 4]>::try_from(pt_len_bytes)
+            {
+                let pt_len = u32::from_be_bytes(arr) as usize;
+                if let Ok(expected_wire) = SessionChannel::<S>::frame_wire_len(pt_len)
+                    && frame.len() == expected_wire
+                    && out.len() < pt_len
+                {
+                    return Err((CTAI_ERR_BUFFER_TOO_SMALL, pt_len));
+                }
+            }
+            Err((CTAI_ERR_INVALID_KEY_LENGTH, 0))
+        }
+        Err(err) => Err((error_to_code(err), 0)),
+    }
+}
+
+fn initiate_pq_rekey_typed<S: EnvelopeSuite>(
+    ch: &mut SessionChannel<S>,
+    peer_ek_bytes: &[u8],
+    policy: &MinimumPolicy,
+) -> Result<(PendingPqRekey<S>, Vec<u8>), i32> {
+    let peer_ek = parse_encapsulation_key::<S>(peer_ek_bytes).map_err(error_to_code)?;
+    with_wasm_rng(|rng| {
+        ch.initiate_pq_rekey(rng, &peer_ek, policy)
+            .map_err(error_to_code)
+    })
+}
+
+impl SessionChannelState {
+    const fn suite_id(&self) -> u16 {
+        match self {
+            Self::Hqc(_) => 0x0101,
+            Self::Frodo(_) => 0x0102,
+            Self::Balanced(_) => 0x0103,
+            Self::TurboMrae(_) => 0x0112,
+            Self::TurboSwMrae(_) => 0x0113,
+            Self::StreamAegis(_) => 0x0114,
+            Self::XWing(_) => 0x0201,
+            Self::Cnsa2(_) => 0x0301,
+        }
+    }
+
+    fn session_id(&self) -> [u8; SESSION_ID_BYTES] {
+        match_suite_enum!(SessionChannelState, self, ch => *ch.session_id())
+    }
+
+    fn pq_rekey_epoch(&self) -> u32 {
+        match_suite_enum!(SessionChannelState, self, ch => ch.pq_rekey_epoch())
+    }
+
+    fn info(&self) -> (u32, u32, u64, u64) {
+        let suite = u32::from(self.suite_id());
+        match_suite_enum!(
+            SessionChannelState,
+            self,
+            ch => (suite, ch.pq_rekey_epoch(), ch.tx_phase_generation(), ch.rx_phase_generation())
+        )
+    }
+
+    fn frame_wire_len(&self, pt_len: usize) -> Result<u32, i32> {
+        let len = match self {
+            Self::Hqc(_) => SessionChannel::<CtaiSovereignMaxHqc>::frame_wire_len(pt_len),
+            Self::Frodo(_) => SessionChannel::<CtaiSovereignMaxFrodo>::frame_wire_len(pt_len),
+            Self::Balanced(_) => SessionChannel::<CtaiSovereignBalanced>::frame_wire_len(pt_len),
+            Self::TurboMrae(_) => SessionChannel::<CtaiSovereignTurboMrae>::frame_wire_len(pt_len),
+            Self::TurboSwMrae(_) => {
+                SessionChannel::<CtaiSovereignTurboSwMrae>::frame_wire_len(pt_len)
+            }
+            Self::StreamAegis(_) => {
+                SessionChannel::<CtaiSovereignStreamAegis>::frame_wire_len(pt_len)
+            }
+            Self::XWing(_) => SessionChannel::<CtaiInteropXWing>::frame_wire_len(pt_len),
+            Self::Cnsa2(_) => SessionChannel::<Cnsa2Strict>::frame_wire_len(pt_len),
+        }
+        .map_err(error_to_code)?;
+        u32::try_from(len).map_err(|_| CTAI_ERR_MALFORMED_HEADER)
+    }
+}
+
+impl SessionChannelEntry {
+    fn set_key_phase_limit(&mut self, limit: u64) -> Result<(), i32> {
+        if !(MIN_SESSION_KEY_PHASE_FRAMES..=MAX_SESSION_KEY_PHASE_FRAMES).contains(&limit) {
+            return Err(CTAI_ERR_MALFORMED_HEADER);
+        }
+        let state = self.state.take().ok_or(CTAI_ERR_STREAM_STATE_VIOLATION)?;
+        let updated = match state {
+            SessionChannelState::Hqc(ch) => {
+                SessionChannelState::Hqc(ch.with_key_phase_limit(limit).map_err(error_to_code)?)
+            }
+            SessionChannelState::Frodo(ch) => {
+                SessionChannelState::Frodo(ch.with_key_phase_limit(limit).map_err(error_to_code)?)
+            }
+            SessionChannelState::Balanced(ch) => SessionChannelState::Balanced(
+                ch.with_key_phase_limit(limit).map_err(error_to_code)?,
+            ),
+            SessionChannelState::TurboMrae(ch) => SessionChannelState::TurboMrae(
+                ch.with_key_phase_limit(limit).map_err(error_to_code)?,
+            ),
+            SessionChannelState::TurboSwMrae(ch) => SessionChannelState::TurboSwMrae(
+                ch.with_key_phase_limit(limit).map_err(error_to_code)?,
+            ),
+            SessionChannelState::StreamAegis(ch) => SessionChannelState::StreamAegis(
+                ch.with_key_phase_limit(limit).map_err(error_to_code)?,
+            ),
+            SessionChannelState::XWing(ch) => {
+                SessionChannelState::XWing(ch.with_key_phase_limit(limit).map_err(error_to_code)?)
+            }
+            SessionChannelState::Cnsa2(ch) => {
+                SessionChannelState::Cnsa2(ch.with_key_phase_limit(limit).map_err(error_to_code)?)
+            }
+        };
+        self.state = Some(updated);
+        Ok(())
+    }
+
+    fn frame_wire_len(&self, pt_len: usize) -> Result<u32, i32> {
+        let state = self.state.as_ref().ok_or(CTAI_ERR_STREAM_STATE_VIOLATION)?;
+        state.frame_wire_len(pt_len)
+    }
+
+    fn seal_frame_into(&mut self, pt: &[u8], out: &mut [u8]) -> Result<usize, (i32, usize)> {
+        let state = self
+            .state
+            .as_mut()
+            .ok_or((CTAI_ERR_STREAM_STATE_VIOLATION, 0))?;
+        match_suite_enum!(SessionChannelState, state, ch => seal_frame_into_typed(ch, pt, out))
+    }
+
+    fn open_frame_into(&mut self, frame: &[u8], out: &mut [u8]) -> Result<usize, (i32, usize)> {
+        let state = self
+            .state
+            .as_mut()
+            .ok_or((CTAI_ERR_STREAM_STATE_VIOLATION, 0))?;
+        match_suite_enum!(SessionChannelState, state, ch => open_frame_into_typed(ch, frame, out))
+    }
+
+    fn initiate_pq_rekey(
+        &mut self,
+        peer_ek_bytes: &[u8],
+        policy: &MinimumPolicy,
+    ) -> Result<(SessionPendingRekeyEntry, Vec<u8>), i32> {
+        let state = self.state.as_mut().ok_or(CTAI_ERR_STREAM_STATE_VIOLATION)?;
+        let sid = Zeroizing::new(state.session_id());
+        let (rekey_state, wire) = match state {
+            SessionChannelState::Hqc(ch) => {
+                let (p, w) = initiate_pq_rekey_typed(ch, peer_ek_bytes, policy)?;
+                (SessionPendingRekeyState::Hqc(p), w)
+            }
+            SessionChannelState::Frodo(ch) => {
+                let (p, w) = initiate_pq_rekey_typed(ch, peer_ek_bytes, policy)?;
+                (SessionPendingRekeyState::Frodo(p), w)
+            }
+            SessionChannelState::Balanced(ch) => {
+                let (p, w) = initiate_pq_rekey_typed(ch, peer_ek_bytes, policy)?;
+                (SessionPendingRekeyState::Balanced(p), w)
+            }
+            SessionChannelState::TurboMrae(ch) => {
+                let (p, w) = initiate_pq_rekey_typed(ch, peer_ek_bytes, policy)?;
+                (SessionPendingRekeyState::TurboMrae(p), w)
+            }
+            SessionChannelState::TurboSwMrae(ch) => {
+                let (p, w) = initiate_pq_rekey_typed(ch, peer_ek_bytes, policy)?;
+                (SessionPendingRekeyState::TurboSwMrae(p), w)
+            }
+            SessionChannelState::StreamAegis(ch) => {
+                let (p, w) = initiate_pq_rekey_typed(ch, peer_ek_bytes, policy)?;
+                (SessionPendingRekeyState::StreamAegis(p), w)
+            }
+            SessionChannelState::XWing(ch) => {
+                let (p, w) = initiate_pq_rekey_typed(ch, peer_ek_bytes, policy)?;
+                (SessionPendingRekeyState::XWing(p), w)
+            }
+            SessionChannelState::Cnsa2(ch) => {
+                let (p, w) = initiate_pq_rekey_typed(ch, peer_ek_bytes, policy)?;
+                (SessionPendingRekeyState::Cnsa2(p), w)
+            }
+        };
+        Ok((
+            SessionPendingRekeyEntry {
+                state: rekey_state,
+                session_id: sid,
+            },
+            wire,
+        ))
+    }
+
+    fn apply_pq_rekey_expanded(
+        &mut self,
+        own_dk: &ExpandedKemState,
+        rekey_wire: &[u8],
+        policy: &MinimumPolicy,
+    ) -> Result<(), i32> {
+        let state = self.state.as_mut().ok_or(CTAI_ERR_STREAM_STATE_VIOLATION)?;
+        match_suite_pair!(
+            SessionChannelState,
+            state,
+            ExpandedKemState,
+            own_dk,
+            (ch, dk) => ch.apply_pq_rekey_expanded(dk, rekey_wire, policy).map_err(error_to_code),
+            _ => Err(CTAI_ERR_INVALID_ARGUMENT)
+        )
+    }
+
+    fn activate_pq_rekey(&mut self, pending: SessionPendingRekeyEntry) -> Result<(), i32> {
+        let state = self.state.as_mut().ok_or(CTAI_ERR_STREAM_STATE_VIOLATION)?;
+        match_suite_pair!(
+            SessionChannelState,
+            state,
+            SessionPendingRekeyState,
+            pending.state,
+            (ch, p) => ch.activate_pq_rekey(p).map_err(error_to_code),
+            _ => Err(CTAI_ERR_STREAM_STATE_VIOLATION)
+        )
+    }
+
+    fn cancel_pending_pq_rekey(&mut self) -> Result<(), i32> {
+        let state = self.state.as_mut().ok_or(CTAI_ERR_STREAM_STATE_VIOLATION)?;
+        match_suite_enum!(SessionChannelState, state, ch => {
+            ch.cancel_pending_pq_rekey();
+            Ok(())
+        })
+    }
+
+    fn info(&self) -> Result<(u32, u32, u64, u64), i32> {
+        let state = self.state.as_ref().ok_or(CTAI_ERR_STREAM_STATE_VIOLATION)?;
+        Ok(state.info())
+    }
+}
+
+impl SessionPendingRekeyEntry {
+    const fn suite_id(&self) -> u16 {
+        match self.state {
+            SessionPendingRekeyState::Hqc(_) => 0x0101,
+            SessionPendingRekeyState::Frodo(_) => 0x0102,
+            SessionPendingRekeyState::Balanced(_) => 0x0103,
+            SessionPendingRekeyState::TurboMrae(_) => 0x0112,
+            SessionPendingRekeyState::TurboSwMrae(_) => 0x0113,
+            SessionPendingRekeyState::StreamAegis(_) => 0x0114,
+            SessionPendingRekeyState::XWing(_) => 0x0201,
+            SessionPendingRekeyState::Cnsa2(_) => 0x0301,
+        }
+    }
+
+    fn rekey_epoch(&self) -> u32 {
+        match_suite_enum!(SessionPendingRekeyState, &self.state, p => p.rekey_epoch())
+    }
+}
+
+impl MerkleBatchState {
+    fn header_wire(&self) -> &[u8] {
+        match_suite_enum!(MerkleBatchState, self, b => b.header_wire())
+    }
+
+    fn leaf_count(&self) -> u32 {
+        match_suite_enum!(MerkleBatchState, self, b => b.leaf_count())
+    }
+
+    fn extract_proof_wire(&self, leaf_index: usize) -> Result<Zeroizing<Vec<u8>>, i32> {
+        let proof = match_suite_enum!(
+            MerkleBatchState,
+            self,
+            b => b.extract_proof(leaf_index).map_err(error_to_code)?
+        );
+        let wire = proof.to_bytes().map_err(error_to_code)?;
+        Ok(Zeroizing::new(wire))
+    }
+}
+
+impl MerkleVerifiedRootState {
+    fn verify_item_proof(&self, msg: &[u8], proof: &MerkleInclusionProof) -> Result<(), i32> {
+        match_suite_enum!(
+            MerkleVerifiedRootState,
+            self,
+            root => verify_merkle_item_proof(root, msg, proof).map_err(error_to_code)
+        )
+    }
+}
+
+fn session_initiate_typed<S: EnvelopeSuite>(
+    policy: &MinimumPolicy,
+    responder_ek_bytes: &[u8],
+    aad: &[u8],
+) -> Result<(PendingSessionInitiator<S>, Vec<u8>, u32), i32> {
+    let ek = parse_encapsulation_key::<S>(responder_ek_bytes).map_err(error_to_code)?;
+    let key_epoch = ek.key_epoch();
+    let (pending, hello) = with_wasm_rng(|rng| {
+        SessionChannel::<S>::initiate(rng, &ek, aad, policy).map_err(error_to_code)
+    })?;
+    Ok((pending, hello, key_epoch))
+}
+
+fn session_initiate_state(
+    suite_id: u16,
+    policy: &MinimumPolicy,
+    responder_ek_bytes: &[u8],
+    aad: &[u8],
+) -> Result<(SessionPendingEntry, Vec<u8>), i32> {
+    let (state, hello, key_epoch) = match suite_id {
+        0x0101 => {
+            let (p, h, e) =
+                session_initiate_typed::<CtaiSovereignMaxHqc>(policy, responder_ek_bytes, aad)?;
+            (SessionPendingState::Hqc(p), h, e)
+        }
+        0x0102 => {
+            let (p, h, e) =
+                session_initiate_typed::<CtaiSovereignMaxFrodo>(policy, responder_ek_bytes, aad)?;
+            (SessionPendingState::Frodo(p), h, e)
+        }
+        0x0103 => {
+            let (p, h, e) =
+                session_initiate_typed::<CtaiSovereignBalanced>(policy, responder_ek_bytes, aad)?;
+            (SessionPendingState::Balanced(p), h, e)
+        }
+        0x0112 => {
+            let (p, h, e) =
+                session_initiate_typed::<CtaiSovereignTurboMrae>(policy, responder_ek_bytes, aad)?;
+            (SessionPendingState::TurboMrae(p), h, e)
+        }
+        0x0113 => {
+            let (p, h, e) = session_initiate_typed::<CtaiSovereignTurboSwMrae>(
+                policy,
+                responder_ek_bytes,
+                aad,
+            )?;
+            (SessionPendingState::TurboSwMrae(p), h, e)
+        }
+        0x0114 => {
+            let (p, h, e) = session_initiate_typed::<CtaiSovereignStreamAegis>(
+                policy,
+                responder_ek_bytes,
+                aad,
+            )?;
+            (SessionPendingState::StreamAegis(p), h, e)
+        }
+        0x0201 => {
+            let (p, h, e) =
+                session_initiate_typed::<CtaiInteropXWing>(policy, responder_ek_bytes, aad)?;
+            (SessionPendingState::XWing(p), h, e)
+        }
+        0x0301 => {
+            let (p, h, e) = session_initiate_typed::<Cnsa2Strict>(policy, responder_ek_bytes, aad)?;
+            (SessionPendingState::Cnsa2(p), h, e)
+        }
+        _ => return Err(CTAI_ERR_INVALID_ARGUMENT),
+    };
+    Ok((
+        SessionPendingEntry {
+            state,
+            key_epoch,
+            max_envelope_bytes: policy.max_envelope_bytes,
+        },
+        hello,
+    ))
+}
+
+fn session_accept_expanded_typed<S: EnvelopeSuite>(
+    dk: &ExpandedDecapsulationKey<S>,
+    client_hello: &[u8],
+    aad: &[u8],
+    policy: &MinimumPolicy,
+) -> Result<(SessionChannel<S>, Vec<u8>), i32> {
+    with_wasm_rng(|rng| {
+        SessionChannel::<S>::accept_expanded(rng, dk, client_hello, aad, policy)
+            .map_err(error_to_code)
+    })
+}
+
+fn session_accept_expanded_state(
+    suite_id: u16,
+    key: &ExpandedKemState,
+    client_hello: &[u8],
+    aad: &[u8],
+    policy: &MinimumPolicy,
+) -> Result<(SessionChannelEntry, Vec<u8>), i32> {
+    if key.suite_id() != suite_id {
+        return Err(CTAI_ERR_INVALID_ARGUMENT);
+    }
+    let (state, server_hello) = match key {
+        ExpandedKemState::Hqc(dk) => {
+            let (c, h) = session_accept_expanded_typed(dk, client_hello, aad, policy)?;
+            (SessionChannelState::Hqc(c), h)
+        }
+        ExpandedKemState::Frodo(dk) => {
+            let (c, h) = session_accept_expanded_typed(dk, client_hello, aad, policy)?;
+            (SessionChannelState::Frodo(c), h)
+        }
+        ExpandedKemState::Balanced(dk) => {
+            let (c, h) = session_accept_expanded_typed(dk, client_hello, aad, policy)?;
+            (SessionChannelState::Balanced(c), h)
+        }
+        ExpandedKemState::TurboMrae(dk) => {
+            let (c, h) = session_accept_expanded_typed(dk, client_hello, aad, policy)?;
+            (SessionChannelState::TurboMrae(c), h)
+        }
+        ExpandedKemState::TurboSwMrae(dk) => {
+            let (c, h) = session_accept_expanded_typed(dk, client_hello, aad, policy)?;
+            (SessionChannelState::TurboSwMrae(c), h)
+        }
+        ExpandedKemState::StreamAegis(dk) => {
+            let (c, h) = session_accept_expanded_typed(dk, client_hello, aad, policy)?;
+            (SessionChannelState::StreamAegis(c), h)
+        }
+        ExpandedKemState::XWing(dk) => {
+            let (c, h) = session_accept_expanded_typed(dk, client_hello, aad, policy)?;
+            (SessionChannelState::XWing(c), h)
+        }
+        ExpandedKemState::Cnsa2(dk) => {
+            let (c, h) = session_accept_expanded_typed(dk, client_hello, aad, policy)?;
+            (SessionChannelState::Cnsa2(c), h)
+        }
+    };
+    Ok((
+        SessionChannelEntry {
+            state: Some(state),
+            is_initiator: false,
+        },
+        server_hello,
+    ))
+}
+
+fn merkle_sign_prepared_typed<S: EnvelopeSuite>(
+    sk: &PreparedSigningKey<S>,
+    msgs: &[&[u8]],
+    aad: &[u8],
+    policy: &MinimumPolicy,
+) -> Result<MerkleBatchResult<S>, i32> {
+    with_wasm_rng(|rng| {
+        sign_merkle_batch_prepared(rng, sk, msgs, aad, policy).map_err(error_to_code)
+    })
+}
+
+fn merkle_sign_prepared_state(
+    suite_id: u16,
+    key: &PreparedSigState,
+    msgs: &[&[u8]],
+    aad: &[u8],
+    policy: &MinimumPolicy,
+) -> Result<MerkleBatchState, i32> {
+    if key.suite_id() != suite_id {
+        return Err(CTAI_ERR_INVALID_ARGUMENT);
+    }
+    match key {
+        PreparedSigState::Hqc(sk) => Ok(MerkleBatchState::Hqc(merkle_sign_prepared_typed(
+            sk, msgs, aad, policy,
+        )?)),
+        PreparedSigState::Frodo(sk) => Ok(MerkleBatchState::Frodo(merkle_sign_prepared_typed(
+            sk, msgs, aad, policy,
+        )?)),
+        PreparedSigState::Balanced(sk) => Ok(MerkleBatchState::Balanced(
+            merkle_sign_prepared_typed(sk, msgs, aad, policy)?,
+        )),
+        PreparedSigState::TurboMrae(sk) => Ok(MerkleBatchState::TurboMrae(
+            merkle_sign_prepared_typed(sk, msgs, aad, policy)?,
+        )),
+        PreparedSigState::TurboSwMrae(sk) => Ok(MerkleBatchState::TurboSwMrae(
+            merkle_sign_prepared_typed(sk, msgs, aad, policy)?,
+        )),
+        PreparedSigState::StreamAegis(sk) => Ok(MerkleBatchState::StreamAegis(
+            merkle_sign_prepared_typed(sk, msgs, aad, policy)?,
+        )),
+        PreparedSigState::XWing(sk) => Ok(MerkleBatchState::XWing(merkle_sign_prepared_typed(
+            sk, msgs, aad, policy,
+        )?)),
+        PreparedSigState::Cnsa2(sk) => Ok(MerkleBatchState::Cnsa2(merkle_sign_prepared_typed(
+            sk, msgs, aad, policy,
+        )?)),
+    }
+}
+
+fn merkle_verify_header_typed<S: EnvelopeSuite>(
+    sender_vk_bytes: &[u8],
+    header_wire: &[u8],
+    aad: &[u8],
+    policy: &MinimumPolicy,
+) -> Result<VerifiedMerkleRoot<S>, i32> {
+    let vk = parse_verifying_key::<S>(sender_vk_bytes).map_err(error_to_code)?;
+    verify_merkle_batch_header(&vk, header_wire, aad, policy).map_err(error_to_code)
+}
+
+fn merkle_verify_header_state(
+    suite_id: u16,
+    sender_vk_bytes: &[u8],
+    header_wire: &[u8],
+    aad: &[u8],
+    policy: &MinimumPolicy,
+) -> Result<MerkleVerifiedRootState, i32> {
+    match suite_id {
+        0x0101 => Ok(MerkleVerifiedRootState::Hqc(merkle_verify_header_typed::<
+            CtaiSovereignMaxHqc,
+        >(
+            sender_vk_bytes,
+            header_wire,
+            aad,
+            policy,
+        )?)),
+        0x0102 => Ok(MerkleVerifiedRootState::Frodo(
+            merkle_verify_header_typed::<CtaiSovereignMaxFrodo>(
+                sender_vk_bytes,
+                header_wire,
+                aad,
+                policy,
+            )?,
+        )),
+        0x0103 => Ok(MerkleVerifiedRootState::Balanced(
+            merkle_verify_header_typed::<CtaiSovereignBalanced>(
+                sender_vk_bytes,
+                header_wire,
+                aad,
+                policy,
+            )?,
+        )),
+        0x0112 => Ok(MerkleVerifiedRootState::TurboMrae(
+            merkle_verify_header_typed::<CtaiSovereignTurboMrae>(
+                sender_vk_bytes,
+                header_wire,
+                aad,
+                policy,
+            )?,
+        )),
+        0x0113 => Ok(MerkleVerifiedRootState::TurboSwMrae(
+            merkle_verify_header_typed::<CtaiSovereignTurboSwMrae>(
+                sender_vk_bytes,
+                header_wire,
+                aad,
+                policy,
+            )?,
+        )),
+        0x0114 => Ok(MerkleVerifiedRootState::StreamAegis(
+            merkle_verify_header_typed::<CtaiSovereignStreamAegis>(
+                sender_vk_bytes,
+                header_wire,
+                aad,
+                policy,
+            )?,
+        )),
+        0x0201 => Ok(MerkleVerifiedRootState::XWing(
+            merkle_verify_header_typed::<CtaiInteropXWing>(
+                sender_vk_bytes,
+                header_wire,
+                aad,
+                policy,
+            )?,
+        )),
+        0x0301 => Ok(MerkleVerifiedRootState::Cnsa2(
+            merkle_verify_header_typed::<Cnsa2Strict>(sender_vk_bytes, header_wire, aad, policy)?,
+        )),
+        _ => Err(CTAI_ERR_INVALID_ARGUMENT),
+    }
+}
+
+#[allow(unsafe_code)]
+fn read_merkle_messages<'a>(
+    msg_ptrs_ptr: *const usize,
+    msg_lens_ptr: *const usize,
+    msg_count: usize,
+) -> Result<Vec<&'a [u8]>, i32> {
+    if msg_count == 0 || msg_count > MAX_MERKLE_BATCH_ITEMS {
+        return Err(CTAI_ERR_MALFORMED_HEADER);
+    }
+    if msg_ptrs_ptr.is_null() || msg_lens_ptr.is_null() {
+        return Err(CTAI_ERR_NULL_POINTER);
+    }
+    let array_bytes = msg_count
+        .checked_mul(core::mem::size_of::<usize>())
+        .ok_or(CTAI_ERR_INVALID_ARGUMENT)?;
+    if array_bytes > isize::MAX as usize
+        || (msg_ptrs_ptr as usize).checked_add(array_bytes).is_none()
+        || (msg_lens_ptr as usize).checked_add(array_bytes).is_none()
+    {
+        return Err(CTAI_ERR_INVALID_ARGUMENT);
+    }
+
+    let mut msgs = Vec::with_capacity(msg_count);
+    let mut total_bytes: usize = 0;
+    for i in 0..msg_count {
+        // SAFETY: `msg_ptrs_ptr` and `msg_lens_ptr` are non-null and valid for `msg_count` elements.
+        let (ptr_val, len_val) = unsafe {
+            (
+                core::ptr::read_unaligned(msg_ptrs_ptr.add(i)),
+                core::ptr::read_unaligned(msg_lens_ptr.add(i)),
+            )
+        };
+        total_bytes = total_bytes
+            .checked_add(len_val)
+            .ok_or(CTAI_ERR_INVALID_ARGUMENT)?;
+        if total_bytes > MAX_MERKLE_BATCH_AGGREGATE_BYTES {
+            return Err(CTAI_ERR_INVALID_ARGUMENT);
+        }
+        let slice = read_slice(ptr_val as *const u8, len_val)?;
+        msgs.push(slice);
+    }
+    Ok(msgs)
+}
+
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static WASM_SESSION_PENDING: RefCell<SlabTable<Box<SessionPendingEntry>>> =
+        const { RefCell::new(SlabTable::new()) };
+    static WASM_SESSION_CHANNELS: RefCell<SlabTable<Box<SessionChannelEntry>>> =
+        const { RefCell::new(SlabTable::new()) };
+    static WASM_SESSION_CHANNELS_DEFERRED_FREE: RefCell<Vec<u32>> =
+        const { RefCell::new(Vec::new()) };
+    static WASM_SESSION_PENDING_REKEYS: RefCell<SlabTable<Box<SessionPendingRekeyEntry>>> =
+        const { RefCell::new(SlabTable::new()) };
+    static WASM_MERKLE_BATCHES: RefCell<SlabTable<Arc<MerkleBatchState>>> =
+        const { RefCell::new(SlabTable::new()) };
+    static WASM_MERKLE_ROOTS: RefCell<SlabTable<Arc<MerkleVerifiedRootState>>> =
+        const { RefCell::new(SlabTable::new()) };
+}
+
+#[cfg(target_arch = "wasm32")]
+fn insert_session_pending(entry: Box<SessionPendingEntry>) -> Result<u32, i32> {
+    WASM_SESSION_PENDING.with(|cell| {
+        let mut table = cell
+            .try_borrow_mut()
+            .map_err(|_| CTAI_ERR_STREAM_STATE_VIOLATION)?;
+        table.insert(entry, CTAI_ERR_STREAM_STATE_VIOLATION)
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn take_session_pending_if_prechecked(
+    handle: u32,
+    server_hello: &[u8],
+) -> Result<Box<SessionPendingEntry>, i32> {
+    WASM_SESSION_PENDING.with(|cell| {
+        let mut table = cell
+            .try_borrow_mut()
+            .map_err(|_| CTAI_ERR_STREAM_STATE_VIOLATION)?;
+        let entry = table.get(handle).ok_or(CTAI_ERR_STREAM_STATE_VIOLATION)?;
+        entry.precheck_server_hello(server_hello)?;
+        table.remove(handle).ok_or(CTAI_ERR_STREAM_STATE_VIOLATION)
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn free_session_pending(handle: u32) {
+    if handle == 0 {
+        return;
+    }
+    let removed = WASM_SESSION_PENDING.with(|cell| {
+        cell.try_borrow_mut()
+            .ok()
+            .and_then(|mut table| table.remove(handle))
+    });
+    drop(removed);
+}
+
+#[cfg(target_arch = "wasm32")]
+fn insert_session_channel(entry: Box<SessionChannelEntry>) -> Result<u32, i32> {
+    let (res, deferred_removed) = WASM_SESSION_CHANNELS.with(|cell| {
+        let mut table = match cell.try_borrow_mut() {
+            Ok(t) => t,
+            Err(_) => return (Err(CTAI_ERR_STREAM_STATE_VIOLATION), Vec::new()),
+        };
+        let deferred_removed =
+            WASM_SESSION_CHANNELS_DEFERRED_FREE.with(|q| drain_deferred_frees(&mut table, q));
+        let inserted = table.insert(entry, CTAI_ERR_STREAM_STATE_VIOLATION);
+        (inserted, deferred_removed)
+    });
+    drop(deferred_removed);
+    res
+}
+
+#[cfg(target_arch = "wasm32")]
+fn with_session_channel_mut<R>(
+    handle: u32,
+    f: impl FnOnce(&mut SessionChannelEntry) -> R,
+) -> Result<R, i32> {
+    WASM_SESSION_CHANNELS.with(|cell| {
+        WASM_SESSION_CHANNELS_DEFERRED_FREE.with(|q| flush_deferred_frees(cell, q));
+    });
+    let res = WASM_SESSION_CHANNELS.with(|cell| {
+        let mut table = cell
+            .try_borrow_mut()
+            .map_err(|_| CTAI_ERR_STREAM_STATE_VIOLATION)?;
+        let ch = table
+            .get_mut(handle)
+            .ok_or(CTAI_ERR_STREAM_STATE_VIOLATION)?;
+        Ok(f(ch))
+    });
+    WASM_SESSION_CHANNELS.with(|cell| {
+        WASM_SESSION_CHANNELS_DEFERRED_FREE.with(|q| flush_deferred_frees(cell, q));
+    });
+    res
+}
+
+#[cfg(target_arch = "wasm32")]
+fn with_session_channel_ref<R>(
+    handle: u32,
+    f: impl FnOnce(&SessionChannelEntry) -> R,
+) -> Result<R, i32> {
+    WASM_SESSION_CHANNELS.with(|cell| {
+        WASM_SESSION_CHANNELS_DEFERRED_FREE.with(|q| flush_deferred_frees(cell, q));
+    });
+    WASM_SESSION_CHANNELS.with(|cell| {
+        let table = cell
+            .try_borrow()
+            .map_err(|_| CTAI_ERR_STREAM_STATE_VIOLATION)?;
+        let ch = table.get(handle).ok_or(CTAI_ERR_STREAM_STATE_VIOLATION)?;
+        Ok(f(ch))
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn free_session_channel(handle: u32) {
+    WASM_SESSION_CHANNELS.with(|cell| {
+        WASM_SESSION_CHANNELS_DEFERRED_FREE.with(|q| free_or_defer(cell, q, handle));
+    });
+}
+
+#[cfg(target_arch = "wasm32")]
+fn insert_session_pending_rekey(entry: Box<SessionPendingRekeyEntry>) -> Result<u32, i32> {
+    WASM_SESSION_PENDING_REKEYS.with(|cell| {
+        let mut table = cell
+            .try_borrow_mut()
+            .map_err(|_| CTAI_ERR_STREAM_STATE_VIOLATION)?;
+        table.insert(entry, CTAI_ERR_STREAM_STATE_VIOLATION)
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn take_session_pending_rekey_matching(
+    handle: u32,
+    expected_suite: u16,
+    expected_sid: &[u8; SESSION_ID_BYTES],
+    expected_epoch: u32,
+) -> Result<Box<SessionPendingRekeyEntry>, i32> {
+    WASM_SESSION_PENDING_REKEYS.with(|cell| {
+        let mut table = cell
+            .try_borrow_mut()
+            .map_err(|_| CTAI_ERR_STREAM_STATE_VIOLATION)?;
+        let entry = table.get(handle).ok_or(CTAI_ERR_STREAM_STATE_VIOLATION)?;
+        if entry.suite_id() != expected_suite
+            || &*entry.session_id != expected_sid
+            || entry.rekey_epoch() != expected_epoch
+        {
+            return Err(CTAI_ERR_STREAM_STATE_VIOLATION);
+        }
+        table.remove(handle).ok_or(CTAI_ERR_STREAM_STATE_VIOLATION)
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn free_session_pending_rekey(handle: u32) {
+    if handle == 0 {
+        return;
+    }
+    let removed = WASM_SESSION_PENDING_REKEYS.with(|cell| {
+        cell.try_borrow_mut()
+            .ok()
+            .and_then(|mut table| table.remove(handle))
+    });
+    drop(removed);
+}
+
+#[cfg(target_arch = "wasm32")]
+fn insert_merkle_batch(batch: MerkleBatchState) -> Result<u32, i32> {
+    WASM_MERKLE_BATCHES.with(|cell| {
+        let mut table = cell
+            .try_borrow_mut()
+            .map_err(|_| CTAI_ERR_INVALID_ARGUMENT)?;
+        table.insert(Arc::new(batch), CTAI_ERR_INVALID_ARGUMENT)
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn get_merkle_batch(handle: u32) -> Result<Arc<MerkleBatchState>, i32> {
+    WASM_MERKLE_BATCHES.with(|cell| {
+        let table = cell.try_borrow().map_err(|_| CTAI_ERR_INVALID_ARGUMENT)?;
+        table.get(handle).cloned().ok_or(CTAI_ERR_INVALID_ARGUMENT)
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn free_merkle_batch(handle: u32) {
+    if handle == 0 {
+        return;
+    }
+    let removed = WASM_MERKLE_BATCHES.with(|cell| {
+        cell.try_borrow_mut()
+            .ok()
+            .and_then(|mut table| table.remove(handle))
+    });
+    drop(removed);
+}
+
+#[cfg(target_arch = "wasm32")]
+fn insert_merkle_root(root: MerkleVerifiedRootState) -> Result<u32, i32> {
+    WASM_MERKLE_ROOTS.with(|cell| {
+        let mut table = cell
+            .try_borrow_mut()
+            .map_err(|_| CTAI_ERR_INVALID_ARGUMENT)?;
+        table.insert(Arc::new(root), CTAI_ERR_INVALID_ARGUMENT)
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn get_merkle_root(handle: u32) -> Result<Arc<MerkleVerifiedRootState>, i32> {
+    WASM_MERKLE_ROOTS.with(|cell| {
+        let table = cell.try_borrow().map_err(|_| CTAI_ERR_INVALID_ARGUMENT)?;
+        table.get(handle).cloned().ok_or(CTAI_ERR_INVALID_ARGUMENT)
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn free_merkle_root(handle: u32) {
+    if handle == 0 {
+        return;
+    }
+    let removed = WASM_MERKLE_ROOTS.with(|cell| {
+        cell.try_borrow_mut()
+            .ok()
+            .and_then(|mut table| table.remove(handle))
+    });
+    drop(removed);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type SessionChannelHandleEntry = Arc<Mutex<Box<SessionChannelEntry>>>;
+
+#[cfg(not(target_arch = "wasm32"))]
+static SESSION_PENDING: Mutex<HandleTable<Box<SessionPendingEntry>>> =
+    Mutex::new(HandleTable::new());
+#[cfg(not(target_arch = "wasm32"))]
+static SESSION_CHANNELS: Mutex<HandleTable<SessionChannelHandleEntry>> =
+    Mutex::new(HandleTable::new());
+#[cfg(not(target_arch = "wasm32"))]
+static SESSION_PENDING_REKEYS: Mutex<HandleTable<Box<SessionPendingRekeyEntry>>> =
+    Mutex::new(HandleTable::new());
+#[cfg(not(target_arch = "wasm32"))]
+static MERKLE_BATCHES: Mutex<HandleTable<Arc<MerkleBatchState>>> = Mutex::new(HandleTable::new());
+#[cfg(not(target_arch = "wasm32"))]
+static MERKLE_ROOTS: Mutex<HandleTable<Arc<MerkleVerifiedRootState>>> =
+    Mutex::new(HandleTable::new());
+
+#[cfg(not(target_arch = "wasm32"))]
+fn insert_session_pending(entry: Box<SessionPendingEntry>) -> Result<u32, i32> {
+    let mut table = lock_table(&SESSION_PENDING);
+    table.insert(entry)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn take_session_pending_if_prechecked(
+    handle: u32,
+    server_hello: &[u8],
+) -> Result<Box<SessionPendingEntry>, i32> {
+    if handle == 0 {
+        return Err(CTAI_ERR_STREAM_STATE_VIOLATION);
+    }
+    let mut table = lock_table(&SESSION_PENDING);
+    let entry = table
+        .entries
+        .get(&handle)
+        .ok_or(CTAI_ERR_STREAM_STATE_VIOLATION)?;
+    entry.precheck_server_hello(server_hello)?;
+    table
+        .entries
+        .remove(&handle)
+        .ok_or(CTAI_ERR_STREAM_STATE_VIOLATION)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn free_session_pending(handle: u32) {
+    if handle == 0 {
+        return;
+    }
+    let removed = {
+        let mut table = lock_table(&SESSION_PENDING);
+        table.entries.remove(&handle)
+    };
+    drop(removed);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn insert_session_channel(entry: Box<SessionChannelEntry>) -> Result<u32, i32> {
+    let wrapped = Arc::new(Mutex::new(entry));
+    let mut table = lock_table(&SESSION_CHANNELS);
+    table.insert(wrapped)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn with_session_channel_mut<R>(
+    handle: u32,
+    f: impl FnOnce(&mut SessionChannelEntry) -> R,
+) -> Result<R, i32> {
+    let entry = get_handle(&SESSION_CHANNELS, handle)?;
+    let mut ch = match entry.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            drop(poisoned);
+            remove_handle_if_same(&SESSION_CHANNELS, handle, &entry);
+            return Err(CTAI_ERR_STREAM_STATE_VIOLATION);
+        }
+    };
+    Ok(f(&mut ch))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn with_session_channel_ref<R>(
+    handle: u32,
+    f: impl FnOnce(&SessionChannelEntry) -> R,
+) -> Result<R, i32> {
+    with_session_channel_mut(handle, |entry| f(entry))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn free_session_channel(handle: u32) {
+    if handle == 0 {
+        return;
+    }
+    let removed = {
+        let mut table = lock_table(&SESSION_CHANNELS);
+        table.entries.remove(&handle)
+    };
+    drop(removed);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn insert_session_pending_rekey(entry: Box<SessionPendingRekeyEntry>) -> Result<u32, i32> {
+    let mut table = lock_table(&SESSION_PENDING_REKEYS);
+    table.insert(entry)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn take_session_pending_rekey_matching(
+    handle: u32,
+    expected_suite: u16,
+    expected_sid: &[u8; SESSION_ID_BYTES],
+    expected_epoch: u32,
+) -> Result<Box<SessionPendingRekeyEntry>, i32> {
+    if handle == 0 {
+        return Err(CTAI_ERR_STREAM_STATE_VIOLATION);
+    }
+    let mut table = lock_table(&SESSION_PENDING_REKEYS);
+    let entry = table
+        .entries
+        .get(&handle)
+        .ok_or(CTAI_ERR_STREAM_STATE_VIOLATION)?;
+    if entry.suite_id() != expected_suite
+        || &*entry.session_id != expected_sid
+        || entry.rekey_epoch() != expected_epoch
+    {
+        return Err(CTAI_ERR_STREAM_STATE_VIOLATION);
+    }
+    table
+        .entries
+        .remove(&handle)
+        .ok_or(CTAI_ERR_STREAM_STATE_VIOLATION)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn free_session_pending_rekey(handle: u32) {
+    if handle == 0 {
+        return;
+    }
+    let removed = {
+        let mut table = lock_table(&SESSION_PENDING_REKEYS);
+        table.entries.remove(&handle)
+    };
+    drop(removed);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn insert_merkle_batch(batch: MerkleBatchState) -> Result<u32, i32> {
+    let mut table = lock_table(&MERKLE_BATCHES);
+    table
+        .insert(Arc::new(batch))
+        .map_err(|_| CTAI_ERR_INVALID_ARGUMENT)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn get_merkle_batch(handle: u32) -> Result<Arc<MerkleBatchState>, i32> {
+    if handle == 0 {
+        return Err(CTAI_ERR_INVALID_ARGUMENT);
+    }
+    let table = lock_table(&MERKLE_BATCHES);
+    table
+        .entries
+        .get(&handle)
+        .cloned()
+        .ok_or(CTAI_ERR_INVALID_ARGUMENT)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn free_merkle_batch(handle: u32) {
+    if handle == 0 {
+        return;
+    }
+    let removed = {
+        let mut table = lock_table(&MERKLE_BATCHES);
+        table.entries.remove(&handle)
+    };
+    drop(removed);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn insert_merkle_root(root: MerkleVerifiedRootState) -> Result<u32, i32> {
+    let mut table = lock_table(&MERKLE_ROOTS);
+    table
+        .insert(Arc::new(root))
+        .map_err(|_| CTAI_ERR_INVALID_ARGUMENT)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn get_merkle_root(handle: u32) -> Result<Arc<MerkleVerifiedRootState>, i32> {
+    if handle == 0 {
+        return Err(CTAI_ERR_INVALID_ARGUMENT);
+    }
+    let table = lock_table(&MERKLE_ROOTS);
+    table
+        .entries
+        .get(&handle)
+        .cloned()
+        .ok_or(CTAI_ERR_INVALID_ARGUMENT)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn free_merkle_root(handle: u32) {
+    if handle == 0 {
+        return;
+    }
+    let removed = {
+        let mut table = lock_table(&MERKLE_ROOTS);
+        table.entries.remove(&handle)
+    };
+    drop(removed);
 }
 
 fn inspect_header_impl(envelope: &[u8]) -> Result<(u16, u8, u16, u32), CtaiError> {
@@ -2937,6 +4221,651 @@ pub unsafe extern "C" fn ctai_wasm_inspect_header(
         write_slot(out_type_u8, env_type)?;
         write_slot(out_flags_u16, flags)?;
         write_slot(out_epoch_u32, epoch)?;
+        Ok(())
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Exported WASM C-ABI Entry Points: 0x05 SessionChannel
+// ---------------------------------------------------------------------------
+
+/// Initiates Flight 1 of a 2-flight 1-RTT `0x05 SessionChannel` handshake to `responder_ek`.
+///
+/// Writes a `SessionPending` handle to `*out_pending_handle_ptr` and the serialized
+/// `FLAG_SESSION_HANDSHAKE` ClientHello wire bytes to `(*out_hello_ptr_ptr, *out_hello_len_ptr)`.
+///
+/// # Safety
+/// Non-null input pointers must be readable for their declared lengths, and all three output
+/// pointer slots must be writable.
+#[allow(unsafe_code, clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ctai_wasm_session_initiate(
+    suite_id: u16,
+    preset: u32,
+    min_epoch: u32,
+    req_sig: u8,
+    responder_ek_ptr: *const u8,
+    responder_ek_len: usize,
+    aad_ptr: *const u8,
+    aad_len: usize,
+    out_pending_handle_ptr: *mut u32,
+    out_hello_ptr_ptr: *mut usize,
+    out_hello_len_ptr: *mut usize,
+) -> i32 {
+    run_ffi(|| {
+        clear_opt_slot(out_pending_handle_ptr);
+        clear_out_slots(out_hello_ptr_ptr, out_hello_len_ptr);
+        if out_pending_handle_ptr.is_null() {
+            return Err(CTAI_ERR_NULL_POINTER);
+        }
+        require_out_slots(out_hello_ptr_ptr, out_hello_len_ptr)?;
+        let policy = build_policy(preset, min_epoch, req_sig)?;
+        if policy.require_sender_signature {
+            return Err(CTAI_ERR_POLICY_VIOLATION);
+        }
+        if responder_ek_ptr.is_null() {
+            return Err(CTAI_ERR_NULL_POINTER);
+        }
+        let responder_ek = read_slice(responder_ek_ptr, responder_ek_len)?;
+        let aad = read_slice(aad_ptr, aad_len)?;
+        let (pending, hello) = session_initiate_state(suite_id, &policy, responder_ek, aad)?;
+        let pending_handle = insert_session_pending(Box::new(pending))?;
+        if let Err(code) = write_out_vec(hello, out_hello_ptr_ptr, out_hello_len_ptr) {
+            free_session_pending(pending_handle);
+            clear_opt_slot(out_pending_handle_ptr);
+            return Err(code);
+        }
+        if let Err(code) = write_slot(out_pending_handle_ptr, pending_handle) {
+            free_session_pending(pending_handle);
+            clear_opt_slot(out_pending_handle_ptr);
+            return Err(code);
+        }
+        Ok(())
+    })
+}
+
+/// Accepts Flight 1 (`client_hello`) of a 2-flight 1-RTT `0x05 SessionChannel` handshake using
+/// a cached expanded KEM key handle (`responder_dk_handle`).
+///
+/// Writes the active responder `SessionChannel` handle to `*out_channel_handle_ptr` and the
+/// 88-byte `FLAG_SESSION_HANDSHAKE_ACK` ServerHello wire bytes to
+/// `(*out_hello_ptr_ptr, *out_hello_len_ptr)`.
+///
+/// # Safety
+/// Non-null input pointers must be readable for their declared lengths, and all three output
+/// pointer slots must be writable.
+#[allow(unsafe_code, clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ctai_wasm_session_accept_expanded(
+    suite_id: u16,
+    preset: u32,
+    min_epoch: u32,
+    req_sig: u8,
+    responder_dk_handle: u32,
+    client_hello_ptr: *const u8,
+    client_hello_len: usize,
+    aad_ptr: *const u8,
+    aad_len: usize,
+    out_channel_handle_ptr: *mut u32,
+    out_hello_ptr_ptr: *mut usize,
+    out_hello_len_ptr: *mut usize,
+) -> i32 {
+    run_ffi(|| {
+        clear_opt_slot(out_channel_handle_ptr);
+        clear_out_slots(out_hello_ptr_ptr, out_hello_len_ptr);
+        if out_channel_handle_ptr.is_null() {
+            return Err(CTAI_ERR_NULL_POINTER);
+        }
+        require_out_slots(out_hello_ptr_ptr, out_hello_len_ptr)?;
+        let policy = build_policy(preset, min_epoch, req_sig)?;
+        if policy.require_sender_signature {
+            return Err(CTAI_ERR_POLICY_VIOLATION);
+        }
+        let key = get_kem_key(responder_dk_handle)?;
+        let client_hello = read_slice(client_hello_ptr, client_hello_len)?;
+        let aad = read_slice(aad_ptr, aad_len)?;
+        let (channel, server_hello) =
+            session_accept_expanded_state(suite_id, &key, client_hello, aad, &policy)?;
+        let ch_handle = insert_session_channel(Box::new(channel))?;
+        if let Err(code) = write_out_vec(server_hello, out_hello_ptr_ptr, out_hello_len_ptr) {
+            free_session_channel(ch_handle);
+            clear_opt_slot(out_channel_handle_ptr);
+            return Err(code);
+        }
+        if let Err(code) = write_slot(out_channel_handle_ptr, ch_handle) {
+            free_session_channel(ch_handle);
+            clear_opt_slot(out_channel_handle_ptr);
+            return Err(code);
+        }
+        Ok(())
+    })
+}
+
+/// Completes the 2-flight 1-RTT `0x05 SessionChannel` handshake on the initiator by verifying the
+/// responder's 88-byte `FLAG_SESSION_HANDSHAKE_ACK` ServerHello.
+///
+/// Consumes and frees `pending_handle` cleanly on [`CTAI_OK`]; leaves `pending_handle` intact on
+/// pre-validation/argument errors until explicitly freed with [`ctai_wasm_session_pending_free`].
+///
+/// # Safety
+/// Non-null `server_hello_ptr` must be readable for `server_hello_len` bytes, and
+/// `out_channel_handle_ptr` must be a writable `u32` slot.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ctai_wasm_session_finish_initiator(
+    pending_handle: u32,
+    server_hello_ptr: *const u8,
+    server_hello_len: usize,
+    out_channel_handle_ptr: *mut u32,
+) -> i32 {
+    run_ffi(|| {
+        clear_opt_slot(out_channel_handle_ptr);
+        if out_channel_handle_ptr.is_null() {
+            return Err(CTAI_ERR_NULL_POINTER);
+        }
+        let server_hello = read_slice(server_hello_ptr, server_hello_len)?;
+        let pending = take_session_pending_if_prechecked(pending_handle, server_hello)?;
+        let channel = pending.finish(server_hello)?;
+        let ch_handle = insert_session_channel(Box::new(channel))?;
+        if let Err(code) = write_slot(out_channel_handle_ptr, ch_handle) {
+            free_session_channel(ch_handle);
+            clear_opt_slot(out_channel_handle_ptr);
+            return Err(code);
+        }
+        Ok(())
+    })
+}
+
+/// Configures the symmetric `Key Phase` rotation frame threshold (`64..=2^20`) on an active
+/// `0x05 SessionChannel`. Leaves the channel intact on invalid `limit`.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn ctai_wasm_session_set_key_phase_limit(channel_handle: u32, limit: u64) -> i32 {
+    run_ffi(|| with_session_channel_mut(channel_handle, |ch| ch.set_key_phase_limit(limit))?)
+}
+
+/// Writes the exact wire length produced when sealing `pt_len` plaintext bytes on `channel_handle`.
+///
+/// # Safety
+/// `out_wire_len_ptr` must be a writable `u32` slot.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ctai_wasm_session_frame_wire_len(
+    channel_handle: u32,
+    pt_len: u32,
+    out_wire_len_ptr: *mut u32,
+) -> i32 {
+    run_ffi(|| {
+        clear_opt_slot(out_wire_len_ptr);
+        if out_wire_len_ptr.is_null() {
+            return Err(CTAI_ERR_NULL_POINTER);
+        }
+        let wire_len =
+            with_session_channel_ref(channel_handle, |ch| ch.frame_wire_len(pt_len as usize))??;
+        write_slot(out_wire_len_ptr, wire_len)
+    })
+}
+
+/// Zero-allocation hot-path frame seal writing `header[40] || ct || tag` directly into `out_ptr`.
+///
+/// If `out_cap` is smaller than required, sets `*out_written_ptr = required`, leaves the session
+/// state untouched, and returns [`CTAI_ERR_BUFFER_TOO_SMALL`].
+///
+/// # Safety
+/// Non-null `pt_ptr` and `out_ptr` must be valid, disjoint memory ranges for their declared
+/// lengths, and `out_written_ptr` must be a disjoint writable `usize` slot.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ctai_wasm_session_seal_frame_into(
+    channel_handle: u32,
+    pt_ptr: *const u8,
+    pt_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_written_ptr: *mut usize,
+) -> i32 {
+    run_ffi(|| {
+        if out_written_ptr.is_null() {
+            return Err(CTAI_ERR_NULL_POINTER);
+        }
+        check_into_disjoint(pt_ptr, pt_len, out_ptr, out_cap, out_written_ptr)?;
+        clear_opt_slot(out_written_ptr);
+        let pt = read_slice(pt_ptr, pt_len)?;
+        let out = read_mut_slice(out_ptr, out_cap)?;
+        match with_session_channel_mut(channel_handle, |ch| ch.seal_frame_into(pt, out))? {
+            Ok(written) => write_slot(out_written_ptr, written),
+            Err((code, required)) => {
+                let _ = write_slot(out_written_ptr, required);
+                Err(code)
+            }
+        }
+    })
+}
+
+/// Zero-allocation hot-path frame open authenticating and decrypting `frame_ptr` into `out_ptr`.
+///
+/// If `out_cap` is smaller than required, sets `*out_written_ptr = pt_len`, leaves the `RFC 6479`
+/// replay window and key-phase state untouched, and returns [`CTAI_ERR_BUFFER_TOO_SMALL`]. On
+/// authentication failure, wipes `out_ptr[..pt_len]` and leaves the replay window untouched.
+///
+/// # Safety
+/// Non-null `frame_ptr` and `out_ptr` must be valid, disjoint memory ranges for their declared
+/// lengths, and `out_written_ptr` must be a disjoint writable `usize` slot.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ctai_wasm_session_open_frame_into(
+    channel_handle: u32,
+    frame_ptr: *const u8,
+    frame_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+    out_written_ptr: *mut usize,
+) -> i32 {
+    run_ffi(|| {
+        if out_written_ptr.is_null() {
+            return Err(CTAI_ERR_NULL_POINTER);
+        }
+        check_into_disjoint(frame_ptr, frame_len, out_ptr, out_cap, out_written_ptr)?;
+        clear_opt_slot(out_written_ptr);
+        let frame = read_slice(frame_ptr, frame_len)?;
+        let out = read_mut_slice(out_ptr, out_cap)?;
+        match with_session_channel_mut(channel_handle, |ch| ch.open_frame_into(frame, out))? {
+            Ok(written) => write_slot(out_written_ptr, written),
+            Err((code, required)) => {
+                let _ = write_slot(out_written_ptr, required);
+                Err(code)
+            }
+        }
+    })
+}
+
+/// Initiates an authenticated, non-blocking async Triple-Hedge PQ PCS rekey on an initiator
+/// `0x05 SessionChannel`.
+///
+/// Writes a `SessionPendingRekey` handle to `*out_pending_rekey_handle_ptr` and the serialized
+/// `FLAG_SESSION_REKEY` wire control frame to `(*out_wire_ptr_ptr, *out_wire_len_ptr)`.
+///
+/// # Safety
+/// Non-null `peer_ek_ptr` must be readable for `peer_ek_len` bytes, and all three output pointer
+/// slots must be writable.
+#[allow(unsafe_code, clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ctai_wasm_session_initiate_pq_rekey(
+    channel_handle: u32,
+    preset: u32,
+    min_epoch: u32,
+    req_sig: u8,
+    peer_ek_ptr: *const u8,
+    peer_ek_len: usize,
+    out_pending_rekey_handle_ptr: *mut u32,
+    out_wire_ptr_ptr: *mut usize,
+    out_wire_len_ptr: *mut usize,
+) -> i32 {
+    run_ffi(|| {
+        clear_opt_slot(out_pending_rekey_handle_ptr);
+        clear_out_slots(out_wire_ptr_ptr, out_wire_len_ptr);
+        if out_pending_rekey_handle_ptr.is_null() {
+            return Err(CTAI_ERR_NULL_POINTER);
+        }
+        require_out_slots(out_wire_ptr_ptr, out_wire_len_ptr)?;
+        let policy = build_policy(preset, min_epoch, req_sig)?;
+        if policy.require_sender_signature {
+            return Err(CTAI_ERR_POLICY_VIOLATION);
+        }
+        if peer_ek_ptr.is_null() {
+            return Err(CTAI_ERR_NULL_POINTER);
+        }
+        let peer_ek = read_slice(peer_ek_ptr, peer_ek_len)?;
+        let (pending_rekey, wire) =
+            with_session_channel_mut(channel_handle, |ch| ch.initiate_pq_rekey(peer_ek, &policy))??;
+        let rekey_handle = match insert_session_pending_rekey(Box::new(pending_rekey)) {
+            Ok(h) => h,
+            Err(code) => {
+                let _ = with_session_channel_mut(channel_handle, |ch| ch.cancel_pending_pq_rekey());
+                return Err(code);
+            }
+        };
+        if let Err(code) = write_out_vec(wire, out_wire_ptr_ptr, out_wire_len_ptr) {
+            free_session_pending_rekey(rekey_handle);
+            let _ = with_session_channel_mut(channel_handle, |ch| ch.cancel_pending_pq_rekey());
+            clear_opt_slot(out_pending_rekey_handle_ptr);
+            return Err(code);
+        }
+        if let Err(code) = write_slot(out_pending_rekey_handle_ptr, rekey_handle) {
+            free_session_pending_rekey(rekey_handle);
+            let _ = with_session_channel_mut(channel_handle, |ch| ch.cancel_pending_pq_rekey());
+            clear_opt_slot(out_pending_rekey_handle_ptr);
+            return Err(code);
+        }
+        Ok(())
+    })
+}
+
+/// Applies an authenticated `FLAG_SESSION_REKEY` PQ PCS control message on a responder
+/// `0x05 SessionChannel` using a cached expanded KEM key handle (`own_dk_handle`).
+///
+/// # Safety
+/// Non-null `rekey_wire_ptr` must be readable for `rekey_wire_len` bytes.
+#[allow(unsafe_code, clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ctai_wasm_session_apply_pq_rekey_expanded(
+    channel_handle: u32,
+    preset: u32,
+    min_epoch: u32,
+    req_sig: u8,
+    own_dk_handle: u32,
+    rekey_wire_ptr: *const u8,
+    rekey_wire_len: usize,
+) -> i32 {
+    run_ffi(|| {
+        let policy = build_policy(preset, min_epoch, req_sig)?;
+        if policy.require_sender_signature {
+            return Err(CTAI_ERR_POLICY_VIOLATION);
+        }
+        let own_dk = get_kem_key(own_dk_handle)?;
+        let rekey_wire = read_slice(rekey_wire_ptr, rekey_wire_len)?;
+        with_session_channel_mut(channel_handle, |ch| {
+            ch.apply_pq_rekey_expanded(&own_dk, rekey_wire, &policy)
+        })?
+    })
+}
+
+/// Activates a previously prepared `SessionPendingRekey` handle on the session initiator.
+///
+/// Consumes and frees `pending_rekey_handle` cleanly on [`CTAI_OK`]; leaves mismatched handles
+/// untouched on error.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn ctai_wasm_session_activate_pq_rekey(
+    channel_handle: u32,
+    pending_rekey_handle: u32,
+) -> i32 {
+    run_ffi(|| {
+        with_session_channel_mut(channel_handle, |ch| {
+            if !ch.is_initiator {
+                return Err(CTAI_ERR_STREAM_STATE_VIOLATION);
+            }
+            let state = ch.state.as_ref().ok_or(CTAI_ERR_STREAM_STATE_VIOLATION)?;
+            let suite_id = state.suite_id();
+            let sid = state.session_id();
+            let next_epoch = state
+                .pq_rekey_epoch()
+                .checked_add(1)
+                .ok_or(CTAI_ERR_STREAM_STATE_VIOLATION)?;
+            let pending = take_session_pending_rekey_matching(
+                pending_rekey_handle,
+                suite_id,
+                &sid,
+                next_epoch,
+            )?;
+            ch.activate_pq_rekey(*pending)
+        })?
+    })
+}
+
+/// Cancels an unactivated local PQ PCS rekey on an initiator `0x05 SessionChannel`.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn ctai_wasm_session_cancel_pending_pq_rekey(channel_handle: u32) -> i32 {
+    run_ffi(|| with_session_channel_mut(channel_handle, |ch| ch.cancel_pending_pq_rekey())?)
+}
+
+/// Writes session metadata `(suite_id, pq_rekey_epoch, tx_phase_generation, rx_phase_generation)`.
+///
+/// # Safety
+/// All four output pointers must be non-null and writable for their respective `u32`/`u64` types.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ctai_wasm_session_info(
+    channel_handle: u32,
+    out_suite_ptr: *mut u32,
+    out_rekey_epoch_ptr: *mut u32,
+    out_tx_gen_ptr: *mut u64,
+    out_rx_gen_ptr: *mut u64,
+) -> i32 {
+    run_ffi(|| {
+        clear_opt_slot(out_suite_ptr);
+        clear_opt_slot(out_rekey_epoch_ptr);
+        clear_opt_slot(out_tx_gen_ptr);
+        clear_opt_slot(out_rx_gen_ptr);
+        if out_suite_ptr.is_null()
+            || out_rekey_epoch_ptr.is_null()
+            || out_tx_gen_ptr.is_null()
+            || out_rx_gen_ptr.is_null()
+        {
+            return Err(CTAI_ERR_NULL_POINTER);
+        }
+        let (suite, rekey_epoch, tx_gen, rx_gen) =
+            with_session_channel_ref(channel_handle, SessionChannelEntry::info)??;
+        write_slot(out_suite_ptr, suite)?;
+        write_slot(out_rekey_epoch_ptr, rekey_epoch)?;
+        write_slot(out_tx_gen_ptr, tx_gen)?;
+        write_slot(out_rx_gen_ptr, rx_gen)?;
+        Ok(())
+    })
+}
+
+/// Zeroizes and frees a `SessionPending` handle. Safe idempotent no-op on `0` or already-freed handles.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn ctai_wasm_session_pending_free(handle: u32) -> i32 {
+    run_ffi(|| {
+        free_session_pending(handle);
+        Ok(())
+    })
+}
+
+/// Zeroizes and frees a `SessionChannel` handle. Safe idempotent no-op on `0` or already-freed handles.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn ctai_wasm_session_channel_free(handle: u32) -> i32 {
+    run_ffi(|| {
+        free_session_channel(handle);
+        Ok(())
+    })
+}
+
+/// Zeroizes and frees a `SessionPendingRekey` handle. Safe idempotent no-op on `0` or already-freed handles.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn ctai_wasm_session_pending_rekey_free(handle: u32) -> i32 {
+    run_ffi(|| {
+        free_session_pending_rekey(handle);
+        Ok(())
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Exported WASM C-ABI Entry Points: 0x07 MerkleBatchSigned
+// ---------------------------------------------------------------------------
+
+/// Signs `1..=65,536` messages (`<= 256 MiB` aggregate leaf bytes) in a single blinded RFC 9162
+/// `0x07 MerkleBatchSigned` batch using a cached prepared signing key handle (`signer_key_handle`).
+///
+/// # Safety
+/// `msg_ptrs_ptr` and `msg_lens_ptr` must each point to `msg_count` readable `usize` entries,
+/// every non-zero-length message slice `(msg_ptrs[i], msg_lens[i])` and non-null `aad_ptr` must
+/// be readable for its declared length, and `out_batch_handle_ptr` must be a writable `u32` slot.
+#[allow(unsafe_code, clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ctai_wasm_merkle_sign_batch_prepared(
+    suite_id: u16,
+    preset: u32,
+    min_epoch: u32,
+    req_sig: u8,
+    signer_key_handle: u32,
+    msg_ptrs_ptr: *const usize,
+    msg_lens_ptr: *const usize,
+    msg_count: usize,
+    aad_ptr: *const u8,
+    aad_len: usize,
+    out_batch_handle_ptr: *mut u32,
+) -> i32 {
+    run_ffi(|| {
+        clear_opt_slot(out_batch_handle_ptr);
+        if out_batch_handle_ptr.is_null() {
+            return Err(CTAI_ERR_NULL_POINTER);
+        }
+        let policy = build_policy(preset, min_epoch, req_sig)?;
+        let msgs = read_merkle_messages(msg_ptrs_ptr, msg_lens_ptr, msg_count)?;
+        let aad = read_slice(aad_ptr, aad_len)?;
+        let batch = with_sig_key(signer_key_handle, |sig_key| {
+            merkle_sign_prepared_state(suite_id, sig_key, &msgs, aad, &policy)
+        })??;
+        let handle = insert_merkle_batch(batch)?;
+        if let Err(code) = write_slot(out_batch_handle_ptr, handle) {
+            free_merkle_batch(handle);
+            clear_opt_slot(out_batch_handle_ptr);
+            return Err(code);
+        }
+        Ok(())
+    })
+}
+
+/// Copies the canonical signed `0x07 MerkleBatchSigned` wire header from `batch_handle` into a
+/// newly allocated WASM output buffer (`(*out_ptr_ptr, *out_len_ptr)`).
+///
+/// # Safety
+/// `out_ptr_ptr` and `out_len_ptr` must be writable `usize` slots.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ctai_wasm_merkle_batch_header(
+    batch_handle: u32,
+    out_ptr_ptr: *mut usize,
+    out_len_ptr: *mut usize,
+) -> i32 {
+    run_ffi(|| {
+        clear_out_slots(out_ptr_ptr, out_len_ptr);
+        require_out_slots(out_ptr_ptr, out_len_ptr)?;
+        let batch = get_merkle_batch(batch_handle)?;
+        write_out_vec(batch.header_wire().to_vec(), out_ptr_ptr, out_len_ptr)
+    })
+}
+
+/// Writes the leaf count (`1..=65,536`) of `batch_handle` to `*out_count_ptr`.
+///
+/// # Safety
+/// `out_count_ptr` must be a writable `u32` slot.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ctai_wasm_merkle_batch_leaf_count(
+    batch_handle: u32,
+    out_count_ptr: *mut u32,
+) -> i32 {
+    run_ffi(|| {
+        clear_opt_slot(out_count_ptr);
+        if out_count_ptr.is_null() {
+            return Err(CTAI_ERR_NULL_POINTER);
+        }
+        let batch = get_merkle_batch(batch_handle)?;
+        write_slot(out_count_ptr, batch.leaf_count())
+    })
+}
+
+/// Extracts and serializes the compact blinded inclusion proof for `leaf_index` from `batch_handle`.
+///
+/// # Safety
+/// `out_ptr_ptr` and `out_len_ptr` must be writable `usize` slots.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ctai_wasm_merkle_batch_extract_proof(
+    batch_handle: u32,
+    leaf_index: u32,
+    out_ptr_ptr: *mut usize,
+    out_len_ptr: *mut usize,
+) -> i32 {
+    run_ffi(|| {
+        clear_out_slots(out_ptr_ptr, out_len_ptr);
+        require_out_slots(out_ptr_ptr, out_len_ptr)?;
+        let batch = get_merkle_batch(batch_handle)?;
+        let proof_wire = batch.extract_proof_wire(leaf_index as usize)?;
+        write_out_zeroizing(proof_wire, out_ptr_ptr, out_len_ptr)
+    })
+}
+
+/// Authenticates a `0x07 MerkleBatchSigned` header ONCE against `sender_vk`, writing a reusable
+/// `MerkleVerifiedRoot` handle to `*out_root_handle_ptr`.
+///
+/// # Safety
+/// Non-null input pointers must be readable for their declared lengths, and `out_root_handle_ptr`
+/// must be a writable `u32` slot.
+#[allow(unsafe_code, clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ctai_wasm_merkle_verify_header(
+    suite_id: u16,
+    preset: u32,
+    min_epoch: u32,
+    req_sig: u8,
+    sender_vk_ptr: *const u8,
+    sender_vk_len: usize,
+    header_ptr: *const u8,
+    header_len: usize,
+    aad_ptr: *const u8,
+    aad_len: usize,
+    out_root_handle_ptr: *mut u32,
+) -> i32 {
+    run_ffi(|| {
+        clear_opt_slot(out_root_handle_ptr);
+        if out_root_handle_ptr.is_null() {
+            return Err(CTAI_ERR_NULL_POINTER);
+        }
+        let policy = build_policy(preset, min_epoch, req_sig)?;
+        if sender_vk_ptr.is_null() {
+            return Err(CTAI_ERR_NULL_POINTER);
+        }
+        let sender_vk = read_slice(sender_vk_ptr, sender_vk_len)?;
+        let header = read_slice(header_ptr, header_len)?;
+        let aad = read_slice(aad_ptr, aad_len)?;
+        let root = merkle_verify_header_state(suite_id, sender_vk, header, aad, &policy)?;
+        let handle = insert_merkle_root(root)?;
+        if let Err(code) = write_slot(out_root_handle_ptr, handle) {
+            free_merkle_root(handle);
+            clear_opt_slot(out_root_handle_ptr);
+            return Err(code);
+        }
+        Ok(())
+    })
+}
+
+/// Verifies a single item's blinded RFC 9162 inclusion proof against a verified `MerkleVerifiedRoot`
+/// handle in `$O(\log_2 N)$` time without re-verifying the Dual-PQC signature.
+///
+/// # Safety
+/// Non-null `msg_ptr` and `proof_ptr` must be readable for their declared lengths.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ctai_wasm_merkle_verify_item_proof(
+    root_handle: u32,
+    msg_ptr: *const u8,
+    msg_len: usize,
+    proof_ptr: *const u8,
+    proof_len: usize,
+) -> i32 {
+    run_ffi(|| {
+        let msg = read_slice(msg_ptr, msg_len)?;
+        let proof_bytes = read_slice(proof_ptr, proof_len)?;
+        let root = get_merkle_root(root_handle)?;
+        let proof = MerkleInclusionProof::from_bytes(proof_bytes).map_err(error_to_code)?;
+        root.verify_item_proof(msg, &proof)
+    })
+}
+
+/// Zeroizes and frees a `MerkleBatch` handle. Safe idempotent no-op on `0` or already-freed handles.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn ctai_wasm_merkle_batch_free(handle: u32) -> i32 {
+    run_ffi(|| {
+        free_merkle_batch(handle);
+        Ok(())
+    })
+}
+
+/// Frees a `MerkleVerifiedRoot` handle. Safe idempotent no-op on `0` or already-freed handles.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn ctai_wasm_merkle_verified_root_free(handle: u32) -> i32 {
+    run_ffi(|| {
+        free_merkle_root(handle);
         Ok(())
     })
 }
@@ -5484,6 +7413,887 @@ mod tests {
 
             ctai_wasm_kem_key_free(kem_handle);
             ctai_wasm_sig_key_free(sig_handle);
+        }
+    }
+
+    fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+
+    #[test]
+    fn wasm_session_and_merkle_handles_implement_zeroize_on_drop() {
+        assert_zeroize_on_drop::<SessionPendingEntry>();
+        assert_zeroize_on_drop::<SessionChannelEntry>();
+        assert_zeroize_on_drop::<SessionPendingRekeyEntry>();
+        assert_zeroize_on_drop::<MerkleBatchState>();
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn wasm_session_channel_lifecycle_overlap_buffer_too_small_rekey_and_errors() {
+        for (suite_id, policy_preset) in [(0x0102u16, 0u32), (0x0114u16, 5u32), (0x0201u16, 2u32)] {
+            let mut resp_seed = [0u8; 64];
+            let mut resp_ek_ptr = 0usize;
+            let mut resp_ek_len = 0usize;
+            // SAFETY: Stack buffers and output slots are valid.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_kem_keygen(
+                        suite_id,
+                        3,
+                        resp_seed.as_mut_ptr(),
+                        &mut resp_ek_ptr,
+                        &mut resp_ek_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Valid buffer returned by `ctai_wasm_kem_keygen`.
+            let resp_ek = unsafe { take_buf(resp_ek_ptr, resp_ek_len) };
+
+            let mut resp_dk_handle = 0u32;
+            // SAFETY: Seed pointer and handle slot are valid.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_kem_key_expand_cached_matrix_a(
+                        suite_id,
+                        resp_seed.as_ptr(),
+                        3,
+                        &mut resp_dk_handle,
+                    )
+                },
+                CTAI_OK
+            );
+            assert_ne!(resp_dk_handle, 0);
+
+            let aad = b"session-aad-v3";
+
+            // req_sig = 1 fails closed with POLICY_VIOLATION
+            let mut bad_pending = 99u32;
+            let mut bad_ptr = 99usize;
+            let mut bad_len = 99usize;
+            // SAFETY: Valid pointers and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_session_initiate(
+                        suite_id,
+                        policy_preset,
+                        3,
+                        1,
+                        resp_ek.as_ptr(),
+                        resp_ek.len(),
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut bad_pending,
+                        &mut bad_ptr,
+                        &mut bad_len,
+                    )
+                },
+                CTAI_ERR_POLICY_VIOLATION
+            );
+            assert_eq!((bad_pending, bad_ptr, bad_len), (0, 0, 0));
+
+            // Flight 1: initiate
+            let mut pending_h = 0u32;
+            let mut ch_ptr = 0usize;
+            let mut ch_len = 0usize;
+            // SAFETY: Valid slices and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_session_initiate(
+                        suite_id,
+                        policy_preset,
+                        3,
+                        0,
+                        resp_ek.as_ptr(),
+                        resp_ek.len(),
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut pending_h,
+                        &mut ch_ptr,
+                        &mut ch_len,
+                    )
+                },
+                CTAI_OK
+            );
+            assert_ne!(pending_h, 0);
+            // SAFETY: Valid buffer returned by `ctai_wasm_session_initiate`.
+            let client_hello = unsafe { take_buf(ch_ptr, ch_len) };
+
+            // Suite mismatch on accept_expanded must fail cleanly with INVALID_ARGUMENT
+            let wrong_suite = if suite_id == 0x0201 { 0x0102 } else { 0x0201 };
+            let mut bad_ch = 77u32;
+            let mut bad_sh_ptr = 77usize;
+            let mut bad_sh_len = 77usize;
+            // SAFETY: Valid slices and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_session_accept_expanded(
+                        wrong_suite,
+                        policy_preset,
+                        3,
+                        0,
+                        resp_dk_handle,
+                        client_hello.as_ptr(),
+                        client_hello.len(),
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut bad_ch,
+                        &mut bad_sh_ptr,
+                        &mut bad_sh_len,
+                    )
+                },
+                CTAI_ERR_INVALID_ARGUMENT
+            );
+            assert_eq!((bad_ch, bad_sh_ptr, bad_sh_len), (0, 0, 0));
+
+            // Flight 2: accept_expanded
+            let mut resp_ch = 0u32;
+            let mut sh_ptr = 0usize;
+            let mut sh_len = 0usize;
+            // SAFETY: Valid slices and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_session_accept_expanded(
+                        suite_id,
+                        policy_preset,
+                        3,
+                        0,
+                        resp_dk_handle,
+                        client_hello.as_ptr(),
+                        client_hello.len(),
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut resp_ch,
+                        &mut sh_ptr,
+                        &mut sh_len,
+                    )
+                },
+                CTAI_OK
+            );
+            assert_ne!(resp_ch, 0);
+            // SAFETY: Valid buffer returned by `ctai_wasm_session_accept_expanded`.
+            let server_hello = unsafe { take_buf(sh_ptr, sh_len) };
+            assert_eq!(server_hello.len(), SESSION_SERVER_FINISH_BYTES);
+
+            // Malformed server_hello must leave pending_h intact for subsequent valid finish
+            let mut init_ch = 99u32;
+            // SAFETY: Valid slices and output slot.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_session_finish_initiator(
+                        pending_h,
+                        b"short".as_ptr(),
+                        5,
+                        &mut init_ch,
+                    )
+                },
+                CTAI_ERR_MALFORMED_HEADER
+            );
+            assert_eq!(init_ch, 0);
+
+            // Finish initiator consumes pending_h on CTAI_OK
+            // SAFETY: Valid slices and output slot.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_session_finish_initiator(
+                        pending_h,
+                        server_hello.as_ptr(),
+                        server_hello.len(),
+                        &mut init_ch,
+                    )
+                },
+                CTAI_OK
+            );
+            assert_ne!(init_ch, 0);
+
+            // Consumed pending_h cannot be finished again; freeing it is a safe idempotent no-op
+            let mut dup_ch = 0u32;
+            // SAFETY: Valid slices and output slot.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_session_finish_initiator(
+                        pending_h,
+                        server_hello.as_ptr(),
+                        server_hello.len(),
+                        &mut dup_ch,
+                    )
+                },
+                CTAI_ERR_STREAM_STATE_VIOLATION
+            );
+            assert_eq!(ctai_wasm_session_pending_free(pending_h), CTAI_OK);
+
+            // Check session_info
+            let mut info_suite = 0u32;
+            let mut info_epoch = 99u32;
+            let mut info_tx = 99u64;
+            let mut info_rx = 99u64;
+            // SAFETY: Valid output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_session_info(
+                        init_ch,
+                        &mut info_suite,
+                        &mut info_epoch,
+                        &mut info_tx,
+                        &mut info_rx,
+                    )
+                },
+                CTAI_OK
+            );
+            assert_eq!(info_suite, u32::from(suite_id));
+            assert_eq!(info_epoch, 0);
+            assert_eq!(info_tx, 0);
+            assert_eq!(info_rx, 0);
+
+            // Invalid key phase limits fail without harming channel; valid 64 succeeds
+            assert_eq!(
+                ctai_wasm_session_set_key_phase_limit(init_ch, 63),
+                CTAI_ERR_MALFORMED_HEADER
+            );
+            assert_eq!(
+                ctai_wasm_session_set_key_phase_limit(init_ch, (1u64 << 20) + 1),
+                CTAI_ERR_MALFORMED_HEADER
+            );
+            assert_eq!(ctai_wasm_session_set_key_phase_limit(init_ch, 64), CTAI_OK);
+
+            // Frame wire len + overlap + BUFFER_TOO_SMALL + roundtrip
+            let pt = b"wasm-session-hot-path-frame";
+            let mut wire_len = 0u32;
+            // SAFETY: Valid output slot.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_session_frame_wire_len(init_ch, pt.len() as u32, &mut wire_len)
+                },
+                CTAI_OK
+            );
+            assert!(wire_len as usize > pt.len());
+
+            // Overlap guard on seal_frame_into must NOT clobber input or advance session
+            let mut shared = [0xAAu8; 256];
+            let mut written = 0usize;
+            // SAFETY: Intentionally overlapping buffers to test overlap rejection.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_session_seal_frame_into(
+                        init_ch,
+                        shared.as_ptr(),
+                        32,
+                        shared.as_mut_ptr(),
+                        256,
+                        &mut written,
+                    )
+                },
+                CTAI_ERR_INVALID_ARGUMENT
+            );
+            assert!(shared.iter().all(|&b| b == 0xAA));
+
+            // BUFFER_TOO_SMALL on seal_frame_into reports exact required len without advancing
+            let mut tiny = [0u8; 16];
+            let mut req_len = 0usize;
+            // SAFETY: Disjoint valid buffers.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_session_seal_frame_into(
+                        init_ch,
+                        pt.as_ptr(),
+                        pt.len(),
+                        tiny.as_mut_ptr(),
+                        tiny.len(),
+                        &mut req_len,
+                    )
+                },
+                CTAI_ERR_BUFFER_TOO_SMALL
+            );
+            assert_eq!(req_len, wire_len as usize);
+
+            // Seal properly
+            let mut frame = vec![0u8; wire_len as usize];
+            let mut sealed_len = 0usize;
+            // SAFETY: Disjoint valid buffers.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_session_seal_frame_into(
+                        init_ch,
+                        pt.as_ptr(),
+                        pt.len(),
+                        frame.as_mut_ptr(),
+                        frame.len(),
+                        &mut sealed_len,
+                    )
+                },
+                CTAI_OK
+            );
+            assert_eq!(sealed_len, wire_len as usize);
+
+            // Overlap guard on open_frame_into
+            let mut frame_copy = frame.clone();
+            let mut out_sep = [0x55u8; 128];
+            // SAFETY: `out_written_ptr` intentionally aliases `frame_copy`.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_session_open_frame_into(
+                        resp_ch,
+                        frame_copy.as_ptr(),
+                        frame_copy.len(),
+                        out_sep.as_mut_ptr(),
+                        out_sep.len(),
+                        frame_copy.as_mut_ptr().cast::<usize>(),
+                    )
+                },
+                CTAI_ERR_INVALID_ARGUMENT
+            );
+            assert_eq!(frame_copy, frame);
+            assert!(out_sep.iter().all(|&b| b == 0x55));
+
+            // BUFFER_TOO_SMALL on open_frame_into sets required pt_len without mutating replay window
+            let mut small_pt = [0u8; 4];
+            let mut need_pt = 0usize;
+            // SAFETY: Disjoint valid buffers.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_session_open_frame_into(
+                        resp_ch,
+                        frame.as_ptr(),
+                        frame.len(),
+                        small_pt.as_mut_ptr(),
+                        small_pt.len(),
+                        &mut need_pt,
+                    )
+                },
+                CTAI_ERR_BUFFER_TOO_SMALL
+            );
+            assert_eq!(need_pt, pt.len());
+
+            // Tampered frame fails authentication and wipes output slice without mutating replay window
+            let mut bad_frame = frame.clone();
+            if let Some(last) = bad_frame.last_mut() {
+                *last ^= 0x01;
+            }
+            let mut wipe_check = [0xCCu8; 64];
+            let mut bad_written = 99usize;
+            // SAFETY: Disjoint valid buffers.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_session_open_frame_into(
+                        resp_ch,
+                        bad_frame.as_ptr(),
+                        bad_frame.len(),
+                        wipe_check.as_mut_ptr(),
+                        wipe_check.len(),
+                        &mut bad_written,
+                    )
+                },
+                CTAI_ERR_AUTHENTICATION_FAILED
+            );
+            assert_eq!(bad_written, 0);
+            assert_eq!(
+                wipe_check.get(..pt.len()),
+                Some(vec![0u8; pt.len()].as_slice())
+            );
+
+            // Original valid frame still opens cleanly!
+            let mut opened = vec![0u8; pt.len()];
+            let mut opened_len = 0usize;
+            // SAFETY: Disjoint valid buffers.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_session_open_frame_into(
+                        resp_ch,
+                        frame.as_ptr(),
+                        frame.len(),
+                        opened.as_mut_ptr(),
+                        opened.len(),
+                        &mut opened_len,
+                    )
+                },
+                CTAI_OK
+            );
+            assert_eq!(opened_len, pt.len());
+            assert_eq!(opened.as_slice(), pt);
+
+            // Replay of same frame must fail with STREAM_STATE_VIOLATION
+            // SAFETY: Disjoint valid buffers.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_session_open_frame_into(
+                        resp_ch,
+                        frame.as_ptr(),
+                        frame.len(),
+                        opened.as_mut_ptr(),
+                        opened.len(),
+                        &mut opened_len,
+                    )
+                },
+                CTAI_ERR_STREAM_STATE_VIOLATION
+            );
+
+            // Responder cannot initiate PQ rekey
+            let mut resp_rk = 99u32;
+            let mut resp_rw_ptr = 99usize;
+            let mut resp_rw_len = 99usize;
+            // SAFETY: Valid slices and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_session_initiate_pq_rekey(
+                        resp_ch,
+                        policy_preset,
+                        3,
+                        0,
+                        resp_ek.as_ptr(),
+                        resp_ek.len(),
+                        &mut resp_rk,
+                        &mut resp_rw_ptr,
+                        &mut resp_rw_len,
+                    )
+                },
+                CTAI_ERR_STREAM_STATE_VIOLATION
+            );
+            assert_eq!((resp_rk, resp_rw_ptr, resp_rw_len), (0, 0, 0));
+
+            // Initiator initiates PQ rekey -> cancel -> re-initiate -> apply -> activate
+            let mut rk_h1 = 0u32;
+            let mut rw1_ptr = 0usize;
+            let mut rw1_len = 0usize;
+            // SAFETY: Valid slices and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_session_initiate_pq_rekey(
+                        init_ch,
+                        policy_preset,
+                        3,
+                        0,
+                        resp_ek.as_ptr(),
+                        resp_ek.len(),
+                        &mut rk_h1,
+                        &mut rw1_ptr,
+                        &mut rw1_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Valid buffer returned by `ctai_wasm_session_initiate_pq_rekey`.
+            let _rw1 = unsafe { take_buf(rw1_ptr, rw1_len) };
+            assert_eq!(ctai_wasm_session_cancel_pending_pq_rekey(init_ch), CTAI_OK);
+            assert_eq!(
+                ctai_wasm_session_activate_pq_rekey(init_ch, rk_h1),
+                CTAI_ERR_STREAM_STATE_VIOLATION
+            );
+            assert_eq!(ctai_wasm_session_pending_rekey_free(rk_h1), CTAI_OK);
+
+            let mut rk_h2 = 0u32;
+            let mut rw2_ptr = 0usize;
+            let mut rw2_len = 0usize;
+            // SAFETY: Valid slices and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_session_initiate_pq_rekey(
+                        init_ch,
+                        policy_preset,
+                        3,
+                        0,
+                        resp_ek.as_ptr(),
+                        resp_ek.len(),
+                        &mut rk_h2,
+                        &mut rw2_ptr,
+                        &mut rw2_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Valid buffer returned by `ctai_wasm_session_initiate_pq_rekey`.
+            let rw2 = unsafe { take_buf(rw2_ptr, rw2_len) };
+
+            // Responder applies rekey, initiator activates
+            // SAFETY: Valid slice.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_session_apply_pq_rekey_expanded(
+                        resp_ch,
+                        policy_preset,
+                        3,
+                        0,
+                        resp_dk_handle,
+                        rw2.as_ptr(),
+                        rw2.len(),
+                    )
+                },
+                CTAI_OK
+            );
+            assert_eq!(ctai_wasm_session_activate_pq_rekey(init_ch, rk_h2), CTAI_OK);
+            // Consumed rk_h2 free is idempotent no-op
+            assert_eq!(ctai_wasm_session_pending_rekey_free(rk_h2), CTAI_OK);
+
+            // Verify rekey_epoch == 1 on both sides and post-rekey frame works
+            // SAFETY: Valid output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_session_info(
+                        init_ch,
+                        &mut info_suite,
+                        &mut info_epoch,
+                        &mut info_tx,
+                        &mut info_rx,
+                    )
+                },
+                CTAI_OK
+            );
+            assert_eq!(info_epoch, 1);
+
+            let post_pt = b"post-rekey-epoch-1";
+            let mut post_wire_len = 0u32;
+            // SAFETY: Valid output slot.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_session_frame_wire_len(
+                        init_ch,
+                        post_pt.len() as u32,
+                        &mut post_wire_len,
+                    )
+                },
+                CTAI_OK
+            );
+            let mut post_frame = vec![0u8; post_wire_len as usize];
+            let mut post_written = 0usize;
+            // SAFETY: Disjoint valid buffers.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_session_seal_frame_into(
+                        init_ch,
+                        post_pt.as_ptr(),
+                        post_pt.len(),
+                        post_frame.as_mut_ptr(),
+                        post_frame.len(),
+                        &mut post_written,
+                    )
+                },
+                CTAI_OK
+            );
+            let mut post_open = vec![0u8; post_pt.len()];
+            let mut post_open_len = 0usize;
+            // SAFETY: Disjoint valid buffers.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_session_open_frame_into(
+                        resp_ch,
+                        post_frame.as_ptr(),
+                        post_written,
+                        post_open.as_mut_ptr(),
+                        post_open.len(),
+                        &mut post_open_len,
+                    )
+                },
+                CTAI_OK
+            );
+            assert_eq!(post_open.as_slice(), post_pt);
+
+            assert_eq!(ctai_wasm_session_channel_free(init_ch), CTAI_OK);
+            assert_eq!(ctai_wasm_session_channel_free(init_ch), CTAI_OK);
+            assert_eq!(ctai_wasm_session_channel_free(resp_ch), CTAI_OK);
+            ctai_wasm_kem_key_free(resp_dk_handle);
+
+            // Freed/invalid handle checks
+            assert_eq!(
+                ctai_wasm_session_set_key_phase_limit(init_ch, 64),
+                CTAI_ERR_STREAM_STATE_VIOLATION
+            );
+            assert_eq!(
+                ctai_wasm_session_cancel_pending_pq_rekey(0),
+                CTAI_ERR_STREAM_STATE_VIOLATION
+            );
+            assert_eq!(ctai_wasm_session_channel_free(0), CTAI_OK);
+            assert_eq!(ctai_wasm_session_pending_free(0), CTAI_OK);
+            assert_eq!(ctai_wasm_session_pending_rekey_free(0), CTAI_OK);
+        }
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn wasm_merkle_batch_sign_verify_bounds_and_invalid_handles() {
+        for (suite_id, policy_preset) in [(0x0102u16, 0u32), (0x0201u16, 2u32)] {
+            let mut sig_seed = [0u8; 64];
+            let mut vk_ptr = 0usize;
+            let mut vk_len = 0usize;
+            // SAFETY: Valid stack buffers and slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_sig_keygen(
+                        suite_id,
+                        2,
+                        sig_seed.as_mut_ptr(),
+                        &mut vk_ptr,
+                        &mut vk_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Valid buffer returned by `ctai_wasm_sig_keygen`.
+            let sender_vk = unsafe { take_buf(vk_ptr, vk_len) };
+
+            let mut sig_handle = 0u32;
+            // SAFETY: Valid seed pointer and output handle slot.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_sig_key_prepare(suite_id, sig_seed.as_ptr(), 2, &mut sig_handle)
+                },
+                CTAI_OK
+            );
+            assert_ne!(sig_handle, 0);
+
+            let items: Vec<Vec<u8>> = (0..11)
+                .map(|i| {
+                    if i == 0 {
+                        Vec::new()
+                    } else {
+                        format!("merkle-leaf-{suite_id:#06x}-{i}").into_bytes()
+                    }
+                })
+                .collect();
+            let ptrs: Vec<usize> = items
+                .iter()
+                .map(|m| if m.is_empty() { 0 } else { m.as_ptr() as usize })
+                .collect();
+            let lens: Vec<usize> = items.iter().map(Vec::len).collect();
+            let aad = b"merkle-batch-aad";
+
+            // Bounds checks: 0 count, > 65536 count, > 256 MiB aggregate cap, suite mismatch
+            let mut bad_batch = 99u32;
+            // SAFETY: Pointers valid; count == 0 fails before dereference.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_merkle_sign_batch_prepared(
+                        suite_id,
+                        policy_preset,
+                        2,
+                        0,
+                        sig_handle,
+                        ptrs.as_ptr(),
+                        lens.as_ptr(),
+                        0,
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut bad_batch,
+                    )
+                },
+                CTAI_ERR_MALFORMED_HEADER
+            );
+            assert_eq!(bad_batch, 0);
+
+            // SAFETY: Count > MAX_MERKLE_BATCH_ITEMS fails before dereference.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_merkle_sign_batch_prepared(
+                        suite_id,
+                        policy_preset,
+                        2,
+                        0,
+                        sig_handle,
+                        ptrs.as_ptr(),
+                        lens.as_ptr(),
+                        MAX_MERKLE_BATCH_ITEMS + 1,
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut bad_batch,
+                    )
+                },
+                CTAI_ERR_MALFORMED_HEADER
+            );
+
+            // Aggregate leaf cap (> 256 MiB) rejected before dereferencing leaf slices
+            let huge_ptrs = [0x1000usize, 0x1000usize];
+            let huge_lens = [128 * 1024 * 1024usize, 128 * 1024 * 1024 + 1];
+            // SAFETY: `huge_ptrs`/`huge_lens` have 2 valid entries; aggregate cap trips before `read_slice`.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_merkle_sign_batch_prepared(
+                        suite_id,
+                        policy_preset,
+                        2,
+                        0,
+                        sig_handle,
+                        huge_ptrs.as_ptr(),
+                        huge_lens.as_ptr(),
+                        2,
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut bad_batch,
+                    )
+                },
+                CTAI_ERR_INVALID_ARGUMENT
+            );
+
+            let wrong_suite = if suite_id == 0x0201 { 0x0102 } else { 0x0201 };
+            // SAFETY: Valid descriptor arrays.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_merkle_sign_batch_prepared(
+                        wrong_suite,
+                        policy_preset,
+                        2,
+                        0,
+                        sig_handle,
+                        ptrs.as_ptr(),
+                        lens.as_ptr(),
+                        items.len(),
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut bad_batch,
+                    )
+                },
+                CTAI_ERR_INVALID_ARGUMENT
+            );
+
+            // Sign valid 11-leaf batch
+            let mut batch_h = 0u32;
+            // SAFETY: Valid descriptor arrays and output slot.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_merkle_sign_batch_prepared(
+                        suite_id,
+                        policy_preset,
+                        2,
+                        0,
+                        sig_handle,
+                        ptrs.as_ptr(),
+                        lens.as_ptr(),
+                        items.len(),
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut batch_h,
+                    )
+                },
+                CTAI_OK
+            );
+            assert_ne!(batch_h, 0);
+
+            let mut leaf_count = 0u32;
+            // SAFETY: Valid output slot.
+            assert_eq!(
+                unsafe { ctai_wasm_merkle_batch_leaf_count(batch_h, &mut leaf_count) },
+                CTAI_OK
+            );
+            assert_eq!(leaf_count as usize, items.len());
+
+            let mut hdr_ptr = 0usize;
+            let mut hdr_len = 0usize;
+            // SAFETY: Valid output slots.
+            assert_eq!(
+                unsafe { ctai_wasm_merkle_batch_header(batch_h, &mut hdr_ptr, &mut hdr_len) },
+                CTAI_OK
+            );
+            // SAFETY: Valid buffer returned by `ctai_wasm_merkle_batch_header`.
+            let header = unsafe { take_buf(hdr_ptr, hdr_len) };
+
+            // Out-of-bounds proof index fails with MALFORMED_HEADER
+            let mut oob_ptr = 99usize;
+            let mut oob_len = 99usize;
+            // SAFETY: Valid output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_merkle_batch_extract_proof(
+                        batch_h,
+                        leaf_count,
+                        &mut oob_ptr,
+                        &mut oob_len,
+                    )
+                },
+                CTAI_ERR_MALFORMED_HEADER
+            );
+            assert_eq!((oob_ptr, oob_len), (0, 0));
+
+            // Verify header once -> verify every leaf proof + reject tamper
+            let mut root_h = 0u32;
+            // SAFETY: Valid slices and output slot.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_merkle_verify_header(
+                        suite_id,
+                        policy_preset,
+                        2,
+                        0,
+                        sender_vk.as_ptr(),
+                        sender_vk.len(),
+                        header.as_ptr(),
+                        header.len(),
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut root_h,
+                    )
+                },
+                CTAI_OK
+            );
+            assert_ne!(root_h, 0);
+
+            for (idx, item) in items.iter().enumerate() {
+                let mut p_ptr = 0usize;
+                let mut p_len = 0usize;
+                // SAFETY: Valid output slots.
+                assert_eq!(
+                    unsafe {
+                        ctai_wasm_merkle_batch_extract_proof(
+                            batch_h, idx as u32, &mut p_ptr, &mut p_len,
+                        )
+                    },
+                    CTAI_OK
+                );
+                // SAFETY: Valid buffer returned by `ctai_wasm_merkle_batch_extract_proof`.
+                let proof = unsafe { take_buf(p_ptr, p_len) };
+
+                let item_ptr = if item.is_empty() {
+                    core::ptr::null()
+                } else {
+                    item.as_ptr()
+                };
+                // SAFETY: Valid message and proof slices.
+                assert_eq!(
+                    unsafe {
+                        ctai_wasm_merkle_verify_item_proof(
+                            root_h,
+                            item_ptr,
+                            item.len(),
+                            proof.as_ptr(),
+                            proof.len(),
+                        )
+                    },
+                    CTAI_OK
+                );
+
+                // Tampered message fails closed
+                let bad_msg = b"tampered-item";
+                // SAFETY: Valid message and proof slices.
+                assert_eq!(
+                    unsafe {
+                        ctai_wasm_merkle_verify_item_proof(
+                            root_h,
+                            bad_msg.as_ptr(),
+                            bad_msg.len(),
+                            proof.as_ptr(),
+                            proof.len(),
+                        )
+                    },
+                    CTAI_ERR_AUTHENTICATION_FAILED
+                );
+            }
+
+            // Free handles + verify invalid handle rejection
+            assert_eq!(ctai_wasm_merkle_batch_free(batch_h), CTAI_OK);
+            assert_eq!(ctai_wasm_merkle_batch_free(batch_h), CTAI_OK);
+            assert_eq!(ctai_wasm_merkle_verified_root_free(root_h), CTAI_OK);
+            assert_eq!(ctai_wasm_merkle_verified_root_free(root_h), CTAI_OK);
+            assert_eq!(ctai_wasm_merkle_batch_free(0), CTAI_OK);
+            assert_eq!(ctai_wasm_merkle_verified_root_free(0), CTAI_OK);
+            ctai_wasm_sig_key_free(sig_handle);
+
+            // SAFETY: Valid output slot; `batch_h` is already freed.
+            assert_eq!(
+                unsafe { ctai_wasm_merkle_batch_leaf_count(batch_h, &mut leaf_count) },
+                CTAI_ERR_INVALID_ARGUMENT
+            );
+            // SAFETY: Valid slices; `root_h` is already freed.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_merkle_verify_item_proof(root_h, b"x".as_ptr(), 1, b"y".as_ptr(), 1)
+                },
+                CTAI_ERR_INVALID_ARGUMENT
+            );
         }
     }
 }

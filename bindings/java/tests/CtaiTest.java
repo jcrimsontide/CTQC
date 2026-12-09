@@ -5,14 +5,23 @@ import ai.crimsontide.ctai.EnvelopeType;
 import ai.crimsontide.ctai.ExpandedKemKey;
 import ai.crimsontide.ctai.HeaderInfo;
 import ai.crimsontide.ctai.KemKeypair;
+import ai.crimsontide.ctai.MerkleBatch;
 import ai.crimsontide.ctai.Policy;
 import ai.crimsontide.ctai.PreparedSigKey;
 import ai.crimsontide.ctai.RecipientMode;
+import ai.crimsontide.ctai.SessionAcceptResult;
+import ai.crimsontide.ctai.SessionChannel;
+import ai.crimsontide.ctai.SessionInfo;
+import ai.crimsontide.ctai.SessionInitiateResult;
+import ai.crimsontide.ctai.SessionPending;
+import ai.crimsontide.ctai.SessionPendingRekey;
+import ai.crimsontide.ctai.SessionRekeyResult;
 import ai.crimsontide.ctai.SigKeypair;
 import ai.crimsontide.ctai.Status;
 import ai.crimsontide.ctai.StreamOpener;
 import ai.crimsontide.ctai.StreamSealer;
 import ai.crimsontide.ctai.Suite;
+import ai.crimsontide.ctai.VerifiedMerkleRoot;
 
 import java.io.IOException;
 import java.lang.ref.WeakReference;
@@ -76,6 +85,11 @@ public final class CtaiTest {
         run("openBatchExpanded & verifyBatch defensive snapshot against concurrent List shrinking", () -> testBatchDefensiveSnapshot(ctai));
         run("0x0112/0x0113/0x0114 suites, SOVEREIGN_STREAM_HFT policy, and FrodoKEM cached Matrix A", () -> testTurboAndAegisSuitesAndMatrixACache(ctai));
         run("virtual-thread streaming, scratch isolation, and BUFFER_TOO_SMALL retry", () -> testVirtualThreadStreaming(ctai));
+        run("0x05 SessionChannel across 0x0102/0x0112/0x0113/0x0114(MatrixA)/0x0201, Into buffers, Key Phase", () -> testSessionChannelSuitesIntoAndKeyPhase(ctai));
+        run("0x05 SessionChannel initiator-owned PQ PCS rekey, cancel, responder rejection & lifecycle", () -> testSessionChannelPqRekeyAndLifecycle(ctai));
+        run("0x05 SessionChannel virtual-thread concurrency and StampedLock close race", () -> testSessionChannelVirtualThreadConcurrency(ctai));
+        run("0x07 MerkleBatchSigned (0x0102 & 0x0201, 32 leaves, proof verify, tamper & range checks)", () -> testMerkleBatchSigned(ctai));
+        run("0x07 MerkleBatchSigned defensive List snapshot, concurrent close race & Cleaners", () -> testMerkleDefensiveSnapshotAndLifecycle(ctai));
 
         System.out.println("ALL " + passed + " TEST SUITES PASSED.");
     }
@@ -1850,6 +1864,918 @@ public final class CtaiTest {
                 }
             }
         }
+    }
+
+    private static void testSessionChannelSuitesIntoAndKeyPhase(Ctqc ctai) {
+        // Verify public constants match ctai.h
+        assertEquals(64L, Ctqc.SESSION_KEY_PHASE_MIN, "SESSION_KEY_PHASE_MIN");
+        assertEquals(1_048_576L, Ctqc.SESSION_KEY_PHASE_MAX, "SESSION_KEY_PHASE_MAX");
+        assertEquals(64L, SessionChannel.KEY_PHASE_MIN, "SessionChannel.KEY_PHASE_MIN");
+        assertEquals(1_048_576L, SessionChannel.KEY_PHASE_MAX, "SessionChannel.KEY_PHASE_MAX");
+
+        record SessionCase(Suite suite, Policy policy, boolean cacheMatrixA, String label) {
+        }
+
+        List<SessionCase> cases = List.of(
+                new SessionCase(Suite.SOVEREIGN_MAX_FRODO, Policy.sovereignMax(1, false), true, "0x0102"),
+                new SessionCase(Suite.SOVEREIGN_TURBO_MRAE, Policy.sovereignMax(1, false), true, "0x0112"),
+                new SessionCase(Suite.SOVEREIGN_TURBO_SW_MRAE, Policy.sovereignMax(1, false), true, "0x0113"),
+                new SessionCase(Suite.SOVEREIGN_STREAM_AEGIS, Policy.sovereignStreamHft(1, false), true, "0x0114"),
+                new SessionCase(Suite.INTEROP_XWING, Policy.interopXwing(1, false), false, "0x0201")
+        );
+
+        for (SessionCase sc : cases) {
+            byte[] aad = ("session:aad:" + sc.label()).getBytes(StandardCharsets.UTF_8);
+            try (KemKeypair responder = ctai.kemKeygen(sc.suite(), 1);
+                 ExpandedKemKey responderDk = sc.cacheMatrixA()
+                         ? ctai.expandKemKeyCachedMatrixA(sc.suite(), responder)
+                         : ctai.expandKemKey(sc.suite(), responder)) {
+
+                if (sc.cacheMatrixA()) {
+                    assertTrue(responderDk.hasCachedMatrixA(), sc.label() + " cached Matrix A active");
+                }
+
+                // 0x0114 must be rejected by default Policy.SOVEREIGN_MAX
+                if (sc.suite() == Suite.SOVEREIGN_STREAM_AEGIS) {
+                    assertCtaiStatus(CtaiException.ERR_POLICY_VIOLATION, "0x0114 sessionInitiate blocked by SOVEREIGN_MAX",
+                            () -> ctai.sessionInitiate(sc.suite(), Policy.SOVEREIGN_MAX, responder.ek(), aad));
+                }
+
+                // Policy requiring sender signature must be rejected on 0x05 handshake
+                Policy sigPol = sc.policy().withRequireSenderSignature(true);
+                assertCtaiStatus(CtaiException.ERR_POLICY_VIOLATION, sc.label() + " sessionInitiate rejects requireSenderSignature",
+                        () -> ctai.sessionInitiate(sc.suite(), sigPol, responder.ek(), aad));
+
+                // Handshake AAD mismatch must be caught when initiator authenticates ServerHello
+                SessionInitiateResult badAadInit = ctai.sessionInitiate(sc.suite(), sc.policy(), responder.ek(), aad);
+                try (SessionPending badAadPending = badAadInit.pending()) {
+                    SessionAcceptResult badAadAcc = ctai.sessionAcceptExpanded(
+                            sc.suite(), sc.policy(), responderDk, badAadInit.clientHello(),
+                            "wrong-aad".getBytes(StandardCharsets.UTF_8));
+                    try (SessionChannel badAadServer = badAadAcc.channel()) {
+                        assertTrue(!badAadServer.isClosed(), sc.label() + " responder channel open before close");
+                        assertCtaiStatus(CtaiException.ERR_AUTHENTICATION_FAILED, sc.label() + " finish rejects wrong-AAD ServerHello",
+                                () -> badAadPending.finish(badAadAcc.serverHello()));
+                    }
+                }
+
+                SessionInitiateResult init = ctai.sessionInitiate(sc.suite(), sc.policy(), responder.ek(), aad);
+                try (SessionPending pending = init.pending()) {
+                    // Suite mismatch on accept must fail with ERR_INVALID_ARGUMENT
+                    Suite wrongSuite = sc.suite() == Suite.INTEROP_XWING
+                            ? Suite.SOVEREIGN_MAX_FRODO
+                            : Suite.INTEROP_XWING;
+                    assertCtaiStatus(CtaiException.ERR_INVALID_ARGUMENT, sc.label() + " accept suite mismatch",
+                            () -> ctai.sessionAcceptExpanded(wrongSuite, sc.policy(), responderDk, init.clientHello(), aad));
+
+                    SessionAcceptResult accepted = ctai.sessionAcceptExpanded(
+                            sc.suite(), sc.policy(), responderDk, init.clientHello(), aad);
+                    try (SessionChannel server = accepted.channel();
+                         SessionChannel client = pending.finish(accepted.serverHello())) {
+
+                        // Second finish() on already-consumed SessionPending must return ERR_STREAM_STATE_VIOLATION
+                        assertCtaiStatus(CtaiException.ERR_STREAM_STATE_VIOLATION, sc.label() + " double finish rejected",
+                                () -> pending.finish(accepted.serverHello()));
+
+                        SessionInfo cInfo = client.info();
+                        SessionInfo sInfo = server.info();
+                        assertEquals(sc.suite().code(), cInfo.suiteId(), sc.label() + " client suiteId");
+                        assertEquals(sc.suite(), cInfo.suite(), sc.label() + " client suite()");
+                        assertEquals(0L, cInfo.pqRekeyEpoch(), sc.label() + " client initial pqRekeyEpoch");
+                        assertEquals(0L, cInfo.txPhaseGeneration(), sc.label() + " client initial txPhase");
+                        assertEquals(0L, cInfo.rxPhaseGeneration(), sc.label() + " client initial rxPhase");
+                        assertEquals(cInfo, sInfo, sc.label() + " initial server info matches client info");
+
+                        // Bidirectional sealFrame / openFrame + empty 0-byte payload
+                        byte[] msgC2S = ("c2s-" + sc.label()).getBytes(StandardCharsets.UTF_8);
+                        byte[] msgS2C = ("s2c-" + sc.label()).getBytes(StandardCharsets.UTF_8);
+
+                        byte[] f0 = client.sealFrame(msgC2S);
+                        HeaderInfo fHdr = ctai.inspectHeader(f0);
+                        assertEquals(sc.suite(), fHdr.suite(), sc.label() + " frame header suite");
+                        assertEquals(EnvelopeType.SESSION_CHANNEL, fHdr.envelopeType(), sc.label() + " frame header type");
+                        assertEquals(client.frameWireLen(msgC2S.length), f0.length, sc.label() + " frameWireLen matches");
+                        assertArrayEquals(msgC2S, server.openFrame(f0), sc.label() + " c2s roundtrip");
+
+                        // Replay of f0 must be rejected
+                        assertCtaiStatus(CtaiException.ERR_STREAM_STATE_VIOLATION, sc.label() + " replay rejected",
+                                () -> server.openFrame(f0));
+
+                        byte[] f1 = server.sealFrame(msgS2C);
+                        assertArrayEquals(msgS2C, client.openFrame(f1), sc.label() + " s2c roundtrip");
+
+                        byte[] emptyFrame = client.sealFrame(new byte[0]);
+                        assertEquals(0, server.openFrame(emptyFrame).length, sc.label() + " empty 0-byte frame");
+                    }
+                }
+            }
+        }
+
+        // Detailed sealFrameInto / openFrameInto (offsets, BUFFER_TOO_SMALL, >64 KiB spill, in-place alias, auth wipe)
+        // plus Key Phase rotation at threshold 64 on 0x0114 (AEGIS-256) and 0x0201 (X-Wing)
+        Policy xwingPol = Policy.interopXwing(1, false);
+        byte[] aad = "session:into:keyphase".getBytes(StandardCharsets.UTF_8);
+        try (KemKeypair resp = ctai.kemKeygen(Suite.INTEROP_XWING, 1);
+             ExpandedKemKey respDk = ctai.expandKemKey(Suite.INTEROP_XWING, resp)) {
+
+            SessionInitiateResult init = ctai.sessionInitiate(Suite.INTEROP_XWING, xwingPol, resp.ek(), aad);
+            try (SessionPending pending = init.pending()) {
+                SessionAcceptResult acc = ctai.sessionAcceptExpanded(
+                        Suite.INTEROP_XWING, xwingPol, respDk, init.clientHello(), aad);
+                try (SessionChannel server = acc.channel();
+                     SessionChannel client = pending.finish(acc.serverHello())) {
+
+                    // Negative plaintextLen rejected
+                    assertThrows(IllegalArgumentException.class, "negative frameWireLen throws",
+                            () -> client.frameWireLen(-1));
+
+                    // Out-of-bounds offset/len checks
+                    assertThrows(IndexOutOfBoundsException.class, "sealFrameInto negative offset",
+                            () -> client.sealFrameInto(new byte[]{1}, new byte[128], -1, 16));
+                    assertThrows(IndexOutOfBoundsException.class, "sealFrameInto overflow len",
+                            () -> client.sealFrameInto(new byte[]{1}, new byte[128], 100, 32));
+                    assertThrows(IndexOutOfBoundsException.class, "openFrameInto overflow len",
+                            () -> server.openFrameInto(new byte[]{1}, new byte[16], 8, 16));
+
+                    // 1. sealFrameInto BUFFER_TOO_SMALL probe (0-byte capacity) -> exact requiredLength(), state preserved
+                    byte[] smallPt = "session-into-offset-payload".getBytes(StandardCharsets.UTF_8);
+                    int expectedWireLen = client.frameWireLen(smallPt.length);
+                    long requiredWire;
+                    try {
+                        client.sealFrameInto(smallPt, new byte[0], 0, 0);
+                        throw new AssertionError("Expected BUFFER_TOO_SMALL on sealFrameInto 0-cap probe");
+                    } catch (CtaiException ex) {
+                        assertEquals(CtaiException.ERR_BUFFER_TOO_SMALL, ex.statusCode(), "sealFrameInto probe status");
+                        requiredWire = ex.requiredLength();
+                        assertEquals((long) expectedWireLen, requiredWire, "sealFrameInto requiredLength matches frameWireLen");
+                    }
+
+                    // Write into middle of a buffer with canary guards on both sides
+                    byte[] framedBuf = new byte[16 + expectedWireLen + 16];
+                    Arrays.fill(framedBuf, (byte) 0x5A);
+                    int sealedN = client.sealFrameInto(smallPt, framedBuf, 16, expectedWireLen);
+                    assertEquals(expectedWireLen, sealedN, "sealFrameInto exact offset write count");
+                    for (int i = 0; i < 16; i++) {
+                        assertEquals((byte) 0x5A, framedBuf[i], "sealFrameInto leading canary intact");
+                        assertEquals((byte) 0x5A, framedBuf[16 + expectedWireLen + i], "sealFrameInto trailing canary intact");
+                    }
+                    byte[] wire0 = Arrays.copyOfRange(framedBuf, 16, 16 + sealedN);
+
+                    // 2. openFrameInto BUFFER_TOO_SMALL probe -> exact pt length, replay window unchanged
+                    long requiredPt;
+                    try {
+                        server.openFrameInto(wire0, new byte[4], 0, 4);
+                        throw new AssertionError("Expected BUFFER_TOO_SMALL on openFrameInto undersized");
+                    } catch (CtaiException ex) {
+                        assertEquals(CtaiException.ERR_BUFFER_TOO_SMALL, ex.statusCode(), "openFrameInto probe status");
+                        requiredPt = ex.requiredLength();
+                        assertEquals((long) smallPt.length, requiredPt, "openFrameInto requiredLength == plaintext.length");
+                    }
+
+                    // Tampered frame authentication failure must not corrupt destination buffer canaries
+                    byte[] tamperedWire0 = wire0.clone();
+                    tamperedWire0[tamperedWire0.length - 1] ^= 0x01;
+                    byte[] ptBuf = new byte[12 + smallPt.length + 12];
+                    Arrays.fill(ptBuf, (byte) 0x3C);
+                    assertCtaiStatus(CtaiException.ERR_AUTHENTICATION_FAILED, "openFrameInto tampered frame rejected",
+                            () -> server.openFrameInto(tamperedWire0, ptBuf, 12, smallPt.length));
+                    for (byte b : ptBuf) {
+                        assertEquals((byte) 0x3C, b, "openFrameInto auth failure must not dirty caller outBuf");
+                    }
+
+                    // Retry valid wire0 into offset sub-slice
+                    int openedN = server.openFrameInto(wire0, ptBuf, 12, smallPt.length);
+                    assertEquals(smallPt.length, openedN, "openFrameInto exact written count");
+                    assertArrayEquals(smallPt, Arrays.copyOfRange(ptBuf, 12, 12 + openedN), "openFrameInto exact bytes");
+                    for (int i = 0; i < 12; i++) {
+                        assertEquals((byte) 0x3C, ptBuf[i], "openFrameInto leading canary intact");
+                        assertEquals((byte) 0x3C, ptBuf[12 + smallPt.length + i], "openFrameInto trailing canary intact");
+                    }
+
+                    // 3. Large (> 64 KiB) spill path on both sealFrameInto/openFrameInto AND sealFrame/openFrame
+                    byte[] largePt = new byte[80 * 1024];
+                    for (int i = 0; i < largePt.length; i++) {
+                        largePt[i] = (byte) ((i * 31 + 7) & 0xFF);
+                    }
+                    int largeWireLen = client.frameWireLen(largePt.length);
+                    byte[] largeWire = new byte[largeWireLen];
+                    assertEquals(largeWireLen, client.sealFrameInto(largePt, largeWire), "large sealFrameInto");
+                    byte[] largeOut = new byte[largePt.length];
+                    assertEquals(largePt.length, server.openFrameInto(largeWire, largeOut), "large openFrameInto");
+                    assertArrayEquals(largePt, largeOut, "large >64 KiB roundtrip via Into");
+
+                    byte[] largeWireAlloc = server.sealFrame(largePt);
+                    assertArrayEquals(largePt, client.openFrame(largeWireAlloc), "large >64 KiB roundtrip via openFrame");
+
+                    // 4. In-place aliased openFrameInto (frame == outBuf) works safely
+                    byte[] aliasPt = "in-place-session-open".getBytes(StandardCharsets.UTF_8);
+                    byte[] aliasFrame = client.sealFrame(aliasPt);
+                    int aliasN = server.openFrameInto(aliasFrame, aliasFrame, 0, aliasFrame.length);
+                    assertArrayEquals(aliasPt, Arrays.copyOf(aliasFrame, aliasN), "openFrameInto aliased in-place");
+
+                    // 5. Key Phase rotation bounds and active ratchet at threshold = 64
+                    assertCtaiStatus(CtaiException.ERR_INVALID_ARGUMENT, "keyPhaseLimit < 64 rejected",
+                            () -> client.setKeyPhaseLimit(63L));
+                    assertCtaiStatus(CtaiException.ERR_INVALID_ARGUMENT, "keyPhaseLimit == 0 rejected",
+                            () -> client.setKeyPhaseLimit(0L));
+                    assertCtaiStatus(CtaiException.ERR_INVALID_ARGUMENT, "keyPhaseLimit negative rejected",
+                            () -> client.setKeyPhaseLimit(-1L));
+                    assertCtaiStatus(CtaiException.ERR_INVALID_ARGUMENT, "keyPhaseLimit > 1_048_576 rejected",
+                            () -> client.setKeyPhaseLimit(SessionChannel.KEY_PHASE_MAX + 1L));
+
+                    client.setKeyPhaseLimit(SessionChannel.KEY_PHASE_MIN);
+                    server.setKeyPhaseLimit(SessionChannel.KEY_PHASE_MIN);
+                    byte[] reusableWire = new byte[client.frameWireLen(32)];
+                    byte[] reusablePt = new byte[32];
+                    for (int i = 0; i < 70; i++) {
+                        byte[] payload = ("kp-frame-" + i).getBytes(StandardCharsets.UTF_8);
+                        int w = client.sealFrameInto(payload, reusableWire, 0, reusableWire.length);
+                        byte[] frameSlice = Arrays.copyOf(reusableWire, w);
+                        int p = server.openFrameInto(frameSlice, reusablePt, 0, reusablePt.length);
+                        assertArrayEquals(payload, Arrays.copyOf(reusablePt, p), "keyPhase frame " + i);
+                    }
+                    assertTrue(client.info().txPhaseGeneration() >= 1L,
+                            "client txPhaseGeneration incremented after >=64 frames: " + client.info());
+                    assertTrue(server.info().rxPhaseGeneration() >= 1L,
+                            "server rxPhaseGeneration incremented after >=64 frames: " + server.info());
+                }
+            }
+        }
+    }
+
+    private static void testSessionChannelPqRekeyAndLifecycle(Ctqc ctai) {
+        Suite suite = Suite.SOVEREIGN_STREAM_AEGIS;
+        Policy hftPol = Policy.sovereignStreamHft(1, false);
+        byte[] aad = "session:rekey:aegis".getBytes(StandardCharsets.UTF_8);
+
+        try (KemKeypair resp = ctai.kemKeygen(suite, 1);
+             KemKeypair respEpoch2 = ctai.kemKeygen(suite, 2);
+             ExpandedKemKey respDk1 = ctai.expandKemKeyCachedMatrixA(suite, resp);
+             ExpandedKemKey respDk2 = ctai.expandKemKeyCachedMatrixA(suite, respEpoch2);
+             KemKeypair wrongSuiteKp = ctai.kemKeygen(Suite.INTEROP_XWING, 2);
+             ExpandedKemKey wrongSuiteDk = ctai.expandKemKey(Suite.INTEROP_XWING, wrongSuiteKp)) {
+
+            SessionInitiateResult init = ctai.sessionInitiate(suite, hftPol, resp.ek(), aad);
+            try (SessionPending pending = init.pending()) {
+                SessionAcceptResult acc = ctai.sessionAcceptExpanded(suite, hftPol, respDk1, init.clientHello(), aad);
+                try (SessionChannel server = acc.channel();
+                     SessionChannel client = pending.finish(acc.serverHello())) {
+
+                    // Pre-rekey traffic
+                    byte[] preMsg = "epoch-0-msg".getBytes(StandardCharsets.UTF_8);
+                    assertArrayEquals(preMsg, server.openFrame(client.sealFrame(preMsg)), "pre-rekey c2s");
+                    assertEquals(0L, client.info().pqRekeyEpoch(), "pre-rekey client epoch 0");
+                    assertEquals(0L, server.info().pqRekeyEpoch(), "pre-rekey server epoch 0");
+
+                    // Responder attempting initiatePqRekey must fail with ERR_STREAM_STATE_VIOLATION
+                    assertCtaiStatus(CtaiException.ERR_STREAM_STATE_VIOLATION, "responder initiatePqRekey rejected",
+                            () -> server.initiatePqRekey(hftPol, respEpoch2.ek()));
+
+                    // Initiator starts PQ rekey #1, double-initiate rejected, then cancels it
+                    SessionRekeyResult firstAttempt = client.initiatePqRekey(hftPol, respEpoch2.ek());
+                    try (SessionPendingRekey cancelledPending = firstAttempt.pendingRekey()) {
+                        assertTrue(!cancelledPending.isClosed(), "cancelledPending open before close");
+                        assertCtaiStatus(CtaiException.ERR_STREAM_STATE_VIOLATION,
+                                "second in-flight initiatePqRekey rejected",
+                                () -> client.initiatePqRekey(hftPol, respEpoch2.ek()));
+
+                        client.cancelPendingPqRekey();
+                        assertEquals(0L, client.info().pqRekeyEpoch(), "epoch remains 0 after cancel");
+                    }
+
+                    // Fresh PQ rekey succeeds after cancel
+                    SessionRekeyResult rekey = client.initiatePqRekey(hftPol, respEpoch2.ek());
+                    try (SessionPendingRekey pendingRekey = rekey.pendingRekey()) {
+                        // Cross-suite ExpandedKemKey rejected on applyPqRekeyExpanded
+                        assertCtaiStatus(CtaiException.ERR_INVALID_ARGUMENT,
+                                "applyPqRekeyExpanded rejects suite-mismatched ExpandedKemKey",
+                                () -> server.applyPqRekeyExpanded(hftPol, wrongSuiteDk, rekey.rekeyWire()));
+
+                        // Responder applies PQ rekey with cached Matrix A key
+                        server.applyPqRekeyExpanded(hftPol, respDk2, rekey.rekeyWire());
+                        assertEquals(1L, server.info().pqRekeyEpoch(), "server advanced to pqRekeyEpoch 1");
+
+                        // Initiator activates pending rekey
+                        client.activatePqRekey(pendingRekey);
+                        assertEquals(1L, client.info().pqRekeyEpoch(), "client advanced to pqRekeyEpoch 1");
+
+                        // Re-activating consumed SessionPendingRekey must fail cleanly; close() remains safe
+                        assertCtaiStatus(CtaiException.ERR_STREAM_STATE_VIOLATION,
+                                "double activatePqRekey rejected",
+                                () -> client.activatePqRekey(pendingRekey));
+                    }
+
+                    // Bidirectional frames under PQ PCS rekey epoch 1
+                    byte[] postC2S = "epoch-1-c2s".getBytes(StandardCharsets.UTF_8);
+                    byte[] postS2C = "epoch-1-s2c".getBytes(StandardCharsets.UTF_8);
+                    assertArrayEquals(postC2S, server.openFrame(client.sealFrame(postC2S)), "post-rekey c2s");
+                    assertArrayEquals(postS2C, client.openFrame(server.sealFrame(postS2C)), "post-rekey s2c");
+
+                    // Closed ExpandedKemKey rejected on applyPqRekeyExpanded with IllegalStateException
+                    ExpandedKemKey closedDk = ctai.expandKemKey(suite, respEpoch2);
+                    closedDk.close();
+                    assertThrows(IllegalStateException.class, "applyPqRekeyExpanded with closed ExpandedKemKey",
+                            () -> server.applyPqRekeyExpanded(hftPol, closedDk, rekey.rekeyWire()));
+                }
+            }
+        }
+
+        // Closed handle lifecycle & Cleaner GC collectibility for SessionPending, SessionChannel, SessionPendingRekey
+        Policy xwingPol = Policy.interopXwing(1, false);
+        try (KemKeypair resp = ctai.kemKeygen(Suite.INTEROP_XWING, 1);
+             ExpandedKemKey respDk = ctai.expandKemKey(Suite.INTEROP_XWING, resp)) {
+
+            SessionInitiateResult initClosed = ctai.sessionInitiate(Suite.INTEROP_XWING, xwingPol, resp.ek(), null);
+            SessionPending closedPending = initClosed.pending();
+            assertTrue(!closedPending.isClosed(), "SessionPending open initially");
+            closedPending.close();
+            closedPending.close(); // idempotent
+            assertTrue(closedPending.isClosed(), "SessionPending closed after close()");
+            assertCtaiStatus(CtaiException.ERR_STREAM_STATE_VIOLATION, "closed SessionPending.finish",
+                    () -> closedPending.finish(new byte[32]));
+
+            SessionInitiateResult init2 = ctai.sessionInitiate(Suite.INTEROP_XWING, xwingPol, resp.ek(), null);
+            try (SessionPending p2 = init2.pending()) {
+                SessionAcceptResult acc2 = ctai.sessionAcceptExpanded(Suite.INTEROP_XWING, xwingPol, respDk, init2.clientHello(), null);
+                SessionChannel closedChan = acc2.channel();
+                try (SessionChannel liveClient = p2.finish(acc2.serverHello())) {
+                    SessionRekeyResult rk = liveClient.initiatePqRekey(xwingPol, resp.ek());
+                    SessionPendingRekey closedRk = rk.pendingRekey();
+                    closedRk.close();
+                    closedRk.close(); // idempotent
+                    assertTrue(closedRk.isClosed(), "SessionPendingRekey closed");
+                    assertCtaiStatus(CtaiException.ERR_STREAM_STATE_VIOLATION, "activate closed SessionPendingRekey",
+                            () -> liveClient.activatePqRekey(closedRk));
+
+                    closedChan.close();
+                    closedChan.close(); // idempotent
+                    assertTrue(closedChan.isClosed(), "SessionChannel closed");
+                    assertCtaiStatus(CtaiException.ERR_STREAM_STATE_VIOLATION, "closed channel sealFrame",
+                            () -> closedChan.sealFrame(new byte[]{1}));
+                    assertCtaiStatus(CtaiException.ERR_STREAM_STATE_VIOLATION, "closed channel openFrame",
+                            () -> closedChan.openFrame(new byte[]{1}));
+                    assertCtaiStatus(CtaiException.ERR_STREAM_STATE_VIOLATION, "closed channel info",
+                            closedChan::info);
+                    assertCtaiStatus(CtaiException.ERR_STREAM_STATE_VIOLATION, "closed channel frameWireLen",
+                            () -> closedChan.frameWireLen(16));
+                    assertCtaiStatus(CtaiException.ERR_STREAM_STATE_VIOLATION, "closed channel setKeyPhaseLimit",
+                            () -> closedChan.setKeyPhaseLimit(64L));
+                    assertCtaiStatus(CtaiException.ERR_STREAM_STATE_VIOLATION, "closed channel cancelPendingPqRekey",
+                            closedChan::cancelPendingPqRekey);
+                }
+            }
+
+            // Unclosed handles must be GC-collectible via Cleaner
+            WeakReference<?>[] unclosedRefs = createUnclosedSessionHandleRefs(ctai, xwingPol, resp.ek(), respDk);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (System.nanoTime() < deadline) {
+                System.gc();
+                if (unclosedRefs[0].get() == null && unclosedRefs[1].get() == null && unclosedRefs[2].get() == null) {
+                    break;
+                }
+                try {
+                    Thread.sleep(20);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            assertTrue(unclosedRefs[0].get() == null, "Unclosed SessionPending must be GC-collectible");
+            assertTrue(unclosedRefs[1].get() == null, "Unclosed SessionChannel must be GC-collectible");
+            assertTrue(unclosedRefs[2].get() == null, "Unclosed SessionPendingRekey must be GC-collectible");
+        }
+    }
+
+    private static WeakReference<?>[] createUnclosedSessionHandleRefs(
+            Ctqc ctai,
+            Policy xwingPol,
+            byte[] respEk,
+            ExpandedKemKey respDk) {
+        SessionInitiateResult iA = ctai.sessionInitiate(Suite.INTEROP_XWING, xwingPol, respEk, null);
+        SessionAcceptResult aA = ctai.sessionAcceptExpanded(Suite.INTEROP_XWING, xwingPol, respDk, iA.clientHello(), null);
+        try (SessionChannel cA = iA.pending().finish(aA.serverHello())) {
+            SessionRekeyResult rA = cA.initiatePqRekey(xwingPol, respEk);
+            return new WeakReference<?>[]{
+                    new WeakReference<>(iA.pending()),
+                    new WeakReference<>(aA.channel()),
+                    new WeakReference<>(rA.pendingRekey())
+            };
+        }
+    }
+
+    private static void testSessionChannelVirtualThreadConcurrency(Ctqc ctai) {
+        int workers = 12;
+        byte[] aad = "session:vt:conc".getBytes(StandardCharsets.UTF_8);
+        byte[] largePayload = new byte[70 * 1024];
+        for (int i = 0; i < largePayload.length; i++) {
+            largePayload[i] = (byte) ((i * 19 + 5) & 0xFF);
+        }
+
+        try (KemKeypair aegisResp = ctai.kemKeygen(Suite.SOVEREIGN_STREAM_AEGIS, 1);
+             ExpandedKemKey aegisDk = ctai.expandKemKeyCachedMatrixA(Suite.SOVEREIGN_STREAM_AEGIS, aegisResp);
+             KemKeypair xwingResp = ctai.kemKeygen(Suite.INTEROP_XWING, 1);
+             ExpandedKemKey xwingDk = ctai.expandKemKey(Suite.INTEROP_XWING, xwingResp)) {
+
+            // 1. Concurrent virtual-thread independent sessions sharing cached ExpandedKemKeys
+            List<Thread> threads = new ArrayList<>(workers);
+            Throwable[] errors = new Throwable[workers];
+            CountDownLatch startGate = new CountDownLatch(1);
+
+            for (int i = 0; i < workers; i++) {
+                final int id = i;
+                final boolean useAegis = (id % 2 == 0);
+                Thread vt = Thread.ofVirtual().name("ctai-vt-session-" + id).unstarted(() -> {
+                    try {
+                        startGate.await();
+                        assertTrue(Thread.currentThread().isVirtual(), "must run on virtual thread");
+                        Suite suite = useAegis ? Suite.SOVEREIGN_STREAM_AEGIS : Suite.INTEROP_XWING;
+                        Policy pol = useAegis ? Policy.SOVEREIGN_STREAM_HFT : Policy.INTEROP_XWING;
+                        byte[] ek = useAegis ? aegisResp.ek() : xwingResp.ek();
+                        ExpandedKemKey dk = useAegis ? aegisDk : xwingDk;
+
+                        SessionInitiateResult init = ctai.sessionInitiate(suite, pol, ek, aad);
+                        try (SessionPending pending = init.pending()) {
+                            SessionAcceptResult acc = ctai.sessionAcceptExpanded(suite, pol, dk, init.clientHello(), aad);
+                            try (SessionChannel server = acc.channel();
+                                 SessionChannel client = pending.finish(acc.serverHello())) {
+                                byte[] smallPt = ("vt-session-msg-" + id).getBytes(StandardCharsets.UTF_8);
+                                byte[] wireBuf = new byte[client.frameWireLen(smallPt.length)];
+                                byte[] ptBuf = new byte[smallPt.length];
+                                int n = client.sealFrameInto(smallPt, wireBuf, 0, wireBuf.length);
+                                assertEquals(wireBuf.length, n, "vt sealFrameInto len");
+                                int m = server.openFrameInto(wireBuf, ptBuf, 0, ptBuf.length);
+                                assertEquals(smallPt.length, m, "vt openFrameInto len");
+                                assertArrayEquals(smallPt, ptBuf, "vt small roundtrip");
+
+                                // Exercise >64 KiB spill on virtual thread
+                                byte[] largeWire = server.sealFrame(largePayload);
+                                assertArrayEquals(largePayload, client.openFrame(largeWire), "vt large roundtrip");
+
+                                // Exercise PQ rekey on virtual thread
+                                SessionRekeyResult rk = client.initiatePqRekey(pol, ek);
+                                try (SessionPendingRekey pr = rk.pendingRekey()) {
+                                    server.applyPqRekeyExpanded(pol, dk, rk.rekeyWire());
+                                    client.activatePqRekey(pr);
+                                }
+                                assertEquals(1L, client.info().pqRekeyEpoch(), "vt rekey epoch 1");
+                                byte[] afterRekey = ("vt-post-rekey-" + id).getBytes(StandardCharsets.UTF_8);
+                                assertArrayEquals(afterRekey, server.openFrame(client.sealFrame(afterRekey)),
+                                        "vt post-rekey frame");
+                            }
+                        }
+                    } catch (Throwable t) {
+                        errors[id] = t;
+                    }
+                });
+                threads.add(vt);
+                vt.start();
+            }
+
+            startGate.countDown();
+            for (Thread vt : threads) {
+                try {
+                    vt.join(TimeUnit.SECONDS.toMillis(30));
+                    assertTrue(!vt.isAlive(), "session virtual thread timed out: " + vt.getName());
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError("Interrupted waiting for session virtual threads", e);
+                }
+            }
+            for (int i = 0; i < workers; i++) {
+                if (errors[i] != null) {
+                    throw new AssertionError("Session virtual thread " + i + " failed", errors[i]);
+                }
+            }
+
+            // 2. Concurrent readers/writers + close() StampedLock race on a shared SessionChannel
+            for (int iter = 0; iter < 12; iter++) {
+                SessionInitiateResult init = ctai.sessionInitiate(Suite.INTEROP_XWING, Policy.INTEROP_XWING, xwingResp.ek(), aad);
+                try (SessionPending pending = init.pending()) {
+                    SessionAcceptResult acc = ctai.sessionAcceptExpanded(
+                            Suite.INTEROP_XWING, Policy.INTEROP_XWING, xwingDk, init.clientHello(), aad);
+                    try (SessionChannel server = acc.channel()) {
+                        assertTrue(!server.isClosed(), "server channel open during client close race");
+                        SessionChannel racingClient = pending.finish(acc.serverHello());
+                        CountDownLatch gate = new CountDownLatch(1);
+                        Throwable[] raceErrs = new Throwable[4];
+                        List<Thread> racers = List.of(
+                                Thread.ofVirtual().unstarted(() -> {
+                                    try {
+                                        gate.await();
+                                        racingClient.info();
+                                    } catch (CtaiException ex) {
+                                        if (ex.statusCode() != CtaiException.ERR_STREAM_STATE_VIOLATION) {
+                                            raceErrs[0] = ex;
+                                        }
+                                    } catch (Throwable t) {
+                                        raceErrs[0] = t;
+                                    }
+                                }),
+                                Thread.ofVirtual().unstarted(() -> {
+                                    try {
+                                        gate.await();
+                                        racingClient.frameWireLen(64);
+                                    } catch (CtaiException ex) {
+                                        if (ex.statusCode() != CtaiException.ERR_STREAM_STATE_VIOLATION) {
+                                            raceErrs[1] = ex;
+                                        }
+                                    } catch (Throwable t) {
+                                        raceErrs[1] = t;
+                                    }
+                                }),
+                                Thread.ofVirtual().unstarted(() -> {
+                                    try {
+                                        gate.await();
+                                        racingClient.sealFrame("race".getBytes(StandardCharsets.UTF_8));
+                                    } catch (CtaiException ex) {
+                                        if (ex.statusCode() != CtaiException.ERR_STREAM_STATE_VIOLATION) {
+                                            raceErrs[2] = ex;
+                                        }
+                                    } catch (Throwable t) {
+                                        raceErrs[2] = t;
+                                    }
+                                }),
+                                Thread.ofVirtual().unstarted(() -> {
+                                    try {
+                                        gate.await();
+                                        racingClient.close();
+                                    } catch (Throwable t) {
+                                        raceErrs[3] = t;
+                                    }
+                                })
+                        );
+                        for (Thread t : racers) {
+                            t.start();
+                        }
+                        gate.countDown();
+                        for (Thread t : racers) {
+                            try {
+                                t.join(TimeUnit.SECONDS.toMillis(10));
+                                assertTrue(!t.isAlive(), "race virtual thread timed out");
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                throw new AssertionError("Interrupted waiting for race threads", e);
+                            }
+                        }
+                        for (int k = 0; k < raceErrs.length; k++) {
+                            if (raceErrs[k] != null) {
+                                throw new AssertionError("SessionChannel StampedLock close race failed at slot " + k,
+                                        raceErrs[k]);
+                            }
+                        }
+                        assertTrue(racingClient.isClosed(), "racingClient must be closed");
+                    }
+                }
+            }
+        }
+    }
+
+    private static void testMerkleBatchSigned(Ctqc ctai) {
+        assertEquals(65_536, Ctqc.MAX_MERKLE_BATCH_LEAVES, "MAX_MERKLE_BATCH_LEAVES");
+        assertEquals(256 * 1024 * 1024, Ctqc.MAX_MERKLE_AGGREGATE_BYTES, "MAX_MERKLE_AGGREGATE_BYTES");
+        assertEquals(65_536, MerkleBatch.MAX_LEAVES, "MerkleBatch.MAX_LEAVES");
+        assertEquals(256 * 1024 * 1024, MerkleBatch.MAX_AGGREGATE_BYTES, "MerkleBatch.MAX_AGGREGATE_BYTES");
+
+        record MerkleCase(Suite suite, Policy policy, String label) {
+        }
+
+        List<MerkleCase> cases = List.of(
+                new MerkleCase(Suite.SOVEREIGN_MAX_FRODO, Policy.sovereignMax(2, false), "0x0102"),
+                new MerkleCase(Suite.INTEROP_XWING, Policy.interopXwing(2, false), "0x0201")
+        );
+
+        for (MerkleCase mc : cases) {
+            byte[] aad = ("merkle:aad:" + mc.label()).getBytes(StandardCharsets.UTF_8);
+            int leafCount = 32;
+            List<byte[]> messages = new ArrayList<>(leafCount);
+            messages.add(new byte[0]); // Leaf 0: empty 0-byte message
+            for (int i = 1; i < leafCount; i++) {
+                messages.add(("merkle-" + mc.label() + "-leaf-" + i).getBytes(StandardCharsets.UTF_8));
+            }
+
+            try (SigKeypair signer = ctai.sigKeygen(mc.suite(), 2);
+                 SigKeypair eve = ctai.sigKeygen(mc.suite(), 2);
+                 PreparedSigKey prepSigner = ctai.prepareSigKey(mc.suite(), signer)) {
+
+                // Suite mismatch between suite argument and PreparedSigKey rejected
+                Suite otherSuite = mc.suite() == Suite.INTEROP_XWING
+                        ? Suite.SOVEREIGN_MAX_FRODO
+                        : Suite.INTEROP_XWING;
+                assertCtaiStatus(CtaiException.ERR_INVALID_ARGUMENT, mc.label() + " suite mismatch",
+                        () -> ctai.merkleSignBatchPrepared(otherSuite, mc.policy(), prepSigner, messages, aad));
+
+                // Empty batch and null leaf validation
+                assertCtaiStatus(CtaiException.ERR_INVALID_ARGUMENT, mc.label() + " empty messages rejected",
+                        () -> ctai.merkleSignBatchPrepared(mc.suite(), mc.policy(), prepSigner, List.of(), aad));
+                assertThrows(NullPointerException.class, mc.label() + " null leaf rejected",
+                        () -> ctai.merkleSignBatchPrepared(mc.suite(), mc.policy(), prepSigner,
+                                Arrays.asList(messages.get(0), null), aad));
+
+                try (MerkleBatch batch = ctai.merkleSignBatchPrepared(mc.suite(), mc.policy(), prepSigner, messages, aad)) {
+                    assertEquals(leafCount, batch.leafCount(), mc.label() + " leafCount == 32");
+                    byte[] headerWire = batch.headerWire();
+                    HeaderInfo hdr = ctai.inspectHeader(headerWire);
+                    assertEquals(mc.suite(), hdr.suite(), mc.label() + " Merkle header suite");
+                    assertEquals(EnvelopeType.MERKLE_BATCH_SIGNED, hdr.envelopeType(), mc.label() + " Merkle header type");
+                    assertEquals(2, hdr.keyEpoch(), mc.label() + " Merkle header epoch");
+
+                    // Out-of-range leaf indices rejected with ERR_INVALID_ARGUMENT
+                    assertCtaiStatus(CtaiException.ERR_INVALID_ARGUMENT, mc.label() + " extractProof(-1)",
+                            () -> batch.extractProof(-1));
+                    assertCtaiStatus(CtaiException.ERR_INVALID_ARGUMENT, mc.label() + " extractProof(leafCount)",
+                            () -> batch.extractProof(leafCount));
+                    assertCtaiStatus(CtaiException.ERR_INVALID_ARGUMENT, mc.label() + " extractProof(999)",
+                            () -> batch.extractProof(999));
+
+                    // Wrong AAD, wrong VK, and tampered header rejected on merkleVerifyHeader
+                    assertCtaiStatus(CtaiException.ERR_AUTHENTICATION_FAILED, mc.label() + " wrong AAD",
+                            () -> ctai.merkleVerifyHeader(mc.suite(), mc.policy(), signer.vk(), headerWire,
+                                    "wrong-aad".getBytes(StandardCharsets.UTF_8)));
+                    assertCtaiStatus(CtaiException.ERR_AUTHENTICATION_FAILED, mc.label() + " wrong signer VK",
+                            () -> ctai.merkleVerifyHeader(mc.suite(), mc.policy(), eve.vk(), headerWire, aad));
+
+                    byte[] badHeader = headerWire.clone();
+                    badHeader[badHeader.length - 1] ^= 0x01;
+                    assertCtaiStatus(CtaiException.ERR_AUTHENTICATION_FAILED, mc.label() + " tampered header",
+                            () -> ctai.merkleVerifyHeader(mc.suite(), mc.policy(), signer.vk(), badHeader, aad));
+
+                    try (VerifiedMerkleRoot verifiedRoot = ctai.merkleVerifyHeader(
+                            mc.suite(), mc.policy(), signer.vk(), headerWire, aad)) {
+
+                        byte[][] proofs = new byte[leafCount][];
+                        for (int i = 0; i < leafCount; i++) {
+                            proofs[i] = batch.extractProof(i);
+                            verifiedRoot.verifyItemProof(messages.get(i), proofs[i]);
+                        }
+
+                        // Tampered leaf message rejected
+                        byte[] tamperedMsg = "tampered-leaf-message".getBytes(StandardCharsets.UTF_8);
+                        assertCtaiStatus(CtaiException.ERR_AUTHENTICATION_FAILED, mc.label() + " tampered message",
+                                () -> verifiedRoot.verifyItemProof(tamperedMsg, proofs[5]));
+
+                        // Cross-leaf proof swap rejected
+                        assertCtaiStatus(CtaiException.ERR_AUTHENTICATION_FAILED, mc.label() + " wrong leaf proof",
+                                () -> verifiedRoot.verifyItemProof(messages.get(1), proofs[2]));
+
+                        // Tampered proof byte rejected
+                        byte[] tamperedProof = proofs[10].clone();
+                        tamperedProof[tamperedProof.length - 1] ^= 0x01;
+                        assertCtaiStatus(CtaiException.ERR_AUTHENTICATION_FAILED, mc.label() + " tampered proof",
+                                () -> verifiedRoot.verifyItemProof(messages.get(10), tamperedProof));
+
+                        // Truncated proof wire rejected with ERR_MALFORMED_HEADER
+                        assertCtaiStatus(CtaiException.ERR_MALFORMED_HEADER, mc.label() + " truncated proof",
+                                () -> verifiedRoot.verifyItemProof(messages.get(0), new byte[]{1, 2, 3}));
+                    }
+                }
+            }
+        }
+    }
+
+    private static void testMerkleDefensiveSnapshotAndLifecycle(Ctqc ctai) {
+        final class ShrinkingList extends AbstractList<byte[]> {
+            private final byte[][] items;
+            private final int shrunkSize;
+            private int sizeCalls = 0;
+
+            ShrinkingList(byte[][] items, int shrunkSize) {
+                this.items = items;
+                this.shrunkSize = shrunkSize;
+            }
+
+            @Override
+            public int size() {
+                return sizeCalls++ == 0 ? items.length : shrunkSize;
+            }
+
+            @Override
+            public byte[] get(int index) {
+                int limit = sizeCalls <= 1 ? items.length : shrunkSize;
+                if (index < 0 || index >= limit) {
+                    throw new IndexOutOfBoundsException("index=" + index + ", size=" + limit);
+                }
+                return items[index];
+            }
+        }
+
+        final class SnapshotThenShrinkList extends AbstractList<byte[]> {
+            private final byte[][] items;
+            private final int shrunkSize;
+            private boolean shrunk = false;
+
+            SnapshotThenShrinkList(byte[][] items, int shrunkSize) {
+                this.items = items;
+                this.shrunkSize = shrunkSize;
+            }
+
+            @Override
+            public int size() {
+                if (!shrunk) {
+                    shrunk = true;
+                    return items.length;
+                }
+                return shrunkSize;
+            }
+
+            @Override
+            public byte[] get(int index) {
+                int limit = shrunk ? shrunkSize : items.length;
+                if (index < 0 || index >= limit) {
+                    throw new IndexOutOfBoundsException("index=" + index + ", size=" + limit);
+                }
+                return items[index];
+            }
+
+            @Override
+            public <T> T[] toArray(T[] a) {
+                shrunk = true;
+                return Arrays.asList(items).toArray(a);
+            }
+        }
+
+        Suite suite = Suite.INTEROP_XWING;
+        Policy pol = Policy.interopXwing(1, false);
+        byte[] aad = "merkle:snapshot:aad".getBytes(StandardCharsets.UTF_8);
+
+        byte[] m0 = "merkle-snap-0".getBytes(StandardCharsets.UTF_8);
+        byte[] m1 = "merkle-snap-1".getBytes(StandardCharsets.UTF_8);
+        byte[] m2 = "merkle-snap-2".getBytes(StandardCharsets.UTF_8);
+        byte[] m3 = "merkle-snap-3".getBytes(StandardCharsets.UTF_8);
+
+        try (SigKeypair signer = ctai.sigKeygen(suite, 1);
+             PreparedSigKey prep = ctai.prepareSigKey(suite, signer)) {
+
+            // 1. AbstractList shrinking on subsequent size()/get() calls
+            try (MerkleBatch shrunk = ctai.merkleSignBatchPrepared(
+                    suite, pol, prep, new ShrinkingList(new byte[][]{m0, m1, m2}, 1), aad);
+                 VerifiedMerkleRoot root = ctai.merkleVerifyHeader(suite, pol, signer.vk(), shrunk.headerWire(), aad)) {
+                assertEquals(1, shrunk.leafCount(), "shrinking Merkle list snapshot count == 1");
+                root.verifyItemProof(m0, shrunk.extractProof(0));
+            }
+
+            // 2. Atomic toArray snapshot (CopyOnWriteArrayList semantics)
+            try (MerkleBatch full = ctai.merkleSignBatchPrepared(
+                    suite, pol, prep, new SnapshotThenShrinkList(new byte[][]{m0, m1, m2}, 1), aad);
+                 VerifiedMerkleRoot root = ctai.merkleVerifyHeader(suite, pol, signer.vk(), full.headerWire(), aad)) {
+                assertEquals(3, full.leafCount(), "atomic Merkle snapshot count == 3");
+                root.verifyItemProof(m0, full.extractProof(0));
+                root.verifyItemProof(m1, full.extractProof(1));
+                root.verifyItemProof(m2, full.extractProof(2));
+            }
+
+            // 3. Concurrent CopyOnWriteArrayList mutation stress test
+            CopyOnWriteArrayList<byte[]> liveMsgs = new CopyOnWriteArrayList<>(List.of(m0, m1, m2, m3));
+            AtomicBoolean stop = new AtomicBoolean(false);
+            Thread mutator = new Thread(() -> {
+                while (!stop.get()) {
+                    liveMsgs.remove(m3);
+                    liveMsgs.add(m3);
+                }
+            }, "ctai-merkle-cow-mutator");
+            mutator.start();
+            try {
+                for (int i = 0; i < 16; i++) {
+                    try (MerkleBatch b = ctai.merkleSignBatchPrepared(suite, pol, prep, liveMsgs, aad);
+                         VerifiedMerkleRoot r = ctai.merkleVerifyHeader(suite, pol, signer.vk(), b.headerWire(), aad)) {
+                        int n = b.leafCount();
+                        assertTrue(n >= 3 && n <= 4, "concurrent COW merkle leaf count in [3..4]");
+                        r.verifyItemProof(m0, b.extractProof(0));
+                    }
+                }
+            } finally {
+                stop.set(true);
+                try {
+                    mutator.join(5000);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+
+            // 4. Closed PreparedSigKey, closed MerkleBatch, closed VerifiedMerkleRoot
+            PreparedSigKey closedPrep = ctai.prepareSigKey(suite, signer);
+            closedPrep.close();
+            assertThrows(IllegalStateException.class, "merkleSignBatchPrepared with closed PreparedSigKey",
+                    () -> ctai.merkleSignBatchPrepared(suite, pol, closedPrep, List.of(m0), aad));
+
+            MerkleBatch closedBatch = ctai.merkleSignBatchPrepared(suite, pol, prep, List.of(m0, m1), aad);
+            byte[] headerWire = closedBatch.headerWire();
+            byte[] proof0 = closedBatch.extractProof(0);
+            assertTrue(!closedBatch.isClosed(), "MerkleBatch open initially");
+            closedBatch.close();
+            closedBatch.close(); // idempotent
+            assertTrue(closedBatch.isClosed(), "MerkleBatch closed");
+            assertThrows(IllegalStateException.class, "closed MerkleBatch.headerWire", closedBatch::headerWire);
+            assertThrows(IllegalStateException.class, "closed MerkleBatch.leafCount", closedBatch::leafCount);
+            assertThrows(IllegalStateException.class, "closed MerkleBatch.extractProof",
+                    () -> closedBatch.extractProof(0));
+
+            VerifiedMerkleRoot closedRoot = ctai.merkleVerifyHeader(suite, pol, signer.vk(), headerWire, aad);
+            assertTrue(!closedRoot.isClosed(), "VerifiedMerkleRoot open initially");
+            closedRoot.close();
+            closedRoot.close(); // idempotent
+            assertTrue(closedRoot.isClosed(), "VerifiedMerkleRoot closed");
+            assertThrows(IllegalStateException.class, "closed VerifiedMerkleRoot.verifyItemProof",
+                    () -> closedRoot.verifyItemProof(m0, proof0));
+
+            // 5. Concurrent virtual-thread proof extraction & verification + StampedLock close race
+            for (int iter = 0; iter < 8; iter++) {
+                MerkleBatch raceBatch = ctai.merkleSignBatchPrepared(suite, pol, prep, List.of(m0, m1, m2, m3), aad);
+                byte[] raceHdr = raceBatch.headerWire();
+                byte[] raceProof0 = raceBatch.extractProof(0);
+                VerifiedMerkleRoot raceRoot = ctai.merkleVerifyHeader(suite, pol, signer.vk(), raceHdr, aad);
+                CountDownLatch gate = new CountDownLatch(1);
+                Throwable[] errs = new Throwable[4];
+                List<Thread> racers = List.of(
+                        Thread.ofVirtual().unstarted(() -> {
+                            try {
+                                gate.await();
+                                raceBatch.extractProof(1);
+                            } catch (IllegalStateException ignored) {
+                            } catch (Throwable t) {
+                                errs[0] = t;
+                            }
+                        }),
+                        Thread.ofVirtual().unstarted(() -> {
+                            try {
+                                gate.await();
+                                raceRoot.verifyItemProof(m0, raceProof0);
+                            } catch (IllegalStateException ignored) {
+                            } catch (Throwable t) {
+                                errs[1] = t;
+                            }
+                        }),
+                        Thread.ofVirtual().unstarted(() -> {
+                            try {
+                                gate.await();
+                                raceBatch.close();
+                            } catch (Throwable t) {
+                                errs[2] = t;
+                            }
+                        }),
+                        Thread.ofVirtual().unstarted(() -> {
+                            try {
+                                gate.await();
+                                raceRoot.close();
+                            } catch (Throwable t) {
+                                errs[3] = t;
+                            }
+                        })
+                );
+                for (Thread t : racers) {
+                    t.start();
+                }
+                gate.countDown();
+                for (Thread t : racers) {
+                    try {
+                        t.join(TimeUnit.SECONDS.toMillis(10));
+                        assertTrue(!t.isAlive(), "merkle race virtual thread timed out");
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError("Interrupted waiting for merkle race threads", e);
+                    }
+                }
+                for (int k = 0; k < errs.length; k++) {
+                    if (errs[k] != null) {
+                        throw new AssertionError("Merkle StampedLock close race failed at slot " + k, errs[k]);
+                    }
+                }
+            }
+
+            // 6. Cleaner GC-collectibility for unclosed MerkleBatch & VerifiedMerkleRoot
+            WeakReference<?>[] merkleRefs = createUnclosedMerkleHandleRefs(ctai, suite, pol, prep, signer.vk(), List.of(m0, m1), aad);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (System.nanoTime() < deadline) {
+                System.gc();
+                if (merkleRefs[0].get() == null && merkleRefs[1].get() == null) {
+                    break;
+                }
+                try {
+                    Thread.sleep(20);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            assertTrue(merkleRefs[0].get() == null, "Unclosed MerkleBatch must be GC-collectible");
+            assertTrue(merkleRefs[1].get() == null, "Unclosed VerifiedMerkleRoot must be GC-collectible");
+        }
+    }
+
+    private static WeakReference<?>[] createUnclosedMerkleHandleRefs(
+            Ctqc ctai,
+            Suite suite,
+            Policy pol,
+            PreparedSigKey prep,
+            byte[] senderVk,
+            List<byte[]> messages,
+            byte[] aad) {
+        MerkleBatch b = ctai.merkleSignBatchPrepared(suite, pol, prep, messages, aad);
+        byte[] h = b.headerWire();
+        VerifiedMerkleRoot r = ctai.merkleVerifyHeader(suite, pol, senderVk, h, aad);
+        return new WeakReference<?>[]{
+                new WeakReference<>(b),
+                new WeakReference<>(r)
+        };
     }
 
     private static String normalizedOs() {

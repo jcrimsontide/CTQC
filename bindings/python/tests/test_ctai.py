@@ -26,21 +26,33 @@ from ctqc import (
     InvalidArgumentError,
     InvalidKeyLengthError,
     KeyEpochExpiredError,
+    MAX_MERKLE_AGGREGATE_BYTES,
+    MAX_MERKLE_BATCH_LEAVES,
     MalformedHeaderError,
+    MerkleBatch,
     Policy,
     PolicyPreset,
     PolicyViolationError,
     PreparedSigKey,
     RecipientMode,
     SEED_BYTES,
+    SESSION_KEY_PHASE_MAX,
+    SESSION_KEY_PHASE_MIN,
+    SessionChannel,
+    SessionInfo,
+    SessionPending,
+    SessionPendingRekey,
     StatusCode,
     StreamOpener,
     StreamSealer,
     StreamStateViolationError,
     Suite,
+    VerifiedMerkleRoot,
     expand_kem_key,
     inspect_header,
     kem_keygen,
+    merkle_sign_batch_prepared,
+    merkle_verify_header,
     multi_open,
     multi_open_expanded,
     multi_seal,
@@ -51,6 +63,8 @@ from ctqc import (
     prepare_sig_key,
     seal,
     seal_prepared,
+    session_accept_expanded,
+    session_initiate,
     sig_keygen,
     sign,
     sign_prepared,
@@ -61,13 +75,22 @@ from ctqc import (
 )
 from ctqc._ffi import (
     CTAI_ERR_BUFFER_TOO_SMALL,
+    CTAI_MAX_MERKLE_AGGREGATE_BYTES,
+    CTAI_MAX_MERKLE_BATCH_LEAVES,
+    CTAI_SESSION_KEY_PHASE_MAX,
+    CTAI_SESSION_KEY_PHASE_MIN,
     CArgScope,
     CtaiBuffer,
     CtaiByteSlice,
     CtaiExpandedKemKeyHandle,
     CtaiHeaderInfo,
+    CtaiMerkleBatchHandle,
+    CtaiMerkleVerifiedRootHandle,
     CtaiPolicy,
     CtaiPreparedSigKeyHandle,
+    CtaiSessionChannelHandle,
+    CtaiSessionPendingHandle,
+    CtaiSessionPendingRekeyHandle,
     ExclusiveOutBuffer,
     _WipeableCBuffer,
     _copy_noncontiguous_memoryview,
@@ -2099,6 +2122,745 @@ class TestTurboAndStreamAegisSuites(unittest.TestCase):
                     out = opener.open_chunk(c0) + opener.open_chunk(c1)
                     opener.finish()
                 self.assertEqual(out, b"aegis-frame-0|aegis-frame-1")
+
+
+class TestSessionChannel(unittest.TestCase):
+    def test_session_and_merkle_ffi_signatures_and_constants(self) -> None:
+        self.assertEqual(CTAI_SESSION_KEY_PHASE_MIN, 64)
+        self.assertEqual(CTAI_SESSION_KEY_PHASE_MAX, 1_048_576)
+        self.assertEqual(CTAI_MAX_MERKLE_BATCH_LEAVES, 65_536)
+        self.assertEqual(CTAI_MAX_MERKLE_AGGREGATE_BYTES, 256 * 1024 * 1024)
+        self.assertEqual(SESSION_KEY_PHASE_MIN, 64)
+        self.assertEqual(SESSION_KEY_PHASE_MAX, 1_048_576)
+        self.assertEqual(MAX_MERKLE_BATCH_LEAVES, 65_536)
+        self.assertEqual(MAX_MERKLE_AGGREGATE_BYTES, 256 * 1024 * 1024)
+
+        for handle_cls in (
+            CtaiSessionPendingHandle,
+            CtaiSessionChannelHandle,
+            CtaiSessionPendingRekeyHandle,
+            CtaiMerkleBatchHandle,
+            CtaiMerkleVerifiedRootHandle,
+        ):
+            self.assertTrue(issubclass(handle_cls, ctypes.Structure))
+
+        lib = get_lib()
+        expected_symbols = [
+            "ctai_session_initiate",
+            "ctai_session_accept_expanded",
+            "ctai_session_finish_initiator",
+            "ctai_session_set_key_phase_limit",
+            "ctai_session_frame_wire_len",
+            "ctai_session_seal_frame_into",
+            "ctai_session_open_frame_into",
+            "ctai_session_initiate_pq_rekey",
+            "ctai_session_apply_pq_rekey_expanded",
+            "ctai_session_activate_pq_rekey",
+            "ctai_session_cancel_pending_pq_rekey",
+            "ctai_session_info",
+            "ctai_session_pending_free",
+            "ctai_session_channel_free",
+            "ctai_session_pending_rekey_free",
+            "ctai_merkle_sign_batch_prepared",
+            "ctai_merkle_batch_header",
+            "ctai_merkle_batch_leaf_count",
+            "ctai_merkle_batch_extract_proof",
+            "ctai_merkle_verify_header",
+            "ctai_merkle_verify_item_proof",
+            "ctai_merkle_batch_free",
+            "ctai_merkle_verified_root_free",
+        ]
+        for sym in expected_symbols:
+            fn = getattr(lib, sym)
+            self.assertIsNotNone(fn.argtypes, f"{sym}.argtypes was not configured")
+
+    def test_session_suites_roundtrip_cached_matrix_a_and_policy_gating(self) -> None:
+        suite_cases = [
+            (Suite.SOVEREIGN_MAX_FRODO, Policy.sovereign_max, "0x0102"),
+            (Suite.SOVEREIGN_TURBO_MRAE, Policy.sovereign_max, "0x0112"),
+            (Suite.SOVEREIGN_TURBO_SW_MRAE, Policy.sovereign_max, "0x0113"),
+            (Suite.SOVEREIGN_STREAM_AEGIS, Policy.sovereign_stream_hft, "0x0114"),
+            (Suite.INTEROP_XWING, Policy.interop_xwing, "0x0201"),
+        ]
+        for suite, pol_factory, label in suite_cases:
+            with self.subTest(suite=label):
+                pol = pol_factory(min_key_epoch=2)
+                aad = f"session-aad-{label}".encode("utf-8")
+
+                with kem_keygen(suite=suite, key_epoch=2) as responder_kp, \
+                     ExpandedKemKey.from_keypair(responder_kp, cache_matrix_a=True) as responder_dk:
+                    # 0x0114 must be blocked under default Policy.sovereign_max
+                    if suite == Suite.SOVEREIGN_STREAM_AEGIS:
+                        with self.assertRaises(PolicyViolationError):
+                            SessionChannel.initiate(
+                                responder_kp.ek,
+                                suite_id=suite,
+                                policy=Policy.sovereign_max(min_key_epoch=2),
+                                aad=aad,
+                            )
+
+                    # SessionChannel rejects require_sender_signature=True
+                    sig_pol = pol_factory(min_key_epoch=2, require_sender_signature=True)
+                    with self.assertRaises(PolicyViolationError):
+                        SessionChannel.initiate(
+                            responder_kp.ek,
+                            suite_id=suite,
+                            policy=sig_pol,
+                            aad=aad,
+                        )
+
+                    # Mismatched AAD binds into Flight 2 confirmation and fails finish()
+                    p_wrong_aad, ch_wrong_aad = session_initiate(
+                        responder_kp.ek,
+                        suite_id=suite,
+                        policy=pol,
+                        aad=aad,
+                    )
+                    with p_wrong_aad:
+                        bad_resp_ch, bad_sh = session_accept_expanded(
+                            responder_dk,
+                            ch_wrong_aad,
+                            policy=pol,
+                            aad=b"wrong-aad",
+                        )
+                        bad_resp_ch.close()
+                        with self.assertRaises(AuthenticationFailedError):
+                            p_wrong_aad.finish(bad_sh)
+
+                    # Flight 1 -> Flight 2 -> Finish
+                    pending, client_hello = session_initiate(
+                        responder_kp.ek,
+                        suite_id=suite,
+                        policy=pol,
+                        aad=aad,
+                    )
+                    with pending:
+                        # accept_expanded rejects require_sender_signature=True
+                        with self.assertRaises(PolicyViolationError):
+                            session_accept_expanded(
+                                responder_dk,
+                                client_hello,
+                                policy=sig_pol,
+                                aad=aad,
+                            )
+
+                        # Suite mismatch on accept fails with InvalidArgumentError
+                        other_suite = (
+                            Suite.INTEROP_XWING
+                            if suite != Suite.INTEROP_XWING
+                            else Suite.SOVEREIGN_MAX_FRODO
+                        )
+                        with self.assertRaises(InvalidArgumentError):
+                            SessionChannel.accept_expanded(
+                                responder_dk,
+                                client_hello,
+                                suite_id=other_suite,
+                                policy=Policy.interop_xwing(min_key_epoch=2),
+                                aad=aad,
+                            )
+
+                        responder_ch, server_hello = session_accept_expanded(
+                            responder_dk,
+                            client_hello,
+                            policy=pol,
+                            aad=aad,
+                        )
+                        initiator_ch = pending.finish(server_hello)
+                        self.assertTrue(pending.closed)
+
+                    with initiator_ch, responder_ch:
+                        info_i = initiator_ch.info()
+                        info_r = responder_ch.info()
+                        self.assertIsInstance(info_i, SessionInfo)
+                        self.assertEqual(info_i, info_r)
+                        self.assertEqual(info_i.suite_id, suite)
+                        self.assertEqual(info_i.pq_rekey_epoch, 0)
+                        self.assertEqual(info_i.tx_phase_generation, 0)
+                        self.assertEqual(info_i.rx_phase_generation, 0)
+                        self.assertEqual(initiator_ch.suite_id, suite)
+                        self.assertEqual(initiator_ch.pq_rekey_epoch, 0)
+                        self.assertEqual(initiator_ch.tx_phase_generation, 0)
+                        self.assertEqual(initiator_ch.rx_phase_generation, 0)
+
+                        # Bidirectional frames including empty 0-byte plaintext
+                        for payload in (b"", f"i-to-r-{label}".encode("utf-8")):
+                            frame = initiator_ch.seal_frame(payload)
+                            self.assertEqual(len(frame), initiator_ch.frame_wire_len(len(payload)))
+                            hdr = inspect_header(frame)
+                            self.assertEqual(hdr.suite_id, suite)
+                            self.assertEqual(hdr.envelope_type, EnvelopeType.SESSION_CHANNEL)
+                            self.assertEqual(responder_ch.open_frame(frame), payload)
+                            # Replay rejected
+                            with self.assertRaises(StreamStateViolationError):
+                                responder_ch.open_frame(frame)
+
+                        for payload in (b"", f"r-to-i-{label}".encode("utf-8")):
+                            frame = responder_ch.seal_frame(bytearray(payload))
+                            self.assertEqual(initiator_ch.open_frame(memoryview(frame)), payload)
+
+    def test_session_frame_into_exclusive_buffer_no_provisional_leak_and_buffer_too_small(self) -> None:
+        suite = Suite.INTEROP_XWING
+        pol = Policy.interop_xwing(min_key_epoch=1)
+        aad = b"session:exclusive-into"
+        secret_pt = b"TOP-SECRET-SESSION-FRAME-PLAINTEXT-NO-LEAK!" * 4
+
+        with kem_keygen(suite=suite, key_epoch=1) as bob, \
+             ExpandedKemKey.from_keypair(bob) as bob_dk:
+            pending, ch = SessionChannel.initiate(bob.ek, suite_id=suite, policy=pol, aad=aad)
+            with pending:
+                responder, sh = SessionChannel.accept_expanded(bob_dk, ch, policy=pol, aad=aad)
+                initiator = pending.finish(sh)
+
+            with initiator, responder:
+                expected_wire_len = initiator.frame_wire_len(len(secret_pt))
+                self.assertGreater(expected_wire_len, len(secret_pt))
+
+                # 1. Probe with bytearray(0) and undersized buffer -> BufferTooSmallError with required_length
+                seal_buf = bytearray(0)
+                with self.assertRaises(BufferTooSmallError) as err0:
+                    initiator.seal_frame_into(secret_pt, seal_buf)
+                self.assertEqual(err0.exception.status_code, StatusCode.BUFFER_TOO_SMALL)
+                self.assertEqual(err0.exception.required_len, expected_wire_len)
+                self.assertEqual(err0.exception.required_length, expected_wire_len)
+
+                small_buf = bytearray(expected_wire_len - 1)
+                with self.assertRaises(BufferTooSmallError) as err1:
+                    initiator.seal_frame_into(secret_pt, small_buf)
+                self.assertEqual(err1.exception.required_length, expected_wire_len)
+
+                # Resize in-place inside except confirms zero lingering exports
+                try:
+                    initiator.seal_frame_into(secret_pt, seal_buf)
+                    self.fail("Expected BufferTooSmallError")
+                except BufferTooSmallError as exc:
+                    assert exc.required_length is not None
+                    seal_buf.extend(bytes(exc.required_length - len(seal_buf)))
+
+                # Spy verifies ExclusiveOutBuffer passes private scratch disjoint from caller buffer
+                lib = get_lib()
+                caller_seal_view = (ctypes.c_uint8 * len(seal_buf)).from_buffer(seal_buf)
+                caller_seal_addr = ctypes.addressof(caller_seal_view)
+                del caller_seal_view
+                real_seal_into = lib.ctai_session_seal_frame_into
+                seen_seal_addrs: list[int] = []
+
+                def spy_seal(
+                    handle: object,
+                    pt_ptr: object,
+                    pt_len: int,
+                    out_ptr: object,
+                    out_cap: int,
+                    out_w_ptr: object,
+                ) -> int:
+                    if out_ptr:
+                        seen_seal_addrs.append(ctypes.cast(out_ptr, ctypes.c_void_p).value or 0)
+                    return real_seal_into(handle, pt_ptr, pt_len, out_ptr, out_cap, out_w_ptr)
+
+                with mock.patch.object(lib, "ctai_session_seal_frame_into", side_effect=spy_seal):
+                    written = initiator.seal_frame_into(secret_pt, seal_buf)
+                self.assertEqual(written, expected_wire_len)
+                self.assertEqual(len(seen_seal_addrs), 1)
+                self.assertNotEqual(seen_seal_addrs[0], caller_seal_addr)
+                valid_frame = bytes(seal_buf[:written])
+
+                # 2. open_frame_into with undersized buffer -> BufferTooSmallError, replay window untouched
+                open_buf = bytearray(len(secret_pt) - 1)
+                try:
+                    responder.open_frame_into(valid_frame, open_buf)
+                    self.fail("Expected BufferTooSmallError")
+                except BufferTooSmallError as exc:
+                    self.assertEqual(exc.status_code, StatusCode.BUFFER_TOO_SMALL)
+                    self.assertEqual(exc.required_len, len(secret_pt))
+                    self.assertEqual(exc.required_length, len(secret_pt))
+                    open_buf.extend(bytes(exc.required_length - len(open_buf)))
+
+                # 3. Tampered frame MUST NOT touch caller out_buf (zero provisional plaintext leakage)
+                tampered = bytearray(valid_frame)
+                tampered[-1] ^= 0xFF
+                sentinel = bytearray(b"\xCC" * (len(secret_pt) + 32))
+                sentinel_orig = bytes(sentinel)
+
+                caller_open_view = (ctypes.c_uint8 * len(sentinel)).from_buffer(sentinel)
+                caller_open_addr = ctypes.addressof(caller_open_view)
+                del caller_open_view
+                real_open_into = lib.ctai_session_open_frame_into
+                seen_open_addrs: list[int] = []
+
+                def spy_open(
+                    handle: object,
+                    fr_ptr: object,
+                    fr_len: int,
+                    out_ptr: object,
+                    out_cap: int,
+                    out_w_ptr: object,
+                ) -> int:
+                    if out_ptr:
+                        seen_open_addrs.append(ctypes.cast(out_ptr, ctypes.c_void_p).value or 0)
+                    return real_open_into(handle, fr_ptr, fr_len, out_ptr, out_cap, out_w_ptr)
+
+                with mock.patch.object(lib, "ctai_session_open_frame_into", side_effect=spy_open):
+                    with self.assertRaises(AuthenticationFailedError):
+                        responder.open_frame_into(tampered, sentinel)
+                self.assertEqual(len(seen_open_addrs), 1)
+                self.assertNotEqual(seen_open_addrs[0], caller_open_addr)
+                self.assertEqual(bytes(sentinel), sentinel_orig)
+                self.assertNotIn(b"TOP-SECRET", bytes(sentinel))
+                sentinel.extend(b"")  # Zero lingering buffer exports
+
+                # 4. Valid frame still opens cleanly into resized open_buf
+                opened_n = responder.open_frame_into(valid_frame, open_buf)
+                self.assertEqual(opened_n, len(secret_pt))
+                self.assertEqual(bytes(open_buf[:opened_n]), secret_pt)
+
+                # 5. Empty 0-byte frame opens cleanly into bytearray(0)
+                empty_frame = initiator.seal_frame(b"")
+                self.assertEqual(responder.open_frame_into(empty_frame, bytearray(0)), 0)
+
+                # 6. In-place aliasing (shared bytearray) & invalid out_buf types
+                shared = bytearray(256)
+                shared[:11] = b"alias-frame"
+                n_alias = initiator.seal_frame_into(memoryview(shared)[:11], shared)
+                n_open = responder.open_frame_into(memoryview(shared)[:n_alias], shared)
+                self.assertEqual(n_open, 11)
+                self.assertEqual(bytes(shared[:n_open]), b"alias-frame")
+
+                with self.assertRaises(TypeError):
+                    initiator.seal_frame_into(b"x", b"readonly")  # type: ignore[arg-type]
+                with self.assertRaises(TypeError):
+                    responder.open_frame_into(valid_frame, memoryview(b"readonly"))
+                with self.assertRaises(ValueError):
+                    initiator.seal_frame_into(b"x", memoryview(bytearray(128))[::2])
+
+    def test_session_key_phase_rotation_and_limit_validation(self) -> None:
+        suite = Suite.INTEROP_XWING
+        pol = Policy.interop_xwing(min_key_epoch=1)
+
+        with kem_keygen(suite=suite, key_epoch=1) as bob, \
+             ExpandedKemKey.from_keypair(bob) as bob_dk:
+            pending, ch = SessionChannel.initiate(bob.ek, suite_id=suite, policy=pol)
+            with pending:
+                responder, sh = SessionChannel.accept_expanded(bob_dk, ch, policy=pol)
+                initiator = pending.finish(sh)
+
+            with initiator, responder:
+                # Out-of-range limits rejected cleanly
+                with self.assertRaises(InvalidArgumentError):
+                    initiator.set_key_phase_limit(SESSION_KEY_PHASE_MIN - 1)
+                with self.assertRaises(InvalidArgumentError):
+                    initiator.set_key_phase_limit(SESSION_KEY_PHASE_MAX + 1)
+                with self.assertRaises(InvalidArgumentError):
+                    initiator.set_key_phase_limit(-1)
+                with self.assertRaises(TypeError):
+                    initiator.set_key_phase_limit(True)  # type: ignore[arg-type]
+
+                initiator.set_key_phase_limit(SESSION_KEY_PHASE_MIN)
+                responder.set_key_phase_limit(SESSION_KEY_PHASE_MIN)
+
+                self.assertEqual(initiator.tx_phase_generation, 0)
+                self.assertEqual(responder.rx_phase_generation, 0)
+
+                for i in range(SESSION_KEY_PHASE_MIN + 1):
+                    msg = f"phase-msg-{i}".encode("utf-8")
+                    frame = initiator.seal_frame(msg)
+                    self.assertEqual(responder.open_frame(frame), msg)
+
+                self.assertGreaterEqual(initiator.tx_phase_generation, 1)
+                self.assertEqual(responder.rx_phase_generation, initiator.tx_phase_generation)
+
+                # Reverse direction also rotates cleanly
+                for i in range(SESSION_KEY_PHASE_MIN + 1):
+                    msg = f"rev-phase-{i}".encode("utf-8")
+                    frame = responder.seal_frame(msg)
+                    self.assertEqual(initiator.open_frame(frame), msg)
+
+                self.assertGreaterEqual(responder.tx_phase_generation, 1)
+                self.assertEqual(initiator.rx_phase_generation, responder.tx_phase_generation)
+
+    def test_session_pq_rekey_cancel_activation_and_responder_rejection(self) -> None:
+        suite = Suite.SOVEREIGN_MAX_FRODO
+        pol = Policy.sovereign_max(min_key_epoch=1)
+
+        with kem_keygen(suite=suite, key_epoch=1) as bob, \
+             ExpandedKemKey.from_keypair(bob, cache_matrix_a=True) as bob_dk, \
+             kem_keygen(suite=Suite.INTEROP_XWING, key_epoch=1) as other_bob, \
+             ExpandedKemKey.from_keypair(other_bob) as other_dk:
+            pending, ch = SessionChannel.initiate(bob.ek, suite_id=suite, policy=pol, aad=b"pcs")
+            with pending:
+                responder, sh = SessionChannel.accept_expanded(bob_dk, ch, policy=pol, aad=b"pcs")
+                initiator = pending.finish(sh)
+
+            with initiator, responder:
+                # 1. Responder cannot initiate PQ PCS rekey (initiator-owned)
+                with self.assertRaises(StreamStateViolationError):
+                    responder.initiate_pq_rekey(bob.ek, policy=pol)
+
+                # 2. Initiator initiates single-flight rekey; second concurrent rekey rejected
+                pending_rk1, _wire1 = initiator.initiate_pq_rekey(bob.ek, policy=pol)
+                self.assertIsInstance(pending_rk1, SessionPendingRekey)
+                with pending_rk1:
+                    with self.assertRaises(StreamStateViolationError):
+                        initiator.initiate_pq_rekey(bob.ek, policy=pol)
+
+                    # 3. Cancel pending rekey on initiator -> stale handle rejected on activate
+                    initiator.cancel_pending_pq_rekey()
+                    with self.assertRaises(StreamStateViolationError):
+                        initiator.activate_pq_rekey(pending_rk1)
+                    self.assertTrue(pending_rk1.closed)
+
+                # 4. Fresh rekey after cancel succeeds end-to-end
+                pending_rk2, wire2 = initiator.initiate_pq_rekey(bob.ek, policy=pol)
+                with pending_rk2:
+                    # Suite mismatch on responder apply -> InvalidArgumentError
+                    with self.assertRaises(InvalidArgumentError):
+                        responder.apply_pq_rekey_expanded(other_dk, wire2, policy=pol)
+
+                    # Suite mismatch on activate -> InvalidArgumentError without consuming pending_rk2
+                    other_pol = Policy.interop_xwing(min_key_epoch=1)
+                    other_p, other_ch = SessionChannel.initiate(
+                        other_bob.ek,
+                        suite_id=Suite.INTEROP_XWING,
+                        policy=other_pol,
+                    )
+                    with other_p:
+                        other_resp, other_sh = SessionChannel.accept_expanded(
+                            other_dk,
+                            other_ch,
+                            policy=other_pol,
+                        )
+                        other_init = other_p.finish(other_sh)
+                    with other_init, other_resp:
+                        with self.assertRaises(InvalidArgumentError):
+                            other_init.activate_pq_rekey(pending_rk2)
+                    self.assertFalse(pending_rk2.closed)
+
+                    # Tampered rekey wire fails authentication
+                    bad_wire = bytearray(wire2)
+                    bad_wire[-1] ^= 0x01
+                    with self.assertRaises(AuthenticationFailedError):
+                        responder.apply_pq_rekey_expanded(bob_dk, bad_wire, policy=pol)
+
+                    # Valid apply on responder + atomic activate on initiator
+                    responder.apply_pq_rekey_expanded(bob_dk, wire2, policy=pol)
+                    initiator.activate_pq_rekey(pending_rk2)
+                    self.assertTrue(pending_rk2.closed)
+
+                    # Re-activating consumed pending_rekey raises StreamStateViolationError
+                    with self.assertRaises(StreamStateViolationError):
+                        initiator.activate_pq_rekey(pending_rk2)
+
+                self.assertEqual(initiator.pq_rekey_epoch, 1)
+                self.assertEqual(responder.pq_rekey_epoch, 1)
+
+                # Bidirectional frames work cleanly under PQ rekey epoch 1
+                f1 = initiator.seal_frame(b"post-rekey-i2r")
+                self.assertEqual(responder.open_frame(f1), b"post-rekey-i2r")
+                f2 = responder.seal_frame(b"post-rekey-r2i")
+                self.assertEqual(initiator.open_frame(f2), b"post-rekey-r2i")
+
+    def test_session_lifecycle_errors_and_concurrent_close_safety(self) -> None:
+        suite = Suite.INTEROP_XWING
+        pol = Policy.interop_xwing(min_key_epoch=1)
+
+        with kem_keygen(suite=suite, key_epoch=1) as bob, \
+             ExpandedKemKey.from_keypair(bob) as bob_dk:
+            # Tampered server_hello fails finish() and consumes/closes pending handle
+            p_bad, ch_bad = SessionChannel.initiate(bob.ek, suite_id=suite, policy=pol)
+            with p_bad:
+                r_bad, sh_bad = SessionChannel.accept_expanded(bob_dk, ch_bad, policy=pol)
+                r_bad.close()
+                tampered_sh = bytearray(sh_bad)
+                tampered_sh[-1] ^= 0xFF
+                with self.assertRaises(AuthenticationFailedError):
+                    p_bad.finish(tampered_sh)
+                self.assertTrue(p_bad.closed)
+                with self.assertRaises(StreamStateViolationError):
+                    p_bad.finish(sh_bad)
+
+            # Unfinished pending handle GC __del__ fallback
+            p_gc, _ = SessionChannel.initiate(bob.ek, suite_id=suite, policy=pol)
+            del p_gc
+            gc.collect()
+
+            # Concurrent seal/open/info/close on shared SessionChannel
+            p_conc, ch_conc = SessionChannel.initiate(bob.ek, suite_id=suite, policy=pol)
+            with p_conc:
+                responder, sh_conc = SessionChannel.accept_expanded(bob_dk, ch_conc, policy=pol)
+                initiator = p_conc.finish(sh_conc)
+
+            pre_frames = [initiator.seal_frame(f"pre-{i}".encode("utf-8")) for i in range(12)]
+            barrier = threading.Barrier(7)
+            errors: list[BaseException] = []
+
+            def seal_worker(idx: int) -> None:
+                try:
+                    barrier.wait(timeout=5)
+                    buf = bytearray(256)
+                    for step in range(10):
+                        try:
+                            initiator.seal_frame(f"w{idx}-{step}".encode("utf-8"))
+                            initiator.seal_frame_into(b"into", buf)
+                            _ = initiator.info()
+                        except StreamStateViolationError:
+                            pass
+                except BaseException as exc:  # pragma: no cover
+                    errors.append(exc)
+
+            def open_worker(idx: int) -> None:
+                try:
+                    barrier.wait(timeout=5)
+                    for step in range(len(pre_frames)):
+                        try:
+                            responder.open_frame(pre_frames[(idx + step) % len(pre_frames)])
+                        except StreamStateViolationError:
+                            pass
+                except BaseException as exc:  # pragma: no cover
+                    errors.append(exc)
+
+            def close_worker() -> None:
+                try:
+                    barrier.wait(timeout=5)
+                    initiator.close()
+                    initiator.close()
+                    responder.close()
+                    responder.close()
+                except BaseException as exc:  # pragma: no cover
+                    errors.append(exc)
+
+            threads = [
+                *[threading.Thread(target=seal_worker, args=(i,)) for i in range(3)],
+                *[threading.Thread(target=open_worker, args=(i,)) for i in range(3)],
+                threading.Thread(target=close_worker),
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10)
+                self.assertFalse(t.is_alive())
+            self.assertEqual(errors, [])
+            self.assertTrue(initiator.closed)
+            self.assertTrue(responder.closed)
+            with self.assertRaises(StreamStateViolationError):
+                initiator.seal_frame(b"after-close")
+            with self.assertRaises(StreamStateViolationError):
+                responder.open_frame(pre_frames[0])
+            with self.assertRaises(StreamStateViolationError):
+                initiator.info()
+
+
+class TestMerkleBatchSigned(unittest.TestCase):
+    def test_merkle_batch_32_leaves_sovereign_and_xwing_verify_and_tamper(self) -> None:
+        cases = [
+            (Suite.SOVEREIGN_MAX_FRODO, Policy.sovereign_max, "0x0102"),
+            (Suite.INTEROP_XWING, Policy.interop_xwing, "0x0201"),
+        ]
+        for suite, pol_factory, label in cases:
+            with self.subTest(suite=label):
+                pol = pol_factory(min_key_epoch=3)
+                aad = f"merkle:aad:{label}".encode("utf-8")
+
+                with sig_keygen(suite=suite, key_epoch=3) as alice, \
+                     sig_keygen(suite=suite, key_epoch=3) as eve, \
+                     PreparedSigKey.from_keypair(alice) as alice_prep:
+                    mutable_leaf = bytearray(f"mutable-leaf-{label}".encode("utf-8"))
+                    mutable_snapshot = bytes(mutable_leaf)
+                    strided_backing = bytearray(b"a0b1c2d3e4f5")
+                    strided_mv = memoryview(strided_backing)[::2]  # b"abcdef"
+
+                    expected_messages: list[bytes] = [b"", mutable_snapshot, b"abcdef"] + [
+                        f"leaf-{label}-{i}".encode("utf-8") for i in range(3, 32)
+                    ]
+
+                    def leaf_gen():
+                        yield b""
+                        yield mutable_leaf
+                        yield strided_mv
+                        for i in range(3, 32):
+                            yield f"leaf-{label}-{i}".encode("utf-8")
+
+                    batch = merkle_sign_batch_prepared(
+                        alice_prep,
+                        leaf_gen(),
+                        policy=pol,
+                        aad=aad,
+                    )
+                    # Mutating original caller buffer after sign_prepared must not affect batch
+                    mutable_leaf[:] = b"Z" * len(mutable_leaf)
+                    strided_mv.release()
+
+                    with batch:
+                        self.assertIsInstance(batch, MerkleBatch)
+                        self.assertEqual(batch.leaf_count(), 32)
+                        self.assertEqual(len(batch), 32)
+                        header_wire = batch.header_wire()
+                        hdr = inspect_header(header_wire)
+                        self.assertEqual(hdr.suite_id, suite)
+                        self.assertEqual(hdr.envelope_type, EnvelopeType.MERKLE_BATCH_SIGNED)
+                        self.assertEqual(hdr.key_epoch, 3)
+
+                        # Wrong signer VK, wrong AAD, tampered header rejected
+                        with self.assertRaises(AuthenticationFailedError):
+                            merkle_verify_header(eve.vk, header_wire, suite_id=suite, policy=pol, aad=aad)
+                        with self.assertRaises(AuthenticationFailedError):
+                            merkle_verify_header(
+                                alice.vk,
+                                header_wire,
+                                suite_id=suite,
+                                policy=pol,
+                                aad=b"wrong-aad",
+                            )
+                        tampered_hdr = bytearray(header_wire)
+                        tampered_hdr[-1] ^= 0x01
+                        with self.assertRaises(AuthenticationFailedError):
+                            VerifiedMerkleRoot.verify_header(
+                                alice.vk,
+                                tampered_hdr,
+                                suite_id=suite,
+                                policy=pol,
+                                aad=aad,
+                            )
+
+                        with merkle_verify_header(
+                            alice.vk,
+                            header_wire,
+                            suite_id=suite,
+                            policy=pol,
+                            aad=aad,
+                        ) as verified_root:
+                            self.assertIsInstance(verified_root, VerifiedMerkleRoot)
+                            proofs = [batch.extract_proof(i) for i in range(32)]
+                            for idx, (msg, proof) in enumerate(zip(expected_messages, proofs)):
+                                verified_root.verify_item_proof(msg, proof)
+                                if idx == 1:
+                                    # Mutated message rejected
+                                    with self.assertRaises(AuthenticationFailedError):
+                                        verified_root.verify_item_proof(mutable_leaf, proof)
+
+                            # Swapped proof/message pair rejected
+                            with self.assertRaises(AuthenticationFailedError):
+                                verified_root.verify_item_proof(expected_messages[0], proofs[1])
+
+                            # Tampered proof byte rejected
+                            bad_proof = bytearray(proofs[5])
+                            bad_proof[-1] ^= 0xFF
+                            with self.assertRaises(AuthenticationFailedError):
+                                verified_root.verify_item_proof(expected_messages[5], bad_proof)
+
+    def test_merkle_batch_validation_errors_and_concurrent_close_safety(self) -> None:
+        suite = Suite.INTEROP_XWING
+        pol = Policy.interop_xwing(min_key_epoch=1)
+
+        with sig_keygen(suite=suite, key_epoch=1) as alice, \
+             PreparedSigKey.from_keypair(alice) as alice_prep:
+            # Empty messages -> InvalidArgumentError
+            with self.assertRaises(InvalidArgumentError):
+                MerkleBatch.sign_prepared(alice_prep, [], policy=pol)
+
+            # Passing raw bytes/str directly instead of iterable of buffers -> TypeError
+            with self.assertRaises(TypeError):
+                MerkleBatch.sign_prepared(alice_prep, b"not-a-list", policy=pol)  # type: ignore[arg-type]
+            with self.assertRaises(TypeError):
+                MerkleBatch.sign_prepared(alice_prep, "not-a-list", policy=pol)  # type: ignore[arg-type]
+
+            # Over-limit leaf count stops early with InvalidArgumentError
+            def exploding_leaves():
+                for _ in range(MAX_MERKLE_BATCH_LEAVES + 1):
+                    yield b"x"
+                raise AssertionError("sign_prepared must reject > MAX_MERKLE_BATCH_LEAVES early")
+
+            with self.assertRaises(InvalidArgumentError):
+                MerkleBatch.sign_prepared(alice_prep, exploding_leaves(), policy=pol)
+
+            # Suite mismatch between signer_key and explicit suite_id -> InvalidArgumentError
+            with self.assertRaises(InvalidArgumentError):
+                MerkleBatch.sign_prepared(
+                    alice_prep,
+                    [b"msg"],
+                    suite_id=Suite.SOVEREIGN_MAX_FRODO,
+                    policy=Policy.sovereign_max(),
+                )
+
+            # Invalid signer_key type -> TypeError
+            with self.assertRaises(TypeError):
+                MerkleBatch.sign_prepared(alice, [b"msg"], policy=pol)  # type: ignore[arg-type]
+
+            # Empty sender_vk -> MalformedHeaderError (not NullPointerError)
+            batch = MerkleBatch.sign_prepared(alice_prep, [b"m0", b"m1", b"m2"], policy=pol)
+            hdr = batch.header_wire()
+            with self.assertRaises(MalformedHeaderError):
+                VerifiedMerkleRoot.verify_header(b"", hdr, suite_id=suite, policy=pol)
+
+            # Out-of-range leaf_index -> InvalidArgumentError / TypeError
+            with self.assertRaises(InvalidArgumentError):
+                batch.extract_proof(-1)
+            with self.assertRaises(InvalidArgumentError):
+                batch.extract_proof(3)
+            with self.assertRaises(TypeError):
+                batch.extract_proof(True)  # type: ignore[arg-type]
+
+            # Concurrent extract_proof / verify_item_proof + close()
+            root = VerifiedMerkleRoot.verify_header(alice.vk, hdr, suite_id=suite, policy=pol)
+            p0 = batch.extract_proof(0)
+            barrier = threading.Barrier(5)
+            errors: list[BaseException] = []
+
+            def batch_worker() -> None:
+                try:
+                    barrier.wait(timeout=5)
+                    for _ in range(10):
+                        try:
+                            _ = batch.extract_proof(0)
+                            _ = len(batch)
+                        except RuntimeError:
+                            pass
+                except BaseException as exc:  # pragma: no cover
+                    errors.append(exc)
+
+            def root_worker() -> None:
+                try:
+                    barrier.wait(timeout=5)
+                    for _ in range(10):
+                        try:
+                            root.verify_item_proof(b"m0", p0)
+                        except RuntimeError:
+                            pass
+                except BaseException as exc:  # pragma: no cover
+                    errors.append(exc)
+
+            def closer() -> None:
+                try:
+                    barrier.wait(timeout=5)
+                    batch.close()
+                    batch.close()
+                    root.close()
+                    root.close()
+                except BaseException as exc:  # pragma: no cover
+                    errors.append(exc)
+
+            threads = [
+                threading.Thread(target=batch_worker),
+                threading.Thread(target=batch_worker),
+                threading.Thread(target=root_worker),
+                threading.Thread(target=root_worker),
+                threading.Thread(target=closer),
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10)
+                self.assertFalse(t.is_alive())
+            self.assertEqual(errors, [])
+            self.assertTrue(batch.closed)
+            self.assertTrue(root.closed)
+            with self.assertRaises(RuntimeError):
+                batch.header_wire()
+            with self.assertRaises(RuntimeError):
+                _ = len(batch)
+            with self.assertRaises(RuntimeError):
+                root.verify_item_proof(b"m0", p0)
+
+        # Closed PreparedSigKey raises RuntimeError
+        with self.assertRaises(RuntimeError):
+            MerkleBatch.sign_prepared(alice_prep, [b"after-close"], policy=pol)
 
 
 if __name__ == "__main__":

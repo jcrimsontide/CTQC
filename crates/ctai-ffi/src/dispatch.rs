@@ -10,28 +10,40 @@ use ctai_combiners::{
     parse_verifying_key, sig_keygen_from_seed,
 };
 use ctai_envelope::{
-    EnvelopeSuite, RecipientMode, open_envelope, open_envelope_expanded,
+    EnvelopeSuite, MAX_MERKLE_BATCH_ITEMS, MAX_SESSION_KEY_PHASE_FRAMES, MAX_STREAM_CHUNK_BYTES,
+    MIN_SESSION_KEY_PHASE_FRAMES, MerkleBatchResult, MerkleInclusionProof, PendingPqRekey,
+    PendingSessionInitiator, RecipientMode, SESSION_DATA_HEADER_BYTES, SESSION_ID_BYTES,
+    SessionChannel, VerifiedMerkleRoot, open_envelope, open_envelope_expanded,
     open_envelope_expanded_serial, open_multi_recipient, open_multi_recipient_expanded,
     seal_envelope, seal_envelope_prepared, seal_multi_recipient, seal_multi_recipient_prepared,
-    sign_envelope, sign_envelope_prepared, verify_signed_envelope, wire,
+    sign_envelope, sign_envelope_prepared, sign_merkle_batch_prepared, verify_merkle_batch_header,
+    verify_merkle_item_proof, verify_signed_envelope, wire,
 };
 use ctai_primitives::drbg::{CtaiFastDrbg, CtaiRng, OsEntropy};
 use ctai_primitives::{
-    Cnsa2Strict, CtaiInteropXWing, CtaiSovereignBalanced, CtaiSovereignMaxFrodo,
+    Cnsa2Strict, CtaiError, CtaiInteropXWing, CtaiSovereignBalanced, CtaiSovereignMaxFrodo,
     CtaiSovereignMaxHqc, CtaiSovereignStreamAegis, CtaiSovereignTurboMrae,
     CtaiSovereignTurboSwMrae, DecapsulationSeed, EncapsulationKey, MinimumPolicy, SigningSeed,
     SuiteId,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::keys::{ExpandedKemState, ExpandedKemVariant, PreparedSigState, PreparedSigVariant};
 use crate::stream::{OpenerState, SealerState, StreamSuiteExt};
 use crate::types::{
-    CTAI_ERR_INVALID_ARGUMENT, CTAI_ERR_KEY_EPOCH_EXPIRED, CTAI_ERR_POLICY_VIOLATION, CTAI_OK,
+    CTAI_ERR_BUFFER_TOO_SMALL, CTAI_ERR_INVALID_ARGUMENT, CTAI_ERR_KEY_EPOCH_EXPIRED,
+    CTAI_ERR_MALFORMED_HEADER, CTAI_ERR_POLICY_VIOLATION, CTAI_ERR_STREAM_STATE_VIOLATION,
+    CTAI_MAX_MERKLE_BATCH_LEAVES, CTAI_OK, CTAI_SESSION_KEY_PHASE_MAX, CTAI_SESSION_KEY_PHASE_MIN,
     CTAI_SUITE_CNSA2_STRICT, CTAI_SUITE_INTEROP_XWING, CTAI_SUITE_SOVEREIGN_BALANCED,
     CTAI_SUITE_SOVEREIGN_MAX_FRODO, CTAI_SUITE_SOVEREIGN_MAX_HQC,
     CTAI_SUITE_SOVEREIGN_STREAM_AEGIS, CTAI_SUITE_SOVEREIGN_TURBO_MRAE,
     CTAI_SUITE_SOVEREIGN_TURBO_SW_MRAE, CtaiHeaderInfo, status_from_error,
+};
+
+const _: () = {
+    assert!(CTAI_SESSION_KEY_PHASE_MIN == MIN_SESSION_KEY_PHASE_FRAMES);
+    assert!(CTAI_SESSION_KEY_PHASE_MAX == MAX_SESSION_KEY_PHASE_FRAMES);
+    assert!(CTAI_MAX_MERKLE_BATCH_LEAVES == MAX_MERKLE_BATCH_ITEMS);
 };
 
 macro_rules! dispatch_suite {
@@ -939,4 +951,825 @@ pub(crate) fn dispatch_verify_batch(
         detached_msgs_opt,
         aads,
     )
+}
+
+/* --------------------------------------------------------------------------
+ * 0x05 SessionChannel FFI State & Dispatch
+ * -------------------------------------------------------------------------- */
+
+trait SessionMerkleSuiteExt: EnvelopeSuite {
+    fn wrap_session_pending(p: PendingSessionInitiator<Self>) -> SessionPendingVariant;
+    fn wrap_session_channel(c: SessionChannel<Self>) -> SessionChannelVariant;
+    fn wrap_session_pending_rekey(r: PendingPqRekey<Self>) -> SessionPendingRekeyVariant;
+    fn wrap_merkle_batch(b: MerkleBatchResult<Self>) -> MerkleBatchVariant;
+    fn wrap_merkle_verified_root(r: VerifiedMerkleRoot<Self>) -> MerkleVerifiedRootVariant;
+}
+
+macro_rules! impl_session_merkle_suite_ext {
+    ($suite:ty, $variant:ident) => {
+        impl SessionMerkleSuiteExt for $suite {
+            fn wrap_session_pending(p: PendingSessionInitiator<Self>) -> SessionPendingVariant {
+                SessionPendingVariant::$variant(p)
+            }
+            fn wrap_session_channel(c: SessionChannel<Self>) -> SessionChannelVariant {
+                SessionChannelVariant::$variant(c)
+            }
+            fn wrap_session_pending_rekey(r: PendingPqRekey<Self>) -> SessionPendingRekeyVariant {
+                SessionPendingRekeyVariant::$variant(r)
+            }
+            fn wrap_merkle_batch(b: MerkleBatchResult<Self>) -> MerkleBatchVariant {
+                MerkleBatchVariant::$variant(b)
+            }
+            fn wrap_merkle_verified_root(r: VerifiedMerkleRoot<Self>) -> MerkleVerifiedRootVariant {
+                MerkleVerifiedRootVariant::$variant(r)
+            }
+        }
+    };
+}
+
+impl_session_merkle_suite_ext!(CtaiSovereignMaxHqc, Hqc);
+impl_session_merkle_suite_ext!(CtaiSovereignMaxFrodo, Frodo);
+impl_session_merkle_suite_ext!(CtaiSovereignBalanced, Balanced);
+impl_session_merkle_suite_ext!(CtaiInteropXWing, XWing);
+impl_session_merkle_suite_ext!(Cnsa2Strict, Cnsa2);
+impl_session_merkle_suite_ext!(CtaiSovereignTurboMrae, TurboMrae);
+impl_session_merkle_suite_ext!(CtaiSovereignTurboSwMrae, TurboSwMrae);
+impl_session_merkle_suite_ext!(CtaiSovereignStreamAegis, StreamAegis);
+
+fn expanded_kem_suite_id(key: &ExpandedKemState) -> u16 {
+    match &key.variant {
+        ExpandedKemVariant::Hqc(_) => CTAI_SUITE_SOVEREIGN_MAX_HQC,
+        ExpandedKemVariant::Frodo(_) => CTAI_SUITE_SOVEREIGN_MAX_FRODO,
+        ExpandedKemVariant::Balanced(_) => CTAI_SUITE_SOVEREIGN_BALANCED,
+        ExpandedKemVariant::XWing(_) => CTAI_SUITE_INTEROP_XWING,
+        ExpandedKemVariant::Cnsa2(_) => CTAI_SUITE_CNSA2_STRICT,
+        ExpandedKemVariant::TurboMrae(_) => CTAI_SUITE_SOVEREIGN_TURBO_MRAE,
+        ExpandedKemVariant::TurboSwMrae(_) => CTAI_SUITE_SOVEREIGN_TURBO_SW_MRAE,
+        ExpandedKemVariant::StreamAegis(_) => CTAI_SUITE_SOVEREIGN_STREAM_AEGIS,
+    }
+}
+
+fn prepared_sig_suite_id(key: &PreparedSigState) -> u16 {
+    match &key.variant {
+        PreparedSigVariant::Hqc(_) => CTAI_SUITE_SOVEREIGN_MAX_HQC,
+        PreparedSigVariant::Frodo(_) => CTAI_SUITE_SOVEREIGN_MAX_FRODO,
+        PreparedSigVariant::Balanced(_) => CTAI_SUITE_SOVEREIGN_BALANCED,
+        PreparedSigVariant::XWing(_) => CTAI_SUITE_INTEROP_XWING,
+        PreparedSigVariant::Cnsa2(_) => CTAI_SUITE_CNSA2_STRICT,
+        PreparedSigVariant::TurboMrae(_) => CTAI_SUITE_SOVEREIGN_TURBO_MRAE,
+        PreparedSigVariant::TurboSwMrae(_) => CTAI_SUITE_SOVEREIGN_TURBO_SW_MRAE,
+        PreparedSigVariant::StreamAegis(_) => CTAI_SUITE_SOVEREIGN_STREAM_AEGIS,
+    }
+}
+
+pub(crate) enum SessionPendingVariant {
+    Hqc(PendingSessionInitiator<CtaiSovereignMaxHqc>),
+    Frodo(PendingSessionInitiator<CtaiSovereignMaxFrodo>),
+    Balanced(PendingSessionInitiator<CtaiSovereignBalanced>),
+    XWing(PendingSessionInitiator<CtaiInteropXWing>),
+    Cnsa2(PendingSessionInitiator<Cnsa2Strict>),
+    TurboMrae(PendingSessionInitiator<CtaiSovereignTurboMrae>),
+    TurboSwMrae(PendingSessionInitiator<CtaiSovereignTurboSwMrae>),
+    StreamAegis(PendingSessionInitiator<CtaiSovereignStreamAegis>),
+}
+
+impl ZeroizeOnDrop for SessionPendingVariant {}
+
+/// Concrete heap-owned state backing opaque `CtaiSessionPending`.
+pub(crate) struct SessionPendingState {
+    inner: Option<SessionPendingVariant>,
+    key_epoch: u32,
+    max_envelope_bytes: usize,
+}
+
+impl ZeroizeOnDrop for SessionPendingState {}
+
+pub(crate) enum SessionChannelVariant {
+    Hqc(SessionChannel<CtaiSovereignMaxHqc>),
+    Frodo(SessionChannel<CtaiSovereignMaxFrodo>),
+    Balanced(SessionChannel<CtaiSovereignBalanced>),
+    XWing(SessionChannel<CtaiInteropXWing>),
+    Cnsa2(SessionChannel<Cnsa2Strict>),
+    TurboMrae(SessionChannel<CtaiSovereignTurboMrae>),
+    TurboSwMrae(SessionChannel<CtaiSovereignTurboSwMrae>),
+    StreamAegis(SessionChannel<CtaiSovereignStreamAegis>),
+}
+
+impl ZeroizeOnDrop for SessionChannelVariant {}
+
+impl SessionChannelVariant {
+    const fn suite_id(&self) -> u16 {
+        match self {
+            Self::Hqc(_) => CTAI_SUITE_SOVEREIGN_MAX_HQC,
+            Self::Frodo(_) => CTAI_SUITE_SOVEREIGN_MAX_FRODO,
+            Self::Balanced(_) => CTAI_SUITE_SOVEREIGN_BALANCED,
+            Self::XWing(_) => CTAI_SUITE_INTEROP_XWING,
+            Self::Cnsa2(_) => CTAI_SUITE_CNSA2_STRICT,
+            Self::TurboMrae(_) => CTAI_SUITE_SOVEREIGN_TURBO_MRAE,
+            Self::TurboSwMrae(_) => CTAI_SUITE_SOVEREIGN_TURBO_SW_MRAE,
+            Self::StreamAegis(_) => CTAI_SUITE_SOVEREIGN_STREAM_AEGIS,
+        }
+    }
+}
+
+/// Concrete heap-owned state backing opaque `CtaiSessionChannel`.
+pub(crate) struct SessionChannelState {
+    variant: Option<SessionChannelVariant>,
+    key_epoch: u32,
+    max_envelope_bytes: usize,
+}
+
+impl ZeroizeOnDrop for SessionChannelState {}
+
+pub(crate) enum SessionPendingRekeyVariant {
+    Hqc(PendingPqRekey<CtaiSovereignMaxHqc>),
+    Frodo(PendingPqRekey<CtaiSovereignMaxFrodo>),
+    Balanced(PendingPqRekey<CtaiSovereignBalanced>),
+    XWing(PendingPqRekey<CtaiInteropXWing>),
+    Cnsa2(PendingPqRekey<Cnsa2Strict>),
+    TurboMrae(PendingPqRekey<CtaiSovereignTurboMrae>),
+    TurboSwMrae(PendingPqRekey<CtaiSovereignTurboSwMrae>),
+    StreamAegis(PendingPqRekey<CtaiSovereignStreamAegis>),
+}
+
+impl ZeroizeOnDrop for SessionPendingRekeyVariant {}
+
+impl SessionPendingRekeyVariant {
+    const fn suite_id(&self) -> u16 {
+        match self {
+            Self::Hqc(_) => CTAI_SUITE_SOVEREIGN_MAX_HQC,
+            Self::Frodo(_) => CTAI_SUITE_SOVEREIGN_MAX_FRODO,
+            Self::Balanced(_) => CTAI_SUITE_SOVEREIGN_BALANCED,
+            Self::XWing(_) => CTAI_SUITE_INTEROP_XWING,
+            Self::Cnsa2(_) => CTAI_SUITE_CNSA2_STRICT,
+            Self::TurboMrae(_) => CTAI_SUITE_SOVEREIGN_TURBO_MRAE,
+            Self::TurboSwMrae(_) => CTAI_SUITE_SOVEREIGN_TURBO_SW_MRAE,
+            Self::StreamAegis(_) => CTAI_SUITE_SOVEREIGN_STREAM_AEGIS,
+        }
+    }
+}
+
+/// Concrete heap-owned state backing opaque `CtaiSessionPendingRekey`.
+pub(crate) struct SessionPendingRekeyState {
+    inner: Option<SessionPendingRekeyVariant>,
+}
+
+impl ZeroizeOnDrop for SessionPendingRekeyState {}
+
+fn session_initiate_impl<S: SessionMerkleSuiteExt>(
+    policy: &MinimumPolicy,
+    responder_ek: &[u8],
+    aad: &[u8],
+) -> Result<(SessionPendingState, Vec<u8>), i32> {
+    let ek = parse_encapsulation_key::<S>(responder_ek).map_err(status_from_error)?;
+    let key_epoch = ek.key_epoch();
+    let (pending, client_hello) = with_thread_rng(|rng| {
+        SessionChannel::<S>::initiate(rng, &ek, aad, policy).map_err(status_from_error)
+    })?;
+    Ok((
+        SessionPendingState {
+            inner: Some(S::wrap_session_pending(pending)),
+            key_epoch,
+            max_envelope_bytes: policy.max_envelope_bytes,
+        },
+        client_hello,
+    ))
+}
+
+pub(crate) fn dispatch_session_initiate(
+    suite_id: u16,
+    policy: &MinimumPolicy,
+    responder_ek: &[u8],
+    aad: &[u8],
+) -> Result<(SessionPendingState, Vec<u8>), i32> {
+    dispatch_suite!(suite_id, session_initiate_impl, policy, responder_ek, aad)
+}
+
+fn session_accept_expanded_typed<S: SessionMerkleSuiteExt>(
+    dk: &ExpandedDecapsulationKey<S>,
+    policy: &MinimumPolicy,
+    client_hello: &[u8],
+    aad: &[u8],
+) -> Result<(SessionChannelState, Vec<u8>), i32> {
+    let (chan, server_hello) = with_thread_rng(|rng| {
+        SessionChannel::<S>::accept_expanded(rng, dk, client_hello, aad, policy)
+            .map_err(status_from_error)
+    })?;
+    Ok((
+        SessionChannelState {
+            variant: Some(S::wrap_session_channel(chan)),
+            key_epoch: dk.key_epoch(),
+            max_envelope_bytes: policy.max_envelope_bytes,
+        },
+        server_hello,
+    ))
+}
+
+pub(crate) fn dispatch_session_accept_expanded(
+    suite_id: u16,
+    policy: &MinimumPolicy,
+    responder_dk: &ExpandedKemState,
+    client_hello: &[u8],
+    aad: &[u8],
+) -> Result<(SessionChannelState, Vec<u8>), i32> {
+    if expanded_kem_suite_id(responder_dk) != suite_id {
+        return Err(CTAI_ERR_INVALID_ARGUMENT);
+    }
+    match &responder_dk.variant {
+        ExpandedKemVariant::Hqc(dk) => session_accept_expanded_typed(dk, policy, client_hello, aad),
+        ExpandedKemVariant::Frodo(dk) => {
+            session_accept_expanded_typed(dk, policy, client_hello, aad)
+        }
+        ExpandedKemVariant::Balanced(dk) => {
+            session_accept_expanded_typed(dk, policy, client_hello, aad)
+        }
+        ExpandedKemVariant::XWing(dk) => {
+            session_accept_expanded_typed(dk, policy, client_hello, aad)
+        }
+        ExpandedKemVariant::Cnsa2(dk) => {
+            session_accept_expanded_typed(dk, policy, client_hello, aad)
+        }
+        ExpandedKemVariant::TurboMrae(dk) => {
+            session_accept_expanded_typed(dk, policy, client_hello, aad)
+        }
+        ExpandedKemVariant::TurboSwMrae(dk) => {
+            session_accept_expanded_typed(dk, policy, client_hello, aad)
+        }
+        ExpandedKemVariant::StreamAegis(dk) => {
+            session_accept_expanded_typed(dk, policy, client_hello, aad)
+        }
+    }
+}
+
+impl SessionPendingState {
+    pub(crate) fn finish(&mut self, server_hello: &[u8]) -> Result<SessionChannelState, i32> {
+        let pending = self.inner.take().ok_or(CTAI_ERR_STREAM_STATE_VIOLATION)?;
+        let variant = match pending {
+            SessionPendingVariant::Hqc(p) => {
+                SessionChannelVariant::Hqc(p.finish(server_hello).map_err(status_from_error)?)
+            }
+            SessionPendingVariant::Frodo(p) => {
+                SessionChannelVariant::Frodo(p.finish(server_hello).map_err(status_from_error)?)
+            }
+            SessionPendingVariant::Balanced(p) => {
+                SessionChannelVariant::Balanced(p.finish(server_hello).map_err(status_from_error)?)
+            }
+            SessionPendingVariant::XWing(p) => {
+                SessionChannelVariant::XWing(p.finish(server_hello).map_err(status_from_error)?)
+            }
+            SessionPendingVariant::Cnsa2(p) => {
+                SessionChannelVariant::Cnsa2(p.finish(server_hello).map_err(status_from_error)?)
+            }
+            SessionPendingVariant::TurboMrae(p) => {
+                SessionChannelVariant::TurboMrae(p.finish(server_hello).map_err(status_from_error)?)
+            }
+            SessionPendingVariant::TurboSwMrae(p) => SessionChannelVariant::TurboSwMrae(
+                p.finish(server_hello).map_err(status_from_error)?,
+            ),
+            SessionPendingVariant::StreamAegis(p) => SessionChannelVariant::StreamAegis(
+                p.finish(server_hello).map_err(status_from_error)?,
+            ),
+        };
+        Ok(SessionChannelState {
+            variant: Some(variant),
+            key_epoch: self.key_epoch,
+            max_envelope_bytes: self.max_envelope_bytes,
+        })
+    }
+}
+
+/// Validates the fixed 40-byte `0x05` data frame header and returns `pt_len` without mutating
+/// channel state or output memory so `BUFFER_TOO_SMALL` probes never touch replay state.
+fn peek_session_frame_pt_len<S: EnvelopeSuite>(
+    chan: &SessionChannel<S>,
+    key_epoch: u32,
+    max_envelope_bytes: usize,
+    frame: &[u8],
+) -> Result<usize, CtaiError> {
+    if frame.len() < SESSION_DATA_HEADER_BYTES || frame.len() > max_envelope_bytes {
+        return Err(CtaiError::MalformedHeader);
+    }
+    let mut cursor = frame;
+    let header = wire::parse_header::<S>(&mut cursor)?;
+    if header.envelope_type != wire::EnvelopeType::SessionChannel
+        || (header.flags & !wire::FLAG_SESSION_KEY_PHASE) != 0
+        || header.header_len != 16
+    {
+        return Err(CtaiError::MalformedHeader);
+    }
+    if header.key_epoch != key_epoch {
+        return Err(CtaiError::KeyEpochExpired);
+    }
+    let sid = cursor
+        .get(..SESSION_ID_BYTES)
+        .ok_or(CtaiError::MalformedHeader)?;
+    if sid != chan.session_id().as_slice() {
+        return Err(CtaiError::StreamStateViolation);
+    }
+    // Fixed header layout after common_header[16]: session_id[8] || rekey_epoch[4] || seq[8] || pt_len[4]
+    let pt_len_slice = cursor
+        .get(SESSION_ID_BYTES + 12..SESSION_ID_BYTES + 16)
+        .ok_or(CtaiError::MalformedHeader)?;
+    let pt_len_arr: [u8; 4] = pt_len_slice
+        .try_into()
+        .map_err(|_| CtaiError::MalformedHeader)?;
+    let pt_len =
+        usize::try_from(u32::from_be_bytes(pt_len_arr)).map_err(|_| CtaiError::MalformedHeader)?;
+    if pt_len > MAX_STREAM_CHUNK_BYTES {
+        return Err(CtaiError::MalformedHeader);
+    }
+    let expected_wire_len = SessionChannel::<S>::frame_wire_len(pt_len)?;
+    if frame.len() != expected_wire_len {
+        return Err(CtaiError::MalformedHeader);
+    }
+    Ok(pt_len)
+}
+
+fn seal_frame_into_typed<S: EnvelopeSuite>(
+    chan: &mut SessionChannel<S>,
+    max_envelope_bytes: usize,
+    plaintext: &[u8],
+    out: &mut [u8],
+) -> Result<usize, (i32, usize)> {
+    let needed = SessionChannel::<S>::frame_wire_len(plaintext.len())
+        .map_err(|e| (status_from_error(e), 0))?;
+    if needed > max_envelope_bytes {
+        return Err((CTAI_ERR_MALFORMED_HEADER, 0));
+    }
+    if out.len() < needed {
+        return Err((CTAI_ERR_BUFFER_TOO_SMALL, needed));
+    }
+    chan.seal_frame_into(plaintext, out)
+        .map_err(|e| (status_from_error(e), 0))
+}
+
+fn open_frame_into_typed<S: EnvelopeSuite>(
+    chan: &mut SessionChannel<S>,
+    key_epoch: u32,
+    max_envelope_bytes: usize,
+    frame: &[u8],
+    out: &mut [u8],
+) -> Result<usize, (i32, usize)> {
+    let pt_len = peek_session_frame_pt_len(chan, key_epoch, max_envelope_bytes, frame)
+        .map_err(|e| (status_from_error(e), 0))?;
+    if out.len() < pt_len {
+        return Err((CTAI_ERR_BUFFER_TOO_SMALL, pt_len));
+    }
+    match chan.open_frame_into(frame, out) {
+        Ok(written) => Ok(written),
+        Err(err) => {
+            if err == CtaiError::AuthenticationFailed
+                && let Some(dst) = out.get_mut(..pt_len)
+            {
+                dst.zeroize();
+            }
+            Err((status_from_error(err), 0))
+        }
+    }
+}
+
+fn initiate_pq_rekey_typed<S: SessionMerkleSuiteExt>(
+    chan: &mut SessionChannel<S>,
+    policy: &MinimumPolicy,
+    peer_ek: &[u8],
+) -> Result<(SessionPendingRekeyState, Vec<u8>), i32> {
+    let ek = parse_encapsulation_key::<S>(peer_ek).map_err(status_from_error)?;
+    let (pending, rekey_wire) = with_thread_rng(|rng| {
+        chan.initiate_pq_rekey(rng, &ek, policy)
+            .map_err(status_from_error)
+    })?;
+    Ok((
+        SessionPendingRekeyState {
+            inner: Some(S::wrap_session_pending_rekey(pending)),
+        },
+        rekey_wire,
+    ))
+}
+
+macro_rules! match_session_variant {
+    ($variant:expr, |$ch:ident| $body:expr) => {
+        match $variant {
+            SessionChannelVariant::Hqc($ch) => $body,
+            SessionChannelVariant::Frodo($ch) => $body,
+            SessionChannelVariant::Balanced($ch) => $body,
+            SessionChannelVariant::XWing($ch) => $body,
+            SessionChannelVariant::Cnsa2($ch) => $body,
+            SessionChannelVariant::TurboMrae($ch) => $body,
+            SessionChannelVariant::TurboSwMrae($ch) => $body,
+            SessionChannelVariant::StreamAegis($ch) => $body,
+        }
+    };
+}
+
+impl SessionChannelState {
+    pub(crate) fn set_key_phase_limit(&mut self, limit: u64) -> Result<(), i32> {
+        if !(CTAI_SESSION_KEY_PHASE_MIN..=CTAI_SESSION_KEY_PHASE_MAX).contains(&limit) {
+            return Err(CTAI_ERR_INVALID_ARGUMENT);
+        }
+        let variant = self.variant.take().ok_or(CTAI_ERR_STREAM_STATE_VIOLATION)?;
+        let updated = match variant {
+            SessionChannelVariant::Hqc(c) => SessionChannelVariant::Hqc(
+                c.with_key_phase_limit(limit).map_err(status_from_error)?,
+            ),
+            SessionChannelVariant::Frodo(c) => SessionChannelVariant::Frodo(
+                c.with_key_phase_limit(limit).map_err(status_from_error)?,
+            ),
+            SessionChannelVariant::Balanced(c) => SessionChannelVariant::Balanced(
+                c.with_key_phase_limit(limit).map_err(status_from_error)?,
+            ),
+            SessionChannelVariant::XWing(c) => SessionChannelVariant::XWing(
+                c.with_key_phase_limit(limit).map_err(status_from_error)?,
+            ),
+            SessionChannelVariant::Cnsa2(c) => SessionChannelVariant::Cnsa2(
+                c.with_key_phase_limit(limit).map_err(status_from_error)?,
+            ),
+            SessionChannelVariant::TurboMrae(c) => SessionChannelVariant::TurboMrae(
+                c.with_key_phase_limit(limit).map_err(status_from_error)?,
+            ),
+            SessionChannelVariant::TurboSwMrae(c) => SessionChannelVariant::TurboSwMrae(
+                c.with_key_phase_limit(limit).map_err(status_from_error)?,
+            ),
+            SessionChannelVariant::StreamAegis(c) => SessionChannelVariant::StreamAegis(
+                c.with_key_phase_limit(limit).map_err(status_from_error)?,
+            ),
+        };
+        self.variant = Some(updated);
+        Ok(())
+    }
+
+    pub(crate) fn frame_wire_len(&self, plaintext_len: usize) -> Result<usize, i32> {
+        let variant = self
+            .variant
+            .as_ref()
+            .ok_or(CTAI_ERR_STREAM_STATE_VIOLATION)?;
+        let res = match variant {
+            SessionChannelVariant::Hqc(_) => {
+                SessionChannel::<CtaiSovereignMaxHqc>::frame_wire_len(plaintext_len)
+            }
+            SessionChannelVariant::Frodo(_) => {
+                SessionChannel::<CtaiSovereignMaxFrodo>::frame_wire_len(plaintext_len)
+            }
+            SessionChannelVariant::Balanced(_) => {
+                SessionChannel::<CtaiSovereignBalanced>::frame_wire_len(plaintext_len)
+            }
+            SessionChannelVariant::XWing(_) => {
+                SessionChannel::<CtaiInteropXWing>::frame_wire_len(plaintext_len)
+            }
+            SessionChannelVariant::Cnsa2(_) => {
+                SessionChannel::<Cnsa2Strict>::frame_wire_len(plaintext_len)
+            }
+            SessionChannelVariant::TurboMrae(_) => {
+                SessionChannel::<CtaiSovereignTurboMrae>::frame_wire_len(plaintext_len)
+            }
+            SessionChannelVariant::TurboSwMrae(_) => {
+                SessionChannel::<CtaiSovereignTurboSwMrae>::frame_wire_len(plaintext_len)
+            }
+            SessionChannelVariant::StreamAegis(_) => {
+                SessionChannel::<CtaiSovereignStreamAegis>::frame_wire_len(plaintext_len)
+            }
+        };
+        res.map_err(status_from_error)
+    }
+
+    pub(crate) fn seal_frame_into(
+        &mut self,
+        plaintext: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, (i32, usize)> {
+        let max_env = self.max_envelope_bytes;
+        let variant = self
+            .variant
+            .as_mut()
+            .ok_or((CTAI_ERR_STREAM_STATE_VIOLATION, 0))?;
+        match_session_variant!(variant, |ch| seal_frame_into_typed(
+            ch, max_env, plaintext, out
+        ))
+    }
+
+    pub(crate) fn open_frame_into(
+        &mut self,
+        frame: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, (i32, usize)> {
+        let key_epoch = self.key_epoch;
+        let max_env = self.max_envelope_bytes;
+        let variant = self
+            .variant
+            .as_mut()
+            .ok_or((CTAI_ERR_STREAM_STATE_VIOLATION, 0))?;
+        match_session_variant!(variant, |ch| open_frame_into_typed(
+            ch, key_epoch, max_env, frame, out
+        ))
+    }
+
+    pub(crate) fn initiate_pq_rekey(
+        &mut self,
+        policy: &MinimumPolicy,
+        peer_ek: &[u8],
+    ) -> Result<(SessionPendingRekeyState, Vec<u8>), i32> {
+        let variant = self
+            .variant
+            .as_mut()
+            .ok_or(CTAI_ERR_STREAM_STATE_VIOLATION)?;
+        match_session_variant!(variant, |ch| initiate_pq_rekey_typed(ch, policy, peer_ek))
+    }
+
+    pub(crate) fn apply_pq_rekey_expanded(
+        &mut self,
+        policy: &MinimumPolicy,
+        own_dk: &ExpandedKemState,
+        rekey_wire: &[u8],
+    ) -> Result<(), i32> {
+        let variant = self
+            .variant
+            .as_mut()
+            .ok_or(CTAI_ERR_STREAM_STATE_VIOLATION)?;
+        let res = match (variant, &own_dk.variant) {
+            (SessionChannelVariant::Hqc(c), ExpandedKemVariant::Hqc(dk)) => {
+                c.apply_pq_rekey_expanded(dk, rekey_wire, policy)
+            }
+            (SessionChannelVariant::Frodo(c), ExpandedKemVariant::Frodo(dk)) => {
+                c.apply_pq_rekey_expanded(dk, rekey_wire, policy)
+            }
+            (SessionChannelVariant::Balanced(c), ExpandedKemVariant::Balanced(dk)) => {
+                c.apply_pq_rekey_expanded(dk, rekey_wire, policy)
+            }
+            (SessionChannelVariant::XWing(c), ExpandedKemVariant::XWing(dk)) => {
+                c.apply_pq_rekey_expanded(dk, rekey_wire, policy)
+            }
+            (SessionChannelVariant::Cnsa2(c), ExpandedKemVariant::Cnsa2(dk)) => {
+                c.apply_pq_rekey_expanded(dk, rekey_wire, policy)
+            }
+            (SessionChannelVariant::TurboMrae(c), ExpandedKemVariant::TurboMrae(dk)) => {
+                c.apply_pq_rekey_expanded(dk, rekey_wire, policy)
+            }
+            (SessionChannelVariant::TurboSwMrae(c), ExpandedKemVariant::TurboSwMrae(dk)) => {
+                c.apply_pq_rekey_expanded(dk, rekey_wire, policy)
+            }
+            (SessionChannelVariant::StreamAegis(c), ExpandedKemVariant::StreamAegis(dk)) => {
+                c.apply_pq_rekey_expanded(dk, rekey_wire, policy)
+            }
+            _ => return Err(CTAI_ERR_INVALID_ARGUMENT),
+        };
+        res.map_err(status_from_error)
+    }
+
+    pub(crate) fn activate_pq_rekey(
+        &mut self,
+        pending_rekey: &mut SessionPendingRekeyState,
+    ) -> Result<(), i32> {
+        let chan_suite = self
+            .variant
+            .as_ref()
+            .ok_or(CTAI_ERR_STREAM_STATE_VIOLATION)?
+            .suite_id();
+        let pending_suite = pending_rekey
+            .inner
+            .as_ref()
+            .ok_or(CTAI_ERR_STREAM_STATE_VIOLATION)?
+            .suite_id();
+        if chan_suite != pending_suite {
+            return Err(CTAI_ERR_INVALID_ARGUMENT);
+        }
+        let pending = pending_rekey
+            .inner
+            .take()
+            .ok_or(CTAI_ERR_STREAM_STATE_VIOLATION)?;
+        let variant = self
+            .variant
+            .as_mut()
+            .ok_or(CTAI_ERR_STREAM_STATE_VIOLATION)?;
+        let res = match (variant, pending) {
+            (SessionChannelVariant::Hqc(c), SessionPendingRekeyVariant::Hqc(p)) => {
+                c.activate_pq_rekey(p)
+            }
+            (SessionChannelVariant::Frodo(c), SessionPendingRekeyVariant::Frodo(p)) => {
+                c.activate_pq_rekey(p)
+            }
+            (SessionChannelVariant::Balanced(c), SessionPendingRekeyVariant::Balanced(p)) => {
+                c.activate_pq_rekey(p)
+            }
+            (SessionChannelVariant::XWing(c), SessionPendingRekeyVariant::XWing(p)) => {
+                c.activate_pq_rekey(p)
+            }
+            (SessionChannelVariant::Cnsa2(c), SessionPendingRekeyVariant::Cnsa2(p)) => {
+                c.activate_pq_rekey(p)
+            }
+            (SessionChannelVariant::TurboMrae(c), SessionPendingRekeyVariant::TurboMrae(p)) => {
+                c.activate_pq_rekey(p)
+            }
+            (SessionChannelVariant::TurboSwMrae(c), SessionPendingRekeyVariant::TurboSwMrae(p)) => {
+                c.activate_pq_rekey(p)
+            }
+            (SessionChannelVariant::StreamAegis(c), SessionPendingRekeyVariant::StreamAegis(p)) => {
+                c.activate_pq_rekey(p)
+            }
+            _ => return Err(CTAI_ERR_INVALID_ARGUMENT),
+        };
+        res.map_err(status_from_error)
+    }
+
+    pub(crate) fn cancel_pending_pq_rekey(&mut self) -> Result<(), i32> {
+        let variant = self
+            .variant
+            .as_mut()
+            .ok_or(CTAI_ERR_STREAM_STATE_VIOLATION)?;
+        match_session_variant!(variant, |ch| ch.cancel_pending_pq_rekey());
+        Ok(())
+    }
+
+    pub(crate) fn info(&self) -> Result<(u16, u32, u64, u64), i32> {
+        let variant = self
+            .variant
+            .as_ref()
+            .ok_or(CTAI_ERR_STREAM_STATE_VIOLATION)?;
+        let suite_id = variant.suite_id();
+        let (rekey_epoch, tx_gen, rx_gen) = match_session_variant!(variant, |ch| (
+            ch.pq_rekey_epoch(),
+            ch.tx_phase_generation(),
+            ch.rx_phase_generation(),
+        ));
+        Ok((suite_id, rekey_epoch, tx_gen, rx_gen))
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * 0x07 MerkleBatchSigned FFI State & Dispatch
+ * -------------------------------------------------------------------------- */
+
+pub(crate) enum MerkleBatchVariant {
+    Hqc(MerkleBatchResult<CtaiSovereignMaxHqc>),
+    Frodo(MerkleBatchResult<CtaiSovereignMaxFrodo>),
+    Balanced(MerkleBatchResult<CtaiSovereignBalanced>),
+    XWing(MerkleBatchResult<CtaiInteropXWing>),
+    Cnsa2(MerkleBatchResult<Cnsa2Strict>),
+    TurboMrae(MerkleBatchResult<CtaiSovereignTurboMrae>),
+    TurboSwMrae(MerkleBatchResult<CtaiSovereignTurboSwMrae>),
+    StreamAegis(MerkleBatchResult<CtaiSovereignStreamAegis>),
+}
+
+impl ZeroizeOnDrop for MerkleBatchVariant {}
+
+/// Concrete heap-owned state backing opaque `CtaiMerkleBatch`.
+pub(crate) struct MerkleBatchState {
+    variant: MerkleBatchVariant,
+}
+
+impl ZeroizeOnDrop for MerkleBatchState {}
+
+pub(crate) enum MerkleVerifiedRootVariant {
+    Hqc(VerifiedMerkleRoot<CtaiSovereignMaxHqc>),
+    Frodo(VerifiedMerkleRoot<CtaiSovereignMaxFrodo>),
+    Balanced(VerifiedMerkleRoot<CtaiSovereignBalanced>),
+    XWing(VerifiedMerkleRoot<CtaiInteropXWing>),
+    Cnsa2(VerifiedMerkleRoot<Cnsa2Strict>),
+    TurboMrae(VerifiedMerkleRoot<CtaiSovereignTurboMrae>),
+    TurboSwMrae(VerifiedMerkleRoot<CtaiSovereignTurboSwMrae>),
+    StreamAegis(VerifiedMerkleRoot<CtaiSovereignStreamAegis>),
+}
+
+/// Concrete heap-owned state backing opaque `CtaiMerkleVerifiedRoot`.
+pub(crate) struct MerkleVerifiedRootState {
+    variant: MerkleVerifiedRootVariant,
+}
+
+fn merkle_sign_prepared_typed<S: SessionMerkleSuiteExt>(
+    sk: &PreparedSigningKey<S>,
+    policy: &MinimumPolicy,
+    messages: &[&[u8]],
+    aad: &[u8],
+) -> Result<MerkleBatchState, i32> {
+    let batch = with_thread_rng(|rng| {
+        sign_merkle_batch_prepared(rng, sk, messages, aad, policy).map_err(status_from_error)
+    })?;
+    Ok(MerkleBatchState {
+        variant: S::wrap_merkle_batch(batch),
+    })
+}
+
+pub(crate) fn dispatch_merkle_sign_batch_prepared(
+    suite_id: u16,
+    policy: &MinimumPolicy,
+    signer_key: &PreparedSigState,
+    messages: &[&[u8]],
+    aad: &[u8],
+) -> Result<MerkleBatchState, i32> {
+    if prepared_sig_suite_id(signer_key) != suite_id {
+        return Err(CTAI_ERR_INVALID_ARGUMENT);
+    }
+    match &signer_key.variant {
+        PreparedSigVariant::Hqc(sk) => merkle_sign_prepared_typed(sk, policy, messages, aad),
+        PreparedSigVariant::Frodo(sk) => merkle_sign_prepared_typed(sk, policy, messages, aad),
+        PreparedSigVariant::Balanced(sk) => merkle_sign_prepared_typed(sk, policy, messages, aad),
+        PreparedSigVariant::XWing(sk) => merkle_sign_prepared_typed(sk, policy, messages, aad),
+        PreparedSigVariant::Cnsa2(sk) => merkle_sign_prepared_typed(sk, policy, messages, aad),
+        PreparedSigVariant::TurboMrae(sk) => merkle_sign_prepared_typed(sk, policy, messages, aad),
+        PreparedSigVariant::TurboSwMrae(sk) => {
+            merkle_sign_prepared_typed(sk, policy, messages, aad)
+        }
+        PreparedSigVariant::StreamAegis(sk) => {
+            merkle_sign_prepared_typed(sk, policy, messages, aad)
+        }
+    }
+}
+
+macro_rules! match_merkle_batch {
+    ($variant:expr, |$b:ident| $body:expr) => {
+        match $variant {
+            MerkleBatchVariant::Hqc($b) => $body,
+            MerkleBatchVariant::Frodo($b) => $body,
+            MerkleBatchVariant::Balanced($b) => $body,
+            MerkleBatchVariant::XWing($b) => $body,
+            MerkleBatchVariant::Cnsa2($b) => $body,
+            MerkleBatchVariant::TurboMrae($b) => $body,
+            MerkleBatchVariant::TurboSwMrae($b) => $body,
+            MerkleBatchVariant::StreamAegis($b) => $body,
+        }
+    };
+}
+
+impl MerkleBatchState {
+    pub(crate) fn header_wire(&self) -> Vec<u8> {
+        match_merkle_batch!(&self.variant, |b| b.header_wire().to_vec())
+    }
+
+    pub(crate) fn leaf_count(&self) -> usize {
+        match_merkle_batch!(&self.variant, |b| b.leaf_count() as usize)
+    }
+
+    pub(crate) fn extract_proof_bytes(&self, leaf_index: usize) -> Result<Vec<u8>, i32> {
+        if leaf_index >= self.leaf_count() {
+            return Err(CTAI_ERR_INVALID_ARGUMENT);
+        }
+        let proof = match_merkle_batch!(&self.variant, |b| b.extract_proof(leaf_index))
+            .map_err(status_from_error)?;
+        proof.to_bytes().map_err(status_from_error)
+    }
+}
+
+fn merkle_verify_header_typed<S: SessionMerkleSuiteExt>(
+    policy: &MinimumPolicy,
+    sender_vk: &[u8],
+    header_wire: &[u8],
+    aad: &[u8],
+) -> Result<MerkleVerifiedRootState, i32> {
+    let vk = parse_verifying_key::<S>(sender_vk).map_err(status_from_error)?;
+    let root =
+        verify_merkle_batch_header(&vk, header_wire, aad, policy).map_err(status_from_error)?;
+    Ok(MerkleVerifiedRootState {
+        variant: S::wrap_merkle_verified_root(root),
+    })
+}
+
+pub(crate) fn dispatch_merkle_verify_header(
+    suite_id: u16,
+    policy: &MinimumPolicy,
+    sender_vk: &[u8],
+    header_wire: &[u8],
+    aad: &[u8],
+) -> Result<MerkleVerifiedRootState, i32> {
+    dispatch_suite!(
+        suite_id,
+        merkle_verify_header_typed,
+        policy,
+        sender_vk,
+        header_wire,
+        aad,
+    )
+}
+
+impl MerkleVerifiedRootState {
+    pub(crate) fn verify_item_proof(&self, message: &[u8], proof_wire: &[u8]) -> Result<(), i32> {
+        let proof = MerkleInclusionProof::from_bytes(proof_wire).map_err(status_from_error)?;
+        let res = match &self.variant {
+            MerkleVerifiedRootVariant::Hqc(r) => verify_merkle_item_proof(r, message, &proof),
+            MerkleVerifiedRootVariant::Frodo(r) => verify_merkle_item_proof(r, message, &proof),
+            MerkleVerifiedRootVariant::Balanced(r) => verify_merkle_item_proof(r, message, &proof),
+            MerkleVerifiedRootVariant::XWing(r) => verify_merkle_item_proof(r, message, &proof),
+            MerkleVerifiedRootVariant::Cnsa2(r) => verify_merkle_item_proof(r, message, &proof),
+            MerkleVerifiedRootVariant::TurboMrae(r) => verify_merkle_item_proof(r, message, &proof),
+            MerkleVerifiedRootVariant::TurboSwMrae(r) => {
+                verify_merkle_item_proof(r, message, &proof)
+            }
+            MerkleVerifiedRootVariant::StreamAegis(r) => {
+                verify_merkle_item_proof(r, message, &proof)
+            }
+        };
+        res.map_err(status_from_error)
+    }
+}
+
+#[cfg(test)]
+mod zeroize_tests {
+    use super::*;
+
+    fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+
+    #[test]
+    fn session_and_merkle_secret_handles_implement_zeroize_on_drop() {
+        assert_zeroize_on_drop::<SessionPendingState>();
+        assert_zeroize_on_drop::<SessionChannelState>();
+        assert_zeroize_on_drop::<SessionPendingRekeyState>();
+        assert_zeroize_on_drop::<MerkleBatchState>();
+    }
 }

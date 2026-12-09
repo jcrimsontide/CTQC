@@ -36,6 +36,18 @@ public final class Ctqc {
     /** Fixed private seed length in bytes for both KEM and signature seeds ({@code CTAI_SEED_BYTES}). */
     public static final int SEED_BYTES = 64;
 
+    /** Minimum symmetric {@code Key Phase} frame rotation threshold for {@code 0x05 SessionChannel} ({@code CTAI_SESSION_KEY_PHASE_MIN}). */
+    public static final long SESSION_KEY_PHASE_MIN = 64L;
+
+    /** Maximum symmetric {@code Key Phase} frame rotation threshold for {@code 0x05 SessionChannel} ({@code CTAI_SESSION_KEY_PHASE_MAX}). */
+    public static final long SESSION_KEY_PHASE_MAX = 1_048_576L;
+
+    /** Maximum number of leaves signed in a single {@code 0x07 MerkleBatchSigned} batch ({@code CTAI_MAX_MERKLE_BATCH_LEAVES}). */
+    public static final int MAX_MERKLE_BATCH_LEAVES = 65_536;
+
+    /** Maximum aggregate leaf byte length across a single {@code 0x07 MerkleBatchSigned} batch ({@code CTAI_MAX_MERKLE_AGGREGATE_BYTES}). */
+    public static final int MAX_MERKLE_AGGREGATE_BYTES = 256 * 1024 * 1024;
+
     /** System property override for the explicit native {@code ctai_ffi} library path. */
     public static final String LIBRARY_PATH_PROPERTY = "ctai.ffi.lib";
 
@@ -726,6 +738,93 @@ public final class Ctqc {
             List<byte[]> envelopes,
             List<byte[]> aads) {
         return verifyBatch(suite, policy, senderVk, envelopes, null, aads);
+    }
+
+    /**
+     * Initiates Flight 1 of a 2-flight 1-RTT {@code 0x05 SessionChannel} handshake.
+     *
+     * <p>Rejects {@code policy.requireSenderSignature() == true} with
+     * {@link CtaiException#ERR_POLICY_VIOLATION}. Callers MUST close the returned
+     * {@link SessionInitiateResult#pending()} handle regardless of whether
+     * {@link SessionPending#finish(byte[])} succeeds or fails.
+     *
+     * @param suite       cryptographic suite
+     * @param policy      minimum security policy enforced on the responder encapsulation key
+     * @param responderEk responder canonical wire encapsulation key
+     * @param aad         optional handshake associated data (pass {@code null} or empty array for empty AAD)
+     * @return Flight 1 pending initiator handle and canonical {@code clientHello} bytes
+     */
+    public SessionInitiateResult sessionInitiate(
+            Suite suite,
+            Policy policy,
+            byte[] responderEk,
+            byte[] aad) {
+        return nativeBindings.sessionInitiate(suite, policy, responderEk, aad);
+    }
+
+    /**
+     * Accepts Flight 1 ({@code clientHello}) of a {@code 0x05 SessionChannel} handshake using a
+     * cached {@link ExpandedKemKey} whose suite must match {@code suite}.
+     *
+     * @param suite       cryptographic suite (must match {@code responderDk.suite()})
+     * @param policy      minimum security policy enforced on handshake acceptance
+     * @param responderDk responder's cached {@link ExpandedKemKey}
+     * @param clientHello canonical {@code 0x05} Flight 1 bytes received from the initiator
+     * @param aad         optional handshake associated data matching the initiator's {@code aad}
+     * @return active responder {@link SessionChannel} and canonical Flight 2 {@code serverHello} bytes
+     */
+    public SessionAcceptResult sessionAcceptExpanded(
+            Suite suite,
+            Policy policy,
+            ExpandedKemKey responderDk,
+            byte[] clientHello,
+            byte[] aad) {
+        return nativeBindings.sessionAcceptExpanded(suite, policy, responderDk, clientHello, aad);
+    }
+
+    /**
+     * Signs {@code 1..=MAX_MERKLE_BATCH_LEAVES} ({@code 65,536}) independent messages (up to
+     * {@code MAX_MERKLE_AGGREGATE_BYTES}, 256 MiB summed across leaves) in a single blinded
+     * RFC 9162 {@code 0x07 MerkleBatchSigned} batch using a cached {@link PreparedSigKey}.
+     *
+     * <p>Snapshots {@code messages} atomically via {@code toArray(new byte[0][])} prior to
+     * crossing the native boundary so concurrent list mutation cannot cause out-of-bounds reads.
+     *
+     * @param suite     cryptographic suite (must match {@code signerKey.suite()})
+     * @param policy    minimum security policy enforced on the signing key
+     * @param signerKey cached {@link PreparedSigKey}
+     * @param messages  non-empty list of independent message leaves (individual elements may be empty, not {@code null})
+     * @param aad       optional batch associated data (pass {@code null} or empty array for empty AAD)
+     * @return signed {@link MerkleBatch} handle from which the header and {@code O(log2 N)} proofs can be extracted
+     */
+    public MerkleBatch merkleSignBatchPrepared(
+            Suite suite,
+            Policy policy,
+            PreparedSigKey signerKey,
+            List<byte[]> messages,
+            byte[] aad) {
+        return nativeBindings.merkleSignBatchPrepared(suite, policy, signerKey, messages, aad);
+    }
+
+    /**
+     * Authenticates a {@code 0x07 MerkleBatchSigned} batch header once against {@code senderVk}
+     * and {@code policy}, returning an immutable {@link VerifiedMerkleRoot} handle for constant-time
+     * {@code O(log2 N)} per-item proof verification.
+     *
+     * @param suite      cryptographic suite
+     * @param policy     minimum security policy enforced on {@code senderVk}
+     * @param senderVk   signer canonical wire verifying key
+     * @param headerWire canonical {@code 0x07} batch header wire bytes from {@link MerkleBatch#headerWire()}
+     * @param aad        optional batch associated data matching the signer's {@code aad}
+     * @return authenticated {@link VerifiedMerkleRoot} handle
+     */
+    public VerifiedMerkleRoot merkleVerifyHeader(
+            Suite suite,
+            Policy policy,
+            byte[] senderVk,
+            byte[] headerWire,
+            byte[] aad) {
+        return nativeBindings.merkleVerifyHeader(suite, policy, senderVk, headerWire, aad);
     }
 
     private static Path extractBundledLibrary() {

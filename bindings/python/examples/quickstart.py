@@ -17,13 +17,18 @@ if _PYTHON_BINDINGS_DIR not in sys.path:
 import ctqc as ctai  # noqa: E402
 from ctqc import (  # noqa: E402
     EnvelopeType,
+    ExpandedKemKey,
     FLAG_ATTACHED_SIG,
     FLAG_DETACHED_SIG,
+    MerkleBatch,
     Policy,
+    PreparedSigKey,
     RecipientMode,
+    SessionChannel,
     StreamOpener,
     StreamSealer,
     Suite,
+    VerifiedMerkleRoot,
 )
 
 
@@ -164,6 +169,85 @@ def main() -> None:
             "[0x04 StreamChunk] Verified 3 sequential chunks + finish(): "
             f"{reassembled.decode('utf-8')!r}"
         )
+
+        # 6. 0x05 SessionChannel: 1-RTT bidirectional PQ session + async PQ PCS rekey.
+        session_aad = b"session:control-plane"
+        with ExpandedKemKey.from_keypair(bob, cache_matrix_a=True) as bob_dk:
+            pending, client_hello = SessionChannel.initiate(
+                bob.ek,
+                suite_id=Suite.DEFAULT,
+                policy=stream_policy,
+                aad=session_aad,
+            )
+            with pending:
+                responder_ch, server_hello = SessionChannel.accept_expanded(
+                    bob_dk,
+                    client_hello,
+                    policy=stream_policy,
+                    aad=session_aad,
+                )
+                initiator_ch = pending.finish(server_hello)
+
+            with initiator_ch, responder_ch:
+                req_frame = initiator_ch.seal_frame(b"ping-from-initiator")
+                assert responder_ch.open_frame(req_frame) == b"ping-from-initiator"
+
+                # Zero-allocation caller-buffer frame seal/open via ExclusiveOutBuffer.
+                reply_pt = b"pong-from-responder"
+                wire_buf = bytearray(responder_ch.frame_wire_len(len(reply_pt)))
+                wire_n = responder_ch.seal_frame_into(reply_pt, wire_buf)
+                pt_buf = bytearray(len(reply_pt))
+                pt_n = initiator_ch.open_frame_into(memoryview(wire_buf)[:wire_n], pt_buf)
+                assert bytes(pt_buf[:pt_n]) == reply_pt
+
+                # Initiator-owned async Triple-Hedge PQ PCS rekey.
+                pending_rk, rekey_wire = initiator_ch.initiate_pq_rekey(
+                    bob.ek,
+                    policy=stream_policy,
+                )
+                with pending_rk:
+                    responder_ch.apply_pq_rekey_expanded(
+                        bob_dk,
+                        rekey_wire,
+                        policy=stream_policy,
+                    )
+                    initiator_ch.activate_pq_rekey(pending_rk)
+
+                assert initiator_ch.pq_rekey_epoch == 1
+                assert responder_ch.pq_rekey_epoch == 1
+                post_rekey_frame = initiator_ch.seal_frame(b"post-pcs-rekey-frame")
+                assert responder_ch.open_frame(post_rekey_frame) == b"post-pcs-rekey-frame"
+                print(
+                    "[0x05 SessionChannel] 1-RTT handshake, bidirectional frames & PQ PCS rekey "
+                    f"verified (epoch={initiator_ch.pq_rekey_epoch}, wire={wire_n} B)"
+                )
+
+        # 7. 0x07 MerkleBatchSigned: Blinded RFC 9162 Merkle-batched dual-PQC signatures.
+        merkle_aad = b"merkle:audit-log-v1"
+        batch_messages = [f"audit-event-{i:02d}".encode("utf-8") for i in range(8)]
+        with PreparedSigKey.from_keypair(alice) as alice_prep:
+            with MerkleBatch.sign_prepared(
+                alice_prep,
+                batch_messages,
+                policy=stream_policy,
+                aad=merkle_aad,
+            ) as batch:
+                assert len(batch) == len(batch_messages)
+                header_wire = batch.header_wire()
+                with VerifiedMerkleRoot.verify_header(
+                    alice.vk,
+                    header_wire,
+                    suite_id=Suite.DEFAULT,
+                    policy=stream_policy,
+                    aad=merkle_aad,
+                ) as verified_root:
+                    for idx, msg in enumerate(batch_messages):
+                        proof = batch.extract_proof(idx)
+                        verified_root.verify_item_proof(msg, proof)
+                print(
+                    f"[0x07 MerkleBatchSigned] Signed & verified {len(batch)} leaves "
+                    f"(header={len(header_wire)} B)"
+                )
 
     assert bob.zeroized and charlie.zeroized and alice.zeroized
     assert bob_seed_ref == bytearray(ctai.SEED_BYTES)
