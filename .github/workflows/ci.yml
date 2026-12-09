@@ -114,10 +114,10 @@ jobs:
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Run workspace tests (default features)
+      - name: Run workspace tests incl. differential & fuzz suites (default features)
         run: cargo test --workspace --locked -- --skip dudect_
 
-      - name: Run workspace tests (portable-scalar)
+      - name: Run workspace tests incl. differential & fuzz suites (portable-scalar)
         env:
           RUSTFLAGS: '--cfg aes_backend="soft" --cfg chacha20_backend="soft" --cfg polyval_backend="soft" --cfg keccak_backend="soft"'
         run: cargo test --workspace --features portable-scalar --locked -- --skip dudect_
@@ -170,6 +170,9 @@ jobs:
           python3 ci/check_no_secret_div.py --binary target/release/ctai-verify-harness --audit-all-crypto-deps
           python3 ci/check_no_secret_div.py --binary target/release/libctai_ffi.so --audit-all-crypto-deps
 
+      - name: Gate 6, Differential Equivalence & Fuzz Regression Suites (release, default)
+        run: cargo test --release -p ctai-verify --test fault_injection_suite --test negative_abuse_suite --test differential_backend_suite --test fuzz_regression_suite --locked
+
       - name: Gate 3 - Build, run & scan portable-scalar release verification harness
         env:
           RUSTFLAGS: '--cfg aes_backend="soft" --cfg chacha20_backend="soft" --cfg polyval_backend="soft" --cfg keccak_backend="soft"'
@@ -178,8 +181,10 @@ jobs:
           cargo run --release -p ctai-verify --features portable-scalar --bin ctai-verify-harness --locked
           python3 ci/check_no_secret_div.py --binary target/release/ctai-verify-harness --audit-all-crypto-deps --forbid-hw-simd
 
-      - name: Gate 6 & Negative Abuse Suites (release)
-        run: cargo test --release -p ctai-verify --test fault_injection_suite --test negative_abuse_suite --locked
+      - name: Differential Equivalence & Fuzz Regression Suites (release, portable-scalar)
+        env:
+          RUSTFLAGS: '--cfg aes_backend="soft" --cfg chacha20_backend="soft" --cfg polyval_backend="soft" --cfg keccak_backend="soft"'
+        run: cargo test --release -p ctai-verify --features portable-scalar --test differential_backend_suite --test fuzz_regression_suite --locked
 
   multi-language-bindings:
     name: Multi-Language Bindings (C, Python, JS/WASM, Java 22–25, Cross-Interop)

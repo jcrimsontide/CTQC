@@ -1,0 +1,1038 @@
+(* ========================================================================== *)
+(* CTAI-PostQuantum 0x05 SessionChannel Symbolic Formal Model (ProVerif 2.05) *)
+(*                                                                            *)
+(* Normative correspondence with crates/ctai-envelope/src/session.rs:         *)
+(*   - 1-RTT 2-flight Triple-Hedge PQ KEM handshake                           *)
+(*     (X448 + ML-KEM-1024 + FrodoKEM-1344, SUITE_0102):                      *)
+(*     initiate -> accept_expanded -> PendingSessionInitiator::finish         *)
+(*   - Directional symmetric Key Phase chain ratchets (c2s_chain, s2c_chain)  *)
+(*     via one-way KMAC256 ("CTAI-SESS-PHASE-v2"): phase 0 -> 1 -> 2          *)
+(*   - Authenticated AEAD + Bellare-Hoang §7 RtC CMT-4 frames bound to        *)
+(*     (DOM_SESS_AAD, hdr[40] || rekey_epoch || seq || phase_bit, ext_aad)    *)
+(*   - Initiator-owned single-flight async Triple-Hedge PQ PCS rekey          *)
+(*     (FLAG_SESSION_REKEY authenticated by rekey_mac under pcs_auth_key,     *)
+(*     mixing fresh ss_rekey + rekey_transcript_dig into pcs_secret -> ep 1)  *)
+(*                                                                            *)
+(* Verifies:                                                                  *)
+(*   Q1. (k-1)-component Triple-Hedge KEM compromise secrecy across all 3     *)
+(*       survival combinations (FrodoKEM-1344, ML-KEM-1024, X448) for         *)
+(*       handshake, Epoch 0 phases 0/1/2, and Epoch 1 post-rekey frames       *)
+(*   Q2. Erased-phase Forward Secrecy: leaking live Epoch-0 Phase-1 chains,   *)
+(*       Phase-1 keys/IVs, and pcs_secret_0 AFTER Phase 0 erasure preserves   *)
+(*       confidentiality of erased Phase-0 C2S payload                        *)
+(*   Q3. Passive prior-state PQ PCS recovery: leaking ALL Epoch-0 session     *)
+(*       secrets (pcs_secret_0, c2s_chain_0, s2c_chain_0) BEFORE rekey still  *)
+(*       heals Epoch-1 C2S & S2C confidentiality & injective authenticity     *)
+(*       under (k-1)-compromised fresh PQ KEM rekey                           *)
+(*   Q4. Suite downgrade & retired key-epoch immunity (MinimumPolicy)         *)
+(*   Q5. 1-RTT Responder authentication & key confirmation binding            *)
+(*       (suite, key_epoch, session_id, ext_aad, responder_pk_dig, r_nonce)   *)
+(*   Q6. Active-network FLAG_SESSION_REKEY authentication on honest sessions  *)
+(*   Q7. Injective S2C frame authenticity across Epoch 0 (P0/P1) & Epoch 1    *)
+(*   Q8. C2S frame authenticity on confirmed honest sessions (general +       *)
+(*       injective across Epoch 0 & Epoch 1)                                  *)
+(*   Q9. Post-PCS-healing injective Epoch-1 C2S & S2C frame authenticity      *)
+(*                                                                            *)
+(* Honest Threat-Model Boundaries (see formal/README.md for full analysis):   *)
+(*   - 0x05 has no built-in client identity authentication (anonymous client  *)
+(*     1-RTT KEM handshake, analogous to server-only TLS 1.3).                *)
+(*   - Compromising a static long-term responder KEM key breaks forward       *)
+(*     secrecy for sessions encapsulated to that static key; erased-phase     *)
+(*     forward secrecy protects past symmetric phases against live RAM        *)
+(*     disclosure of active session state.                                    *)
+(*   - Symmetric rekey_mac authenticates rekeys against off-path attackers    *)
+(*     and heals confidentiality/integrity against passive prior-state        *)
+(*     disclosure; defending against an active MitM who ALREADY holds prior   *)
+(*     pcs_secret requires signed peer rekey authentication.                  *)
+(*                                                                            *)
+(* Run: proverif formal/ctai_session_v1.pv                                    *)
+(* ========================================================================== *)
+
+set ignoreTypes = false.
+
+(* --- Network Channel (Dolev-Yao Adversary) --- *)
+free c: channel.
+
+(* --- Domain Types --- *)
+type suite_id.
+type env_type.
+type epoch.
+type flags_t.
+type dir_t.
+type rekey_epoch_t.
+type gen_t.
+type seq_t.
+type sid_t.
+type kem_sk.
+type kem_pk.
+type kem_ct.
+type kem_ss.
+type sym_key.
+type chain_key.
+type pcs_key.
+type mac_key.
+type mac_t.
+type iv_t.
+type nonce_t.
+type digest_t.
+type aad_t.
+type msg_t.
+
+(* --- Frozen Protocol Constants (wire.rs & session.rs) --- *)
+const SUITE_0102: suite_id.          (* 0x0102 CTAI-Sovereign-Max-Frodo *)
+const SUITE_0301: suite_id.          (* 0x0301 CNSA-2.0-Strict (rejected) *)
+
+const ENV_SESSION: env_type.         (* 0x05 = SessionChannel *)
+
+const EPOCH_RETIRED: epoch.          (* Retired key epoch < min_key_epoch *)
+const EPOCH_ACTIVE: epoch.           (* Active key epoch >= min_key_epoch *)
+
+const FLAG_DATA_P0: flags_t.         (* 0x0000: data frame, phase_bit = 0 *)
+const FLAG_KEY_PHASE: flags_t.       (* 0x0001: data frame, phase_bit = 1 *)
+const FLAG_HANDSHAKE: flags_t.       (* 0x0002: Flight 1 client_hello *)
+const FLAG_REKEY: flags_t.           (* 0x0004: async PQ PCS rekey *)
+const FLAG_HANDSHAKE_ACK: flags_t.   (* 0x0008: Flight 2 server_finish *)
+
+const DIR_C2S: dir_t.                (* 0x01 *)
+const DIR_S2C: dir_t.                (* 0x02 *)
+
+const REKEY_0: rekey_epoch_t.        (* Initial handshake epoch = 0 *)
+const REKEY_1: rekey_epoch_t.        (* Post-PCS-rekey epoch = 1 *)
+
+const GEN_0: gen_t.                  (* Phase generation 0 (bit 0) *)
+const GEN_1: gen_t.                  (* Phase generation 1 (bit 1) *)
+const GEN_2: gen_t.                  (* Phase generation 2 (bit 0) *)
+
+const SEQ_0: seq_t.
+const SEQ_1: seq_t.
+const SEQ_2: seq_t.
+const SEQ_3: seq_t.
+
+const ALG_X448: bitstring.
+const ALG_MLKEM1024: bitstring.
+const ALG_FRODO1344: bitstring.
+
+const DOM_SESS_AAD: bitstring.       (* "CTAI-SESS-AAD-v2" *)
+
+(* --- Secret Payloads --- *)
+free secret_e0_p0_c2s: msg_t [private].
+free secret_e0_p1_c2s: msg_t [private].
+free secret_e0_p2_c2s: msg_t [private].
+free secret_e1_p0_c2s: msg_t [private].
+
+free secret_k1_mlkem_c2s: msg_t [private].
+free secret_k1_x448_c2s: msg_t [private].
+
+free secret_fs_phase0_c2s: msg_t [private].
+
+free secret_pcs_epoch1_c2s: msg_t [private].
+free secret_pcs_epoch1_s2c: msg_t [private].
+
+(* --- Type Embedding --- *)
+fun msg_to_bits(msg_t): bitstring [data].
+
+(* --- Triple-Hedge PQ KEM Components (X448 + ML-KEM-1024 + FrodoKEM-1344) --- *)
+fun pk1(kem_sk): kem_pk.
+fun enc1(kem_pk, bitstring): kem_ct.
+fun ss1(kem_pk, bitstring): kem_ss.
+reduc forall sk: kem_sk, r: bitstring;
+    dec1(sk, enc1(pk1(sk), r)) = ss1(pk1(sk), r).
+
+fun pk2(kem_sk): kem_pk.
+fun enc2(kem_pk, bitstring): kem_ct.
+fun ss2(kem_pk, bitstring): kem_ss.
+reduc forall sk: kem_sk, r: bitstring;
+    dec2(sk, enc2(pk2(sk), r)) = ss2(pk2(sk), r).
+
+fun pk4(kem_sk): kem_pk.
+fun enc4(kem_pk, bitstring): kem_ct.
+fun ss4(kem_pk, bitstring): kem_ss.
+reduc forall sk: kem_sk, r: bitstring;
+    dec4(sk, enc4(pk4(sk), r)) = ss4(pk4(sk), r).
+
+(* --- Epoch-Bound Public Key Digests & Two-Stage CTAI-KEM-COMB-v1 --- *)
+(* Stage 1 isolates each component share by algorithm label; Stage 2 binds    *)
+(* the combined secret with the full (suite, epoch, ct_i, pk_dig_i) transcript *)
+fun sha3_pk(bitstring, epoch, kem_pk): digest_t.
+fun sha3_pkb(suite_id, epoch, digest_t, digest_t, digest_t): digest_t.
+fun kmac_split(kem_ss, bitstring): bitstring.
+fun s_xor_3(bitstring, bitstring, bitstring): bitstring.
+fun shake_bind(bitstring, bitstring): sym_key.
+
+(* --- 0x05 Handshake Transcript & Key Derivation (DOM_SESS_INIT) --- *)
+(* SHA3-512(client_hello_wire || u64be(|ext_aad|) || ext_aad || responder_pk_dig) *)
+fun sha3_hello_tr(bitstring, aad_t, digest_t): digest_t.
+
+(* Non-overlapping output slices of KMAC256(ss_master, "CTAI-SESS-INIT-v2", ...) *)
+fun kdf_init_c2s(sym_key, suite_id, sid_t, digest_t, nonce_t): chain_key.
+fun kdf_init_s2c(sym_key, suite_id, sid_t, digest_t, nonce_t): chain_key.
+fun kdf_init_pcs(sym_key, suite_id, sid_t, digest_t, nonce_t): pcs_key.
+fun kdf_init_mac(sym_key, suite_id, sid_t, digest_t, nonce_t): mac_t.
+
+(* --- One-Way Directional Key-Phase Ratchet (DOM_SESS_PHASE) --- *)
+(* Non-overlapping output slices of KMAC256(chain_secret, "CTAI-SESS-PHASE-v2", ...) *)
+fun phase_key(chain_key, suite_id, sid_t, dir_t, rekey_epoch_t, gen_t): sym_key.
+fun phase_iv(chain_key, suite_id, sid_t, dir_t, rekey_epoch_t, gen_t): iv_t.
+fun phase_next(chain_key, suite_id, sid_t, dir_t, rekey_epoch_t, gen_t): chain_key.
+fun frame_nonce(iv_t, seq_t): nonce_t.
+
+(* --- 0x05 Authenticated Frame AAD & Bellare-Hoang §7 RtC CMT-4 AEAD --- *)
+(* Models CMT-4 key/suite/nonce/AAD/message-committing seal (ct || t_base || p_cmt) *)
+fun sess_aad(bitstring, bitstring, aad_t): bitstring.
+fun rtc_seal(sym_key, suite_id, nonce_t, bitstring, bitstring): bitstring.
+reduc forall k: sym_key, s: suite_id, n: nonce_t, a: bitstring, m: bitstring;
+    rtc_open(k, s, n, a, rtc_seal(k, s, n, a, m)) = m.
+
+(* --- Async PQ PCS Rekey (DOM_SESS_PCS_AUTH, DOM_SESS_REKEY_MAC, DOM_SESS_PCS) --- *)
+fun kdf_pcs_auth(pcs_key, suite_id, sid_t, rekey_epoch_t): mac_key.
+fun kmac_rekey_mac(mac_key, bitstring, sid_t, rekey_epoch_t, digest_t, bitstring): mac_t.
+fun sha3_rekey_tr(bitstring, sid_t, rekey_epoch_t, digest_t, bitstring): digest_t.
+
+(* Non-overlapping output slices of KMAC256(pcs_secret, "CTAI-SESS-PCS-v2", ...) *)
+fun kdf_rekey_pcs(pcs_key, sym_key, suite_id, sid_t, rekey_epoch_t, digest_t): pcs_key.
+fun kdf_rekey_c2s(pcs_key, sym_key, suite_id, sid_t, rekey_epoch_t, digest_t): chain_key.
+fun kdf_rekey_s2c(pcs_key, sym_key, suite_id, sid_t, rekey_epoch_t, digest_t): chain_key.
+
+(* --- Security Events --- *)
+event ResponderAcceptedSession(suite_id, epoch, sid_t, aad_t, digest_t, nonce_t).
+event InitiatorConfirmedSession(suite_id, epoch, sid_t, aad_t, digest_t, nonce_t).
+
+event InitiatorPreparedRekey(suite_id, epoch, sid_t, nonce_t, rekey_epoch_t, digest_t, digest_t).
+event ResponderAppliedRekey(suite_id, epoch, sid_t, nonce_t, rekey_epoch_t, digest_t, digest_t).
+
+event InitiatorSentC2S(sid_t, nonce_t, rekey_epoch_t, seq_t, aad_t, msg_t).
+event ResponderAcceptedC2S(sid_t, nonce_t, rekey_epoch_t, seq_t, aad_t, msg_t).
+
+event ResponderSentS2C(sid_t, nonce_t, rekey_epoch_t, seq_t, aad_t, msg_t).
+event InitiatorAcceptedS2C(sid_t, nonce_t, rekey_epoch_t, seq_t, aad_t, msg_t).
+
+event FsPhase0AcceptedC2S(sid_t, msg_t).
+event FsPhase0AcceptedS2C(sid_t, msg_t).
+
+event PcsHealedSentC2S(sid_t, rekey_epoch_t, seq_t, aad_t, msg_t).
+event PcsHealedAcceptedC2S(sid_t, rekey_epoch_t, seq_t, aad_t, msg_t).
+event PcsHealedSentS2C(sid_t, rekey_epoch_t, seq_t, aad_t, msg_t).
+event PcsHealedAcceptedS2C(sid_t, rekey_epoch_t, seq_t, aad_t, msg_t).
+
+(* --- Security Queries (20 Queries; ALL MUST return `is true`) --- *)
+(* Group A: Secrecy (Q1: (k-1) KEM compromise, Q2: Erased-Phase FS, Q3: Passive-State PQ PCS) *)
+(* Note: 0x05 has no built-in client identity authentication, so unauthenticated S2C messages  *)
+(* in Scenarios 1 & 5 are modeled as public test payloads (authenticity proved via Q7) while   *)
+(* C2S payloads and passively-healed Epoch-1 C2S+S2C payloads are proven strictly secret.      *)
+query
+    attacker(secret_e0_p0_c2s);
+    attacker(secret_e0_p1_c2s);
+    attacker(secret_e0_p2_c2s);
+    attacker(secret_e1_p0_c2s);
+    attacker(secret_k1_mlkem_c2s);
+    attacker(secret_k1_x448_c2s);
+    attacker(secret_fs_phase0_c2s);
+    attacker(secret_pcs_epoch1_c2s);
+    attacker(secret_pcs_epoch1_s2c).
+
+(* Group B: Policy, Handshake Key Confirmation, Rekey Auth, & Injective Frame Correspondences *)
+query s: suite_id, ep: epoch, q_sid: sid_t, a: aad_t, pkb: digest_t, rn: nonce_t,
+      re: rekey_epoch_t, rk_pkb: digest_t, rtr: digest_t, sq: seq_t, m: msg_t;
+    (* Q4: Suite downgrade & retired key-epoch immunity *)
+    event(InitiatorConfirmedSession(s, ep, q_sid, a, pkb, rn)) ==> (s = SUITE_0102 && ep = EPOCH_ACTIVE);
+    event(ResponderAcceptedSession(s, ep, q_sid, a, pkb, rn)) ==> (s = SUITE_0102 && ep = EPOCH_ACTIVE);
+    (* Q5: 1-RTT Responder authentication & key confirmation *)
+    inj-event(InitiatorConfirmedSession(s, ep, q_sid, a, pkb, rn)) ==> inj-event(ResponderAcceptedSession(s, ep, q_sid, a, pkb, rn));
+    (* Q6: Active-network FLAG_SESSION_REKEY authentication on confirmed honest sessions *)
+    (event(InitiatorConfirmedSession(s, ep, q_sid, a, pkb, rn)) && event(ResponderAppliedRekey(s, ep, q_sid, rn, re, rk_pkb, rtr))) ==> event(InitiatorPreparedRekey(s, ep, q_sid, rn, re, rk_pkb, rtr));
+    (* Q7: Injective S2C frame authenticity across Epoch 0 (P0/P1) & Epoch 1 *)
+    inj-event(InitiatorAcceptedS2C(q_sid, rn, re, sq, a, m)) ==> inj-event(ResponderSentS2C(q_sid, rn, re, sq, a, m));
+    (* Q8: C2S frame authenticity on confirmed honest sessions (general + injective E0 P0/P2 & E1) *)
+    (event(InitiatorConfirmedSession(s, ep, q_sid, a, pkb, rn)) && event(ResponderAcceptedC2S(q_sid, rn, re, sq, a, m))) ==> event(InitiatorSentC2S(q_sid, rn, re, sq, a, m));
+    inj-event(ResponderAcceptedC2S(q_sid, rn, re, sq, a, secret_e0_p0_c2s)) ==> inj-event(InitiatorSentC2S(q_sid, rn, re, sq, a, secret_e0_p0_c2s));
+    inj-event(ResponderAcceptedC2S(q_sid, rn, re, sq, a, secret_e0_p2_c2s)) ==> inj-event(InitiatorSentC2S(q_sid, rn, re, sq, a, secret_e0_p2_c2s));
+    inj-event(ResponderAcceptedC2S(q_sid, rn, re, sq, a, secret_e1_p0_c2s)) ==> inj-event(InitiatorSentC2S(q_sid, rn, re, sq, a, secret_e1_p0_c2s));
+    (* Q9: Post-PCS-healing injective Epoch-1 C2S & S2C frame authenticity *)
+    inj-event(PcsHealedAcceptedC2S(q_sid, re, sq, a, m)) ==> inj-event(PcsHealedSentC2S(q_sid, re, sq, a, m));
+    inj-event(PcsHealedAcceptedS2C(q_sid, re, sq, a, m)) ==> inj-event(PcsHealedSentS2C(q_sid, re, sq, a, m)).
+
+(* --- Non-Vacuity Reachability Sanity Checks (replace queries above to verify) ---
+   To confirm zero vacuous correspondence queries, add `set reconstructTrace = 20.`
+   and replace Group A & Group B with the 9 queries below; ProVerif 2.05 MUST
+   return `is false` (concrete trace reconstructed) for ALL 9:
+
+   query q_sid: sid_t, a: aad_t, pkb: digest_t, rn: nonce_t, rk_pkb: digest_t, rtr: digest_t, m: msg_t;
+       event(InitiatorConfirmedSession(SUITE_0102, EPOCH_ACTIVE, q_sid, a, pkb, rn)) ==> false;
+       event(ResponderAppliedRekey(SUITE_0102, EPOCH_ACTIVE, q_sid, rn, REKEY_1, rk_pkb, rtr)) ==> false;
+       event(ResponderAcceptedC2S(q_sid, rn, REKEY_0, SEQ_2, a, secret_e0_p2_c2s)) ==> false;
+       event(ResponderAcceptedC2S(q_sid, rn, REKEY_1, SEQ_3, a, secret_e1_p0_c2s)) ==> false;
+       event(InitiatorAcceptedS2C(q_sid, rn, REKEY_1, SEQ_3, a, m)) ==> false;
+       event(FsPhase0AcceptedC2S(q_sid, secret_fs_phase0_c2s)) ==> false;
+       event(FsPhase0AcceptedS2C(q_sid, m)) ==> false;
+       event(PcsHealedAcceptedC2S(q_sid, REKEY_1, SEQ_3, a, secret_pcs_epoch1_c2s)) ==> false;
+       event(PcsHealedAcceptedS2C(q_sid, REKEY_1, SEQ_3, a, secret_pcs_epoch1_s2c)) ==> false.
+*)
+
+(* --- Scenario 1: Full Active-Attacker Session Lifecycle (Handshake + P0/P1/P2 + PQ Rekey + E1) --- *)
+let SessionInitiatorFull(
+    r_ep: epoch,
+    r_pk1: kem_pk, r_pk2: kem_pk, r_pk4: kem_pk,
+    rk_pk1: kem_pk, rk_pk2: kem_pk, rk_pk4: kem_pk,
+    ext_aad: aad_t,
+    m_e0_p0_c2s: msg_t, m_e0_p1_c2s: msg_t, m_e0_p2_c2s: msg_t,
+    m_e1_p0_c2s: msg_t
+) =
+    if r_ep = EPOCH_ACTIVE then
+    let d1 = sha3_pk(ALG_X448, r_ep, r_pk1) in
+    let d2 = sha3_pk(ALG_MLKEM1024, r_ep, r_pk2) in
+    let d4 = sha3_pk(ALG_FRODO1344, r_ep, r_pk4) in
+    let r_pkb = sha3_pkb(SUITE_0102, r_ep, d1, d2, d4) in
+
+    (* Flight 1: initiate *)
+    new sess_id: sid_t;
+    new c_nonce: nonce_t;
+    new e1: bitstring; new e2: bitstring; new e4: bitstring;
+    let ct1 = enc1(r_pk1, e1) in
+    let ct2 = enc2(r_pk2, e2) in
+    let ct4 = enc4(r_pk4, e4) in
+    let tr = (SUITE_0102, r_ep, ct1, d1, ct2, d2, ct4, d4) in
+    let ss_master = shake_bind(s_xor_3(
+        kmac_split(ss1(r_pk1, e1), ALG_X448),
+        kmac_split(ss2(r_pk2, e2), ALG_MLKEM1024),
+        kmac_split(ss4(r_pk4, e4), ALG_FRODO1344)
+    ), tr) in
+    let hs_hdr = (ENV_SESSION, SUITE_0102, r_ep, FLAG_HANDSHAKE) in
+    let client_hello = (hs_hdr, sess_id, c_nonce, (ct1, ct2, ct4)) in
+    let hello_tr = sha3_hello_tr(client_hello, ext_aad, r_pkb) in
+    out(c, client_hello);
+
+    (* Flight 2: PendingSessionInitiator::finish *)
+    in(c, ((w_et: env_type, w_s: suite_id, w_ep: epoch, w_fl: flags_t),
+           w_sid: sid_t, w_rnonce: nonce_t, w_mac: mac_t));
+    if w_et = ENV_SESSION && w_s = SUITE_0102 && w_fl = FLAG_HANDSHAKE_ACK
+       && w_ep = EPOCH_ACTIVE && w_ep = r_ep && w_sid = sess_id
+    then
+    let c2s_0 = kdf_init_c2s(ss_master, SUITE_0102, sess_id, hello_tr, w_rnonce) in
+    let s2c_0 = kdf_init_s2c(ss_master, SUITE_0102, sess_id, hello_tr, w_rnonce) in
+    let pcs_0 = kdf_init_pcs(ss_master, SUITE_0102, sess_id, hello_tr, w_rnonce) in
+    let exp_mac = kdf_init_mac(ss_master, SUITE_0102, sess_id, hello_tr, w_rnonce) in
+    if w_mac = exp_mac then
+    event InitiatorConfirmedSession(SUITE_0102, r_ep, sess_id, ext_aad, r_pkb, w_rnonce);
+
+    (* Epoch 0 C2S Key Phases 0 -> 1 -> 2 *)
+    let k_c0 = phase_key(c2s_0, SUITE_0102, sess_id, DIR_C2S, REKEY_0, GEN_0) in
+    let iv_c0 = phase_iv(c2s_0, SUITE_0102, sess_id, DIR_C2S, REKEY_0, GEN_0) in
+    let c2s_1 = phase_next(c2s_0, SUITE_0102, sess_id, DIR_C2S, REKEY_0, GEN_0) in
+
+    let k_c1 = phase_key(c2s_1, SUITE_0102, sess_id, DIR_C2S, REKEY_0, GEN_1) in
+    let iv_c1 = phase_iv(c2s_1, SUITE_0102, sess_id, DIR_C2S, REKEY_0, GEN_1) in
+    let c2s_2 = phase_next(c2s_1, SUITE_0102, sess_id, DIR_C2S, REKEY_0, GEN_1) in
+
+    let k_c2 = phase_key(c2s_2, SUITE_0102, sess_id, DIR_C2S, REKEY_0, GEN_2) in
+    let iv_c2 = phase_iv(c2s_2, SUITE_0102, sess_id, DIR_C2S, REKEY_0, GEN_2) in
+
+    (* Seal Epoch 0 Phase 0 (SEQ_0), Phase 1 (SEQ_1), Phase 2 (SEQ_2) *)
+    let h_c0 = (ENV_SESSION, SUITE_0102, r_ep, FLAG_DATA_P0, sess_id, REKEY_0, SEQ_0) in
+    event InitiatorSentC2S(sess_id, w_rnonce, REKEY_0, SEQ_0, ext_aad, m_e0_p0_c2s);
+    out(c, (h_c0, rtc_seal(k_c0, SUITE_0102, frame_nonce(iv_c0, SEQ_0),
+                           sess_aad(DOM_SESS_AAD, h_c0, ext_aad), msg_to_bits(m_e0_p0_c2s))));
+
+    let h_c1 = (ENV_SESSION, SUITE_0102, r_ep, FLAG_KEY_PHASE, sess_id, REKEY_0, SEQ_1) in
+    event InitiatorSentC2S(sess_id, w_rnonce, REKEY_0, SEQ_1, ext_aad, m_e0_p1_c2s);
+    out(c, (h_c1, rtc_seal(k_c1, SUITE_0102, frame_nonce(iv_c1, SEQ_1),
+                           sess_aad(DOM_SESS_AAD, h_c1, ext_aad), msg_to_bits(m_e0_p1_c2s))));
+
+    let h_c2 = (ENV_SESSION, SUITE_0102, r_ep, FLAG_DATA_P0, sess_id, REKEY_0, SEQ_2) in
+    event InitiatorSentC2S(sess_id, w_rnonce, REKEY_0, SEQ_2, ext_aad, m_e0_p2_c2s);
+    out(c, (h_c2, rtc_seal(k_c2, SUITE_0102, frame_nonce(iv_c2, SEQ_2),
+                           sess_aad(DOM_SESS_AAD, h_c2, ext_aad), msg_to_bits(m_e0_p2_c2s))));
+
+    (* Open Epoch 0 S2C Phase 0 (SEQ_0) and Phase 1 (SEQ_1) *)
+    let k_s0 = phase_key(s2c_0, SUITE_0102, sess_id, DIR_S2C, REKEY_0, GEN_0) in
+    let iv_s0 = phase_iv(s2c_0, SUITE_0102, sess_id, DIR_S2C, REKEY_0, GEN_0) in
+    let s2c_1 = phase_next(s2c_0, SUITE_0102, sess_id, DIR_S2C, REKEY_0, GEN_0) in
+    let k_s1 = phase_key(s2c_1, SUITE_0102, sess_id, DIR_S2C, REKEY_0, GEN_1) in
+    let iv_s1 = phase_iv(s2c_1, SUITE_0102, sess_id, DIR_S2C, REKEY_0, GEN_1) in
+
+    in(c, ((ws0_et: env_type, ws0_s: suite_id, ws0_ep: epoch, ws0_fl: flags_t,
+            ws0_sid: sid_t, ws0_re: rekey_epoch_t, ws0_sq: seq_t),
+           ws0_box: bitstring));
+    if ws0_et = ENV_SESSION && ws0_s = SUITE_0102 && ws0_ep = r_ep && ws0_fl = FLAG_DATA_P0
+       && ws0_sid = sess_id && ws0_re = REKEY_0 && ws0_sq = SEQ_0
+    then
+    let wh_s0 = (ws0_et, ws0_s, ws0_ep, ws0_fl, ws0_sid, ws0_re, ws0_sq) in
+    let msg_to_bits(pt_s0) = rtc_open(k_s0, SUITE_0102, frame_nonce(iv_s0, SEQ_0),
+                                      sess_aad(DOM_SESS_AAD, wh_s0, ext_aad), ws0_box) in
+    event InitiatorAcceptedS2C(sess_id, w_rnonce, REKEY_0, SEQ_0, ext_aad, pt_s0);
+
+    in(c, ((ws1_et: env_type, ws1_s: suite_id, ws1_ep: epoch, ws1_fl: flags_t,
+            ws1_sid: sid_t, ws1_re: rekey_epoch_t, ws1_sq: seq_t),
+           ws1_box: bitstring));
+    if ws1_et = ENV_SESSION && ws1_s = SUITE_0102 && ws1_ep = r_ep && ws1_fl = FLAG_KEY_PHASE
+       && ws1_sid = sess_id && ws1_re = REKEY_0 && ws1_sq = SEQ_1
+    then
+    let wh_s1 = (ws1_et, ws1_s, ws1_ep, ws1_fl, ws1_sid, ws1_re, ws1_sq) in
+    let msg_to_bits(pt_s1) = rtc_open(k_s1, SUITE_0102, frame_nonce(iv_s1, SEQ_1),
+                                      sess_aad(DOM_SESS_AAD, wh_s1, ext_aad), ws1_box) in
+    event InitiatorAcceptedS2C(sess_id, w_rnonce, REKEY_0, SEQ_1, ext_aad, pt_s1);
+
+    (* Async PQ PCS Rekey: initiate_pq_rekey + activate_pq_rekey *)
+    let rd1 = sha3_pk(ALG_X448, r_ep, rk_pk1) in
+    let rd2 = sha3_pk(ALG_MLKEM1024, r_ep, rk_pk2) in
+    let rd4 = sha3_pk(ALG_FRODO1344, r_ep, rk_pk4) in
+    let rk_pkb = sha3_pkb(SUITE_0102, r_ep, rd1, rd2, rd4) in
+    new re1: bitstring; new re2: bitstring; new re4: bitstring;
+    let rct1 = enc1(rk_pk1, re1) in
+    let rct2 = enc2(rk_pk2, re2) in
+    let rct4 = enc4(rk_pk4, re4) in
+    let r_kem_tr = (SUITE_0102, r_ep, rct1, rd1, rct2, rd2, rct4, rd4) in
+    let ss_rekey = shake_bind(s_xor_3(
+        kmac_split(ss1(rk_pk1, re1), ALG_X448),
+        kmac_split(ss2(rk_pk2, re2), ALG_MLKEM1024),
+        kmac_split(ss4(rk_pk4, re4), ALG_FRODO1344)
+    ), r_kem_tr) in
+    let rhdr = (ENV_SESSION, SUITE_0102, r_ep, FLAG_REKEY) in
+    let r_kem_ct = (rct1, rct2, rct4) in
+    let pcs_auth = kdf_pcs_auth(pcs_0, SUITE_0102, sess_id, REKEY_0) in
+    let rmac = kmac_rekey_mac(pcs_auth, rhdr, sess_id, REKEY_1, rk_pkb, r_kem_ct) in
+    let rtr = sha3_rekey_tr(rhdr, sess_id, REKEY_1, rk_pkb, r_kem_ct) in
+    event InitiatorPreparedRekey(SUITE_0102, r_ep, sess_id, w_rnonce, REKEY_1, rk_pkb, rtr);
+    out(c, (rhdr, sess_id, REKEY_1, r_kem_ct, rmac));
+
+    let c2s_e1_0 = kdf_rekey_c2s(pcs_0, ss_rekey, SUITE_0102, sess_id, REKEY_1, rtr) in
+    let s2c_e1_0 = kdf_rekey_s2c(pcs_0, ss_rekey, SUITE_0102, sess_id, REKEY_1, rtr) in
+    let k_ce1 = phase_key(c2s_e1_0, SUITE_0102, sess_id, DIR_C2S, REKEY_1, GEN_0) in
+    let iv_ce1 = phase_iv(c2s_e1_0, SUITE_0102, sess_id, DIR_C2S, REKEY_1, GEN_0) in
+    let k_se1 = phase_key(s2c_e1_0, SUITE_0102, sess_id, DIR_S2C, REKEY_1, GEN_0) in
+    let iv_se1 = phase_iv(s2c_e1_0, SUITE_0102, sess_id, DIR_S2C, REKEY_1, GEN_0) in
+
+    (* Epoch 1 C2S frame (SEQ_3, REKEY_1, Phase 0) *)
+    let h_ce1 = (ENV_SESSION, SUITE_0102, r_ep, FLAG_DATA_P0, sess_id, REKEY_1, SEQ_3) in
+    event InitiatorSentC2S(sess_id, w_rnonce, REKEY_1, SEQ_3, ext_aad, m_e1_p0_c2s);
+    out(c, (h_ce1, rtc_seal(k_ce1, SUITE_0102, frame_nonce(iv_ce1, SEQ_3),
+                            sess_aad(DOM_SESS_AAD, h_ce1, ext_aad), msg_to_bits(m_e1_p0_c2s))));
+
+    (* Epoch 1 S2C frame (SEQ_3, REKEY_1, Phase 0) *)
+    in(c, ((wse_et: env_type, wse_s: suite_id, wse_ep: epoch, wse_fl: flags_t,
+            wse_sid: sid_t, wse_re: rekey_epoch_t, wse_sq: seq_t),
+           wse_box: bitstring));
+    if wse_et = ENV_SESSION && wse_s = SUITE_0102 && wse_ep = r_ep && wse_fl = FLAG_DATA_P0
+       && wse_sid = sess_id && wse_re = REKEY_1 && wse_sq = SEQ_3
+    then
+    let wh_se = (wse_et, wse_s, wse_ep, wse_fl, wse_sid, wse_re, wse_sq) in
+    let msg_to_bits(pt_se1) = rtc_open(k_se1, SUITE_0102, frame_nonce(iv_se1, SEQ_3),
+                                       sess_aad(DOM_SESS_AAD, wh_se, ext_aad), wse_box) in
+    event InitiatorAcceptedS2C(sess_id, w_rnonce, REKEY_1, SEQ_3, ext_aad, pt_se1).
+
+let SessionResponderFull(
+    r_ep: epoch,
+    r_sk1: kem_sk, r_sk2: kem_sk, r_sk4: kem_sk,
+    rk_sk1: kem_sk, rk_sk2: kem_sk, rk_sk4: kem_sk,
+    ext_aad: aad_t,
+    m_e0_p0_s2c: msg_t, m_e0_p1_s2c: msg_t,
+    m_e1_p0_s2c: msg_t
+) =
+    in(c, ((w_et: env_type, w_s: suite_id, w_ep: epoch, w_fl: flags_t),
+           w_sid: sid_t, w_cnonce: nonce_t, (w_ct1: kem_ct, w_ct2: kem_ct, w_ct4: kem_ct)));
+    if w_et = ENV_SESSION && w_s = SUITE_0102 && w_fl = FLAG_HANDSHAKE
+       && w_ep = EPOCH_ACTIVE && r_ep = EPOCH_ACTIVE && w_ep = r_ep
+    then
+    let d1 = sha3_pk(ALG_X448, r_ep, pk1(r_sk1)) in
+    let d2 = sha3_pk(ALG_MLKEM1024, r_ep, pk2(r_sk2)) in
+    let d4 = sha3_pk(ALG_FRODO1344, r_ep, pk4(r_sk4)) in
+    let r_pkb = sha3_pkb(SUITE_0102, r_ep, d1, d2, d4) in
+
+    let w_tr = (SUITE_0102, r_ep, w_ct1, d1, w_ct2, d2, w_ct4, d4) in
+    let ss_master = shake_bind(s_xor_3(
+        kmac_split(dec1(r_sk1, w_ct1), ALG_X448),
+        kmac_split(dec2(r_sk2, w_ct2), ALG_MLKEM1024),
+        kmac_split(dec4(r_sk4, w_ct4), ALG_FRODO1344)
+    ), w_tr) in
+    let client_hello = ((w_et, w_s, w_ep, w_fl), w_sid, w_cnonce, (w_ct1, w_ct2, w_ct4)) in
+    let hello_tr = sha3_hello_tr(client_hello, ext_aad, r_pkb) in
+
+    new r_nonce: nonce_t;
+    let c2s_0 = kdf_init_c2s(ss_master, SUITE_0102, w_sid, hello_tr, r_nonce) in
+    let s2c_0 = kdf_init_s2c(ss_master, SUITE_0102, w_sid, hello_tr, r_nonce) in
+    let pcs_0 = kdf_init_pcs(ss_master, SUITE_0102, w_sid, hello_tr, r_nonce) in
+    let confirm_mac = kdf_init_mac(ss_master, SUITE_0102, w_sid, hello_tr, r_nonce) in
+
+    event ResponderAcceptedSession(SUITE_0102, r_ep, w_sid, ext_aad, r_pkb, r_nonce);
+    out(c, ((ENV_SESSION, SUITE_0102, r_ep, FLAG_HANDSHAKE_ACK), w_sid, r_nonce, confirm_mac));
+
+    (* Epoch 0 C2S RX phases 0 -> 1 -> 2 *)
+    let k_c0 = phase_key(c2s_0, SUITE_0102, w_sid, DIR_C2S, REKEY_0, GEN_0) in
+    let iv_c0 = phase_iv(c2s_0, SUITE_0102, w_sid, DIR_C2S, REKEY_0, GEN_0) in
+    let c2s_1 = phase_next(c2s_0, SUITE_0102, w_sid, DIR_C2S, REKEY_0, GEN_0) in
+    let k_c1 = phase_key(c2s_1, SUITE_0102, w_sid, DIR_C2S, REKEY_0, GEN_1) in
+    let iv_c1 = phase_iv(c2s_1, SUITE_0102, w_sid, DIR_C2S, REKEY_0, GEN_1) in
+    let c2s_2 = phase_next(c2s_1, SUITE_0102, w_sid, DIR_C2S, REKEY_0, GEN_1) in
+    let k_c2 = phase_key(c2s_2, SUITE_0102, w_sid, DIR_C2S, REKEY_0, GEN_2) in
+    let iv_c2 = phase_iv(c2s_2, SUITE_0102, w_sid, DIR_C2S, REKEY_0, GEN_2) in
+
+    in(c, ((wc0_et: env_type, wc0_s: suite_id, wc0_ep: epoch, wc0_fl: flags_t,
+            wc0_sid: sid_t, wc0_re: rekey_epoch_t, wc0_sq: seq_t),
+           wc0_box: bitstring));
+    if wc0_et = ENV_SESSION && wc0_s = SUITE_0102 && wc0_ep = r_ep && wc0_fl = FLAG_DATA_P0
+       && wc0_sid = w_sid && wc0_re = REKEY_0 && wc0_sq = SEQ_0
+    then
+    let wh_c0 = (wc0_et, wc0_s, wc0_ep, wc0_fl, wc0_sid, wc0_re, wc0_sq) in
+    let msg_to_bits(pt_c0) = rtc_open(k_c0, SUITE_0102, frame_nonce(iv_c0, SEQ_0),
+                                      sess_aad(DOM_SESS_AAD, wh_c0, ext_aad), wc0_box) in
+    event ResponderAcceptedC2S(w_sid, r_nonce, REKEY_0, SEQ_0, ext_aad, pt_c0);
+
+    in(c, ((wc1_et: env_type, wc1_s: suite_id, wc1_ep: epoch, wc1_fl: flags_t,
+            wc1_sid: sid_t, wc1_re: rekey_epoch_t, wc1_sq: seq_t),
+           wc1_box: bitstring));
+    if wc1_et = ENV_SESSION && wc1_s = SUITE_0102 && wc1_ep = r_ep && wc1_fl = FLAG_KEY_PHASE
+       && wc1_sid = w_sid && wc1_re = REKEY_0 && wc1_sq = SEQ_1
+    then
+    let wh_c1 = (wc1_et, wc1_s, wc1_ep, wc1_fl, wc1_sid, wc1_re, wc1_sq) in
+    let msg_to_bits(pt_c1) = rtc_open(k_c1, SUITE_0102, frame_nonce(iv_c1, SEQ_1),
+                                      sess_aad(DOM_SESS_AAD, wh_c1, ext_aad), wc1_box) in
+    event ResponderAcceptedC2S(w_sid, r_nonce, REKEY_0, SEQ_1, ext_aad, pt_c1);
+
+    in(c, ((wc2_et: env_type, wc2_s: suite_id, wc2_ep: epoch, wc2_fl: flags_t,
+            wc2_sid: sid_t, wc2_re: rekey_epoch_t, wc2_sq: seq_t),
+           wc2_box: bitstring));
+    if wc2_et = ENV_SESSION && wc2_s = SUITE_0102 && wc2_ep = r_ep && wc2_fl = FLAG_DATA_P0
+       && wc2_sid = w_sid && wc2_re = REKEY_0 && wc2_sq = SEQ_2
+    then
+    let wh_c2 = (wc2_et, wc2_s, wc2_ep, wc2_fl, wc2_sid, wc2_re, wc2_sq) in
+    let msg_to_bits(pt_c2) = rtc_open(k_c2, SUITE_0102, frame_nonce(iv_c2, SEQ_2),
+                                      sess_aad(DOM_SESS_AAD, wh_c2, ext_aad), wc2_box) in
+    event ResponderAcceptedC2S(w_sid, r_nonce, REKEY_0, SEQ_2, ext_aad, pt_c2);
+
+    (* Epoch 0 S2C TX phases 0 -> 1 *)
+    let k_s0 = phase_key(s2c_0, SUITE_0102, w_sid, DIR_S2C, REKEY_0, GEN_0) in
+    let iv_s0 = phase_iv(s2c_0, SUITE_0102, w_sid, DIR_S2C, REKEY_0, GEN_0) in
+    let s2c_1 = phase_next(s2c_0, SUITE_0102, w_sid, DIR_S2C, REKEY_0, GEN_0) in
+    let k_s1 = phase_key(s2c_1, SUITE_0102, w_sid, DIR_S2C, REKEY_0, GEN_1) in
+    let iv_s1 = phase_iv(s2c_1, SUITE_0102, w_sid, DIR_S2C, REKEY_0, GEN_1) in
+
+    let h_s0 = (ENV_SESSION, SUITE_0102, r_ep, FLAG_DATA_P0, w_sid, REKEY_0, SEQ_0) in
+    event ResponderSentS2C(w_sid, r_nonce, REKEY_0, SEQ_0, ext_aad, m_e0_p0_s2c);
+    out(c, (h_s0, rtc_seal(k_s0, SUITE_0102, frame_nonce(iv_s0, SEQ_0),
+                           sess_aad(DOM_SESS_AAD, h_s0, ext_aad), msg_to_bits(m_e0_p0_s2c))));
+
+    let h_s1 = (ENV_SESSION, SUITE_0102, r_ep, FLAG_KEY_PHASE, w_sid, REKEY_0, SEQ_1) in
+    event ResponderSentS2C(w_sid, r_nonce, REKEY_0, SEQ_1, ext_aad, m_e0_p1_s2c);
+    out(c, (h_s1, rtc_seal(k_s1, SUITE_0102, frame_nonce(iv_s1, SEQ_1),
+                           sess_aad(DOM_SESS_AAD, h_s1, ext_aad), msg_to_bits(m_e0_p1_s2c))));
+
+    (* Apply Async PQ PCS Rekey: authenticate rekey_mac BEFORE decapsulation *)
+    in(c, ((wr_et: env_type, wr_s: suite_id, wr_ep: epoch, wr_fl: flags_t),
+           wr_sid: sid_t, wr_re: rekey_epoch_t,
+           (wr_ct1: kem_ct, wr_ct2: kem_ct, wr_ct4: kem_ct),
+           wr_mac: mac_t));
+    if wr_et = ENV_SESSION && wr_s = SUITE_0102 && wr_fl = FLAG_REKEY
+       && wr_ep = EPOCH_ACTIVE && wr_ep = r_ep && wr_sid = w_sid && wr_re = REKEY_1
+    then
+    let rd1 = sha3_pk(ALG_X448, r_ep, pk1(rk_sk1)) in
+    let rd2 = sha3_pk(ALG_MLKEM1024, r_ep, pk2(rk_sk2)) in
+    let rd4 = sha3_pk(ALG_FRODO1344, r_ep, pk4(rk_sk4)) in
+    let rk_pkb = sha3_pkb(SUITE_0102, r_ep, rd1, rd2, rd4) in
+    let wr_hdr = (wr_et, wr_s, wr_ep, wr_fl) in
+    let wr_kem_ct = (wr_ct1, wr_ct2, wr_ct4) in
+    let pcs_auth = kdf_pcs_auth(pcs_0, SUITE_0102, w_sid, REKEY_0) in
+    let exp_rmac = kmac_rekey_mac(pcs_auth, wr_hdr, w_sid, REKEY_1, rk_pkb, wr_kem_ct) in
+    if wr_mac = exp_rmac then
+    let r_kem_tr = (SUITE_0102, r_ep, wr_ct1, rd1, wr_ct2, rd2, wr_ct4, rd4) in
+    let ss_rekey = shake_bind(s_xor_3(
+        kmac_split(dec1(rk_sk1, wr_ct1), ALG_X448),
+        kmac_split(dec2(rk_sk2, wr_ct2), ALG_MLKEM1024),
+        kmac_split(dec4(rk_sk4, wr_ct4), ALG_FRODO1344)
+    ), r_kem_tr) in
+    let rtr = sha3_rekey_tr(wr_hdr, w_sid, REKEY_1, rk_pkb, wr_kem_ct) in
+    event ResponderAppliedRekey(SUITE_0102, r_ep, w_sid, r_nonce, REKEY_1, rk_pkb, rtr);
+
+    let c2s_e1_0 = kdf_rekey_c2s(pcs_0, ss_rekey, SUITE_0102, w_sid, REKEY_1, rtr) in
+    let s2c_e1_0 = kdf_rekey_s2c(pcs_0, ss_rekey, SUITE_0102, w_sid, REKEY_1, rtr) in
+    let k_ce1 = phase_key(c2s_e1_0, SUITE_0102, w_sid, DIR_C2S, REKEY_1, GEN_0) in
+    let iv_ce1 = phase_iv(c2s_e1_0, SUITE_0102, w_sid, DIR_C2S, REKEY_1, GEN_0) in
+    let k_se1 = phase_key(s2c_e1_0, SUITE_0102, w_sid, DIR_S2C, REKEY_1, GEN_0) in
+    let iv_se1 = phase_iv(s2c_e1_0, SUITE_0102, w_sid, DIR_S2C, REKEY_1, GEN_0) in
+
+    (* Open Epoch 1 C2S (SEQ_3, REKEY_1) *)
+    in(c, ((wce_et: env_type, wce_s: suite_id, wce_ep: epoch, wce_fl: flags_t,
+            wce_sid: sid_t, wce_re: rekey_epoch_t, wce_sq: seq_t),
+           wce_box: bitstring));
+    if wce_et = ENV_SESSION && wce_s = SUITE_0102 && wce_ep = r_ep && wce_fl = FLAG_DATA_P0
+       && wce_sid = w_sid && wce_re = REKEY_1 && wce_sq = SEQ_3
+    then
+    let wh_ce = (wce_et, wce_s, wce_ep, wce_fl, wce_sid, wce_re, wce_sq) in
+    let msg_to_bits(pt_ce1) = rtc_open(k_ce1, SUITE_0102, frame_nonce(iv_ce1, SEQ_3),
+                                       sess_aad(DOM_SESS_AAD, wh_ce, ext_aad), wce_box) in
+    event ResponderAcceptedC2S(w_sid, r_nonce, REKEY_1, SEQ_3, ext_aad, pt_ce1);
+
+    (* Seal Epoch 1 S2C (SEQ_3, REKEY_1) *)
+    let h_se1 = (ENV_SESSION, SUITE_0102, r_ep, FLAG_DATA_P0, w_sid, REKEY_1, SEQ_3) in
+    event ResponderSentS2C(w_sid, r_nonce, REKEY_1, SEQ_3, ext_aad, m_e1_p0_s2c);
+    out(c, (h_se1, rtc_seal(k_se1, SUITE_0102, frame_nonce(iv_se1, SEQ_3),
+                            sess_aad(DOM_SESS_AAD, h_se1, ext_aad), msg_to_bits(m_e1_p0_s2c)))).
+
+(* --- Scenario 2 & 3: Lean (k-1) Survival Witnesses (ML-KEM-1024 / X448) + Retired Epoch --- *)
+let SessionInitiatorLean(
+    r_ep: epoch,
+    r_pk1: kem_pk, r_pk2: kem_pk, r_pk4: kem_pk,
+    ext_aad: aad_t,
+    payload: msg_t
+) =
+    if r_ep = EPOCH_ACTIVE then
+    let d1 = sha3_pk(ALG_X448, r_ep, r_pk1) in
+    let d2 = sha3_pk(ALG_MLKEM1024, r_ep, r_pk2) in
+    let d4 = sha3_pk(ALG_FRODO1344, r_ep, r_pk4) in
+    let r_pkb = sha3_pkb(SUITE_0102, r_ep, d1, d2, d4) in
+
+    new sess_id: sid_t; new c_nonce: nonce_t;
+    new e1: bitstring; new e2: bitstring; new e4: bitstring;
+    let ct1 = enc1(r_pk1, e1) in let ct2 = enc2(r_pk2, e2) in let ct4 = enc4(r_pk4, e4) in
+    let tr = (SUITE_0102, r_ep, ct1, d1, ct2, d2, ct4, d4) in
+    let ss_master = shake_bind(s_xor_3(
+        kmac_split(ss1(r_pk1, e1), ALG_X448),
+        kmac_split(ss2(r_pk2, e2), ALG_MLKEM1024),
+        kmac_split(ss4(r_pk4, e4), ALG_FRODO1344)
+    ), tr) in
+    let client_hello = ((ENV_SESSION, SUITE_0102, r_ep, FLAG_HANDSHAKE), sess_id, c_nonce, (ct1, ct2, ct4)) in
+    let hello_tr = sha3_hello_tr(client_hello, ext_aad, r_pkb) in
+    out(c, client_hello);
+
+    in(c, ((w_et: env_type, w_s: suite_id, w_ep: epoch, w_fl: flags_t),
+           w_sid: sid_t, w_rnonce: nonce_t, w_mac: mac_t));
+    if w_et = ENV_SESSION && w_s = SUITE_0102 && w_fl = FLAG_HANDSHAKE_ACK
+       && w_ep = EPOCH_ACTIVE && w_ep = r_ep && w_sid = sess_id
+    then
+    let c2s_0 = kdf_init_c2s(ss_master, SUITE_0102, sess_id, hello_tr, w_rnonce) in
+    if w_mac = kdf_init_mac(ss_master, SUITE_0102, sess_id, hello_tr, w_rnonce) then
+    event InitiatorConfirmedSession(SUITE_0102, r_ep, sess_id, ext_aad, r_pkb, w_rnonce);
+
+    let k_c0 = phase_key(c2s_0, SUITE_0102, sess_id, DIR_C2S, REKEY_0, GEN_0) in
+    let iv_c0 = phase_iv(c2s_0, SUITE_0102, sess_id, DIR_C2S, REKEY_0, GEN_0) in
+    let h_c0 = (ENV_SESSION, SUITE_0102, r_ep, FLAG_DATA_P0, sess_id, REKEY_0, SEQ_0) in
+    event InitiatorSentC2S(sess_id, w_rnonce, REKEY_0, SEQ_0, ext_aad, payload);
+    out(c, (h_c0, rtc_seal(k_c0, SUITE_0102, frame_nonce(iv_c0, SEQ_0),
+                           sess_aad(DOM_SESS_AAD, h_c0, ext_aad), msg_to_bits(payload)))).
+
+let SessionResponderLean(
+    r_ep: epoch,
+    r_sk1: kem_sk, r_sk2: kem_sk, r_sk4: kem_sk,
+    ext_aad: aad_t
+) =
+    in(c, ((w_et: env_type, w_s: suite_id, w_ep: epoch, w_fl: flags_t),
+           w_sid: sid_t, w_cnonce: nonce_t, (w_ct1: kem_ct, w_ct2: kem_ct, w_ct4: kem_ct)));
+    if w_et = ENV_SESSION && w_s = SUITE_0102 && w_fl = FLAG_HANDSHAKE
+       && w_ep = EPOCH_ACTIVE && r_ep = EPOCH_ACTIVE && w_ep = r_ep
+    then
+    let d1 = sha3_pk(ALG_X448, r_ep, pk1(r_sk1)) in
+    let d2 = sha3_pk(ALG_MLKEM1024, r_ep, pk2(r_sk2)) in
+    let d4 = sha3_pk(ALG_FRODO1344, r_ep, pk4(r_sk4)) in
+    let r_pkb = sha3_pkb(SUITE_0102, r_ep, d1, d2, d4) in
+    let w_tr = (SUITE_0102, r_ep, w_ct1, d1, w_ct2, d2, w_ct4, d4) in
+    let ss_master = shake_bind(s_xor_3(
+        kmac_split(dec1(r_sk1, w_ct1), ALG_X448),
+        kmac_split(dec2(r_sk2, w_ct2), ALG_MLKEM1024),
+        kmac_split(dec4(r_sk4, w_ct4), ALG_FRODO1344)
+    ), w_tr) in
+    let client_hello = ((w_et, w_s, w_ep, w_fl), w_sid, w_cnonce, (w_ct1, w_ct2, w_ct4)) in
+    let hello_tr = sha3_hello_tr(client_hello, ext_aad, r_pkb) in
+    new r_nonce: nonce_t;
+    let c2s_0 = kdf_init_c2s(ss_master, SUITE_0102, w_sid, hello_tr, r_nonce) in
+    let confirm_mac = kdf_init_mac(ss_master, SUITE_0102, w_sid, hello_tr, r_nonce) in
+    event ResponderAcceptedSession(SUITE_0102, r_ep, w_sid, ext_aad, r_pkb, r_nonce);
+    out(c, ((ENV_SESSION, SUITE_0102, r_ep, FLAG_HANDSHAKE_ACK), w_sid, r_nonce, confirm_mac));
+
+    let k_c0 = phase_key(c2s_0, SUITE_0102, w_sid, DIR_C2S, REKEY_0, GEN_0) in
+    let iv_c0 = phase_iv(c2s_0, SUITE_0102, w_sid, DIR_C2S, REKEY_0, GEN_0) in
+    in(c, ((wc0_et: env_type, wc0_s: suite_id, wc0_ep: epoch, wc0_fl: flags_t,
+            wc0_sid: sid_t, wc0_re: rekey_epoch_t, wc0_sq: seq_t),
+           wc0_box: bitstring));
+    if wc0_et = ENV_SESSION && wc0_s = SUITE_0102 && wc0_ep = r_ep && wc0_fl = FLAG_DATA_P0
+       && wc0_sid = w_sid && wc0_re = REKEY_0 && wc0_sq = SEQ_0
+    then
+    let wh_c0 = (wc0_et, wc0_s, wc0_ep, wc0_fl, wc0_sid, wc0_re, wc0_sq) in
+    let msg_to_bits(pt_c0) = rtc_open(k_c0, SUITE_0102, frame_nonce(iv_c0, SEQ_0),
+                                      sess_aad(DOM_SESS_AAD, wh_c0, ext_aad), wc0_box) in
+    event ResponderAcceptedC2S(w_sid, r_nonce, REKEY_0, SEQ_0, ext_aad, pt_c0).
+
+(* --- Scenario 4: Downgrade Attempt (SUITE_0301 CNSA-2.0) --- *)
+let DowngradeCnsa0301Hello(r_pk2: kem_pk) =
+    new sess_id: sid_t; new c_nonce: nonce_t; new e2: bitstring;
+    out(c, ((ENV_SESSION, SUITE_0301, EPOCH_ACTIVE, FLAG_HANDSHAKE), sess_id, c_nonce, enc2(r_pk2, e2))).
+
+(* --- Scenario 5: Past-Phase Compromise (Erased-Phase Forward Secrecy) --- *)
+(* Sends Phase 0 secrets, erases Phase 0 keys upon rotating to Phase 1, then leaks *)
+(* ALL live Phase-1 state (c2s_1, s2c_1, Phase-1 keys/IVs, c2s_2, s2c_2, pcs_0)!   *)
+let SessionFsInitiator(
+    r_pk1: kem_pk, r_pk2: kem_pk, r_pk4: kem_pk,
+    ext_aad: aad_t,
+    m_p0_c2s: msg_t, m_p1_pub: msg_t, m_p2_pub: msg_t
+) =
+    let d1 = sha3_pk(ALG_X448, EPOCH_ACTIVE, r_pk1) in
+    let d2 = sha3_pk(ALG_MLKEM1024, EPOCH_ACTIVE, r_pk2) in
+    let d4 = sha3_pk(ALG_FRODO1344, EPOCH_ACTIVE, r_pk4) in
+    let r_pkb = sha3_pkb(SUITE_0102, EPOCH_ACTIVE, d1, d2, d4) in
+
+    new sess_id: sid_t; new c_nonce: nonce_t;
+    new e1: bitstring; new e2: bitstring; new e4: bitstring;
+    let ct1 = enc1(r_pk1, e1) in let ct2 = enc2(r_pk2, e2) in let ct4 = enc4(r_pk4, e4) in
+    let tr = (SUITE_0102, EPOCH_ACTIVE, ct1, d1, ct2, d2, ct4, d4) in
+    let ss_master = shake_bind(s_xor_3(
+        kmac_split(ss1(r_pk1, e1), ALG_X448),
+        kmac_split(ss2(r_pk2, e2), ALG_MLKEM1024),
+        kmac_split(ss4(r_pk4, e4), ALG_FRODO1344)
+    ), tr) in
+    let client_hello = ((ENV_SESSION, SUITE_0102, EPOCH_ACTIVE, FLAG_HANDSHAKE), sess_id, c_nonce, (ct1, ct2, ct4)) in
+    let hello_tr = sha3_hello_tr(client_hello, ext_aad, r_pkb) in
+    out(c, client_hello);
+
+    in(c, ((w_et: env_type, w_s: suite_id, w_ep: epoch, w_fl: flags_t),
+           w_sid: sid_t, w_rnonce: nonce_t, w_mac: mac_t));
+    if w_et = ENV_SESSION && w_s = SUITE_0102 && w_fl = FLAG_HANDSHAKE_ACK
+       && w_ep = EPOCH_ACTIVE && w_sid = sess_id
+    then
+    let c2s_0 = kdf_init_c2s(ss_master, SUITE_0102, sess_id, hello_tr, w_rnonce) in
+    let s2c_0 = kdf_init_s2c(ss_master, SUITE_0102, sess_id, hello_tr, w_rnonce) in
+    let pcs_0 = kdf_init_pcs(ss_master, SUITE_0102, sess_id, hello_tr, w_rnonce) in
+    if w_mac = kdf_init_mac(ss_master, SUITE_0102, sess_id, hello_tr, w_rnonce) then
+
+    (* Phase 0: send secret_fs_phase0_c2s, receive secret_fs_phase0_s2c, then ERASE Phase 0 *)
+    let k_c0 = phase_key(c2s_0, SUITE_0102, sess_id, DIR_C2S, REKEY_0, GEN_0) in
+    let iv_c0 = phase_iv(c2s_0, SUITE_0102, sess_id, DIR_C2S, REKEY_0, GEN_0) in
+    let c2s_1 = phase_next(c2s_0, SUITE_0102, sess_id, DIR_C2S, REKEY_0, GEN_0) in
+    let k_s0 = phase_key(s2c_0, SUITE_0102, sess_id, DIR_S2C, REKEY_0, GEN_0) in
+    let iv_s0 = phase_iv(s2c_0, SUITE_0102, sess_id, DIR_S2C, REKEY_0, GEN_0) in
+    let s2c_1 = phase_next(s2c_0, SUITE_0102, sess_id, DIR_S2C, REKEY_0, GEN_0) in
+
+    let h_c0 = (ENV_SESSION, SUITE_0102, EPOCH_ACTIVE, FLAG_DATA_P0, sess_id, REKEY_0, SEQ_0) in
+    out(c, (h_c0, rtc_seal(k_c0, SUITE_0102, frame_nonce(iv_c0, SEQ_0),
+                           sess_aad(DOM_SESS_AAD, h_c0, ext_aad), msg_to_bits(m_p0_c2s))));
+
+    in(c, ((ws0_et: env_type, ws0_s: suite_id, ws0_ep: epoch, ws0_fl: flags_t,
+            ws0_sid: sid_t, ws0_re: rekey_epoch_t, ws0_sq: seq_t),
+           ws0_box: bitstring));
+    if ws0_et = ENV_SESSION && ws0_s = SUITE_0102 && ws0_ep = EPOCH_ACTIVE && ws0_fl = FLAG_DATA_P0
+       && ws0_sid = sess_id && ws0_re = REKEY_0 && ws0_sq = SEQ_0
+    then
+    let wh_s0 = (ws0_et, ws0_s, ws0_ep, ws0_fl, ws0_sid, ws0_re, ws0_sq) in
+    let msg_to_bits(pt_s0) = rtc_open(k_s0, SUITE_0102, frame_nonce(iv_s0, SEQ_0),
+                                      sess_aad(DOM_SESS_AAD, wh_s0, ext_aad), ws0_box) in
+    event FsPhase0AcceptedS2C(sess_id, pt_s0);
+
+    (* Advance to Phase 1 & Phase 2; COMPROMISE entire live Phase-1 RAM state onto c! *)
+    let k_c1 = phase_key(c2s_1, SUITE_0102, sess_id, DIR_C2S, REKEY_0, GEN_1) in
+    let iv_c1 = phase_iv(c2s_1, SUITE_0102, sess_id, DIR_C2S, REKEY_0, GEN_1) in
+    let c2s_2 = phase_next(c2s_1, SUITE_0102, sess_id, DIR_C2S, REKEY_0, GEN_1) in
+    let k_s1 = phase_key(s2c_1, SUITE_0102, sess_id, DIR_S2C, REKEY_0, GEN_1) in
+    let iv_s1 = phase_iv(s2c_1, SUITE_0102, sess_id, DIR_S2C, REKEY_0, GEN_1) in
+    let s2c_2 = phase_next(s2c_1, SUITE_0102, sess_id, DIR_S2C, REKEY_0, GEN_1) in
+    let k_c2 = phase_key(c2s_2, SUITE_0102, sess_id, DIR_C2S, REKEY_0, GEN_2) in
+    let iv_c2 = phase_iv(c2s_2, SUITE_0102, sess_id, DIR_C2S, REKEY_0, GEN_2) in
+
+    (* Total live Phase-1 RAM compromise: chains, active Phase-1 keys/IVs, AND pcs_secret_0 *)
+    out(c, (c2s_1, k_c1, iv_c1, c2s_2, s2c_1, k_s1, iv_s1, s2c_2, pcs_0));
+
+    let h_c1 = (ENV_SESSION, SUITE_0102, EPOCH_ACTIVE, FLAG_KEY_PHASE, sess_id, REKEY_0, SEQ_1) in
+    out(c, (h_c1, rtc_seal(k_c1, SUITE_0102, frame_nonce(iv_c1, SEQ_1),
+                           sess_aad(DOM_SESS_AAD, h_c1, ext_aad), msg_to_bits(m_p1_pub))));
+
+    let h_c2 = (ENV_SESSION, SUITE_0102, EPOCH_ACTIVE, FLAG_DATA_P0, sess_id, REKEY_0, SEQ_2) in
+    out(c, (h_c2, rtc_seal(k_c2, SUITE_0102, frame_nonce(iv_c2, SEQ_2),
+                           sess_aad(DOM_SESS_AAD, h_c2, ext_aad), msg_to_bits(m_p2_pub)))).
+
+let SessionFsResponder(
+    r_sk1: kem_sk, r_sk2: kem_sk, r_sk4: kem_sk,
+    ext_aad: aad_t,
+    m_p0_s2c: msg_t
+) =
+    in(c, ((w_et: env_type, w_s: suite_id, w_ep: epoch, w_fl: flags_t),
+           w_sid: sid_t, w_cnonce: nonce_t, (w_ct1: kem_ct, w_ct2: kem_ct, w_ct4: kem_ct)));
+    if w_et = ENV_SESSION && w_s = SUITE_0102 && w_fl = FLAG_HANDSHAKE && w_ep = EPOCH_ACTIVE then
+    let d1 = sha3_pk(ALG_X448, EPOCH_ACTIVE, pk1(r_sk1)) in
+    let d2 = sha3_pk(ALG_MLKEM1024, EPOCH_ACTIVE, pk2(r_sk2)) in
+    let d4 = sha3_pk(ALG_FRODO1344, EPOCH_ACTIVE, pk4(r_sk4)) in
+    let r_pkb = sha3_pkb(SUITE_0102, EPOCH_ACTIVE, d1, d2, d4) in
+    let w_tr = (SUITE_0102, EPOCH_ACTIVE, w_ct1, d1, w_ct2, d2, w_ct4, d4) in
+    let ss_master = shake_bind(s_xor_3(
+        kmac_split(dec1(r_sk1, w_ct1), ALG_X448),
+        kmac_split(dec2(r_sk2, w_ct2), ALG_MLKEM1024),
+        kmac_split(dec4(r_sk4, w_ct4), ALG_FRODO1344)
+    ), w_tr) in
+    let client_hello = ((w_et, w_s, w_ep, w_fl), w_sid, w_cnonce, (w_ct1, w_ct2, w_ct4)) in
+    let hello_tr = sha3_hello_tr(client_hello, ext_aad, r_pkb) in
+    new r_nonce: nonce_t;
+    let c2s_0 = kdf_init_c2s(ss_master, SUITE_0102, w_sid, hello_tr, r_nonce) in
+    let s2c_0 = kdf_init_s2c(ss_master, SUITE_0102, w_sid, hello_tr, r_nonce) in
+    let confirm_mac = kdf_init_mac(ss_master, SUITE_0102, w_sid, hello_tr, r_nonce) in
+    out(c, ((ENV_SESSION, SUITE_0102, EPOCH_ACTIVE, FLAG_HANDSHAKE_ACK), w_sid, r_nonce, confirm_mac));
+
+    let k_c0 = phase_key(c2s_0, SUITE_0102, w_sid, DIR_C2S, REKEY_0, GEN_0) in
+    let iv_c0 = phase_iv(c2s_0, SUITE_0102, w_sid, DIR_C2S, REKEY_0, GEN_0) in
+    let k_s0 = phase_key(s2c_0, SUITE_0102, w_sid, DIR_S2C, REKEY_0, GEN_0) in
+    let iv_s0 = phase_iv(s2c_0, SUITE_0102, w_sid, DIR_S2C, REKEY_0, GEN_0) in
+
+    in(c, ((wc0_et: env_type, wc0_s: suite_id, wc0_ep: epoch, wc0_fl: flags_t,
+            wc0_sid: sid_t, wc0_re: rekey_epoch_t, wc0_sq: seq_t),
+           wc0_box: bitstring));
+    if wc0_et = ENV_SESSION && wc0_s = SUITE_0102 && wc0_ep = EPOCH_ACTIVE && wc0_fl = FLAG_DATA_P0
+       && wc0_sid = w_sid && wc0_re = REKEY_0 && wc0_sq = SEQ_0
+    then
+    let wh_c0 = (wc0_et, wc0_s, wc0_ep, wc0_fl, wc0_sid, wc0_re, wc0_sq) in
+    let msg_to_bits(pt_c0) = rtc_open(k_c0, SUITE_0102, frame_nonce(iv_c0, SEQ_0),
+                                      sess_aad(DOM_SESS_AAD, wh_c0, ext_aad), wc0_box) in
+    event FsPhase0AcceptedC2S(w_sid, pt_c0);
+
+    let h_s0 = (ENV_SESSION, SUITE_0102, EPOCH_ACTIVE, FLAG_DATA_P0, w_sid, REKEY_0, SEQ_0) in
+    out(c, (h_s0, rtc_seal(k_s0, SUITE_0102, frame_nonce(iv_s0, SEQ_0),
+                           sess_aad(DOM_SESS_AAD, h_s0, ext_aad), msg_to_bits(m_p0_s2c)))).
+
+(* --- Scenario 6: Passive Prior-State Compromise -> Triple-Hedge PQ PCS Healing --- *)
+(* Leaks ALL Epoch-0 session secrets (pcs_0, c2s_0, s2c_0) to c BEFORE rekey.        *)
+(* Rekey wire message is published to c (passive observer sees every byte) and       *)
+(* faithfully delivered via ch_rekey; all Epoch-1 data frames run over untrusted c!  *)
+let SessionPcsHealInitiator(
+    r_pk1: kem_pk, r_pk2: kem_pk, r_pk4: kem_pk,
+    rk_pk1: kem_pk, rk_pk2: kem_pk, rk_pk4: kem_pk,
+    ext_aad: aad_t,
+    m_e1_c2s: msg_t,
+    ch_rekey: channel
+) =
+    let d1 = sha3_pk(ALG_X448, EPOCH_ACTIVE, r_pk1) in
+    let d2 = sha3_pk(ALG_MLKEM1024, EPOCH_ACTIVE, r_pk2) in
+    let d4 = sha3_pk(ALG_FRODO1344, EPOCH_ACTIVE, r_pk4) in
+    let r_pkb = sha3_pkb(SUITE_0102, EPOCH_ACTIVE, d1, d2, d4) in
+
+    new sess_id: sid_t; new c_nonce: nonce_t;
+    new e1: bitstring; new e2: bitstring; new e4: bitstring;
+    let ct1 = enc1(r_pk1, e1) in let ct2 = enc2(r_pk2, e2) in let ct4 = enc4(r_pk4, e4) in
+    let tr = (SUITE_0102, EPOCH_ACTIVE, ct1, d1, ct2, d2, ct4, d4) in
+    let ss_master = shake_bind(s_xor_3(
+        kmac_split(ss1(r_pk1, e1), ALG_X448),
+        kmac_split(ss2(r_pk2, e2), ALG_MLKEM1024),
+        kmac_split(ss4(r_pk4, e4), ALG_FRODO1344)
+    ), tr) in
+    let client_hello = ((ENV_SESSION, SUITE_0102, EPOCH_ACTIVE, FLAG_HANDSHAKE), sess_id, c_nonce, (ct1, ct2, ct4)) in
+    let hello_tr = sha3_hello_tr(client_hello, ext_aad, r_pkb) in
+    out(c, client_hello);
+
+    in(c, ((w_et: env_type, w_s: suite_id, w_ep: epoch, w_fl: flags_t),
+           w_sid: sid_t, w_rnonce: nonce_t, w_mac: mac_t));
+    if w_et = ENV_SESSION && w_s = SUITE_0102 && w_fl = FLAG_HANDSHAKE_ACK
+       && w_ep = EPOCH_ACTIVE && w_sid = sess_id
+    then
+    let c2s_0 = kdf_init_c2s(ss_master, SUITE_0102, sess_id, hello_tr, w_rnonce) in
+    let s2c_0 = kdf_init_s2c(ss_master, SUITE_0102, sess_id, hello_tr, w_rnonce) in
+    let pcs_0 = kdf_init_pcs(ss_master, SUITE_0102, sess_id, hello_tr, w_rnonce) in
+    if w_mac = kdf_init_mac(ss_master, SUITE_0102, sess_id, hello_tr, w_rnonce) then
+
+    (* FULL Epoch-0 state disclosure BEFORE PQ PCS rekey! *)
+    out(c, (pcs_0, c2s_0, s2c_0));
+
+    (* Fresh Triple-Hedge PQ KEM encapsulation (2-of-3 rekey KEM keys compromised!) *)
+    let rd1 = sha3_pk(ALG_X448, EPOCH_ACTIVE, rk_pk1) in
+    let rd2 = sha3_pk(ALG_MLKEM1024, EPOCH_ACTIVE, rk_pk2) in
+    let rd4 = sha3_pk(ALG_FRODO1344, EPOCH_ACTIVE, rk_pk4) in
+    let rk_pkb = sha3_pkb(SUITE_0102, EPOCH_ACTIVE, rd1, rd2, rd4) in
+    new re1: bitstring; new re2: bitstring; new re4: bitstring;
+    let rct1 = enc1(rk_pk1, re1) in let rct2 = enc2(rk_pk2, re2) in let rct4 = enc4(rk_pk4, re4) in
+    let r_kem_tr = (SUITE_0102, EPOCH_ACTIVE, rct1, rd1, rct2, rd2, rct4, rd4) in
+    let ss_rekey = shake_bind(s_xor_3(
+        kmac_split(ss1(rk_pk1, re1), ALG_X448),
+        kmac_split(ss2(rk_pk2, re2), ALG_MLKEM1024),
+        kmac_split(ss4(rk_pk4, re4), ALG_FRODO1344)
+    ), r_kem_tr) in
+    let rhdr = (ENV_SESSION, SUITE_0102, EPOCH_ACTIVE, FLAG_REKEY) in
+    let r_kem_ct = (rct1, rct2, rct4) in
+    let pcs_auth = kdf_pcs_auth(pcs_0, SUITE_0102, sess_id, REKEY_0) in
+    let rmac = kmac_rekey_mac(pcs_auth, rhdr, sess_id, REKEY_1, rk_pkb, r_kem_ct) in
+    let rtr = sha3_rekey_tr(rhdr, sess_id, REKEY_1, rk_pkb, r_kem_ct) in
+    let rekey_msg = (rhdr, sess_id, REKEY_1, r_kem_ct, rmac) in
+    (* Passive attacker sees full rekey_msg on c; faithful delivery to Responder on ch_rekey *)
+    out(c, rekey_msg);
+    out(ch_rekey, rekey_msg);
+
+    let c2s_e1_0 = kdf_rekey_c2s(pcs_0, ss_rekey, SUITE_0102, sess_id, REKEY_1, rtr) in
+    let s2c_e1_0 = kdf_rekey_s2c(pcs_0, ss_rekey, SUITE_0102, sess_id, REKEY_1, rtr) in
+    let k_ce1 = phase_key(c2s_e1_0, SUITE_0102, sess_id, DIR_C2S, REKEY_1, GEN_0) in
+    let iv_ce1 = phase_iv(c2s_e1_0, SUITE_0102, sess_id, DIR_C2S, REKEY_1, GEN_0) in
+    let k_se1 = phase_key(s2c_e1_0, SUITE_0102, sess_id, DIR_S2C, REKEY_1, GEN_0) in
+    let iv_se1 = phase_iv(s2c_e1_0, SUITE_0102, sess_id, DIR_S2C, REKEY_1, GEN_0) in
+
+    (* Post-healing Epoch 1 data frames travel over fully untrusted public channel c *)
+    let h_ce1 = (ENV_SESSION, SUITE_0102, EPOCH_ACTIVE, FLAG_DATA_P0, sess_id, REKEY_1, SEQ_3) in
+    event PcsHealedSentC2S(sess_id, REKEY_1, SEQ_3, ext_aad, m_e1_c2s);
+    out(c, (h_ce1, rtc_seal(k_ce1, SUITE_0102, frame_nonce(iv_ce1, SEQ_3),
+                            sess_aad(DOM_SESS_AAD, h_ce1, ext_aad), msg_to_bits(m_e1_c2s))));
+
+    in(c, ((wse_et: env_type, wse_s: suite_id, wse_ep: epoch, wse_fl: flags_t,
+            wse_sid: sid_t, wse_re: rekey_epoch_t, wse_sq: seq_t),
+           wse_box: bitstring));
+    if wse_et = ENV_SESSION && wse_s = SUITE_0102 && wse_ep = EPOCH_ACTIVE && wse_fl = FLAG_DATA_P0
+       && wse_sid = sess_id && wse_re = REKEY_1 && wse_sq = SEQ_3
+    then
+    let wh_se = (wse_et, wse_s, wse_ep, wse_fl, wse_sid, wse_re, wse_sq) in
+    let msg_to_bits(pt_se1) = rtc_open(k_se1, SUITE_0102, frame_nonce(iv_se1, SEQ_3),
+                                       sess_aad(DOM_SESS_AAD, wh_se, ext_aad), wse_box) in
+    event PcsHealedAcceptedS2C(sess_id, REKEY_1, SEQ_3, ext_aad, pt_se1).
+
+let SessionPcsHealResponder(
+    r_sk1: kem_sk, r_sk2: kem_sk, r_sk4: kem_sk,
+    rk_sk1: kem_sk, rk_sk2: kem_sk, rk_sk4: kem_sk,
+    ext_aad: aad_t,
+    m_e1_s2c: msg_t,
+    ch_rekey: channel
+) =
+    in(c, ((w_et: env_type, w_s: suite_id, w_ep: epoch, w_fl: flags_t),
+           w_sid: sid_t, w_cnonce: nonce_t, (w_ct1: kem_ct, w_ct2: kem_ct, w_ct4: kem_ct)));
+    if w_et = ENV_SESSION && w_s = SUITE_0102 && w_fl = FLAG_HANDSHAKE && w_ep = EPOCH_ACTIVE then
+    let d1 = sha3_pk(ALG_X448, EPOCH_ACTIVE, pk1(r_sk1)) in
+    let d2 = sha3_pk(ALG_MLKEM1024, EPOCH_ACTIVE, pk2(r_sk2)) in
+    let d4 = sha3_pk(ALG_FRODO1344, EPOCH_ACTIVE, pk4(r_sk4)) in
+    let r_pkb = sha3_pkb(SUITE_0102, EPOCH_ACTIVE, d1, d2, d4) in
+    let w_tr = (SUITE_0102, EPOCH_ACTIVE, w_ct1, d1, w_ct2, d2, w_ct4, d4) in
+    let ss_master = shake_bind(s_xor_3(
+        kmac_split(dec1(r_sk1, w_ct1), ALG_X448),
+        kmac_split(dec2(r_sk2, w_ct2), ALG_MLKEM1024),
+        kmac_split(dec4(r_sk4, w_ct4), ALG_FRODO1344)
+    ), w_tr) in
+    let client_hello = ((w_et, w_s, w_ep, w_fl), w_sid, w_cnonce, (w_ct1, w_ct2, w_ct4)) in
+    let hello_tr = sha3_hello_tr(client_hello, ext_aad, r_pkb) in
+    new r_nonce: nonce_t;
+    let pcs_0 = kdf_init_pcs(ss_master, SUITE_0102, w_sid, hello_tr, r_nonce) in
+    let confirm_mac = kdf_init_mac(ss_master, SUITE_0102, w_sid, hello_tr, r_nonce) in
+    out(c, ((ENV_SESSION, SUITE_0102, EPOCH_ACTIVE, FLAG_HANDSHAKE_ACK), w_sid, r_nonce, confirm_mac));
+
+    (* Receive passively-observed rekey_msg *)
+    in(ch_rekey, ((wr_et: env_type, wr_s: suite_id, wr_ep: epoch, wr_fl: flags_t),
+                  wr_sid: sid_t, wr_re: rekey_epoch_t,
+                  (wr_ct1: kem_ct, wr_ct2: kem_ct, wr_ct4: kem_ct),
+                  wr_mac: mac_t));
+    if wr_et = ENV_SESSION && wr_s = SUITE_0102 && wr_fl = FLAG_REKEY
+       && wr_ep = EPOCH_ACTIVE && wr_sid = w_sid && wr_re = REKEY_1
+    then
+    let rd1 = sha3_pk(ALG_X448, EPOCH_ACTIVE, pk1(rk_sk1)) in
+    let rd2 = sha3_pk(ALG_MLKEM1024, EPOCH_ACTIVE, pk2(rk_sk2)) in
+    let rd4 = sha3_pk(ALG_FRODO1344, EPOCH_ACTIVE, pk4(rk_sk4)) in
+    let rk_pkb = sha3_pkb(SUITE_0102, EPOCH_ACTIVE, rd1, rd2, rd4) in
+    let wr_hdr = (wr_et, wr_s, wr_ep, wr_fl) in
+    let wr_kem_ct = (wr_ct1, wr_ct2, wr_ct4) in
+    let pcs_auth = kdf_pcs_auth(pcs_0, SUITE_0102, w_sid, REKEY_0) in
+    if wr_mac = kmac_rekey_mac(pcs_auth, wr_hdr, w_sid, REKEY_1, rk_pkb, wr_kem_ct) then
+    let r_kem_tr = (SUITE_0102, EPOCH_ACTIVE, wr_ct1, rd1, wr_ct2, rd2, wr_ct4, rd4) in
+    let ss_rekey = shake_bind(s_xor_3(
+        kmac_split(dec1(rk_sk1, wr_ct1), ALG_X448),
+        kmac_split(dec2(rk_sk2, wr_ct2), ALG_MLKEM1024),
+        kmac_split(dec4(rk_sk4, wr_ct4), ALG_FRODO1344)
+    ), r_kem_tr) in
+    let rtr = sha3_rekey_tr(wr_hdr, w_sid, REKEY_1, rk_pkb, wr_kem_ct) in
+
+    let c2s_e1_0 = kdf_rekey_c2s(pcs_0, ss_rekey, SUITE_0102, w_sid, REKEY_1, rtr) in
+    let s2c_e1_0 = kdf_rekey_s2c(pcs_0, ss_rekey, SUITE_0102, w_sid, REKEY_1, rtr) in
+    let k_ce1 = phase_key(c2s_e1_0, SUITE_0102, w_sid, DIR_C2S, REKEY_1, GEN_0) in
+    let iv_ce1 = phase_iv(c2s_e1_0, SUITE_0102, w_sid, DIR_C2S, REKEY_1, GEN_0) in
+    let k_se1 = phase_key(s2c_e1_0, SUITE_0102, w_sid, DIR_S2C, REKEY_1, GEN_0) in
+    let iv_se1 = phase_iv(s2c_e1_0, SUITE_0102, w_sid, DIR_S2C, REKEY_1, GEN_0) in
+
+    in(c, ((wce_et: env_type, wce_s: suite_id, wce_ep: epoch, wce_fl: flags_t,
+            wce_sid: sid_t, wce_re: rekey_epoch_t, wce_sq: seq_t),
+           wce_box: bitstring));
+    if wce_et = ENV_SESSION && wce_s = SUITE_0102 && wce_ep = EPOCH_ACTIVE && wce_fl = FLAG_DATA_P0
+       && wce_sid = w_sid && wce_re = REKEY_1 && wce_sq = SEQ_3
+    then
+    let wh_ce = (wce_et, wce_s, wce_ep, wce_fl, wce_sid, wce_re, wce_sq) in
+    let msg_to_bits(pt_ce1) = rtc_open(k_ce1, SUITE_0102, frame_nonce(iv_ce1, SEQ_3),
+                                       sess_aad(DOM_SESS_AAD, wh_ce, ext_aad), wce_box) in
+    event PcsHealedAcceptedC2S(w_sid, REKEY_1, SEQ_3, ext_aad, pt_ce1);
+
+    let h_se1 = (ENV_SESSION, SUITE_0102, EPOCH_ACTIVE, FLAG_DATA_P0, w_sid, REKEY_1, SEQ_3) in
+    event PcsHealedSentS2C(w_sid, REKEY_1, SEQ_3, ext_aad, m_e1_s2c);
+    out(c, (h_se1, rtc_seal(k_se1, SUITE_0102, frame_nonce(iv_se1, SEQ_3),
+                            sess_aad(DOM_SESS_AAD, h_se1, ext_aad), msg_to_bits(m_e1_s2c)))).
+
+(* --- Main Multi-Scenario Threat Model Process --- *)
+process
+    new ext_aad_main: aad_t;
+    new ext_aad_k1_mlkem: aad_t;
+    new ext_aad_k1_x448: aad_t;
+    new ext_aad_fs: aad_t;
+    new ext_aad_pcs: aad_t;
+    out(c, (ext_aad_main, ext_aad_k1_mlkem, ext_aad_k1_x448, ext_aad_fs, ext_aad_pcs));
+
+    (* Scenario 1 Keys: Handshake (X448 + ML-KEM leaked, Frodo honest) & Rekey (ML-KEM + Frodo leaked, X448 honest) *)
+    new r1_sk1: kem_sk; new r1_sk2: kem_sk; new r1_sk4: kem_sk;
+    new msg_e0_p0_s2c: msg_t; new msg_e0_p1_s2c: msg_t; new msg_e1_p0_s2c: msg_t;
+    out(c, (r1_sk1, r1_sk2, pk1(r1_sk1), pk2(r1_sk2), pk4(r1_sk4), msg_e0_p0_s2c, msg_e0_p1_s2c, msg_e1_p0_s2c));
+
+    new rk1_sk1: kem_sk; new rk1_sk2: kem_sk; new rk1_sk4: kem_sk;
+    out(c, (rk1_sk2, rk1_sk4, pk1(rk1_sk1), pk2(rk1_sk2), pk4(rk1_sk4)));
+
+    (* Scenario 2 Keys: (k-1) ML-KEM-1024 survives (X448 + FrodoKEM-1344 leaked) *)
+    new r2_sk1: kem_sk; new r2_sk2: kem_sk; new r2_sk4: kem_sk;
+    out(c, (r2_sk1, r2_sk4, pk1(r2_sk1), pk2(r2_sk2), pk4(r2_sk4)));
+
+    (* Scenario 3 Keys: (k-1) X448 survives (ML-KEM-1024 + FrodoKEM-1344 leaked) *)
+    new r3_sk1: kem_sk; new r3_sk2: kem_sk; new r3_sk4: kem_sk;
+    out(c, (r3_sk2, r3_sk4, pk1(r3_sk1), pk2(r3_sk2), pk4(r3_sk4)));
+
+    (* Scenario 4 Keys: Retired epoch keypair (ALL keys leaked) *)
+    new ret_sk1: kem_sk; new ret_sk2: kem_sk; new ret_sk4: kem_sk;
+    new msg_retired: msg_t;
+    out(c, (ret_sk1, ret_sk2, ret_sk4, msg_retired));
+
+    (* Scenario 5 Keys: Erased-phase forward secrecy (X448 + ML-KEM leaked, Frodo honest) *)
+    new r5_sk1: kem_sk; new r5_sk2: kem_sk; new r5_sk4: kem_sk;
+    new msg_fs_p0_s2c: msg_t; new msg_fs_p1_pub: msg_t; new msg_fs_p2_pub: msg_t;
+    out(c, (r5_sk1, r5_sk2, pk1(r5_sk1), pk2(r5_sk2), pk4(r5_sk4), msg_fs_p0_s2c, msg_fs_p1_pub, msg_fs_p2_pub));
+
+    (* Scenario 6 Keys: Passive prior-state PCS healing (2-of-3 leaked on BOTH handshake & rekey!) *)
+    new r6_sk1: kem_sk; new r6_sk2: kem_sk; new r6_sk4: kem_sk;
+    out(c, (r6_sk1, r6_sk2, pk1(r6_sk1), pk2(r6_sk2), pk4(r6_sk4)));
+
+    new rk6_sk1: kem_sk; new rk6_sk2: kem_sk; new rk6_sk4: kem_sk;
+    out(c, (rk6_sk1, rk6_sk2, pk1(rk6_sk1), pk2(rk6_sk2), pk4(rk6_sk4)));
+
+    new ch_pcs_rekey: channel;
+
+    (
+        (* 1. Full Active-Attacker Lifecycle: Handshake + Key Phase 0/1/2 + PQ PCS Rekey + Epoch 1 *)
+        SessionInitiatorFull(
+            EPOCH_ACTIVE, pk1(r1_sk1), pk2(r1_sk2), pk4(r1_sk4),
+            pk1(rk1_sk1), pk2(rk1_sk2), pk4(rk1_sk4), ext_aad_main,
+            secret_e0_p0_c2s, secret_e0_p1_c2s, secret_e0_p2_c2s, secret_e1_p0_c2s
+        )
+        |
+        SessionResponderFull(
+            EPOCH_ACTIVE, r1_sk1, r1_sk2, r1_sk4,
+            rk1_sk1, rk1_sk2, rk1_sk4, ext_aad_main,
+            msg_e0_p0_s2c, msg_e0_p1_s2c, msg_e1_p0_s2c
+        )
+        |
+        (* 2. (k-1) Survival: ML-KEM-1024 honest (X448 + FrodoKEM-1344 leaked) *)
+        SessionInitiatorLean(EPOCH_ACTIVE, pk1(r2_sk1), pk2(r2_sk2), pk4(r2_sk4), ext_aad_k1_mlkem, secret_k1_mlkem_c2s)
+        |
+        SessionResponderLean(EPOCH_ACTIVE, r2_sk1, r2_sk2, r2_sk4, ext_aad_k1_mlkem)
+        |
+        (* 3. (k-1) Survival: X448 honest (ML-KEM-1024 + FrodoKEM-1344 leaked) *)
+        SessionInitiatorLean(EPOCH_ACTIVE, pk1(r3_sk1), pk2(r3_sk2), pk4(r3_sk4), ext_aad_k1_x448, secret_k1_x448_c2s)
+        |
+        SessionResponderLean(EPOCH_ACTIVE, r3_sk1, r3_sk2, r3_sk4, ext_aad_k1_x448)
+        |
+        (* 4. Retired-Epoch & 0x0301 CNSA-2.0 Downgrade Attempts *)
+        SessionInitiatorLean(EPOCH_RETIRED, pk1(ret_sk1), pk2(ret_sk2), pk4(ret_sk4), ext_aad_main, msg_retired)
+        |
+        SessionResponderLean(EPOCH_RETIRED, ret_sk1, ret_sk2, ret_sk4, ext_aad_main)
+        |
+        DowngradeCnsa0301Hello(pk2(r1_sk2))
+        |
+        (* 5. Past-Phase Compromise / Erased-Phase Forward Secrecy *)
+        SessionFsInitiator(pk1(r5_sk1), pk2(r5_sk2), pk4(r5_sk4), ext_aad_fs, secret_fs_phase0_c2s, msg_fs_p1_pub, msg_fs_p2_pub)
+        |
+        SessionFsResponder(r5_sk1, r5_sk2, r5_sk4, ext_aad_fs, msg_fs_p0_s2c)
+        |
+        (* 6. Passive Prior-State Disclosure -> Triple-Hedge PQ PCS Healing *)
+        SessionPcsHealInitiator(
+            pk1(r6_sk1), pk2(r6_sk2), pk4(r6_sk4),
+            pk1(rk6_sk1), pk2(rk6_sk2), pk4(rk6_sk4),
+            ext_aad_pcs, secret_pcs_epoch1_c2s, ch_pcs_rekey
+        )
+        |
+        SessionPcsHealResponder(
+            r6_sk1, r6_sk2, r6_sk4,
+            rk6_sk1, rk6_sk2, rk6_sk4,
+            ext_aad_pcs, secret_pcs_epoch1_s2c, ch_pcs_rekey
+        )
+    )

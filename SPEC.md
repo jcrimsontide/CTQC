@@ -31,7 +31,7 @@ Build **CTQC**, a memory-safe, crypto-agile post-quantum protection library clos
 | **CSPRNG / Entropy** | Single DRBG | Reproducible **Dual-PRNG (`CTAI-DRBG-v1`)**: Keccak-f[1600] ($r=1088, c=512$) `SpongePRNG ⊕ ChaCha20-FastKeyErasure` (`SHA-512`-decoupled reseed) + `MADV_WIPEONFORK`/PID fork guard (defense-in-depth, distinct from SP 800-90C) + compliant SP 800-90A `CTR_DRBG(AES-256)` w/ SP 800-90B OS entropy for `0x0301` | SP 800-90A/B/C; Keccak `SpongePRNG`; Bernstein FKE; VMGenID spec |
 | **Wire Framing & Agility** | None | Frozen canonical `CTAI-PQ-ENV v1` (`0x01..0x04`), hardened **Sign-then-Encrypt (`StE`, `CTAI-STE-v2`)**, epoch-bound keys (`key_epoch` inside `pk_bundle_dig`), stateful `StreamSealer`/`StreamOpener`, granular `MinimumPolicy` on seal & open, unified branchless **`XChaCha20-SIV` (`56 B`)** DEK wrap | RFC 7696; RFC 10024 |
 | **Session Protocols & Threshold (v0.2+)** | None | Deferred past `v1.0`: dual-cadence $\mathbb{F}_{2^{16}}$ SPQR (`ML-KEM-1024 + HQC-256`), `KEMTLS`/`PQ-Noise`, `PQ-TreeKEM`, `RFC 9807` OPAQUE+KEM / `OCAKE`; `Mithril` (FIPS 204, $N \le 8$) & `TRaccoon`/`Hermine` ($N \le 64$) | Signal SPQR; Schwabe CCS 2020; RFC 9420 & 9807; `2026/013`; `2026/419` |
-| **Implementation Assurance** | No verification, CT, or fault mandate | `#![no_std]` Rust core (`libcrux` F* kernels, official KAT-verified `FrodoKEM-1344-SHAKE`, `safegcd`, `zeroize`/guarded `FEAT_DIT`), verify-after-sign + opt-in dual-exec, 6-gate `ctai-verify` + ProVerif 2.05 (`16/16` queries) | `2024/1049`; `CVE-2024-37880`; GoFetch USENIX 2024; `BINSEC/Haunted` NDSS 2021 |
+| **Implementation Assurance** | No verification, CT, or fault mandate | `#![no_std]` Rust core (`libcrux` F* kernels, official KAT-verified `FrodoKEM-1344-SHAKE`, `safegcd`, `zeroize`/guarded `FEAT_DIT`), verify-after-sign + opt-in dual-exec, 6-gate `ctai-verify` (incl. Docker Valgrind TIMECOP, 21-digest differential backend suite, deterministic & `cargo-fuzz` harnesses) + ProVerif 2.05 (`16/16 + 7/7` envelope; `20/20 + 9/9` `0x05` session) | `2024/1049`; `CVE-2024-37880`; GoFetch USENIX 2024; `BINSEC/Haunted` NDSS 2021 |
 
 ---
 
@@ -222,6 +222,20 @@ Fixes the UtC MRAE privacy break by binding **`T_base` (the message-dependent sy
 - **Canonical `MerkleInclusionProof` Wire Format:**
   - `u32be(leaf_index) || u32be(leaf_count) || blind[32] || u16be(|siblings|) || siblings[0..sib_cnt]` (`64 B` each), enforcing `1 <= leaf_count <= 65,536`, `leaf_index < leaf_count`, exact RFC 9162 §2.1.1 `expected_sibling_count(leaf_index, leaf_count)`, zero trailing bytes, and constant-time root comparison (`ct_eq`).
 
+### 2.7 Operation-Level Security Contract & v1.0 Production Profile
+
+Deployments targeting the initial audit-first production release MUST follow the narrow scope and operational contracts defined in **[`docs/v1-production-profile.md`](docs/v1-production-profile.md)** (`0x01`–`0x04` over `0x0102` and `0x0201` with full 5-language parity; `0x05`, `0x07`, `0x0112`–`0x0114`, pre-FIPS-207 `0x0101`/`0x0103`, `0x0301`, and `0x0F01` remain on the v0.3 high-frequency / opt-in track).
+
+| Operation | Sender Identity Auth | Replay Protection | Finalization | FS / PCS Boundary | Formal Model Scope (`formal/README.md`) |
+|---|---|---|---|---|---|
+| `0x01 SingleRecip` *(Unsigned)* | None (anonymous sender) | Stateless (caller deduplicates via `ext_aad`/cache) | Single call | Per-message ephemeral KEM; rotate `key_epoch` for static key hygiene | `ctai_envelope_v1.pv` (`16/16`) + `_sanity.pv` (`7/7`) |
+| `0x01 SingleRecip` *(Signed `StE`)* | Inner `CTAI-STE-v2` verified when `expected_sender_vk` is supplied or `require_sender_signature = true` | Stateless (caller deduplicates) | Single call | Same as unsigned `0x01`; signature encrypted inside AEAD | `ctai_envelope_v1.pv` (`16/16`) + `_sanity.pv` (`7/7`) |
+| `0x02 MultiRecip` | Optional `StE` (required to block authorized co-recipient tampering of `ext_aad` or recipient set) | Stateless (caller deduplicates) | Single call | Per-slot ephemeral KEM; `Anonymous` uses CT dummy-DEK open | `ctai_envelope_v1.pv` (`16/16`) + `_sanity.pv` (`7/7`) |
+| `0x03 Signed` | Always verified against pinned `VerifyingKey` | Stateless (caller binds nonces/expiries in `ext_aad`) | Single call | Integrity/auth only (no confidentiality) | Tested via KAT/abuse/differential/fuzz suites |
+| `0x04 StreamChunk` | None (`FLAG_ATTACHED_SIG` forbidden; `require_sender_signature` must be `false`) | Intra-stream sequential `chunk_seq` + `stream_id`; caller deduplicates whole-stream replay | **Mandatory `StreamOpener::finish()`** (`is_final == 1` check) | Ephemeral KEM at chunk 0; no intra-stream ratcheting | `ctai_envelope_v1.pv` (`16/16`) + `_sanity.pv` (`7/7`) |
+| `0x05 SessionChannel` *(Rust-only, v0.3)* | Responder KEM only (no built-in client auth; authenticate client at app layer for S2C secrecy vs. active MitM) | Built-in `RFC 6479` 64-bit sliding window + monotonic `rekey_epoch` | Explicit session close / drop zeroization | Erased-phase FS (one-way chain ratchets) + passive prior-state PCS (`FLAG_SESSION_REKEY`; active MitM w/ prior state needs signed peer rekey; static responder KEM compromise breaks handshake FS) | `ctai_session_v1.pv` (`20/20` + `9/9` non-vacuity for `0x0102`) |
+| `0x07 MerkleBatchSigned` *(Rust-only, v0.3)* | Single Dual-PQC signature over blinded RFC 9162 Merkle root (`1..=65,536` leaves) | Stateless (caller binds batch ID/expiry in `ext_aad`) | Verify batch header once, then each `MerkleInclusionProof` | Integrity/auth only (`32 B` per-leaf blind hides sibling leaf contents) | Outside ProVerif scope; covered by differential & fuzz suites |
+
 ---
 
 ## 3. Tech Stack & Honest Dependency Audit-Tier Matrix
@@ -268,14 +282,18 @@ cargo test --workspace --features legacy-mceliece-hybrid-only --locked -- --skip
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::indexing_slicing
 
-# 5. Gate 2: Full pure-scalar tests + MIRI & Kani (Linux/nightly CI)
+# 5. Gate 2: Full pure-scalar tests, differential backend equivalence, deterministic/libFuzzer fuzzing + MIRI & Kani
 # `--features portable-scalar` disables CTQC's own SIMD/ASM paths (`simd_accel.rs`, `aegis256.rs` hardware path).
 # For a 100% pure-scalar software build across all RustCrypto dependencies (zero AES-NI / VAES / PCLMULQDQ / AVX2 / NEON crypto instructions),
 # combine it with the RustCrypto `soft` backend RUSTFLAGS below:
+cargo test --release -p ctai-verify --test differential_backend_suite --test fuzz_regression_suite --locked
 $env:RUSTFLAGS = '--cfg aes_backend="soft" --cfg chacha20_backend="soft" --cfg polyval_backend="soft" --cfg keccak_backend="soft"'
 cargo test --workspace --features portable-scalar --locked -- --skip dudect_
+cargo test --release -p ctai-verify --features portable-scalar --test differential_backend_suite --test fuzz_regression_suite --locked
 cargo +nightly miri test --features portable-scalar -p ctai-combiners -p ctai-aead -p ctai-envelope
 cargo kani --features portable-scalar -p ctai-envelope
+# Standalone coverage-guided cargo-fuzz / libFuzzer targets (Linux/macOS nightly; see fuzz/README.md):
+#   fuzz_envelope_parse, fuzz_keys_and_tlv, fuzz_session_channel, fuzz_merkle_proof
 
 # 6. Gate 3: Build dedicated release binary & scan crypto symbols + dependency helpers for div/idiv/udiv/sdiv
 # (and enforce 0 hardware crypto SIMD instructions on `portable-scalar` via `--forbid-hw-simd` in CI)
@@ -287,10 +305,12 @@ cargo build --release -p ctai-verify --features portable-scalar --bin ctai-verif
 python ci/check_no_secret_div.py --binary target/release/ctai-verify-harness.exe --audit-all-crypto-deps --forbid-hw-simd
 Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
 
-# 7. Gate 4: Empirical constant-time (dudect |t| < 4.5 across 17 classes, pooled 95th-percentile cropping) on release build
+# 7. Gate 4: Empirical constant-time (dudect |t| < 4.5 across 17 classes, pooled 95th-percentile cropping;
+# empirical regression test on tested host/builds, not a universal proof across all microarchitectures)
 cargo test --release -p ctai-verify --test dudect_suite --locked -- --nocapture
 
-# 8. Gate 5: Valgrind TIMECOP + BINSEC/Rel + BINSEC/Haunted (Spectre-PHT/STL) (Linux CI)
+# 8. Gate 5: Valgrind TIMECOP (reproducible Linux Docker across default & portable-scalar) + BINSEC/Rel + BINSEC/Haunted
+bash ci/run_timecop_docker.sh
 bash ci/run_timecop_binsec.sh
 
 # 9. Gate 6: Synthetic fault-injection + negative abuse + harness benchmarks + supply-chain audit
@@ -299,8 +319,10 @@ cargo test --release -p ctai-verify --test fault_injection_suite --test negative
 cargo audit --deny warnings
 cargo deny check advisories licenses bans sources
 
-# 10. Formal Symbolic Verification (ProVerif 2.05)
+# 10. Formal Symbolic Verification (ProVerif 2.05 — 0x01..0x04 envelope, non-vacuity witness & 0x05 SessionChannel)
 proverif formal/ctai_envelope_v1.pv
+proverif formal/ctai_envelope_v1_sanity.pv
+proverif formal/ctai_session_v1.pv
 ```
 
 ---
