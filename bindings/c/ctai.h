@@ -99,7 +99,11 @@ extern "C" {
 #define CTAI_FLAG_DETACHED_SIG      ((uint16_t)0x0001u)
 
 /** Fixed private seed length in bytes for both KEM and signature seeds. */
-#define CTAI_SEED_BYTES             ((size_t)64u)
+#define CTAI_SEED_BYTES                ((size_t)64u)
+/** Maximum number of items permitted in a single batch FFI call. */
+#define CTAI_MAX_BATCH_COUNT           ((size_t)65536u)
+/** Maximum aggregate byte length summed across envelopes (and detached messages) in a batch call (256 MiB). */
+#define CTAI_MAX_BATCH_AGGREGATE_BYTES ((size_t)(256u * 1024u * 1024u))
 
 /* --------------------------------------------------------------------------
  * Status Codes (1-to-1 with Rust `CtaiError`)
@@ -518,6 +522,32 @@ int32_t ctai_stream_opener_open_chunk_into(
     size_t *out_len
 );
 
+/**
+ * Opens up to `CTAI_MAX_BATCH_COUNT` (65,536) `0x01 = SingleRecip` envelopes
+ * in a single multi-core FFI crossing using a cached `CtaiExpandedKemKey`.
+ *
+ * Writes each per-envelope status into `out_statuses[i]` and each decrypted
+ * plaintext buffer into `out_plaintexts[i]`. Callers MUST free every returned
+ * buffer via `ctai_buffer_free(&out_plaintexts[i])`.
+ *
+ * Batch Bounds:
+ *   - `count` MUST NOT exceed `CTAI_MAX_BATCH_COUNT`.
+ *   - The summed byte length across `envelopes[0..count]` MUST NOT exceed
+ *     `CTAI_MAX_BATCH_AGGREGATE_BYTES` (256 MiB). Violations return
+ *     `CTAI_ERR_INVALID_ARGUMENT` before allocating plaintext buffers or
+ *     dispatching worker threads.
+ *
+ * Disjointness Contract:
+ *   - When `count > 0`, `out_plaintexts` (`[out_plaintexts .. out_plaintexts +
+ *     count * sizeof(CtaiBuffer))`) and `out_statuses` (`[out_statuses ..
+ *     out_statuses + count * sizeof(int32_t))`) MUST be aligned, MUST NOT wrap
+ *     the address space, MUST NOT overlap each other, and MUST NOT overlap
+ *     `recipient_key`, `policy`, `expected_sender_vk_opt`, `envelopes`,
+ *     `aads_opt`, or any per-item byte range referenced by `envelopes[i]` or
+ *     `aads_opt[i]`.
+ *   - Any overlap or address-space wraparound is rejected immediately with
+ *     `CTAI_ERR_INVALID_ARGUMENT` before writing to any output slot.
+ */
 int32_t ctai_open_batch_expanded(
     const CtaiExpandedKemKey *recipient_key,
     const CtaiPolicy *policy,
@@ -530,6 +560,27 @@ int32_t ctai_open_batch_expanded(
     int32_t *out_statuses
 );
 
+/**
+ * Verifies up to `CTAI_MAX_BATCH_COUNT` (65,536) `0x03 = Signed` envelopes in
+ * a single multi-core FFI crossing, parsing `sender_vk` once and storing
+ * per-item status codes in `out_statuses[i]`.
+ *
+ * Batch Bounds:
+ *   - `count` MUST NOT exceed `CTAI_MAX_BATCH_COUNT`.
+ *   - The summed byte length across `envelopes[0..count]` plus non-empty
+ *     `detached_msgs_opt[0..count]` MUST NOT exceed
+ *     `CTAI_MAX_BATCH_AGGREGATE_BYTES` (256 MiB). Violations return
+ *     `CTAI_ERR_INVALID_ARGUMENT` before dispatching worker threads.
+ *
+ * Disjointness Contract:
+ *   - When `count > 0`, `out_statuses` (`[out_statuses .. out_statuses +
+ *     count * sizeof(int32_t))`) MUST be aligned, MUST NOT wrap the address
+ *     space, and MUST NOT overlap `policy`, `sender_vk`, `envelopes`,
+ *     `detached_msgs_opt`, `aads_opt`, or any per-item byte range referenced by
+ *     `envelopes[i]`, `detached_msgs_opt[i]`, or `aads_opt[i]`.
+ *   - Any overlap or address-space wraparound is rejected immediately with
+ *     `CTAI_ERR_INVALID_ARGUMENT` before writing to any output slot.
+ */
 int32_t ctai_verify_batch(
     uint16_t suite_id,
     const CtaiPolicy *policy,

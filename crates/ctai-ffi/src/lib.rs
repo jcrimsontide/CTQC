@@ -10,6 +10,7 @@ mod keys;
 mod stream;
 mod types;
 
+pub use dispatch::MAX_BATCH_AGGREGATE_BYTES;
 pub use types::{
     CTAI_ENV_MERKLE_BATCH_SIGNED, CTAI_ENV_MULTI_RECIP, CTAI_ENV_SESSION_CHANNEL, CTAI_ENV_SIGNED,
     CTAI_ENV_SINGLE_RECIP, CTAI_ENV_STREAM_CHUNK, CTAI_ERR_AUTHENTICATION_FAILED,
@@ -820,6 +821,43 @@ mod boundary {
         a_start < b_end && b_start < a_end
     }
 
+    fn checked_range<T>(ptr: *const T, count: usize) -> Result<(usize, usize), i32> {
+        if count == 0 {
+            return Ok((ptr as usize, 0));
+        }
+        if ptr.is_null() {
+            return Err(CTAI_ERR_NULL_POINTER);
+        }
+        let Some(byte_len) = count.checked_mul(core::mem::size_of::<T>()) else {
+            return Err(CTAI_ERR_INVALID_ARGUMENT);
+        };
+        if byte_len > isize::MAX as usize {
+            return Err(CTAI_ERR_INVALID_ARGUMENT);
+        }
+        let start = ptr as usize;
+        if start.checked_add(byte_len).is_none() || !ptr.is_aligned() {
+            return Err(CTAI_ERR_INVALID_ARGUMENT);
+        }
+        Ok((start, byte_len))
+    }
+
+    fn check_disjoint_from_outputs(
+        ptr: *const u8,
+        len: usize,
+        outputs: &[(usize, usize)],
+    ) -> Result<(), i32> {
+        if len == 0 {
+            return Ok(());
+        }
+        let (start, byte_len) = checked_range(ptr, len)?;
+        for &(out_start, out_len) in outputs {
+            if ranges_overlap(start, byte_len, out_start, out_len) {
+                return Err(CTAI_ERR_INVALID_ARGUMENT);
+            }
+        }
+        Ok(())
+    }
+
     fn check_into_disjoint(
         in_ptr: *const u8,
         in_len: usize,
@@ -1262,15 +1300,21 @@ mod boundary {
         })
     }
 
-    /// Opens up to `65,536` `0x01 = SingleRecip` envelopes in a single multi-core FFI crossing
-    /// using a cached `CtaiExpandedKemKey`.
+    /// Opens up to `65,536` `0x01 = SingleRecip` envelopes (up to `MAX_BATCH_AGGREGATE_BYTES`,
+    /// 256 MiB summed across envelope slices) in a single multi-core FFI crossing using a cached
+    /// `CtaiExpandedKemKey`.
     ///
     /// Writes each per-envelope status into `out_statuses[i]` and each decrypted plaintext buffer
     /// into `out_plaintexts[i]` (which the caller must free via `ctai_buffer_free`).
     ///
     /// # Safety
     /// When `count > 0`, `envelopes`, `out_plaintexts`, and `out_statuses` must point to `count`
-    /// valid elements; if `aads_opt` is non-null it must point to `count` valid `CtaiByteSlice`s.
+    /// valid aligned elements; if `aads_opt` is non-null it must point to `count` valid aligned
+    /// `CtaiByteSlice`s. `out_plaintexts` and `out_statuses` must not wrap the address space,
+    /// must not overlap each other, and must not overlap `recipient_key`, `policy`,
+    /// `expected_sender_vk_opt`, `envelopes`, `aads_opt`, or any per-item slice referenced by
+    /// `envelopes[i]` or `aads_opt[i]`. Any overlap or wraparound is rejected with
+    /// `CTAI_ERR_INVALID_ARGUMENT` before writing to any output slot.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn ctai_open_batch_expanded(
         recipient_key: *const CtaiExpandedKemKey,
@@ -1284,39 +1328,64 @@ mod boundary {
         out_statuses: *mut i32,
     ) -> i32 {
         run_ffi_i32(|| {
-            // SAFETY: All pointer/count invariants checked before reading or writing arrays.
+            // SAFETY: All pointer, count, wraparound, and disjointness invariants are checked
+            // before reading descriptor arrays, initializing outputs, or creating Rust slices.
             unsafe {
                 if count > MAX_BATCH_COUNT {
                     return Err(CTAI_ERR_INVALID_ARGUMENT);
                 }
-                if count > 0 {
-                    if !out_plaintexts.is_null() {
-                        for buf in core::slice::from_raw_parts_mut(out_plaintexts, count) {
-                            *buf = CtaiBuffer::empty();
-                        }
-                    }
-                    if !out_statuses.is_null() {
-                        for st in core::slice::from_raw_parts_mut(out_statuses, count) {
-                            *st = CTAI_ERR_INVALID_ARGUMENT;
-                        }
-                    }
-                }
-                if recipient_key.is_null() {
-                    return Err(CTAI_ERR_NULL_POINTER);
-                }
-                let pol = read_policy(policy)?;
-                let exp_vk = read_opt_bytes(expected_sender_vk_opt, expected_sender_vk_len)?;
-                let key = &*recipient_key.cast::<ExpandedKemState>();
                 if count == 0 {
+                    let _ = checked_range(recipient_key.cast::<ExpandedKemState>(), 1)?;
+                    let _ = checked_range(policy, 1)?;
+                    let pol = read_policy(policy)?;
+                    let exp_vk = read_opt_bytes(expected_sender_vk_opt, expected_sender_vk_len)?;
+                    let key = &*recipient_key.cast::<ExpandedKemState>();
                     let _ = dispatch_open_batch_expanded(key, &pol, exp_vk, &[], &[])?;
                     return Ok(());
                 }
-                if envelopes.is_null() || out_plaintexts.is_null() || out_statuses.is_null() {
-                    return Err(CTAI_ERR_NULL_POINTER);
+
+                let key_range = checked_range(recipient_key.cast::<ExpandedKemState>(), 1)?;
+                let pol_range = checked_range(policy, 1)?;
+                let out_pt_range = checked_range(out_plaintexts, count)?;
+                let out_st_range = checked_range(out_statuses, count)?;
+                let env_arr_range = checked_range(envelopes, count)?;
+                let aad_arr_range = if aads_opt.is_null() {
+                    (0, 0)
+                } else {
+                    checked_range(aads_opt, count)?
+                };
+                let vk_range = if expected_sender_vk_opt.is_null() {
+                    if expected_sender_vk_len > 0 {
+                        return Err(CTAI_ERR_NULL_POINTER);
+                    }
+                    (0, 0)
+                } else {
+                    checked_range(expected_sender_vk_opt, expected_sender_vk_len)?
+                };
+
+                if ranges_overlap(
+                    out_pt_range.0,
+                    out_pt_range.1,
+                    out_st_range.0,
+                    out_st_range.1,
+                ) {
+                    return Err(CTAI_ERR_INVALID_ARGUMENT);
                 }
+                let outputs = [out_pt_range, out_st_range];
+                for &(inp_start, inp_len) in
+                    &[env_arr_range, aad_arr_range, vk_range, pol_range, key_range]
+                {
+                    for &(out_start, out_len) in &outputs {
+                        if ranges_overlap(inp_start, inp_len, out_start, out_len) {
+                            return Err(CTAI_ERR_INVALID_ARGUMENT);
+                        }
+                    }
+                }
+
                 let env_arr = core::slice::from_raw_parts(envelopes, count);
                 let mut env_slices: Vec<&[u8]> = Vec::with_capacity(count);
                 for s in env_arr {
+                    check_disjoint_from_outputs(s.ptr, s.len, &outputs)?;
                     env_slices.push(read_bytes(s.ptr, s.len)?);
                 }
                 let mut aad_slices: Vec<&[u8]> = Vec::with_capacity(count);
@@ -1324,9 +1393,21 @@ mod boundary {
                     aad_slices.resize(count, &[]);
                 } else {
                     for s in core::slice::from_raw_parts(aads_opt, count) {
+                        check_disjoint_from_outputs(s.ptr, s.len, &outputs)?;
                         aad_slices.push(read_bytes(s.ptr, s.len)?);
                     }
                 }
+
+                for buf in core::slice::from_raw_parts_mut(out_plaintexts, count) {
+                    *buf = CtaiBuffer::empty();
+                }
+                for st in core::slice::from_raw_parts_mut(out_statuses, count) {
+                    *st = CTAI_ERR_INVALID_ARGUMENT;
+                }
+
+                let pol = read_policy(policy)?;
+                let exp_vk = read_opt_bytes(expected_sender_vk_opt, expected_sender_vk_len)?;
+                let key = &*recipient_key.cast::<ExpandedKemState>();
                 let results =
                     dispatch_open_batch_expanded(key, &pol, exp_vk, &env_slices, &aad_slices)?;
                 let out_bufs = core::slice::from_raw_parts_mut(out_plaintexts, count);
@@ -1353,12 +1434,18 @@ mod boundary {
         })
     }
 
-    /// Verifies up to `65,536` `0x03 = Signed` envelopes in a single multi-core FFI crossing,
-    /// parsing `sender_vk` once and storing per-item results in `out_statuses[i]`.
+    /// Verifies up to `65,536` `0x03 = Signed` envelopes (up to `MAX_BATCH_AGGREGATE_BYTES`,
+    /// 256 MiB summed across envelope and detached-message slices) in a single multi-core FFI
+    /// crossing, parsing `sender_vk` once and storing per-item results in `out_statuses[i]`.
     ///
     /// # Safety
-    /// When `count > 0`, `envelopes` and `out_statuses` must point to `count` valid elements;
-    /// non-null `detached_msgs_opt` / `aads_opt` must each point to `count` valid `CtaiByteSlice`s.
+    /// When `count > 0`, `envelopes` and `out_statuses` must point to `count` valid aligned
+    /// elements; non-null `detached_msgs_opt` / `aads_opt` must each point to `count` valid
+    /// aligned `CtaiByteSlice`s. `out_statuses` must not wrap the address space and must not
+    /// overlap `policy`, `sender_vk`, `envelopes`, `detached_msgs_opt`, `aads_opt`, or any
+    /// per-item slice referenced by `envelopes[i]`, `detached_msgs_opt[i]`, or `aads_opt[i]`.
+    /// Any overlap or wraparound is rejected with `CTAI_ERR_INVALID_ARGUMENT` before writing
+    /// to any output slot.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn ctai_verify_batch(
         suite_id: u16,
@@ -1372,30 +1459,57 @@ mod boundary {
         out_statuses: *mut i32,
     ) -> i32 {
         run_ffi_i32(|| {
-            // SAFETY: All pointer/count invariants checked before reading or writing arrays.
+            // SAFETY: All pointer, count, wraparound, and disjointness invariants are checked
+            // before reading descriptor arrays, initializing outputs, or creating Rust slices.
             unsafe {
                 if count > MAX_BATCH_COUNT {
                     return Err(CTAI_ERR_INVALID_ARGUMENT);
                 }
-                if count > 0 && !out_statuses.is_null() {
-                    for st in core::slice::from_raw_parts_mut(out_statuses, count) {
-                        *st = CTAI_ERR_INVALID_ARGUMENT;
-                    }
-                }
-                let pol = read_policy(policy)?;
-                if !is_known_suite(suite_id) {
-                    return Err(CTAI_ERR_INVALID_ARGUMENT);
-                }
-                let vk = read_required_bytes(sender_vk, sender_vk_len)?;
                 if count == 0 {
+                    let _ = checked_range(policy, 1)?;
+                    let pol = read_policy(policy)?;
+                    if !is_known_suite(suite_id) {
+                        return Err(CTAI_ERR_INVALID_ARGUMENT);
+                    }
+                    let vk = read_required_bytes(sender_vk, sender_vk_len)?;
                     let _ = dispatch_verify_batch(suite_id, &pol, vk, &[], None, &[])?;
                     return Ok(());
                 }
-                if envelopes.is_null() || out_statuses.is_null() {
+
+                let pol_range = checked_range(policy, 1)?;
+                if sender_vk.is_null() {
                     return Err(CTAI_ERR_NULL_POINTER);
                 }
+                let vk_range = checked_range(sender_vk, sender_vk_len)?;
+                let out_st_range = checked_range(out_statuses, count)?;
+                let env_arr_range = checked_range(envelopes, count)?;
+                let det_arr_range = if detached_msgs_opt.is_null() {
+                    (0, 0)
+                } else {
+                    checked_range(detached_msgs_opt, count)?
+                };
+                let aad_arr_range = if aads_opt.is_null() {
+                    (0, 0)
+                } else {
+                    checked_range(aads_opt, count)?
+                };
+
+                let outputs = [out_st_range];
+                for &(inp_start, inp_len) in &[
+                    env_arr_range,
+                    det_arr_range,
+                    aad_arr_range,
+                    vk_range,
+                    pol_range,
+                ] {
+                    if ranges_overlap(inp_start, inp_len, out_st_range.0, out_st_range.1) {
+                        return Err(CTAI_ERR_INVALID_ARGUMENT);
+                    }
+                }
+
                 let mut env_slices: Vec<&[u8]> = Vec::with_capacity(count);
                 for s in core::slice::from_raw_parts(envelopes, count) {
+                    check_disjoint_from_outputs(s.ptr, s.len, &outputs)?;
                     env_slices.push(read_bytes(s.ptr, s.len)?);
                 }
                 let det_vec: Option<Vec<Option<&[u8]>>> = if detached_msgs_opt.is_null() {
@@ -1403,6 +1517,7 @@ mod boundary {
                 } else {
                     let mut v = Vec::with_capacity(count);
                     for s in core::slice::from_raw_parts(detached_msgs_opt, count) {
+                        check_disjoint_from_outputs(s.ptr, s.len, &outputs)?;
                         v.push(read_opt_bytes(s.ptr, s.len)?);
                     }
                     Some(v)
@@ -1412,9 +1527,20 @@ mod boundary {
                     aad_slices.resize(count, &[]);
                 } else {
                     for s in core::slice::from_raw_parts(aads_opt, count) {
+                        check_disjoint_from_outputs(s.ptr, s.len, &outputs)?;
                         aad_slices.push(read_bytes(s.ptr, s.len)?);
                     }
                 }
+
+                for st in core::slice::from_raw_parts_mut(out_statuses, count) {
+                    *st = CTAI_ERR_INVALID_ARGUMENT;
+                }
+
+                let pol = read_policy(policy)?;
+                if !is_known_suite(suite_id) {
+                    return Err(CTAI_ERR_INVALID_ARGUMENT);
+                }
+                let vk = read_required_bytes(sender_vk, sender_vk_len)?;
                 let statuses = dispatch_verify_batch(
                     suite_id,
                     &pol,

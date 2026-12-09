@@ -8,11 +8,12 @@
 //! - Compact 40-byte fixed data framing (`common_header[16] || session_id[8] || rekey_epoch[4] ||
 //!   seq[8] || pt_len[4]`) with zero-allocation `seal_frame_into` / `open_frame_into`,
 //! - One-way directional symmetric `Key Phase` chain ratchets (`64..=2^20` frames) providing
-//!   per-phase forward secrecy and immediate wipe of retired receive phases after the 64-frame
-//!   window closes,
+//!   per-phase forward secrecy, bounded forward catch-up across lost phases, and prompt wipe of
+//!   retired receive phases once the 64-frame replay window closes,
 //! - `RFC 6479` 64-bit sliding anti-replay window (tolerating out-of-order UDP/QUIC delivery),
-//! - Authenticated non-blocking async Triple-Hedge PQ Post-Compromise Security (PCS) rekey
-//!   (`0 us` hot-path stall) with explicit wire `rekey_epoch` tracking.
+//! - Initiator-owned single-flight authenticated non-blocking async Triple-Hedge PQ
+//!   Post-Compromise Security (PCS) rekey (`0 us` hot-path stall) with explicit wire `rekey_epoch`
+//!   tracking.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -21,7 +22,7 @@ use ctai_combiners::{
     ExpandedDecapsulationKey, SharedSecretMaster, decapsulate_expanded, encapsulate,
 };
 use ctai_primitives::drbg::CtaiRng;
-use ctai_primitives::hash::{Kmac256Hasher, sha3_512};
+use ctai_primitives::hash::{Kmac256KeyedState, sha3_512};
 use ctai_primitives::{CtaiError, DecapsulationSeed, EncapsulationKey, MinimumPolicy, ct_eq};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -41,12 +42,21 @@ pub const SESSION_DATA_HEADER_BYTES: usize =
     COMMON_HEADER_BASE_BYTES + SESSION_ID_BYTES + 4 + 8 + 4;
 
 /// Minimum symmetric `Key Phase` rotation threshold (`64` frames, matching the `RFC 6479`
-/// 64-frame sliding anti-replay window so at most one prior receive phase is ever retained).
+/// 64-frame sliding anti-replay window so retired receive phases are pruned promptly once the
+/// window advances past them).
 pub const MIN_SESSION_KEY_PHASE_FRAMES: u64 = 64;
 
 /// Maximum safe frames encrypted under a single symmetric key phase (`2^20 = 1,048,576`,
 /// enforcing comfortable margin below QUIC `RFC 9001` §6.6 confidentiality limits).
 pub const MAX_SESSION_KEY_PHASE_FRAMES: u64 = 1u64 << 20;
+
+/// Maximum number of missed symmetric key-phase rotations recovered automatically on a single
+/// strictly advancing authenticated frame.
+const MAX_SESSION_PHASE_CATCHUP: u64 = 8;
+
+/// Maximum number of prior receive phases retained concurrently for delayed out-of-order frames
+/// across key-phase rotations and PCS epoch promotions.
+const MAX_RETAINED_RX_PHASES: usize = 4;
 
 const SESSION_HANDSHAKE_NONCE_BYTES: usize = 32;
 const SESSION_CONFIRM_MAC_BYTES: usize = 32;
@@ -158,7 +168,7 @@ impl<S: EnvelopeSuite> TrafficPhase<S> {
         generation: u64,
     ) -> Result<(Self, Zeroizing<[u8; 64]>), CtaiError> {
         let mut mat = Zeroizing::new([0u8; 128]);
-        let mut h = Kmac256Hasher::new(&**chain_secret, DOM_SESS_PHASE)?;
+        let mut h = Kmac256KeyedState::new(&**chain_secret, DOM_SESS_PHASE)?.hasher();
         h.update(&S::ID.to_be_bytes());
         h.update(session_id);
         h.update(&[dir]);
@@ -214,6 +224,15 @@ impl<S: EnvelopeSuite> TrafficPhase<S> {
         Ok(dst)
     }
 }
+
+/// Retained prior receive phase held only until the 64-frame sliding replay window closes past
+/// `retire_after_seq` (`ZeroizeOnDrop`).
+struct RetainedRxPhase<S: EnvelopeSuite> {
+    phase: TrafficPhase<S>,
+    retire_after_seq: u64,
+}
+
+impl<S: EnvelopeSuite> ZeroizeOnDrop for RetainedRxPhase<S> {}
 
 /// Pre-derived receive phase state for an upcoming async PQ PCS rekey epoch (`ZeroizeOnDrop`).
 struct RxEpochState<S: EnvelopeSuite> {
@@ -398,15 +417,15 @@ pub struct SessionChannel<S: EnvelopeSuite> {
     rx_chain_secret: Zeroizing<[u8; 64]>,
     pcs_secret: Zeroizing<[u8; 64]>,
     pcs_epoch: u32,
+    pending_local_rekey_epoch: Option<u32>,
     tx_phase: TrafficPhase<S>,
     tx_seq: u64,
     tx_exhausted: bool,
     tx_frames_in_phase: u64,
     key_phase_limit: u64,
-    rx_prev: Option<TrafficPhase<S>>,
+    rx_retained: Vec<RetainedRxPhase<S>>,
     rx_curr: TrafficPhase<S>,
     rx_next: TrafficPhase<S>,
-    rx_curr_first_seq: Option<u64>,
     rx_pcs_pending: Option<RxEpochState<S>>,
     rx_replay: ReplayWindow,
     max_envelope_bytes: usize,
@@ -609,15 +628,15 @@ impl<S: EnvelopeSuite> SessionChannel<S> {
             rx_chain_secret: rx_state.chain_secret,
             pcs_secret,
             pcs_epoch: 0,
+            pending_local_rekey_epoch: None,
             tx_phase,
             tx_seq: 0,
             tx_exhausted: false,
             tx_frames_in_phase: 0,
             key_phase_limit: MAX_SESSION_KEY_PHASE_FRAMES,
-            rx_prev: None,
+            rx_retained: Vec::new(),
             rx_curr: rx_state.curr,
             rx_next: rx_state.next,
-            rx_curr_first_seq: None,
             rx_pcs_pending: None,
             rx_replay: ReplayWindow::new(),
             max_envelope_bytes,
@@ -854,6 +873,42 @@ impl<S: EnvelopeSuite> SessionChannel<S> {
         })
     }
 
+    fn push_retained_rx(&mut self, phase: TrafficPhase<S>, retire_after_seq: u64) {
+        if self.rx_retained.len() >= MAX_RETAINED_RX_PHASES {
+            let _ = self.rx_retained.remove(0);
+        }
+        self.rx_retained.push(RetainedRxPhase {
+            phase,
+            retire_after_seq,
+        });
+    }
+
+    fn try_open_retained(
+        &self,
+        parsed: &ParsedDataFrame<'_>,
+        aad_parts: &[&[u8]; 4],
+        nonce_buf: &mut Zeroizing<[u8; 32]>,
+        out_slice: &mut [u8],
+    ) -> Result<bool, CtaiError> {
+        for entry in self.rx_retained.iter().rev() {
+            if entry.phase.rekey_epoch == parsed.rekey_epoch
+                && entry.phase.phase_bit == parsed.wire_phase_bit
+            {
+                out_slice.copy_from_slice(parsed.ciphertext);
+                let nonce = entry.phase.derive_nonce(parsed.seq, nonce_buf)?;
+                if entry
+                    .phase
+                    .aead
+                    .open_in_place_parts(nonce, aad_parts, out_slice, parsed.wire_tag)
+                    .is_ok()
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     fn decrypt_and_advance_rx(
         &mut self,
         parsed: &ParsedDataFrame<'_>,
@@ -867,59 +922,72 @@ impl<S: EnvelopeSuite> SessionChannel<S> {
             if parsed.wire_phase_bit == self.rx_curr.phase_bit {
                 out_slice.copy_from_slice(parsed.ciphertext);
                 let nonce = self.rx_curr.derive_nonce(parsed.seq, &mut nonce_buf)?;
-                self.rx_curr.aead.open_in_place_parts(
-                    nonce,
-                    &aad_parts,
-                    out_slice,
-                    parsed.wire_tag,
-                )?;
+                if self
+                    .rx_curr
+                    .aead
+                    .open_in_place_parts(nonce, &aad_parts, out_slice, parsed.wire_tag)
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+            } else {
+                // Normal 1-phase symmetric key-phase rotation (`rx_next`).
+                out_slice.copy_from_slice(parsed.ciphertext);
+                let next_nonce = self.rx_next.derive_nonce(parsed.seq, &mut nonce_buf)?;
+                if self
+                    .rx_next
+                    .aead
+                    .open_in_place_parts(next_nonce, &aad_parts, out_slice, parsed.wire_tag)
+                    .is_ok()
+                {
+                    let new_next_gen = self
+                        .rx_next
+                        .generation
+                        .checked_add(1)
+                        .ok_or(CtaiError::StreamStateViolation)?;
+                    let (new_next, new_rx_chain) = TrafficPhase::step_chain(
+                        &self.rx_chain_secret,
+                        &self.session_id,
+                        self.rx_dir,
+                        self.rx_next.rekey_epoch,
+                        new_next_gen,
+                    )?;
+                    let old_curr = core::mem::replace(
+                        &mut self.rx_curr,
+                        core::mem::replace(&mut self.rx_next, new_next),
+                    );
+                    self.push_retained_rx(old_curr, parsed.seq.saturating_add(64));
+                    self.rx_chain_secret = new_rx_chain;
+                    return Ok(());
+                }
+            }
+
+            // Delayed out-of-order frame from a retained prior phase in this epoch.
+            if self.try_open_retained(parsed, &aad_parts, &mut nonce_buf, out_slice)? {
                 return Ok(());
             }
 
-            // Try rx_next first (authenticated symmetric key-phase transition); on failure,
-            // fall back to rx_prev for delayed out-of-order frames from the prior phase.
-            out_slice.copy_from_slice(parsed.ciphertext);
-            let next_nonce = self.rx_next.derive_nonce(parsed.seq, &mut nonce_buf)?;
-            if self
-                .rx_next
-                .aead
-                .open_in_place_parts(next_nonce, &aad_parts, out_slice, parsed.wire_tag)
-                .is_ok()
-            {
-                let new_next_gen = self
-                    .rx_next
-                    .generation
-                    .checked_add(1)
-                    .ok_or(CtaiError::StreamStateViolation)?;
-                let (new_next, new_rx_chain) = TrafficPhase::step_chain(
+            // Bounded authenticated forward phase catch-up (only on strictly advancing seq).
+            if parsed.seq > self.rx_replay.highest
+                && let Some((cand_phase, prev_cand, new_next, post_next_chain)) = try_catchup_phase(
                     &self.rx_chain_secret,
                     &self.session_id,
                     self.rx_dir,
-                    self.rx_next.rekey_epoch,
-                    new_next_gen,
-                )?;
-                let old_curr = core::mem::replace(
-                    &mut self.rx_curr,
-                    core::mem::replace(&mut self.rx_next, new_next),
-                );
-                self.rx_prev = Some(old_curr);
-                self.rx_chain_secret = new_rx_chain;
-                self.rx_curr_first_seq = Some(parsed.seq);
-                return Ok(());
-            }
-
-            if let Some(ref prev) = self.rx_prev
-                && prev.rekey_epoch == parsed.rekey_epoch
-                && prev.phase_bit == parsed.wire_phase_bit
-            {
-                out_slice.copy_from_slice(parsed.ciphertext);
-                let prev_nonce = prev.derive_nonce(parsed.seq, &mut nonce_buf)?;
-                prev.aead.open_in_place_parts(
-                    prev_nonce,
+                    self.rx_curr.rekey_epoch,
+                    self.rx_next.generation,
+                    parsed,
                     &aad_parts,
+                    &mut nonce_buf,
                     out_slice,
-                    parsed.wire_tag,
-                )?;
+                )?
+            {
+                let retire_after_seq = parsed.seq.saturating_add(64);
+                let old_curr = core::mem::replace(&mut self.rx_curr, cand_phase);
+                let old_next = core::mem::replace(&mut self.rx_next, new_next);
+                self.push_retained_rx(old_curr, retire_after_seq);
+                let preceding = prev_cand.unwrap_or(old_next);
+                self.push_retained_rx(preceding, retire_after_seq);
+                self.rx_chain_secret = post_next_chain;
                 return Ok(());
             }
 
@@ -933,61 +1001,85 @@ impl<S: EnvelopeSuite> SessionChannel<S> {
             if parsed.wire_phase_bit == pending.curr.phase_bit {
                 out_slice.copy_from_slice(parsed.ciphertext);
                 let nonce = pending.curr.derive_nonce(parsed.seq, &mut nonce_buf)?;
-                pending.curr.aead.open_in_place_parts(
-                    nonce,
+                if pending
+                    .curr
+                    .aead
+                    .open_in_place_parts(nonce, &aad_parts, out_slice, parsed.wire_tag)
+                    .is_ok()
+                {
+                    if let Some(promoted) = self.rx_pcs_pending.take() {
+                        let old_curr = core::mem::replace(&mut self.rx_curr, promoted.curr);
+                        self.push_retained_rx(old_curr, parsed.seq.saturating_add(64));
+                        self.rx_next = promoted.next;
+                        self.rx_chain_secret = promoted.chain_secret;
+                    }
+                    return Ok(());
+                }
+            } else {
+                // Handle peer rotating to phase 1 within the new PCS epoch before any phase-0 frame arrived.
+                out_slice.copy_from_slice(parsed.ciphertext);
+                let nonce = pending.next.derive_nonce(parsed.seq, &mut nonce_buf)?;
+                if pending
+                    .next
+                    .aead
+                    .open_in_place_parts(nonce, &aad_parts, out_slice, parsed.wire_tag)
+                    .is_ok()
+                {
+                    let new_next_gen = pending
+                        .next
+                        .generation
+                        .checked_add(1)
+                        .ok_or(CtaiError::StreamStateViolation)?;
+                    let (new_next, new_rx_chain) = TrafficPhase::step_chain(
+                        &pending.chain_secret,
+                        &self.session_id,
+                        self.rx_dir,
+                        parsed.rekey_epoch,
+                        new_next_gen,
+                    )?;
+                    if let Some(promoted) = self.rx_pcs_pending.take() {
+                        let retire_after_seq = parsed.seq.saturating_add(64);
+                        let old_curr = core::mem::replace(&mut self.rx_curr, promoted.next);
+                        self.push_retained_rx(old_curr, retire_after_seq);
+                        self.push_retained_rx(promoted.curr, retire_after_seq);
+                        self.rx_next = new_next;
+                        self.rx_chain_secret = new_rx_chain;
+                    }
+                    return Ok(());
+                }
+            }
+
+            // Bounded authenticated forward phase catch-up within the pending PCS rekey epoch.
+            if parsed.seq > self.rx_replay.highest
+                && let Some((cand_phase, prev_cand, new_next, post_next_chain)) = try_catchup_phase(
+                    &pending.chain_secret,
+                    &self.session_id,
+                    self.rx_dir,
+                    pending.curr.rekey_epoch,
+                    pending.next.generation,
+                    parsed,
                     &aad_parts,
+                    &mut nonce_buf,
                     out_slice,
-                    parsed.wire_tag,
-                )?;
+                )?
+            {
                 if let Some(promoted) = self.rx_pcs_pending.take() {
-                    let old_curr = core::mem::replace(&mut self.rx_curr, promoted.curr);
-                    self.rx_prev = Some(old_curr);
-                    self.rx_next = promoted.next;
-                    self.rx_chain_secret = promoted.chain_secret;
-                    self.rx_curr_first_seq = Some(parsed.seq);
+                    let retire_after_seq = parsed.seq.saturating_add(64);
+                    let old_curr = core::mem::replace(&mut self.rx_curr, cand_phase);
+                    self.push_retained_rx(old_curr, retire_after_seq);
+                    let preceding = prev_cand.unwrap_or(promoted.next);
+                    self.push_retained_rx(preceding, retire_after_seq);
+                    self.rx_next = new_next;
+                    self.rx_chain_secret = post_next_chain;
                 }
                 return Ok(());
             }
 
-            // Handle the case where the peer already rotated to phase 1 within the new PCS epoch
-            // before any phase-0 frame of that epoch arrived.
-            out_slice.copy_from_slice(parsed.ciphertext);
-            let nonce = pending.next.derive_nonce(parsed.seq, &mut nonce_buf)?;
-            pending
-                .next
-                .aead
-                .open_in_place_parts(nonce, &aad_parts, out_slice, parsed.wire_tag)?;
-            let new_next_gen = pending
-                .next
-                .generation
-                .checked_add(1)
-                .ok_or(CtaiError::StreamStateViolation)?;
-            let (new_next, new_rx_chain) = TrafficPhase::step_chain(
-                &pending.chain_secret,
-                &self.session_id,
-                self.rx_dir,
-                parsed.rekey_epoch,
-                new_next_gen,
-            )?;
-            if let Some(promoted) = self.rx_pcs_pending.take() {
-                self.rx_prev = Some(promoted.curr);
-                self.rx_curr = promoted.next;
-                self.rx_next = new_next;
-                self.rx_chain_secret = new_rx_chain;
-                self.rx_curr_first_seq = Some(parsed.seq);
-            }
-            return Ok(());
+            return Err(CtaiError::AuthenticationFailed);
         }
 
-        // Check delayed in-flight frame from the immediately preceding PCS rekey epoch.
-        if let Some(ref prev) = self.rx_prev
-            && prev.rekey_epoch == parsed.rekey_epoch
-            && prev.phase_bit == parsed.wire_phase_bit
-        {
-            out_slice.copy_from_slice(parsed.ciphertext);
-            let prev_nonce = prev.derive_nonce(parsed.seq, &mut nonce_buf)?;
-            prev.aead
-                .open_in_place_parts(prev_nonce, &aad_parts, out_slice, parsed.wire_tag)?;
+        // Check delayed in-flight frame from any retained prior phase / PCS epoch.
+        if self.try_open_retained(parsed, &aad_parts, &mut nonce_buf, out_slice)? {
             return Ok(());
         }
 
@@ -1014,15 +1106,9 @@ impl<S: EnvelopeSuite> SessionChannel<S> {
         // Commit seq to RFC 6479 sliding replay window ONLY after authentication passes.
         self.rx_replay.accept(parsed.seq);
 
-        // Immediately drop and zeroize `rx_prev` once the 64-frame replay window guarantees no
-        // prior-phase or prior-epoch frame can ever be accepted.
-        if let Some(first_seq) = self.rx_curr_first_seq
-            && let Some(cutoff) = first_seq.checked_add(64)
-            && self.rx_replay.highest >= cutoff
-        {
-            self.rx_prev = None;
-            self.rx_curr_first_seq = None;
-        }
+        // Immediately drop and zeroize any retained receive phases whose 64-frame window has closed.
+        self.rx_retained
+            .retain(|entry| self.rx_replay.highest < entry.retire_after_seq);
 
         Ok(parsed.pt_len)
     }
@@ -1048,19 +1134,26 @@ impl<S: EnvelopeSuite> SessionChannel<S> {
     }
 
     /// Prepares an authenticated, non-blocking async Triple-Hedge PQ PCS rekey message (`0 us`
-    /// stall on active traffic while the peer decapsulates). Call [`Self::activate_pq_rekey`] once
-    /// acknowledged.
+    /// stall on active traffic while the responder decapsulates). Call [`Self::activate_pq_rekey`]
+    /// once acknowledged, or [`Self::cancel_pending_pq_rekey`] to abandon an undelivered attempt.
+    ///
+    /// Enforces initiator-owned single-flight PCS rekeys: only the session initiator (`DIR_C2S`)
+    /// may invoke this method, and at most one unactivated rekey may be in flight at a time,
+    /// preventing concurrent split-brain rekey divergence.
     ///
     /// # Security Note
     /// The symmetric `rekey_mac` authenticates rekey frames against off-path attackers and heals
     /// confidentiality/integrity against passive prior-state disclosure. Defending against an
     /// active MitM who already holds prior session state requires signed peer rekey authentication.
     pub fn initiate_pq_rekey<R: CtaiRng>(
-        &self,
+        &mut self,
         rng: &mut R,
         peer_ek: &EncapsulationKey<S>,
         policy: &MinimumPolicy,
     ) -> Result<(PendingPqRekey<S>, Vec<u8>), CtaiError> {
+        if self.tx_dir != DIR_C2S || self.pending_local_rekey_epoch.is_some() {
+            return Err(CtaiError::StreamStateViolation);
+        }
         policy.check_suite::<S>(peer_ek.key_epoch(), false)?;
         let next_rekey_epoch = self
             .pcs_epoch
@@ -1116,6 +1209,7 @@ impl<S: EnvelopeSuite> SessionChannel<S> {
             return Err(CtaiError::MalformedHeader);
         }
 
+        self.pending_local_rekey_epoch = Some(next_rekey_epoch);
         Ok((
             PendingPqRekey {
                 ss_rekey,
@@ -1128,10 +1222,21 @@ impl<S: EnvelopeSuite> SessionChannel<S> {
         ))
     }
 
-    /// Activates a previously prepared [`PendingPqRekey<S>`], mixing fresh Triple-Hedge PQ
-    /// entropy into `pcs_secret` and advancing directional traffic chains atomically.
+    /// Abandons an unactivated local PQ PCS rekey initiated via [`Self::initiate_pq_rekey`],
+    /// allowing the initiator to prepare a fresh rekey if the previous wire message was lost or
+    /// rejected before reaching the responder.
+    #[inline]
+    pub fn cancel_pending_pq_rekey(&mut self) {
+        self.pending_local_rekey_epoch = None;
+    }
+
+    /// Activates a previously prepared [`PendingPqRekey<S>`] on the session initiator, mixing
+    /// fresh Triple-Hedge PQ entropy into `pcs_secret` and advancing directional traffic chains
+    /// atomically.
     pub fn activate_pq_rekey(&mut self, pending: PendingPqRekey<S>) -> Result<(), CtaiError> {
-        if pending.session_id != self.session_id
+        if self.tx_dir != DIR_C2S
+            || pending.session_id != self.session_id
+            || self.pending_local_rekey_epoch != Some(pending.rekey_epoch)
             || Some(pending.rekey_epoch) != self.pcs_epoch.checked_add(1)
         {
             return Err(CtaiError::StreamStateViolation);
@@ -1140,11 +1245,13 @@ impl<S: EnvelopeSuite> SessionChannel<S> {
             &pending.ss_rekey,
             pending.rekey_epoch,
             &pending.rekey_transcript_dig,
-        )
+        )?;
+        self.pending_local_rekey_epoch = None;
+        Ok(())
     }
 
     /// Applies an incoming `0x05` `FLAG_SESSION_REKEY` Triple-Hedge PQ PCS control message on
-    /// the peer side using a cached [`ExpandedDecapsulationKey<S>`].
+    /// the session responder (`DIR_S2C`) using a cached [`ExpandedDecapsulationKey<S>`].
     ///
     /// Verifies `rekey_mac` in constant time BEFORE calling `decapsulate_expanded` or mutating
     /// any session state so off-path forged rekey frames fail cleanly with
@@ -1160,6 +1267,9 @@ impl<S: EnvelopeSuite> SessionChannel<S> {
         rekey_wire: &[u8],
         policy: &MinimumPolicy,
     ) -> Result<(), CtaiError> {
+        if self.tx_dir != DIR_S2C {
+            return Err(CtaiError::StreamStateViolation);
+        }
         if rekey_wire.len() > self.max_envelope_bytes
             || rekey_wire.len() > policy.max_envelope_bytes
         {
@@ -1269,9 +1379,68 @@ impl<S: EnvelopeSuite> SessionChannel<S> {
         self.tx_phase = new_tx_phase;
         self.tx_chain_secret = next_tx_chain;
         self.tx_frames_in_phase = 0;
-        self.rx_pcs_pending = Some(pending_rx_state);
+        if let Some(superseded) = self.rx_pcs_pending.replace(pending_rx_state) {
+            self.push_retained_rx(superseded.curr, self.rx_replay.highest.saturating_add(64));
+        }
         Ok(())
     }
+}
+
+type CatchupResult<S> = (
+    TrafficPhase<S>,
+    Option<TrafficPhase<S>>,
+    TrafficPhase<S>,
+    Zeroizing<[u8; 64]>,
+);
+
+#[allow(clippy::too_many_arguments)]
+fn try_catchup_phase<S: EnvelopeSuite>(
+    base_chain_secret: &Zeroizing<[u8; 64]>,
+    session_id: &[u8; SESSION_ID_BYTES],
+    rx_dir: u8,
+    rekey_epoch: u32,
+    next_generation: u64,
+    parsed: &ParsedDataFrame<'_>,
+    aad_parts: &[&[u8]; 4],
+    nonce_buf: &mut Zeroizing<[u8; 32]>,
+    out_slice: &mut [u8],
+) -> Result<Option<CatchupResult<S>>, CtaiError> {
+    let mut probe_chain = Zeroizing::new(**base_chain_secret);
+    let mut prev_cand: Option<TrafficPhase<S>> = None;
+
+    for step in 1..=MAX_SESSION_PHASE_CATCHUP {
+        let Some(cand_gen) = next_generation.checked_add(step) else {
+            break;
+        };
+        let (cand_phase, next_chain) =
+            TrafficPhase::<S>::step_chain(&probe_chain, session_id, rx_dir, rekey_epoch, cand_gen)?;
+        probe_chain = next_chain;
+
+        if cand_phase.phase_bit == parsed.wire_phase_bit {
+            out_slice.copy_from_slice(parsed.ciphertext);
+            let nonce = cand_phase.derive_nonce(parsed.seq, nonce_buf)?;
+            if cand_phase
+                .aead
+                .open_in_place_parts(nonce, aad_parts, out_slice, parsed.wire_tag)
+                .is_ok()
+            {
+                let new_next_gen = cand_gen
+                    .checked_add(1)
+                    .ok_or(CtaiError::StreamStateViolation)?;
+                let (new_next, post_next_chain) = TrafficPhase::<S>::step_chain(
+                    &probe_chain,
+                    session_id,
+                    rx_dir,
+                    rekey_epoch,
+                    new_next_gen,
+                )?;
+                return Ok(Some((cand_phase, prev_cand, new_next, post_next_chain)));
+            }
+        }
+        prev_cand = Some(cand_phase);
+    }
+
+    Ok(None)
 }
 
 fn compute_hello_transcript_digest(
@@ -1300,7 +1469,7 @@ fn derive_handshake_secrets<S: EnvelopeSuite>(
     responder_nonce: &[u8; SESSION_HANDSHAKE_NONCE_BYTES],
 ) -> Result<HandshakeSecrets, CtaiError> {
     let mut mat = Zeroizing::new([0u8; 64 + 64 + 64 + SESSION_CONFIRM_MAC_BYTES]);
-    let mut h = Kmac256Hasher::new(ss_master.as_bytes(), DOM_SESS_INIT)?;
+    let mut h = Kmac256KeyedState::new(ss_master.as_bytes(), DOM_SESS_INIT)?.hasher();
     h.update(&S::ID.to_be_bytes());
     h.update(session_id);
     h.update(hello_transcript_dig);
@@ -1334,7 +1503,7 @@ fn derive_pcs_auth_key<S: EnvelopeSuite>(
     pcs_epoch: u32,
 ) -> Result<Zeroizing<[u8; 32]>, CtaiError> {
     let mut out = Zeroizing::new([0u8; 32]);
-    let mut h = Kmac256Hasher::new(&**pcs_secret, DOM_SESS_PCS_AUTH)?;
+    let mut h = Kmac256KeyedState::new(&**pcs_secret, DOM_SESS_PCS_AUTH)?.hasher();
     h.update(&S::ID.to_be_bytes());
     h.update(session_id);
     h.update(&pcs_epoch.to_be_bytes());
@@ -1351,7 +1520,7 @@ fn compute_rekey_mac(
     kem_ct: &[u8],
 ) -> Result<Zeroizing<[u8; SESSION_REKEY_MAC_BYTES]>, CtaiError> {
     let mut mac = Zeroizing::new([0u8; SESSION_REKEY_MAC_BYTES]);
-    let mut h = Kmac256Hasher::new(&**pcs_auth_key, DOM_SESS_REKEY_MAC)?;
+    let mut h = Kmac256KeyedState::new(&**pcs_auth_key, DOM_SESS_REKEY_MAC)?.hasher();
     h.update(header_bytes);
     h.update(session_id);
     h.update(&next_rekey_epoch.to_be_bytes());
@@ -1395,7 +1564,7 @@ fn derive_rekey_secrets<S: EnvelopeSuite>(
     rekey_transcript_dig: &[u8; 64],
 ) -> Result<RekeySecrets, CtaiError> {
     let mut mat = Zeroizing::new([0u8; 192]);
-    let mut h = Kmac256Hasher::new(&**pcs_secret, DOM_SESS_PCS)?;
+    let mut h = Kmac256KeyedState::new(&**pcs_secret, DOM_SESS_PCS)?.hasher();
     h.update(&S::ID.to_be_bytes());
     h.update(session_id);
     h.update(&next_rekey_epoch.to_be_bytes());

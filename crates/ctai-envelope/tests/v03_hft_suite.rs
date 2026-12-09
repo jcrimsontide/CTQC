@@ -11,9 +11,9 @@ use ctai_combiners::{
     ExpandedDecapsulationKey, PreparedSigningKey, keygen_from_seed, sig_keygen_from_seed,
 };
 use ctai_envelope::{
-    EnvelopeSuite, EnvelopeType, FLAG_SESSION_REKEY, MAX_SESSION_KEY_PHASE_FRAMES,
-    MAX_STREAM_CHUNK_BYTES, MerkleInclusionProof, RecipientMode, SESSION_DATA_HEADER_BYTES,
-    SessionChannel, StreamOpener, StreamSealer, open_envelope_expanded,
+    EnvelopeSuite, EnvelopeType, FLAG_SESSION_KEY_PHASE, FLAG_SESSION_REKEY,
+    MAX_SESSION_KEY_PHASE_FRAMES, MAX_STREAM_CHUNK_BYTES, MerkleInclusionProof, RecipientMode,
+    SESSION_DATA_HEADER_BYTES, SessionChannel, StreamOpener, StreamSealer, open_envelope_expanded,
     open_envelope_expanded_serial, open_multi_recipient_expanded, seal_envelope_prepared,
     seal_multi_recipient_prepared, sign_merkle_batch_prepared, verify_merkle_batch_header,
     verify_merkle_item_proof, wire,
@@ -164,10 +164,20 @@ fn test_session_channel_suite<S: EnvelopeSuite>(policy: MinimumPolicy) -> Result
     let post_s2c = server.seal_frame(b"post-pq-pcs-s2c")?;
     assert_eq!(client.open_frame(&post_s2c)?.as_slice(), b"post-pq-pcs-s2c");
 
-    // Second rekey initiated in reverse direction (server -> client)
-    let (pending2, rekey_wire2) = server.initiate_pq_rekey(&mut rng, &init_ek, &policy)?;
-    client.apply_pq_rekey_expanded(&init_dk, &rekey_wire2, &policy)?;
-    server.activate_pq_rekey(pending2)?;
+    // Responder MUST NOT initiate PCS rekeys, and initiator MUST NOT apply incoming PCS rekeys
+    assert_eq!(
+        server.initiate_pq_rekey(&mut rng, &init_ek, &policy).err(),
+        Some(CtaiError::StreamStateViolation)
+    );
+    assert_eq!(
+        client.apply_pq_rekey_expanded(&init_dk, &rekey_wire, &policy),
+        Err(CtaiError::StreamStateViolation)
+    );
+
+    // Second rekey initiated by the session initiator (epoch 1 -> 2)
+    let (pending2, rekey_wire2) = client.initiate_pq_rekey(&mut rng, &resp_ek, &policy)?;
+    server.apply_pq_rekey_expanded(&resp_dk, &rekey_wire2, &policy)?;
+    client.activate_pq_rekey(pending2)?;
     assert_eq!(client.pq_rekey_epoch(), 2);
     assert_eq!(server.pq_rekey_epoch(), 2);
     let post_2 = server.seal_frame(b"post-rekey-2")?;
@@ -434,6 +444,243 @@ fn session_channel_rejects_forged_large_pt_len_and_invalid_key_phase_limit() -> 
     assert_eq!(
         server.open_frame(truncated_36),
         Err(CtaiError::MalformedHeader)
+    );
+    Ok(())
+}
+
+#[test]
+fn session_channel_bounded_forward_phase_catchup_survives_lost_phases() -> Result<(), CtaiError> {
+    let mut rng = CtaiFastDrbg::new_from_entropy(DetEntropy(0xB1))?;
+    let policy = MinimumPolicy::sovereign_stream_hft(1);
+    let resp_sk = DecapsulationSeed::<CtaiSovereignStreamAegis>::from_seed([0xB2u8; 64], 2);
+    let resp_dk = ExpandedDecapsulationKey::from_seed(&resp_sk)?;
+    let resp_ek = keygen_from_seed(&resp_sk)?;
+    let aad = b"ctqc:forward-phase-catchup";
+
+    let (pending, hello) =
+        SessionChannel::<CtaiSovereignStreamAegis>::initiate(&mut rng, &resp_ek, aad, &policy)?;
+    let (server, finish) = SessionChannel::<CtaiSovereignStreamAegis>::accept_expanded(
+        &mut rng, &resp_dk, &hello, aad, &policy,
+    )?;
+    let mut client = pending.finish(&finish)?.with_key_phase_limit(64)?;
+    let mut server = server.with_key_phase_limit(64)?;
+
+    // Deliver phase 0 (seq 0..64)
+    for seq in 0..64u32 {
+        let msg = format!("p0-{seq}");
+        let f = client.seal_frame(msg.as_bytes())?;
+        assert_eq!(server.open_frame(&f)?.as_slice(), msg.as_bytes());
+    }
+    assert_eq!(server.rx_phase_generation(), 0);
+
+    // Drop ALL 64 frames of phase 1 (seq 64..128), holding the last frame (seq 127) to test delayed arrival
+    let mut p1_last = Vec::new();
+    for seq in 64..128u32 {
+        let f = client.seal_frame(format!("p1-{seq}").as_bytes())?;
+        if seq == 127 {
+            p1_last = f;
+        }
+    }
+    assert_eq!(client.tx_phase_generation(), 1);
+
+    // Deliver first frame of phase 2 (seq 128, same wire_phase_bit == false as phase 0!)
+    let f128 = client.seal_frame(b"p2-first-128")?;
+    assert_eq!(client.tx_phase_generation(), 2);
+    assert_eq!(server.open_frame(&f128)?.as_slice(), b"p2-first-128");
+    assert_eq!(server.rx_phase_generation(), 2);
+
+    // Delayed authentic frame from skipped phase 1 (seq 127, within 64-frame window) MUST also open cleanly
+    assert_eq!(server.open_frame(&p1_last)?.as_slice(), b"p1-127");
+
+    // Now drop 3 COMPLETE consecutive phases (phases 3, 4, 5: 192 frames) after finishing phase 2
+    for _ in 129..192u32 {
+        let _ = client.seal_frame(b"drop-p2-tail")?;
+    }
+    for _ in 0..(64 * 3) {
+        let _ = client.seal_frame(b"drop-p3-p4-p5")?;
+    }
+    assert_eq!(client.tx_phase_generation(), 5);
+
+    // First frame of phase 6 MUST catch up cleanly
+    let f_p6 = client.seal_frame(b"p6-recovered")?;
+    assert_eq!(client.tx_phase_generation(), 6);
+
+    // Forged packets with future sequence numbers MUST fail with AuthenticationFailed and NEVER mutate state
+    for bit_flip in [0u8, 1u8] {
+        let mut forged = f_p6.clone();
+        if bit_flip == 1
+            && let Some(flags_lo) = forged.get_mut(13)
+        {
+            *flags_lo ^= (FLAG_SESSION_KEY_PHASE & 0xFF) as u8;
+        }
+        if let Some(last) = forged.last_mut() {
+            *last ^= 0xFF;
+        }
+        assert_eq!(
+            server.open_frame(&forged),
+            Err(CtaiError::AuthenticationFailed)
+        );
+        assert_eq!(server.rx_phase_generation(), 2);
+    }
+
+    // Authentic phase 6 frame opens cleanly and advances rx_phase_generation to 6
+    assert_eq!(server.open_frame(&f_p6)?.as_slice(), b"p6-recovered");
+    assert_eq!(server.rx_phase_generation(), 6);
+
+    // Bounded catch-up MUST also work on a pending PCS rekey epoch (drop epoch-1 phase 0 & 1, open phase 2)
+    let (p_rekey, rw) = client.initiate_pq_rekey(&mut rng, &resp_ek, &policy)?;
+    server.apply_pq_rekey_expanded(&resp_dk, &rw, &policy)?;
+    client.activate_pq_rekey(p_rekey)?;
+    for _ in 0..128 {
+        let _ = client.seal_frame(b"drop-e1-p0-p1")?;
+    }
+    let e1_p2 = client.seal_frame(b"e1-p2-recovered")?;
+    assert_eq!(client.tx_phase_generation(), 2);
+    assert_eq!(server.open_frame(&e1_p2)?.as_slice(), b"e1-p2-recovered");
+    assert_eq!(server.rx_phase_generation(), 2);
+
+    // Exceeding MAX_SESSION_PHASE_CATCHUP (dropping 10 complete phases) fails closed without mutating state
+    for _ in 0..(64 * 10) {
+        let _ = client.seal_frame(b"drop-too-many-phases")?;
+    }
+    let too_far = client.seal_frame(b"beyond-catchup-bound")?;
+    assert_eq!(
+        server.open_frame(&too_far),
+        Err(CtaiError::AuthenticationFailed)
+    );
+    assert_eq!(server.rx_phase_generation(), 2);
+    Ok(())
+}
+
+#[test]
+fn session_channel_retained_rx_window_survives_phase_rotation_and_pcs_promotion()
+-> Result<(), CtaiError> {
+    let mut rng = CtaiFastDrbg::new_from_entropy(DetEntropy(0xC1))?;
+    let policy = MinimumPolicy::sovereign_stream_hft(1);
+    let resp_sk = DecapsulationSeed::<CtaiSovereignStreamAegis>::from_seed([0xC2u8; 64], 2);
+    let resp_dk = ExpandedDecapsulationKey::from_seed(&resp_sk)?;
+    let resp_ek = keygen_from_seed(&resp_sk)?;
+    let aad = b"ctqc:retained-rx-window";
+
+    let (pending, hello) =
+        SessionChannel::<CtaiSovereignStreamAegis>::initiate(&mut rng, &resp_ek, aad, &policy)?;
+    let (server, finish) = SessionChannel::<CtaiSovereignStreamAegis>::accept_expanded(
+        &mut rng, &resp_dk, &hello, aad, &policy,
+    )?;
+    let mut client = pending.finish(&finish)?.with_key_phase_limit(64)?;
+    let mut server = server.with_key_phase_limit(64)?;
+
+    // Seal epoch-0 phase-0 frames (seq 0..64), deliver seq 0..62, hold back seq 62 & 63
+    let mut f62 = Vec::new();
+    let mut f63 = Vec::new();
+    for seq in 0..64u32 {
+        let msg = format!("e0-p0-{seq}");
+        let frame = client.seal_frame(msg.as_bytes())?;
+        if seq == 62 {
+            f62 = frame;
+        } else if seq == 63 {
+            f63 = frame;
+        } else {
+            assert_eq!(server.open_frame(&frame)?.as_slice(), msg.as_bytes());
+        }
+    }
+
+    // Seal and deliver epoch-0 phase-1 frame (seq 64): rotates rx_curr to (epoch 0, gen 1)
+    let f64 = client.seal_frame(b"e0-p1-64")?;
+    assert_eq!(server.open_frame(&f64)?.as_slice(), b"e0-p1-64");
+    assert_eq!(server.rx_phase_generation(), 1);
+
+    // Perform PCS rekey to epoch 1
+    let (p_rekey, rw) = client.initiate_pq_rekey(&mut rng, &resp_ek, &policy)?;
+    server.apply_pq_rekey_expanded(&resp_dk, &rw, &policy)?;
+    client.activate_pq_rekey(p_rekey)?;
+
+    // Seal and deliver epoch-1 phase-0 frame (seq 65): promotes rx_curr to (epoch 1, gen 0)
+    let f65 = client.seal_frame(b"e1-p0-65")?;
+    assert_eq!(server.open_frame(&f65)?.as_slice(), b"e1-p0-65");
+    assert_eq!(server.rx_phase_generation(), 0);
+
+    // Delayed authentic frame from epoch-0 phase-0 (seq 62) MUST STILL decrypt cleanly!
+    assert_eq!(server.open_frame(&f62)?.as_slice(), b"e0-p0-62");
+
+    // Advance replay window past retire_after_seq (seq 66..=128 -> highest == 128 >= 64 + 64)
+    for seq in 66..=128u32 {
+        let msg = format!("e1-advance-{seq}");
+        let f = client.seal_frame(msg.as_bytes())?;
+        assert_eq!(server.open_frame(&f)?.as_slice(), msg.as_bytes());
+    }
+
+    // Now delayed epoch-0 phase-0 frame (seq 63) is retired & outside the 64-frame replay window
+    assert_eq!(
+        server.open_frame(&f63),
+        Err(CtaiError::StreamStateViolation)
+    );
+    Ok(())
+}
+
+#[test]
+fn session_channel_initiator_owned_single_flight_pcs_rekey() -> Result<(), CtaiError> {
+    let mut rng = CtaiFastDrbg::new_from_entropy(DetEntropy(0xD1))?;
+    let policy = MinimumPolicy::sovereign_max(1);
+    let resp_sk = DecapsulationSeed::<CtaiSovereignTurboMrae>::from_seed([0xD2u8; 64], 2);
+    let resp_dk = ExpandedDecapsulationKey::from_seed(&resp_sk)?;
+    let resp_ek = keygen_from_seed(&resp_sk)?;
+    let init_sk = DecapsulationSeed::<CtaiSovereignTurboMrae>::from_seed([0xD3u8; 64], 2);
+    let init_dk = ExpandedDecapsulationKey::from_seed(&init_sk)?;
+    let init_ek = keygen_from_seed(&init_sk)?;
+    let aad = b"ctqc:single-flight-rekey";
+
+    let (pending, hello) =
+        SessionChannel::<CtaiSovereignTurboMrae>::initiate(&mut rng, &resp_ek, aad, &policy)?;
+    let (mut server, finish) = SessionChannel::<CtaiSovereignTurboMrae>::accept_expanded(
+        &mut rng, &resp_dk, &hello, aad, &policy,
+    )?;
+    let mut client = pending.finish(&finish)?;
+
+    // 1. Responder attempting initiate_pq_rekey MUST fail with StreamStateViolation
+    assert_eq!(
+        server.initiate_pq_rekey(&mut rng, &init_ek, &policy).err(),
+        Some(CtaiError::StreamStateViolation)
+    );
+
+    // 2. Initiator prepares rekey #1; calling initiate_pq_rekey concurrently a second time MUST fail
+    let (abandoned_pending, abandoned_wire) =
+        client.initiate_pq_rekey(&mut rng, &resp_ek, &policy)?;
+    assert_eq!(
+        client.initiate_pq_rekey(&mut rng, &resp_ek, &policy).err(),
+        Some(CtaiError::StreamStateViolation)
+    );
+    // Initiator attempting apply_pq_rekey_expanded MUST also fail with StreamStateViolation
+    assert_eq!(
+        client.apply_pq_rekey_expanded(&init_dk, &abandoned_wire, &policy),
+        Err(CtaiError::StreamStateViolation)
+    );
+
+    // 3. Cancelling pending rekey rejects stale PendingPqRekey and allows a fresh rekey to succeed
+    client.cancel_pending_pq_rekey();
+    assert_eq!(
+        client.activate_pq_rekey(abandoned_pending),
+        Err(CtaiError::StreamStateViolation)
+    );
+    assert_eq!(client.pq_rekey_epoch(), 0);
+
+    let (fresh_pending, fresh_wire) = client.initiate_pq_rekey(&mut rng, &resp_ek, &policy)?;
+    server.apply_pq_rekey_expanded(&resp_dk, &fresh_wire, &policy)?;
+    client.activate_pq_rekey(fresh_pending)?;
+    assert_eq!(client.pq_rekey_epoch(), 1);
+    assert_eq!(server.pq_rekey_epoch(), 1);
+
+    // 4. After activation clears single-flight state, initiating the next epoch succeeds cleanly
+    let (second_pending, second_wire) = client.initiate_pq_rekey(&mut rng, &resp_ek, &policy)?;
+    server.apply_pq_rekey_expanded(&resp_dk, &second_wire, &policy)?;
+    client.activate_pq_rekey(second_pending)?;
+    assert_eq!(client.pq_rekey_epoch(), 2);
+    assert_eq!(server.pq_rekey_epoch(), 2);
+
+    let msg = client.seal_frame(b"single-flight-epoch-2")?;
+    assert_eq!(
+        server.open_frame(&msg)?.as_slice(),
+        b"single-flight-epoch-2"
     );
     Ok(())
 }

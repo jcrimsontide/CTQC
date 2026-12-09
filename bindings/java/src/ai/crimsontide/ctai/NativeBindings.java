@@ -598,14 +598,15 @@ final class NativeBindings {
         Objects.requireNonNull(mode, "mode");
         requireNonNegativeEpoch(senderEpoch, "senderEpoch");
         Objects.requireNonNull(plaintext, "plaintext");
-        if (recipientEks.size() > MAX_RECIPIENTS) {
+        byte[][] ekSnapshot = recipientEks.toArray(new byte[0][]);
+        if (ekSnapshot.length > MAX_RECIPIENTS) {
             int code = CtaiException.ERR_MALFORMED_HEADER;
             throw new CtaiException(code, statusMessage(code), "ctai_multi_seal");
         }
 
         try (ScratchArena scratch = ScratchArena.acquire()) {
             MemorySegment policySeg = writePolicy(scratch, policy);
-            SliceArg ekSlicesArg = buildRequiredSliceArray(scratch, recipientEks, "recipientEks");
+            SliceArg ekSlicesArg = buildRequiredSliceArray(scratch, ekSnapshot, "recipientEks");
             SliceArg aadArg = slice(scratch, aad);
             MemorySegment outEnv = allocateOutBuffer(scratch);
             MemorySegment senderSeedSeg = writeOptionalSeed(scratch, senderSeed, "senderSeed");
@@ -1268,7 +1269,8 @@ final class NativeBindings {
         Objects.requireNonNull(recipientEks, "recipientEks");
         Objects.requireNonNull(mode, "mode");
         Objects.requireNonNull(plaintext, "plaintext");
-        if (recipientEks.size() > MAX_RECIPIENTS) {
+        byte[][] ekSnapshot = recipientEks.toArray(new byte[0][]);
+        if (ekSnapshot.length > MAX_RECIPIENTS) {
             int code = CtaiException.ERR_MALFORMED_HEADER;
             throw new CtaiException(code, statusMessage(code), "ctai_multi_seal_prepared");
         }
@@ -1276,7 +1278,7 @@ final class NativeBindings {
         return senderKey.withHandle(handle -> {
             try (ScratchArena scratch = ScratchArena.acquire()) {
                 MemorySegment policySeg = writePolicy(scratch, policy);
-                SliceArg ekSlicesArg = buildRequiredSliceArray(scratch, recipientEks, "recipientEks");
+                SliceArg ekSlicesArg = buildRequiredSliceArray(scratch, ekSnapshot, "recipientEks");
                 SliceArg aadArg = slice(scratch, aad);
                 MemorySegment outEnv = allocateOutBuffer(scratch);
                 SliceArg ptArg = null;
@@ -1357,14 +1359,19 @@ final class NativeBindings {
         Objects.requireNonNull(recipientKey, "recipientKey");
         Objects.requireNonNull(policy, "policy");
         Objects.requireNonNull(envelopes, "envelopes");
-        int count = envelopes.size();
-        if (aads != null && aads.size() != count) {
+        byte[][] envSnapshot = envelopes.toArray(new byte[0][]);
+        int count = envSnapshot.length;
+        byte[][] aadSnapshot = aads == null ? null : aads.toArray(new byte[0][]);
+        if (aadSnapshot != null && aadSnapshot.length != count) {
             throw new IllegalArgumentException(
-                    "aads size (" + aads.size() + ") must match envelopes size (" + count + ")");
+                    "aads size (" + aadSnapshot.length + ") must match envelopes size (" + count + ")");
         }
         if (count > MAX_BATCH_COUNT) {
             int code = CtaiException.ERR_INVALID_ARGUMENT;
             throw new CtaiException(code, statusMessage(code), "ctai_open_batch_expanded");
+        }
+        for (int i = 0; i < count; i++) {
+            Objects.requireNonNull(envSnapshot[i], "envelopes[" + i + "]");
         }
 
         return recipientKey.withHandle(handle -> {
@@ -1390,10 +1397,10 @@ final class NativeBindings {
                     }
                 }
 
-                SliceArg envSlices = buildDataSliceArray(arena, envelopes, "envelopes", false);
-                MemorySegment aadSlicesPtr = aads == null
+                SliceArg envSlices = buildDataSliceArray(arena, envSnapshot, "envelopes", false);
+                MemorySegment aadSlicesPtr = aadSnapshot == null
                         ? MemorySegment.NULL
-                        : buildDataSliceArray(arena, aads, "aads", true).ptr();
+                        : buildDataSliceArray(arena, aadSnapshot, "aads", true).ptr();
                 long bufStride = CTAI_BUFFER_LAYOUT.byteSize();
                 MemorySegment outPlaintexts = arena.allocate(CTAI_BUFFER_LAYOUT, count);
                 MemorySegment outStatuses = arena.allocate(ValueLayout.JAVA_INT, count);
@@ -1440,19 +1447,25 @@ final class NativeBindings {
         Objects.requireNonNull(policy, "policy");
         Objects.requireNonNull(senderVk, "senderVk");
         Objects.requireNonNull(envelopes, "envelopes");
-        int count = envelopes.size();
-        if (detachedMessages != null && detachedMessages.size() != count) {
+        byte[][] envSnapshot = envelopes.toArray(new byte[0][]);
+        int count = envSnapshot.length;
+        byte[][] detSnapshot = detachedMessages == null ? null : detachedMessages.toArray(new byte[0][]);
+        if (detSnapshot != null && detSnapshot.length != count) {
             throw new IllegalArgumentException(
-                    "detachedMessages size (" + detachedMessages.size()
+                    "detachedMessages size (" + detSnapshot.length
                             + ") must match envelopes size (" + count + ")");
         }
-        if (aads != null && aads.size() != count) {
+        byte[][] aadSnapshot = aads == null ? null : aads.toArray(new byte[0][]);
+        if (aadSnapshot != null && aadSnapshot.length != count) {
             throw new IllegalArgumentException(
-                    "aads size (" + aads.size() + ") must match envelopes size (" + count + ")");
+                    "aads size (" + aadSnapshot.length + ") must match envelopes size (" + count + ")");
         }
         if (count > MAX_BATCH_COUNT) {
             int code = CtaiException.ERR_INVALID_ARGUMENT;
             throw new CtaiException(code, statusMessage(code), "ctai_verify_batch");
+        }
+        for (int i = 0; i < count; i++) {
+            Objects.requireNonNull(envSnapshot[i], "envelopes[" + i + "]");
         }
 
         try (Arena arena = Arena.ofConfined()) {
@@ -1477,13 +1490,13 @@ final class NativeBindings {
                 }
             }
 
-            SliceArg envSlices = buildDataSliceArray(arena, envelopes, "envelopes", false);
-            MemorySegment detSlicesPtr = detachedMessages == null
+            SliceArg envSlices = buildDataSliceArray(arena, envSnapshot, "envelopes", false);
+            MemorySegment detSlicesPtr = detSnapshot == null
                     ? MemorySegment.NULL
-                    : buildOptionalSliceArray(arena, detachedMessages).ptr();
-            MemorySegment aadSlicesPtr = aads == null
+                    : buildOptionalSliceArray(arena, detSnapshot).ptr();
+            MemorySegment aadSlicesPtr = aadSnapshot == null
                     ? MemorySegment.NULL
-                    : buildDataSliceArray(arena, aads, "aads", true).ptr();
+                    : buildDataSliceArray(arena, aadSnapshot, "aads", true).ptr();
             MemorySegment outStatuses = arena.allocate(ValueLayout.JAVA_INT, count);
             try {
                 int globalStatus = (int) ctaiVerifyBatch.invokeExact(
@@ -1626,9 +1639,9 @@ final class NativeBindings {
 
     private static SliceArg buildRequiredSliceArray(
             SegmentAllocator allocator,
-            List<byte[]> items,
+            byte[][] items,
             String paramName) {
-        int count = items.size();
+        int count = items.length;
         if (count == 0) {
             // Non-NULL pointer with count == 0 ensures empty list maps to MALFORMED_HEADER rather than NULL_POINTER.
             return new SliceArg(allocator.allocate(1L), 0L);
@@ -1636,7 +1649,7 @@ final class NativeBindings {
         long stride = CTAI_BYTE_SLICE_LAYOUT.byteSize();
         MemorySegment arraySeg = allocator.allocate(CTAI_BYTE_SLICE_LAYOUT, count);
         for (int i = 0; i < count; i++) {
-            byte[] item = Objects.requireNonNull(items.get(i), paramName + "[" + i + "]");
+            byte[] item = Objects.requireNonNull(items[i], paramName + "[" + i + "]");
             SliceArg itemArg = requiredSlice(allocator, item);
             long offset = i * stride;
             SLICE_PTR_VH.set(arraySeg, offset, itemArg.ptr());
@@ -1647,17 +1660,17 @@ final class NativeBindings {
 
     private static SliceArg buildDataSliceArray(
             SegmentAllocator allocator,
-            List<byte[]> items,
+            byte[][] items,
             String paramName,
             boolean allowNullElements) {
-        int count = items.size();
+        int count = items.length;
         if (count == 0) {
             return new SliceArg(MemorySegment.NULL, 0L);
         }
         long stride = CTAI_BYTE_SLICE_LAYOUT.byteSize();
         MemorySegment arraySeg = allocator.allocate(CTAI_BYTE_SLICE_LAYOUT, count);
         for (int i = 0; i < count; i++) {
-            byte[] item = items.get(i);
+            byte[] item = items[i];
             if (!allowNullElements) {
                 Objects.requireNonNull(item, paramName + "[" + i + "]");
             }
@@ -1669,15 +1682,15 @@ final class NativeBindings {
         return new SliceArg(arraySeg, (long) count);
     }
 
-    private static SliceArg buildOptionalSliceArray(SegmentAllocator allocator, List<byte[]> items) {
-        int count = items.size();
+    private static SliceArg buildOptionalSliceArray(SegmentAllocator allocator, byte[][] items) {
+        int count = items.length;
         if (count == 0) {
             return new SliceArg(MemorySegment.NULL, 0L);
         }
         long stride = CTAI_BYTE_SLICE_LAYOUT.byteSize();
         MemorySegment arraySeg = allocator.allocate(CTAI_BYTE_SLICE_LAYOUT, count);
         for (int i = 0; i < count; i++) {
-            SliceArg itemArg = optionalSlice(allocator, items.get(i));
+            SliceArg itemArg = optionalSlice(allocator, items[i]);
             long offset = i * stride;
             SLICE_PTR_VH.set(arraySeg, offset, itemArg.ptr());
             writeSizeT(SLICE_LEN_VH, arraySeg, offset, itemArg.len());

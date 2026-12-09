@@ -344,43 +344,65 @@ fn negative_abuse_v03_suite_policies_and_session_channel_defenses() -> Result<()
         b"turbo-sw-mrae-ok".as_slice()
     );
 
-    // 2. 0x0114 (non-MRAE AEGIS-256 + CTX-384) MUST be rejected under sovereign_max (seal, open, and 0x05 handshake)
+    // 2. 0x0114 (non-MRAE AEGIS-256 + CTX-384) MUST be rejected under sovereign_max,
+    //    sovereign_max_non_lattice, interop_xwing, AND cnsa2_strict_opt_in (seal, open, and 0x05 handshake),
+    //    and accepted ONLY under explicit sovereign_stream_hft opt-in.
+    let non_lat = MinimumPolicy::sovereign_max_non_lattice(1);
+    let interop = MinimumPolicy::interop_xwing(1);
+    let cnsa = MinimumPolicy::cnsa2_strict_opt_in(1);
+
     let aegis_sk = DecapsulationSeed::<CtaiSovereignStreamAegis>::from_seed([0x53u8; 64], 2);
     let aegis_dk = ExpandedDecapsulationKey::from_seed(&aegis_sk)?;
     let aegis_ek = aegis_dk.encapsulation_key();
-    assert_eq!(
-        seal_envelope(&mut rng, aegis_ek, None, b"aegis-deny", b"aad-114", &sov),
-        Err(CtaiError::PolicyViolation)
-    );
     let env_114 = seal_envelope(&mut rng, aegis_ek, None, b"aegis-hft-ok", b"aad-114", &hft)?;
-    assert_eq!(
-        open_envelope(&aegis_sk, None, &env_114, b"aad-114", &sov),
-        Err(CtaiError::PolicyViolation)
-    );
     assert_eq!(
         open_envelope(&aegis_sk, None, &env_114, b"aad-114", &hft)?.as_slice(),
         b"aegis-hft-ok".as_slice()
     );
-    assert!(matches!(
-        SessionChannel::<CtaiSovereignStreamAegis>::initiate(&mut rng, aegis_ek, b"sess-aad", &sov),
-        Err(CtaiError::PolicyViolation)
-    ));
     let (pending_aegis, aegis_hello) = SessionChannel::<CtaiSovereignStreamAegis>::initiate(
         &mut rng,
         aegis_ek,
         b"sess-aad",
         &hft,
     )?;
-    assert!(matches!(
-        SessionChannel::<CtaiSovereignStreamAegis>::accept_expanded(
-            &mut rng,
-            &aegis_dk,
-            &aegis_hello,
-            b"sess-aad",
-            &sov,
-        ),
-        Err(CtaiError::PolicyViolation)
-    ));
+
+    for disallowed_pol in [&sov, &non_lat, &interop, &cnsa] {
+        assert_eq!(
+            seal_envelope(
+                &mut rng,
+                aegis_ek,
+                None,
+                b"aegis-deny",
+                b"aad-114",
+                disallowed_pol,
+            ),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            open_envelope(&aegis_sk, None, &env_114, b"aad-114", disallowed_pol),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert!(matches!(
+            SessionChannel::<CtaiSovereignStreamAegis>::initiate(
+                &mut rng,
+                aegis_ek,
+                b"sess-aad",
+                disallowed_pol,
+            ),
+            Err(CtaiError::PolicyViolation)
+        ));
+        assert!(matches!(
+            SessionChannel::<CtaiSovereignStreamAegis>::accept_expanded(
+                &mut rng,
+                &aegis_dk,
+                &aegis_hello,
+                b"sess-aad",
+                disallowed_pol,
+            ),
+            Err(CtaiError::PolicyViolation)
+        ));
+    }
+
     let (mut aegis_server, aegis_finish) =
         SessionChannel::<CtaiSovereignStreamAegis>::accept_expanded(
             &mut rng,
@@ -461,6 +483,15 @@ fn negative_abuse_v03_suite_policies_and_session_channel_defenses() -> Result<()
         aegis_client.open_frame(&s1)?.as_slice(),
         b"post-forged-rekey-s2c".as_slice()
     );
+
+    // Concurrent rekey while one is already in flight MUST be rejected until explicitly cancelled
+    assert_eq!(
+        aegis_client
+            .initiate_pq_rekey(&mut rng, aegis_ek, &hft)
+            .err(),
+        Some(CtaiError::StreamStateViolation)
+    );
+    aegis_client.cancel_pending_pq_rekey();
 
     // And a legitimate authenticated PQ PCS rekey STILL succeeds cleanly afterward
     let (good_pending, good_rekey) = aegis_client.initiate_pq_rekey(&mut rng, aegis_ek, &hft)?;

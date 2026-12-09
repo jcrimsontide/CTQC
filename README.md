@@ -109,6 +109,13 @@ cargo test --release -p ctai-verify --test dudect_suite --locked -- --nocapture
 rustup target add thumbv7em-none-eabihf
 cargo check -p ctai-primitives -p ctai-combiners -p ctai-aead -p ctai-envelope \
   --target thumbv7em-none-eabihf --no-default-features --locked
+
+# Build & verify a 100% pure-scalar software binary (disables CTQC's own SIMD/ASM paths via
+# `--features portable-scalar` AND forces pure-Rust scalar backends across all RustCrypto deps;
+# enforced in CI by Gate 3 `--forbid-hw-simd` with zero AES-NI / VAES / PCLMULQDQ / AVX2 / NEON crypto ops)
+RUSTFLAGS='--cfg aes_backend="soft" --cfg chacha20_backend="soft" --cfg polyval_backend="soft" --cfg keccak_backend="soft"' \
+  cargo build --release -p ctai-verify --features portable-scalar --bin ctai-verify-harness --locked
+python3 ci/check_no_secret_div.py --binary target/release/ctai-verify-harness --audit-all-crypto-deps --forbid-hw-simd
 ```
 
 ### Minimal Rust Example
@@ -379,7 +386,7 @@ ctai_buffer_free(&alice_vk); ctai_buffer_free(&bob_ek);
 |---|---|---|
 | **KATs, Tests & Cross-Platform CI** | FIPS 203/204/205, ISO `FrodoKEM-1344`, `X-Wing`, `RFC 10073`, `RFC 9861`, `RFC 10032` KATs; Linux/macOS/Windows CI; bare-metal ARM Cortex-M4F; C, Python, WASM & Java cross-interop (`0x0102`, `0x0112`–`0x0114`) | **PASS** (`7/7` CI jobs) |
 | **Formal Protocol Proof (`ProVerif 2.05`)** | 882-line symbolic model ([`formal/ctai_envelope_v1.pv`](formal/ctai_envelope_v1.pv)) covering `0x01`–`0x04` v0.1 profiles (`k-1` KEM secrecy, downgrades, co-recipient tampering & streams); *v0.3 `0x05`/`0x07`/`0x0112`–`0x0114` not yet modeled* | **PASS** (`16/16` true + `7/7` sanity on `0x01`–`0x04`, release run) |
-| **Secret Division Scan (`Gate 3`)** | Release disassembly across `904` default + `856` `portable-scalar` harness & `868` `ctai_ffi` symbols (Windows PE & Linux ELF) ensuring no CPU `div` on secrets | **PASS** (`0` owned / `0` unaudited) |
+| **Secret Division & Pure-Scalar Scan (`Gate 3`)** | Release disassembly across default & `portable-scalar` harness and `ctai_ffi` symbols (Windows PE & Linux ELF) ensuring 0 secret-path CPU `div`, plus `--forbid-hw-simd` on `portable-scalar` with RustCrypto `soft` `RUSTFLAGS` proving 0 AES-NI/VAES/PCLMULQDQ/ARMv8-Crypto ops | **PASS** (`0` owned / `0` unaudited / `0` hw-simd) |
 | **Constant-Time Timing (`dudect`)** | Pooled 95th-percentile Welch's *t*-test across `17` secret paths (v0.1 + v0.3 detached & in-place AEADs, `Frodo1344ExpandedKey` cached/uncached, anonymous `MultiRecip`) | **PASS** (`17/17`, `max \|t\| = 3.105 < 4.5`, release run) |
 | **Fault, Abuse & Supply Chain** | Synthetic signing bit-flips, policy/AAD/`0x05` rekey abuse tests, and `cargo-deny` v2 (advisories, licenses, bans, sources) | **PASS** |
 | **External Audit & Linux Taint Runs** | Valgrind `TIMECOP` / `BINSEC/Rel` harnesses built ([`ci/`](ci/)); independent Tier-2 external audit required before `v1.0` | **Tracked** ([checklist](docs/tier2-audit-checklist.md)) |

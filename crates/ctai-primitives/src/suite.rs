@@ -378,8 +378,10 @@ pub struct MinimumPolicy {
     pub min_nist_security_category: u8,
     /// Minimum chosen-key `CMT-4` commitment tag width in bits (`384` by default).
     pub require_cmt4_min_bits: usize,
-    /// Require formal Misuse-Resistant AE (blocks `0x0103` and `0x0301` by default).
+    /// Require formal Misuse-Resistant AE (blocks `0x0103`, `0x0114`, and `0x0301` by default).
     pub require_mrae: bool,
+    /// Explicitly permit the non-MRAE high-frequency streaming suite `0x0114` (`CTAI-Sovereign-Stream-AEGIS`).
+    pub allow_hft_stream_aegis: bool,
     /// Require a verified attached signature against an explicit trusted `VerifyingKey`.
     pub require_sender_signature: bool,
     /// Minimum accepted key rotation epoch (checked against BOTH wire epoch AND bound key epoch).
@@ -400,6 +402,7 @@ impl MinimumPolicy {
             min_nist_security_category: 5,
             require_cmt4_min_bits: 384,
             require_mrae: true,
+            allow_hft_stream_aegis: false,
             require_sender_signature: false,
             min_key_epoch,
             max_envelope_bytes: 64 * 1024 * 1024,
@@ -416,6 +419,7 @@ impl MinimumPolicy {
             min_nist_security_category: 5,
             require_cmt4_min_bits: 384,
             require_mrae: true,
+            allow_hft_stream_aegis: false,
             require_sender_signature: false,
             min_key_epoch,
             max_envelope_bytes: 64 * 1024 * 1024,
@@ -432,6 +436,7 @@ impl MinimumPolicy {
             min_nist_security_category: 3,
             require_cmt4_min_bits: 384,
             require_mrae: true,
+            allow_hft_stream_aegis: false,
             require_sender_signature: false,
             min_key_epoch,
             max_envelope_bytes: 64 * 1024 * 1024,
@@ -444,6 +449,7 @@ impl MinimumPolicy {
     pub const fn sovereign_stream_hft(min_key_epoch: u32) -> Self {
         Self {
             require_mrae: false,
+            allow_hft_stream_aegis: true,
             ..Self::sovereign_max(min_key_epoch)
         }
     }
@@ -457,6 +463,7 @@ impl MinimumPolicy {
             min_nist_security_category: 5,
             require_cmt4_min_bits: 0,
             require_mrae: false,
+            allow_hft_stream_aegis: false,
             require_sender_signature: false,
             min_key_epoch,
             max_envelope_bytes: 64 * 1024 * 1024,
@@ -472,6 +479,9 @@ impl MinimumPolicy {
     ) -> Result<(), CtaiError> {
         if key_epoch < self.min_key_epoch {
             return Err(CtaiError::KeyEpochExpired);
+        }
+        if matches!(S::ID, SuiteId::CtaiSovereignStreamAegis) && !self.allow_hft_stream_aegis {
+            return Err(CtaiError::PolicyViolation);
         }
         if is_multi_recipient && !S::ALLOWS_MULTI_RECIPIENT {
             return Err(CtaiError::PolicyViolation);
@@ -737,6 +747,40 @@ mod tests {
         assert_eq!(
             hft.check_suite::<Cnsa2Strict>(5, false),
             Err(CtaiError::PolicyViolation)
+        );
+
+        // Explicit HFT AEGIS-256 opt-in: every other preset MUST reject 0x0114, including
+        // cnsa2_strict_opt_in (despite require_mrae == false and require_cmt4_min_bits == 0)
+        // and interop_xwing.
+        assert_eq!(
+            MinimumPolicy::cnsa2_strict_opt_in(1).check_suite::<CtaiSovereignStreamAegis>(1, false),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            MinimumPolicy::interop_xwing(1).check_suite::<CtaiSovereignStreamAegis>(1, false),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            MinimumPolicy::sovereign_max(1).check_suite::<CtaiSovereignStreamAegis>(1, false),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            MinimumPolicy::sovereign_max_non_lattice(1)
+                .check_suite::<CtaiSovereignStreamAegis>(1, false),
+            Err(CtaiError::PolicyViolation)
+        );
+        let relaxed_no_opt_in = MinimumPolicy {
+            require_mrae: false,
+            allow_hft_stream_aegis: false,
+            ..MinimumPolicy::sovereign_max(1)
+        };
+        assert_eq!(
+            relaxed_no_opt_in.check_suite::<CtaiSovereignStreamAegis>(1, false),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            MinimumPolicy::sovereign_stream_hft(1).check_suite::<CtaiSovereignStreamAegis>(1, true),
+            Ok(())
         );
     }
 
