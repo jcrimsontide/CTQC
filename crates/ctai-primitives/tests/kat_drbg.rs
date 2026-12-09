@@ -189,6 +189,155 @@ fn ctai_drbg_os_entropy_and_hw_guard_lifecycle() {
 }
 
 #[test]
+fn ctai_fast_drbg_boundaries_request_cap_and_1mib_reseed() -> Result<(), CtaiError> {
+    use ctai_primitives::drbg::CtaiFastDrbg;
+
+    let mut d = CtaiFastDrbg::new_from_entropy(CountingEntropy::new())?;
+    let mut prev = [0u8; 24];
+    d.fill_bytes(&mut prev)?;
+    for _ in 0..300 {
+        let mut next = [0u8; 24];
+        d.fill_bytes(&mut next)?;
+        assert_ne!(next, prev);
+        assert_ne!(next, [0u8; 24]);
+        prev = next;
+    }
+
+    // Exercise spanning across the 4 KiB buffer boundary and >= 4 KiB direct generation
+    let mut span = vec![0u8; 4097];
+    d.fill_bytes(&mut span)?;
+    assert!(span.iter().any(|&b| b != 0));
+
+    // Reject oversized request > 64 KiB
+    let mut too_big = vec![0u8; MAX_REQUEST_BYTES + 1];
+    assert_eq!(d.fill_bytes(&mut too_big), Err(CtaiError::EntropyFailure));
+
+    // 1 MiB threshold triggers automatic reseed
+    let mut big = vec![0u8; 65_536];
+    for _ in 0..17 {
+        d.fill_bytes(&mut big)?;
+    }
+    assert!(d.reseed_count() >= 1);
+    Ok(())
+}
+
+#[test]
+fn ctai_fast_drbg_mixes_entropy_on_every_refill_and_direct_draw() -> Result<(), CtaiError> {
+    use ctai_primitives::drbg::CtaiFastDrbg;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct SharedEntropy {
+        calls: Rc<Cell<usize>>,
+        counter: u8,
+        salt: u8,
+    }
+
+    impl EntropySource for SharedEntropy {
+        fn fill_entropy(&mut self, dest: &mut [u8]) -> Result<(), CtaiError> {
+            self.calls.set(self.calls.get().saturating_add(1));
+            for b in dest.iter_mut() {
+                *b = self.counter ^ self.salt;
+                self.counter = self.counter.wrapping_add(1);
+            }
+            Ok(())
+        }
+    }
+
+    let calls = Rc::new(Cell::new(0usize));
+    let mut d = CtaiFastDrbg::new_from_entropy(SharedEntropy {
+        calls: Rc::clone(&calls),
+        counter: 1,
+        salt: 0,
+    })?;
+    assert_eq!(
+        calls.get(),
+        2,
+        "init must perform 2 independent entropy reads"
+    );
+
+    // First small draw refills 4 KiB buffer and mixes 32 B of fresh entropy
+    let mut buf24 = [0u8; 24];
+    d.fill_bytes(&mut buf24)?;
+    assert_eq!(calls.get(), 3, "first 4 KiB refill must mix fresh entropy");
+
+    // Remaining bytes in the 4 KiB buffer do not hit entropy source again (170 * 24 = 4080 <= 4096)
+    for _ in 0..169 {
+        d.fill_bytes(&mut buf24)?;
+    }
+    assert_eq!(
+        calls.get(),
+        3,
+        "draws served from buffer must amortize entropy reads"
+    );
+
+    // Crossing the 4 KiB boundary triggers a refill and mixes 32 B of fresh entropy
+    d.fill_bytes(&mut buf24)?;
+    assert_eq!(calls.get(), 4, "second 4 KiB refill must mix fresh entropy");
+
+    // Direct draw >= 4 KiB must also mix fresh entropy
+    let mut direct = vec![0u8; 4096];
+    d.fill_bytes(&mut direct)?;
+    assert_eq!(
+        calls.get(),
+        5,
+        "direct >= 4 KiB draw must mix fresh entropy"
+    );
+
+    // Deterministic constructor skips per-refill entropy mixing below 1 MiB
+    let det_calls = Rc::new(Cell::new(0usize));
+    let mut det_a = CtaiFastDrbg::from_deterministic_seeds(
+        [0x33u8; 64],
+        [0x44u8; 32],
+        SharedEntropy {
+            calls: Rc::clone(&det_calls),
+            counter: 7,
+            salt: 0,
+        },
+    );
+    let mut det_b = CtaiFastDrbg::from_deterministic_seeds(
+        [0x33u8; 64],
+        [0x44u8; 32],
+        SharedEntropy {
+            calls: Rc::new(Cell::new(0usize)),
+            counter: 99,
+            salt: 0xAA,
+        },
+    );
+    let mut out_a = vec![0u8; 9000];
+    let mut out_b = vec![0u8; 9000];
+    det_a.fill_bytes(&mut out_a)?;
+    det_b.fill_bytes(&mut out_b)?;
+    assert_eq!(out_a, out_b);
+    assert_eq!(det_calls.get(), 0);
+    Ok(())
+}
+
+#[test]
+fn ctai_fast_drbg_enforces_1mib_bound_against_generated_bytes() -> Result<(), CtaiError> {
+    use ctai_primitives::drbg::CtaiFastDrbg;
+
+    let mut d =
+        CtaiFastDrbg::from_deterministic_seeds([0x55u8; 64], [0x66u8; 32], CountingEntropy::new());
+
+    // Generate 15 * 65,536 + 63,488 = 1,046,528 bytes (2,048 B below 1 MiB)
+    let mut chunk64k = vec![0u8; 65_536];
+    for _ in 0..15 {
+        d.fill_bytes(&mut chunk64k)?;
+    }
+    let mut chunk_rem = vec![0u8; 63_488];
+    d.fill_bytes(&mut chunk_rem)?;
+    assert_eq!(d.reseed_count(), 0);
+
+    // Requesting 16 B requires a 4 KiB buffer refill (1,046,528 + 4,096 > 1,048,576),
+    // so reseed MUST occur before generating the next 4 KiB block.
+    let mut small = [0u8; 16];
+    d.fill_bytes(&mut small)?;
+    assert_eq!(d.reseed_count(), 1);
+    Ok(())
+}
+
+#[test]
 fn chacha20_fke_reseed_decoupled_from_keccak_and_disjoint_xor() {
     use chacha20::ChaCha20;
     use chacha20::cipher::{KeyIvInit, StreamCipher};

@@ -257,6 +257,32 @@ fn iso18033_frodokem1344_shake_roundtrip_and_implicit_rejection() {
         }
     };
     assert_ne!(ss_bad, ss_enc);
+
+    // Cached Matrix A (3.45 MiB) expanded key must match uncached decap bit-for-bit
+    // on both valid ciphertexts and FO implicit-rejection ciphertexts.
+    let exp_uncached = ctai_primitives::kem::frodokem::Frodo1344ExpandedKey::from_seed(&seed);
+    let exp_cached = ctai_primitives::kem::frodokem::Frodo1344ExpandedKey::from_seed(&seed)
+        .with_cached_matrix_a();
+    assert!(!exp_uncached.has_cached_matrix_a());
+    assert!(exp_cached.has_cached_matrix_a());
+    assert_eq!(exp_cached.public_key_bytes(), pk.as_slice());
+
+    // Restore valid ciphertext and compare
+    if let Some(last) = ct.last_mut() {
+        *last ^= 0x01;
+    }
+    assert_eq!(exp_uncached.decapsulate(&ct), Ok(ss_enc));
+    assert_eq!(exp_uncached.decapsulate_serial(&ct), Ok(ss_enc));
+    assert_eq!(exp_cached.decapsulate(&ct), Ok(ss_enc));
+    assert_eq!(exp_cached.decapsulate_serial(&ct), Ok(ss_enc));
+
+    // Flip salt byte again and verify identical implicit-rejection secret
+    if let Some(last) = ct.last_mut() {
+        *last ^= 0x01;
+    }
+    assert_eq!(exp_uncached.decapsulate_serial(&ct), Ok(ss_bad));
+    assert_eq!(exp_cached.decapsulate(&ct), Ok(ss_bad));
+    assert_eq!(exp_cached.decapsulate_serial(&ct), Ok(ss_bad));
 }
 
 fn nist_aes256_ctr_update(provided: Option<&[u8; 48]>, key: &mut [u8; 32], v: &mut [u8; 16]) {

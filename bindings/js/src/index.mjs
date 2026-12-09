@@ -10,6 +10,9 @@ export const Suite = Object.freeze({
   SOVEREIGN_MAX_HQC: 0x0101,
   SOVEREIGN_MAX_FRODO: 0x0102,
   SOVEREIGN_BALANCED: 0x0103,
+  SOVEREIGN_TURBO_MRAE: 0x0112,
+  SOVEREIGN_TURBO_SW_MRAE: 0x0113,
+  SOVEREIGN_STREAM_AEGIS: 0x0114,
   INTEROP_XWING: 0x0201,
   CNSA2_STRICT: 0x0301,
   DEFAULT: 0x0102,
@@ -22,6 +25,7 @@ export const Policy = Object.freeze({
   INTEROP_XWING: 2,
   CNSA2_STRICT_OPT_IN: 3,
   SOVEREIGN_BALANCED_NON_MRAE: 4,
+  SOVEREIGN_STREAM_HFT: 5,
 });
 
 /** Recipient slot identification mode for `0x02 MultiRecip` envelopes. */
@@ -36,6 +40,8 @@ export const EnvelopeType = Object.freeze({
   MULTI_RECIP: 0x02,
   SIGNED: 0x03,
   STREAM_CHUNK: 0x04,
+  SESSION_CHANNEL: 0x05,
+  MERKLE_BATCH_SIGNED: 0x07,
 });
 
 /** Wire header flags (`CTAI-PQ-ENV v1`). */
@@ -59,6 +65,7 @@ export const Status = Object.freeze({
   NULL_POINTER: -9,
   INVALID_ARGUMENT: -10,
   INTERNAL_PANIC: -11,
+  BUFFER_TOO_SMALL: -12,
 });
 
 const STATUS_DETAILS = Object.freeze({
@@ -106,6 +113,10 @@ const STATUS_DETAILS = Object.freeze({
   [Status.INTERNAL_PANIC]: [
     'INTERNAL_PANIC',
     'Internal panic trapped safely at WASM boundary',
+  ],
+  [Status.BUFFER_TOO_SMALL]: [
+    'BUFFER_TOO_SMALL',
+    'Caller-provided output buffer is too small',
   ],
 });
 
@@ -308,7 +319,7 @@ async function instantiateWasm(source, imports) {
       } catch (err) {
         if (fromDefaultFallback && err && err.code === 'ENOENT') {
           throw new Error(
-            `CTAI WASM module not found at ${target}. In standalone npm installs pass initCtai(wasmUrlOrBytes) or set CTAI_WASM_PATH; in a git checkout build with: cargo build --release -p ctai-wasm --target wasm32-unknown-unknown`,
+            `CTAI WASM module not found at ${target}. In standalone npm installs pass initCtai(wasmUrlOrBytes) or set CTAI_WASM_PATH; in a git checkout build with: RUSTFLAGS="-C target-feature=+simd128" cargo build --release -p ctai-wasm --target wasm32-unknown-unknown`,
             { cause: err },
           );
         }
@@ -423,6 +434,20 @@ export async function initCtai(source) {
 
   const wasmAlloc = exports.ctai_wasm_alloc;
   const wasmDeallocZeroize = exports.ctai_wasm_dealloc_zeroize;
+  const wasmFreeBuf = typeof exports.ctai_wasm_free_buf === 'function'
+    ? exports.ctai_wasm_free_buf
+    : wasmDeallocZeroize;
+  const wasmScratchPtr = exports.ctai_wasm_scratch_ptr;
+  const wasmScratchLen = exports.ctai_wasm_scratch_len;
+  const wasmScratchZeroize = exports.ctai_wasm_scratch_zeroize;
+  const scratchBasePtr = typeof wasmScratchPtr === 'function' ? (wasmScratchPtr() >>> 0) : 0;
+  const scratchTotalLen = typeof wasmScratchLen === 'function' ? (wasmScratchLen() >>> 0) : 0;
+  const hasScratch =
+    scratchBasePtr !== 0 &&
+    scratchTotalLen > 8 &&
+    typeof wasmScratchZeroize === 'function' &&
+    typeof exports.ctai_wasm_stream_sealer_seal_chunk_into === 'function' &&
+    typeof exports.ctai_wasm_stream_opener_open_chunk_into === 'function';
 
   const versionPtr = exports.ctai_wasm_version_ptr() >>> 0;
   const versionLen = exports.ctai_wasm_version_len() >>> 0;
@@ -448,6 +473,12 @@ export async function initCtai(source) {
   function freeRaw(ptr, len) {
     if (ptr !== 0 && len > 0) {
       wasmDeallocZeroize(ptr >>> 0, len >>> 0);
+    }
+  }
+
+  function freeOutBuf(ptr, len) {
+    if (ptr !== 0 && len > 0) {
+      wasmFreeBuf(ptr >>> 0, len >>> 0);
     }
   }
 
@@ -509,10 +540,22 @@ export async function initCtai(source) {
         const outPtr = dv.getUint32(pair.ptrSlot, true);
         const outLen = dv.getUint32(pair.lenSlot, true);
         if (outPtr !== 0 && outLen > 0) {
+          dv.setUint32(pair.ptrSlot, 0, true);
+          dv.setUint32(pair.lenSlot, 0, true);
           outAllocs.push([outPtr, outLen]);
           return new Uint8Array(memory.buffer, outPtr, outLen).slice();
         }
         return new Uint8Array(0);
+      },
+      freeOutPair(pair) {
+        const dv = new DataView(memory.buffer);
+        const outPtr = dv.getUint32(pair.ptrSlot, true);
+        const outLen = dv.getUint32(pair.lenSlot, true);
+        if (outPtr !== 0 && outLen > 0) {
+          dv.setUint32(pair.ptrSlot, 0, true);
+          dv.setUint32(pair.lenSlot, 0, true);
+          freeOutBuf(outPtr, outLen);
+        }
       },
       readU32(ptr) {
         return new DataView(memory.buffer).getUint32(ptr, true);
@@ -539,7 +582,7 @@ export async function initCtai(source) {
       }
       for (let i = outAllocs.length - 1; i >= 0; i -= 1) {
         const [p, l] = outAllocs[i];
-        freeRaw(p, l);
+        freeOutBuf(p, l);
       }
       for (let i = tempAllocs.length - 1; i >= 0; i -= 1) {
         const [p, l] = tempAllocs[i];
@@ -564,6 +607,140 @@ export async function initCtai(source) {
       })
     : null;
 
+  const kemKeyRegistry = typeof FinalizationRegistry === 'function'
+    ? new FinalizationRegistry((handle) => {
+        if (handle !== 0) {
+          exports.ctai_wasm_kem_key_free(handle);
+        }
+      })
+    : null;
+
+  const sigKeyRegistry = typeof FinalizationRegistry === 'function'
+    ? new FinalizationRegistry((handle) => {
+        if (handle !== 0) {
+          exports.ctai_wasm_sig_key_free(handle);
+        }
+      })
+    : null;
+
+  const GET_HANDLE = Symbol('ctai.handle');
+
+  class ExpandedKemKey {
+    #handle;
+    #token;
+    #suite;
+    #epoch;
+
+    constructor(handle, suite, epoch) {
+      this.#handle = handle;
+      this.#suite = suite;
+      this.#epoch = epoch;
+      this.#token = {};
+      if (kemKeyRegistry) {
+        kemKeyRegistry.register(this, handle, this.#token);
+      }
+    }
+
+    get suite() {
+      return this.#suite;
+    }
+
+    get epoch() {
+      return this.#epoch;
+    }
+
+    [GET_HANDLE]() {
+      return this.#handle;
+    }
+
+    /** Zeroizes and releases the underlying cached expanded KEM key. Idempotent. */
+    close() {
+      if (this.#handle !== 0) {
+        if (kemKeyRegistry) {
+          kemKeyRegistry.unregister(this.#token);
+        }
+        exports.ctai_wasm_kem_key_free(this.#handle);
+        this.#handle = 0;
+      }
+    }
+
+    [DISPOSE_SYMBOL]() {
+      this.close();
+    }
+  }
+
+  class PreparedSigKey {
+    #handle;
+    #token;
+    #suite;
+    #epoch;
+
+    constructor(handle, suite, epoch) {
+      this.#handle = handle;
+      this.#suite = suite;
+      this.#epoch = epoch;
+      this.#token = {};
+      if (sigKeyRegistry) {
+        sigKeyRegistry.register(this, handle, this.#token);
+      }
+    }
+
+    get suite() {
+      return this.#suite;
+    }
+
+    get epoch() {
+      return this.#epoch;
+    }
+
+    [GET_HANDLE]() {
+      return this.#handle;
+    }
+
+    /** Zeroizes and releases the underlying cached prepared signing key. Idempotent. */
+    close() {
+      if (this.#handle !== 0) {
+        if (sigKeyRegistry) {
+          sigKeyRegistry.unregister(this.#token);
+        }
+        exports.ctai_wasm_sig_key_free(this.#handle);
+        this.#handle = 0;
+      }
+    }
+
+    [DISPOSE_SYMBOL]() {
+      this.close();
+    }
+  }
+
+  function requireKemKeyHandle(key, label) {
+    if (!(key instanceof ExpandedKemKey)) {
+      throw new CtaiError(
+        Status.INVALID_ARGUMENT,
+        `${label} must be an ExpandedKemKey created by this CTAI client`,
+      );
+    }
+    const handle = key[GET_HANDLE]();
+    if (handle === 0) {
+      throw new CtaiError(Status.INVALID_ARGUMENT, `${label} is already closed`);
+    }
+    return handle;
+  }
+
+  function requireSigKeyHandle(key, label) {
+    if (!(key instanceof PreparedSigKey)) {
+      throw new CtaiError(
+        Status.INVALID_ARGUMENT,
+        `${label} must be a PreparedSigKey created by this CTAI client`,
+      );
+    }
+    const handle = key[GET_HANDLE]();
+    if (handle === 0) {
+      throw new CtaiError(Status.INVALID_ARGUMENT, `${label} is already closed`);
+    }
+    return handle;
+  }
+
   class StreamSealer {
     #handle;
     #token;
@@ -578,6 +755,8 @@ export async function initCtai(source) {
 
     /**
      * Seals the next sequential plaintext chunk (`isFinal = true` on the terminal chunk).
+     * Uses the reusable 64 KiB WASM scratch buffer when the chunk fits, avoiding per-chunk heap
+     * allocations while unconditionally zeroizing the scratch buffer in `finally`.
      * @param {Uint8Array | ArrayBuffer | string} plaintext
      * @param {boolean} [isFinal=false]
      * @returns {Uint8Array}
@@ -586,23 +765,70 @@ export async function initCtai(source) {
       if (this.#handle === 0) {
         throw new CtaiError(Status.STREAM_STATE_VIOLATION, 'StreamSealer is already closed');
       }
-      return withScope((s) => {
-        const pt = s.toByteSlice(plaintext, 'plaintext');
-        const ptMem = s.allocBytes(pt);
-        const outPair = s.allocOutPair();
-        const rc = exports.ctai_wasm_stream_sealer_seal_chunk(
-          this.#handle,
-          ptMem.ptr,
-          ptMem.len,
-          isFinal ? 1 : 0,
-          outPair.ptrSlot,
-          outPair.lenSlot,
-        );
-        if (rc !== Status.OK) {
-          throw new CtaiError(rc);
+      let ptTemp = null;
+      try {
+        let pt;
+        if (typeof plaintext === 'string') {
+          ptTemp = textEncoder.encode(plaintext);
+          pt = ptTemp;
+        } else {
+          pt = toByteSlice(plaintext, 'plaintext');
         }
-        return s.takeOutBuffer(outPair);
-      });
+
+        const avail = scratchTotalLen - 8;
+        if (hasScratch && pt.byteLength * 2 < avail) {
+          const inPtr = pt.byteLength > 0 ? scratchBasePtr + 8 : 0;
+          const outPtr = scratchBasePtr + 8 + pt.byteLength;
+          const outCap = avail - pt.byteLength;
+          let rc;
+          try {
+            if (pt.byteLength > 0) {
+              new Uint8Array(memory.buffer, inPtr, pt.byteLength).set(pt);
+            }
+            rc = exports.ctai_wasm_stream_sealer_seal_chunk_into(
+              this.#handle,
+              inPtr,
+              pt.byteLength,
+              isFinal ? 1 : 0,
+              outPtr,
+              outCap,
+              scratchBasePtr,
+            );
+            if (rc === Status.OK) {
+              const written = new DataView(memory.buffer).getUint32(scratchBasePtr, true);
+              return written > 0
+                ? new Uint8Array(memory.buffer, outPtr, written).slice()
+                : new Uint8Array(0);
+            }
+          } finally {
+            wasmScratchZeroize();
+          }
+          if (rc !== Status.BUFFER_TOO_SMALL) {
+            throw new CtaiError(rc);
+          }
+        }
+
+        return withScope((s) => {
+          const ptMem = s.allocBytes(pt);
+          const outPair = s.allocOutPair();
+          const rc = exports.ctai_wasm_stream_sealer_seal_chunk(
+            this.#handle,
+            ptMem.ptr,
+            ptMem.len,
+            isFinal ? 1 : 0,
+            outPair.ptrSlot,
+            outPair.lenSlot,
+          );
+          if (rc !== Status.OK) {
+            throw new CtaiError(rc);
+          }
+          return s.takeOutBuffer(outPair);
+        });
+      } finally {
+        if (ptTemp !== null) {
+          ptTemp.fill(0);
+        }
+      }
     }
 
     /** Zeroizes and releases the underlying WASM StreamSealer state. Idempotent. */
@@ -635,6 +861,8 @@ export async function initCtai(source) {
 
     /**
      * Authenticates and decrypts the next sequential chunk.
+     * Uses the reusable 64 KiB WASM scratch buffer when the chunk fits, avoiding per-chunk heap
+     * allocations while unconditionally zeroizing the scratch buffer in `finally`.
      * @param {Uint8Array} chunk
      * @returns {Uint8Array}
      */
@@ -643,6 +871,38 @@ export async function initCtai(source) {
         throw new CtaiError(Status.STREAM_STATE_VIOLATION, 'StreamOpener is already closed');
       }
       const chunkBytes = assertUint8Array(chunk, 'chunk');
+      const avail = scratchTotalLen - 8;
+      if (hasScratch && chunkBytes.byteLength <= avail) {
+        const inPtr = chunkBytes.byteLength > 0 ? scratchBasePtr + 8 : 0;
+        const outPtr = scratchBasePtr + 8 + chunkBytes.byteLength;
+        const outCap = avail - chunkBytes.byteLength;
+        let rc;
+        try {
+          if (chunkBytes.byteLength > 0) {
+            new Uint8Array(memory.buffer, inPtr, chunkBytes.byteLength).set(chunkBytes);
+          }
+          rc = exports.ctai_wasm_stream_opener_open_chunk_into(
+            this.#handle,
+            inPtr,
+            chunkBytes.byteLength,
+            outCap > 0 ? outPtr : 0,
+            outCap,
+            scratchBasePtr,
+          );
+          if (rc === Status.OK) {
+            const written = new DataView(memory.buffer).getUint32(scratchBasePtr, true);
+            return written > 0
+              ? new Uint8Array(memory.buffer, outPtr, written).slice()
+              : new Uint8Array(0);
+          }
+        } finally {
+          wasmScratchZeroize();
+        }
+        if (rc !== Status.BUFFER_TOO_SMALL) {
+          throw new CtaiError(rc);
+        }
+      }
+
       return withScope((s) => {
         const chunkMem = s.allocBytes(chunkBytes);
         const outPair = s.allocOutPair();
@@ -713,16 +973,27 @@ export async function initCtai(source) {
         if (rc !== Status.OK) {
           throw new CtaiError(rc);
         }
-        const seed = s.readSeed64(seedPtr);
-        return {
-          seed,
-          ek: s.takeOutBuffer(ekPair),
-          suite,
-          epoch,
-          zeroize() {
-            zeroize(seed);
-          },
-        };
+        /** @type {Uint8Array | null} */
+        let seed = null;
+        try {
+          seed = s.readSeed64(seedPtr);
+          const ek = s.takeOutBuffer(ekPair);
+          return {
+            seed,
+            ek,
+            suite,
+            epoch,
+            zeroize() {
+              zeroize(seed);
+            },
+          };
+        } catch (err) {
+          if (seed !== null) {
+            seed.fill(0);
+          }
+          s.freeOutPair(ekPair);
+          throw err;
+        }
       });
     },
 
@@ -746,16 +1017,27 @@ export async function initCtai(source) {
         if (rc !== Status.OK) {
           throw new CtaiError(rc);
         }
-        const seed = s.readSeed64(seedPtr);
-        return {
-          seed,
-          vk: s.takeOutBuffer(vkPair),
-          suite,
-          epoch,
-          zeroize() {
-            zeroize(seed);
-          },
-        };
+        /** @type {Uint8Array | null} */
+        let seed = null;
+        try {
+          seed = s.readSeed64(seedPtr);
+          const vk = s.takeOutBuffer(vkPair);
+          return {
+            seed,
+            vk,
+            suite,
+            epoch,
+            zeroize() {
+              zeroize(seed);
+            },
+          };
+        } catch (err) {
+          if (seed !== null) {
+            seed.fill(0);
+          }
+          s.freeOutPair(vkPair);
+          throw err;
+        }
       });
     },
 
@@ -1132,6 +1414,336 @@ export async function initCtai(source) {
         return h;
       });
       return new StreamOpener(handle);
+    },
+
+    /**
+     * Expands a 64-byte KEM private seed once into a reusable `ExpandedKemKey` handle,
+     * optionally caching public `FrodoKEM-1344` Matrix A (`cacheMatrixA: true` on `0x0102`,
+     * `0x0112`, `0x0113`, and `0x0114`).
+     */
+    expandKemKey(options) {
+      if (!options || typeof options !== 'object') {
+        throw new CtaiError(
+          Status.INVALID_ARGUMENT,
+          'expandKemKey(options) requires an options object',
+        );
+      }
+      const suite = assertSuite(options.suite ?? Suite.DEFAULT);
+      const epoch = assertU32(options.epoch ?? 1, 'epoch');
+      const seed = assertSeed64(options.seed, 'seed');
+      const cacheMatrixA = Boolean(options.cacheMatrixA);
+
+      const handle = withScope((s) => {
+        const seedMem = s.allocBytes(seed);
+        const handleSlot = s.allocRaw(4);
+        const fn = cacheMatrixA
+          ? exports.ctai_wasm_kem_key_expand_cached_matrix_a
+          : exports.ctai_wasm_kem_key_expand;
+        const rc = fn(suite, seedMem.ptr, epoch, handleSlot);
+        if (rc !== Status.OK) {
+          throw new CtaiError(rc);
+        }
+        return s.readU32(handleSlot);
+      });
+      return new ExpandedKemKey(handle, suite, epoch);
+    },
+
+    /**
+     * Expands a 64-byte signing private seed once into a reusable `PreparedSigKey` handle.
+     */
+    prepareSigKey(options) {
+      if (!options || typeof options !== 'object') {
+        throw new CtaiError(
+          Status.INVALID_ARGUMENT,
+          'prepareSigKey(options) requires an options object',
+        );
+      }
+      const suite = assertSuite(options.suite ?? Suite.DEFAULT);
+      const epoch = assertU32(options.epoch ?? 1, 'epoch');
+      const seed = assertSeed64(options.seed, 'seed');
+
+      const handle = withScope((s) => {
+        const seedMem = s.allocBytes(seed);
+        const handleSlot = s.allocRaw(4);
+        const rc = exports.ctai_wasm_sig_key_prepare(suite, seedMem.ptr, epoch, handleSlot);
+        if (rc !== Status.OK) {
+          throw new CtaiError(rc);
+        }
+        return s.readU32(handleSlot);
+      });
+      return new PreparedSigKey(handle, suite, epoch);
+    },
+
+    /**
+     * Opens and authenticates a `0x01 SingleRecip` envelope using a cached `ExpandedKemKey`.
+     */
+    openExpanded(options) {
+      if (!options || typeof options !== 'object') {
+        throw new CtaiError(
+          Status.INVALID_ARGUMENT,
+          'openExpanded(options) requires an options object',
+        );
+      }
+      const keyHandle = requireKemKeyHandle(options.recipientKey, 'recipientKey');
+      const policy = assertPolicy(options.policy ?? Policy.SOVEREIGN_MAX);
+      const minEpoch = assertU32(options.minEpoch ?? 1, 'minEpoch');
+      const reqSig = options.requireSenderSignature ? 1 : 0;
+      const expectedSenderVk = options.expectedSenderVk != null
+        ? assertUint8Array(options.expectedSenderVk, 'expectedSenderVk')
+        : null;
+      const envelope = assertUint8Array(options.envelope, 'envelope');
+
+      return withScope((s) => {
+        const aad = s.toOptionalByteSlice(options.aad, 'aad');
+        const vkMem = expectedSenderVk
+          ? s.allocNonNullBytes(expectedSenderVk)
+          : { ptr: 0, len: 0 };
+        const envMem = s.allocBytes(envelope);
+        const aadMem = s.allocBytes(aad);
+        const outPair = s.allocOutPair();
+
+        const rc = exports.ctai_wasm_open_expanded(
+          keyHandle,
+          policy,
+          minEpoch,
+          reqSig,
+          vkMem.ptr,
+          vkMem.len,
+          envMem.ptr,
+          envMem.len,
+          aadMem.ptr,
+          aadMem.len,
+          outPair.ptrSlot,
+          outPair.lenSlot,
+        );
+        if (rc !== Status.OK) {
+          throw new CtaiError(rc);
+        }
+        return s.takeOutBuffer(outPair);
+      });
+    },
+
+    /**
+     * Opens and authenticates a `0x02 MultiRecip` envelope using a cached `ExpandedKemKey`.
+     */
+    multiOpenExpanded(options) {
+      if (!options || typeof options !== 'object') {
+        throw new CtaiError(
+          Status.INVALID_ARGUMENT,
+          'multiOpenExpanded(options) requires an options object',
+        );
+      }
+      const keyHandle = requireKemKeyHandle(options.recipientKey, 'recipientKey');
+      const policy = assertPolicy(options.policy ?? Policy.SOVEREIGN_MAX);
+      const minEpoch = assertU32(options.minEpoch ?? 1, 'minEpoch');
+      const reqSig = options.requireSenderSignature ? 1 : 0;
+      const expectedSenderVk = options.expectedSenderVk != null
+        ? assertUint8Array(options.expectedSenderVk, 'expectedSenderVk')
+        : null;
+      const envelope = assertUint8Array(options.envelope, 'envelope');
+
+      return withScope((s) => {
+        const aad = s.toOptionalByteSlice(options.aad, 'aad');
+        const vkMem = expectedSenderVk
+          ? s.allocNonNullBytes(expectedSenderVk)
+          : { ptr: 0, len: 0 };
+        const envMem = s.allocBytes(envelope);
+        const aadMem = s.allocBytes(aad);
+        const outPair = s.allocOutPair();
+
+        const rc = exports.ctai_wasm_multi_open_expanded(
+          keyHandle,
+          policy,
+          minEpoch,
+          reqSig,
+          vkMem.ptr,
+          vkMem.len,
+          envMem.ptr,
+          envMem.len,
+          aadMem.ptr,
+          aadMem.len,
+          outPair.ptrSlot,
+          outPair.lenSlot,
+        );
+        if (rc !== Status.OK) {
+          throw new CtaiError(rc);
+        }
+        return s.takeOutBuffer(outPair);
+      });
+    },
+
+    /**
+     * Starts a stateful `0x04 StreamChunk` opener backed by a cached `ExpandedKemKey`.
+     * The returned `StreamOpener` retains an internal strong reference so `recipientKey.close()`
+     * may safely be called before or during streaming.
+     */
+    streamOpenerNewExpanded(options) {
+      if (!options || typeof options !== 'object') {
+        throw new CtaiError(
+          Status.INVALID_ARGUMENT,
+          'streamOpenerNewExpanded(options) requires an options object',
+        );
+      }
+      const keyHandle = requireKemKeyHandle(options.recipientKey, 'recipientKey');
+      const policy = assertPolicy(options.policy ?? Policy.SOVEREIGN_MAX);
+      const minEpoch = assertU32(options.minEpoch ?? 1, 'minEpoch');
+      const reqSig = options.requireSenderSignature ? 1 : 0;
+
+      const handle = withScope((s) => {
+        const aad = s.toOptionalByteSlice(options.aad, 'aad');
+        const aadMem = s.allocBytes(aad);
+        const handleSlot = s.allocRaw(4);
+        const rc = exports.ctai_wasm_stream_opener_new_expanded(
+          keyHandle,
+          policy,
+          minEpoch,
+          reqSig,
+          aadMem.ptr,
+          aadMem.len,
+          handleSlot,
+        );
+        if (rc !== Status.OK) {
+          throw new CtaiError(rc);
+        }
+        return s.readU32(handleSlot);
+      });
+      return new StreamOpener(handle);
+    },
+
+    /**
+     * Seals a signed (`StE`) `0x01 SingleRecip` envelope using a cached `PreparedSigKey`.
+     */
+    sealPrepared(options) {
+      if (!options || typeof options !== 'object') {
+        throw new CtaiError(
+          Status.INVALID_ARGUMENT,
+          'sealPrepared(options) requires an options object',
+        );
+      }
+      const sigHandle = requireSigKeyHandle(options.senderKey, 'senderKey');
+      const policy = assertPolicy(options.policy ?? Policy.SOVEREIGN_MAX);
+      const minEpoch = assertU32(options.minEpoch ?? 1, 'minEpoch');
+      const reqSig = options.requireSenderSignature ? 1 : 0;
+      const recipientEk = assertUint8Array(options.recipientEk, 'recipientEk');
+
+      return withScope((s) => {
+        const pt = s.toByteSlice(options.plaintext, 'plaintext');
+        const aad = s.toOptionalByteSlice(options.aad, 'aad');
+        const ekMem = s.allocNonNullBytes(recipientEk);
+        const ptMem = s.allocBytes(pt);
+        const aadMem = s.allocBytes(aad);
+        const outPair = s.allocOutPair();
+
+        const rc = exports.ctai_wasm_seal_prepared(
+          sigHandle,
+          policy,
+          minEpoch,
+          reqSig,
+          ekMem.ptr,
+          ekMem.len,
+          ptMem.ptr,
+          ptMem.len,
+          aadMem.ptr,
+          aadMem.len,
+          outPair.ptrSlot,
+          outPair.lenSlot,
+        );
+        if (rc !== Status.OK) {
+          throw new CtaiError(rc);
+        }
+        return s.takeOutBuffer(outPair);
+      });
+    },
+
+    /**
+     * Seals a signed (`StE`) `0x02 MultiRecip` broadcast envelope (`RoutingHint` or `Anonymous`)
+     * using a cached `PreparedSigKey`.
+     */
+    multiSealPrepared(options) {
+      if (!options || typeof options !== 'object') {
+        throw new CtaiError(
+          Status.INVALID_ARGUMENT,
+          'multiSealPrepared(options) requires an options object',
+        );
+      }
+      const sigHandle = requireSigKeyHandle(options.senderKey, 'senderKey');
+      const policy = assertPolicy(options.policy ?? Policy.SOVEREIGN_MAX);
+      const minEpoch = assertU32(options.minEpoch ?? 1, 'minEpoch');
+      const reqSig = options.requireSenderSignature ? 1 : 0;
+      const mode = assertU32(options.mode ?? RecipientMode.ANONYMOUS, 'mode');
+      const packedEks = packRecipientEks(options.recipientEks);
+
+      return withScope((s) => {
+        const pt = s.toByteSlice(options.plaintext, 'plaintext');
+        const aad = s.toOptionalByteSlice(options.aad, 'aad');
+        const packedMem = s.allocBytes(packedEks);
+        const ptMem = s.allocBytes(pt);
+        const aadMem = s.allocBytes(aad);
+        const outPair = s.allocOutPair();
+
+        const rc = exports.ctai_wasm_multi_seal_prepared(
+          sigHandle,
+          policy,
+          minEpoch,
+          reqSig,
+          packedMem.ptr,
+          packedMem.len,
+          mode,
+          ptMem.ptr,
+          ptMem.len,
+          aadMem.ptr,
+          aadMem.len,
+          outPair.ptrSlot,
+          outPair.lenSlot,
+        );
+        if (rc !== Status.OK) {
+          throw new CtaiError(rc);
+        }
+        return s.takeOutBuffer(outPair);
+      });
+    },
+
+    /**
+     * Creates a `0x03 Signed` attached or detached envelope using a cached `PreparedSigKey`.
+     */
+    signPrepared(options) {
+      if (!options || typeof options !== 'object') {
+        throw new CtaiError(
+          Status.INVALID_ARGUMENT,
+          'signPrepared(options) requires an options object',
+        );
+      }
+      const sigHandle = requireSigKeyHandle(options.senderKey, 'senderKey');
+      const policy = assertPolicy(options.policy ?? Policy.SOVEREIGN_MAX);
+      const minEpoch = assertU32(options.minEpoch ?? 1, 'minEpoch');
+      const reqSig = options.requireSenderSignature ? 1 : 0;
+      const detached = options.detached ? 1 : 0;
+
+      return withScope((s) => {
+        const message = s.toByteSlice(options.message, 'message');
+        const aad = s.toOptionalByteSlice(options.aad, 'aad');
+        const msgMem = s.allocBytes(message);
+        const aadMem = s.allocBytes(aad);
+        const outPair = s.allocOutPair();
+
+        const rc = exports.ctai_wasm_sign_prepared(
+          sigHandle,
+          policy,
+          minEpoch,
+          reqSig,
+          msgMem.ptr,
+          msgMem.len,
+          aadMem.ptr,
+          aadMem.len,
+          detached,
+          outPair.ptrSlot,
+          outPair.lenSlot,
+        );
+        if (rc !== Status.OK) {
+          throw new CtaiError(rc);
+        }
+        return s.takeOutBuffer(outPair);
+      });
     },
 
     /**

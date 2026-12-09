@@ -1,12 +1,11 @@
 //! Envelope Type `0x01 = SingleRecip` (`SPEC.md` §2.6 & §5).
 
-use alloc::vec;
 use alloc::vec::Vec;
 
-use ctai_aead::{open_detached, seal_detached};
+use ctai_aead::AeadSession;
 use ctai_combiners::{
-    SigDomain, decapsulate, encapsulate, keygen_from_seed, sig_keygen_from_seed, sign_message,
-    verify_message,
+    ExpandedDecapsulationKey, PreparedSigningKey, SigDomain, decapsulate_expanded,
+    decapsulate_expanded_serial, encapsulate, sign_message_prepared, verify_message,
 };
 use ctai_primitives::drbg::CtaiRng;
 use ctai_primitives::{
@@ -17,7 +16,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::EnvelopeSuite;
 use crate::wire::{
-    EnvelopeType, FLAG_ATTACHED_SIG, append_ste_msg_and_sig, build_a_canon, compute_ste_sig_digest,
+    EnvelopeType, FLAG_ATTACHED_SIG, append_ste_msg_and_sig, compute_ste_sig_digest,
     derive_root_aead_material, parse_header, parse_ste_msg_and_sig, read_exact, read_u32_be,
     read_u64_be, validate_attached_sig_policy, write_header,
 };
@@ -43,6 +42,33 @@ pub fn seal_envelope<S: EnvelopeSuite, R: CtaiRng>(
         return Err(CtaiError::KeyEpochExpired);
     }
 
+    let prepared = match sender_sk {
+        Some(sk) => Some(PreparedSigningKey::from_seed(sk)?),
+        None => None,
+    };
+    seal_envelope_prepared(rng, recipient_pk, prepared.as_ref(), plaintext, aad, policy)
+}
+
+/// Seals a `0x01 = SingleRecip` envelope using an optional pre-expanded [`PreparedSigningKey<S>`],
+/// eliminating per-envelope signature keygen overhead on attached Sign-then-Encrypt envelopes.
+pub fn seal_envelope_prepared<S: EnvelopeSuite, R: CtaiRng>(
+    rng: &mut R,
+    recipient_pk: &EncapsulationKey<S>,
+    sender_sk: Option<&PreparedSigningKey<S>>,
+    plaintext: &[u8],
+    aad: &[u8],
+    policy: &MinimumPolicy,
+) -> Result<Vec<u8>, CtaiError> {
+    policy.check_suite::<S>(recipient_pk.key_epoch(), false)?;
+    if policy.require_sender_signature && sender_sk.is_none() {
+        return Err(CtaiError::PolicyViolation);
+    }
+    if let Some(sk) = sender_sk
+        && sk.key_epoch() < policy.min_key_epoch
+    {
+        return Err(CtaiError::KeyEpochExpired);
+    }
+
     let flags = if sender_sk.is_some() {
         FLAG_ATTACHED_SIG
     } else {
@@ -53,16 +79,18 @@ pub fn seal_envelope<S: EnvelopeSuite, R: CtaiRng>(
     let (k_root, cnsa_iv) =
         derive_root_aead_material(&ss, EnvelopeType::SingleRecip, recipient_pk, &kem_ct)?;
 
-    let aead_nonce = if let Some(base_iv) = cnsa_iv {
-        base_iv.to_vec()
+    let mut nonce_buf = [0u8; 32];
+    let aead_nonce = nonce_buf
+        .get_mut(..S::AEAD_NONCE_BYTES)
+        .ok_or(CtaiError::InvalidKeyLength)?;
+    if let Some(base_iv) = cnsa_iv {
+        aead_nonce.copy_from_slice(&base_iv);
     } else {
-        let mut n = vec![0u8; S::AEAD_NONCE_BYTES];
-        rng.fill_bytes(&mut n)?;
-        n
-    };
+        rng.fill_bytes(aead_nonce)?;
+    }
 
     let inner_owned = if let Some(sk) = sender_sk {
-        let vk = sig_keygen_from_seed(sk)?;
+        let vk = sk.verifying_key();
         let digest = Zeroizing::new(compute_ste_sig_digest(
             S::ID,
             EnvelopeType::SingleRecip,
@@ -72,9 +100,8 @@ pub fn seal_envelope<S: EnvelopeSuite, R: CtaiRng>(
             aad,
             plaintext,
         ));
-        let sig_bundle = Zeroizing::new(sign_message(
+        let sig_bundle = Zeroizing::new(sign_message_prepared(
             sk,
-            &vk,
             SigDomain::EnvelopeAttached,
             &[],
             &*digest,
@@ -108,13 +135,13 @@ pub fn seal_envelope<S: EnvelopeSuite, R: CtaiRng>(
     )?;
     out.extend_from_slice(&kem_ct_len.to_be_bytes());
     out.extend_from_slice(&kem_ct);
-    out.extend_from_slice(&aead_nonce);
+    out.extend_from_slice(aead_nonce);
     out.extend_from_slice(&pt_len_u64.to_be_bytes());
 
-    let a_canon = build_a_canon(&out, aad);
-    let (ct, wire_tag) = seal_detached::<S>(&k_root, &aead_nonce, &a_canon, inner_pt)?;
-    out.extend_from_slice(&ct);
-    out.extend_from_slice(&wire_tag);
+    let aead = AeadSession::<S>::new(&k_root)?;
+    let mut ct_and_tag = Vec::with_capacity(inner_pt.len().saturating_add(S::WIRE_TAG_BYTES));
+    aead.seal_detached_canonical(aead_nonce, &out, aad, inner_pt, &mut ct_and_tag)?;
+    out.extend_from_slice(&ct_and_tag);
 
     if out.len() > policy.max_envelope_bytes {
         return Err(CtaiError::MalformedHeader);
@@ -131,6 +158,84 @@ pub fn open_envelope<S: EnvelopeSuite>(
     expected_aad: &[u8],
     policy: &MinimumPolicy,
 ) -> Result<Zeroizing<Vec<u8>>, CtaiError> {
+    let parsed = parse_single_wire::<S>(
+        recipient_sk.key_epoch(),
+        expected_sender_pk,
+        envelope,
+        policy,
+    )?;
+    let dk = ExpandedDecapsulationKey::from_seed(recipient_sk)
+        .map_err(|_| CtaiError::AuthenticationFailed)?;
+    open_single_parsed(&dk, expected_sender_pk, expected_aad, &parsed, false)
+}
+
+/// Opens and authenticates a `0x01 = SingleRecip` envelope using a pre-expanded
+/// [`ExpandedDecapsulationKey<S>`] with zero per-call KEM keygen overhead.
+pub fn open_envelope_expanded<S: EnvelopeSuite>(
+    recipient_dk: &ExpandedDecapsulationKey<S>,
+    expected_sender_pk: Option<&VerifyingKey<S>>,
+    envelope: &[u8],
+    expected_aad: &[u8],
+    policy: &MinimumPolicy,
+) -> Result<Zeroizing<Vec<u8>>, CtaiError> {
+    let parsed = parse_single_wire::<S>(
+        recipient_dk.key_epoch(),
+        expected_sender_pk,
+        envelope,
+        policy,
+    )?;
+    open_single_parsed(
+        recipient_dk,
+        expected_sender_pk,
+        expected_aad,
+        &parsed,
+        false,
+    )
+}
+
+/// Opens and authenticates a `0x01 = SingleRecip` envelope using a pre-expanded
+/// [`ExpandedDecapsulationKey<S>`] without internal multi-threaded KEM fan-out.
+///
+/// Designed for caller-managed batch worker pools and FFI worker threads to prevent nested
+/// thread-pool oversubscription while executing the exact same cryptographic checks as
+/// [`open_envelope_expanded`].
+pub fn open_envelope_expanded_serial<S: EnvelopeSuite>(
+    recipient_dk: &ExpandedDecapsulationKey<S>,
+    expected_sender_pk: Option<&VerifyingKey<S>>,
+    envelope: &[u8],
+    expected_aad: &[u8],
+    policy: &MinimumPolicy,
+) -> Result<Zeroizing<Vec<u8>>, CtaiError> {
+    let parsed = parse_single_wire::<S>(
+        recipient_dk.key_epoch(),
+        expected_sender_pk,
+        envelope,
+        policy,
+    )?;
+    open_single_parsed(
+        recipient_dk,
+        expected_sender_pk,
+        expected_aad,
+        &parsed,
+        true,
+    )
+}
+
+struct ParsedSingle<'a> {
+    has_sig: bool,
+    kem_ct: &'a [u8],
+    aead_nonce: &'a [u8],
+    wire_prefix: &'a [u8],
+    ciphertext: &'a [u8],
+    wire_tag: &'a [u8],
+}
+
+fn parse_single_wire<'a, S: EnvelopeSuite>(
+    recipient_epoch: u32,
+    expected_sender_pk: Option<&VerifyingKey<S>>,
+    envelope: &'a [u8],
+    policy: &MinimumPolicy,
+) -> Result<ParsedSingle<'a>, CtaiError> {
     if envelope.len() > policy.max_envelope_bytes {
         return Err(CtaiError::MalformedHeader);
     }
@@ -142,9 +247,9 @@ pub fn open_envelope<S: EnvelopeSuite>(
     }
 
     // Check suite & epoch policy on BOTH recipient key and wire header
-    policy.check_suite::<S>(recipient_sk.key_epoch(), false)?;
+    policy.check_suite::<S>(recipient_epoch, false)?;
     policy.check_suite::<S>(header.key_epoch, false)?;
-    if header.key_epoch != recipient_sk.key_epoch() {
+    if header.key_epoch != recipient_epoch {
         return Err(CtaiError::KeyEpochExpired);
     }
 
@@ -173,19 +278,45 @@ pub fn open_envelope<S: EnvelopeSuite>(
         return Err(CtaiError::MalformedHeader);
     }
 
-    let recipient_ek =
-        keygen_from_seed(recipient_sk).map_err(|_| CtaiError::AuthenticationFailed)?;
-    let ss = decapsulate(recipient_sk, &recipient_ek, kem_ct)
-        .map_err(|_| CtaiError::AuthenticationFailed)?;
+    Ok(ParsedSingle {
+        has_sig,
+        kem_ct,
+        aead_nonce,
+        wire_prefix,
+        ciphertext,
+        wire_tag,
+    })
+}
+
+fn open_single_parsed<S: EnvelopeSuite>(
+    recipient_dk: &ExpandedDecapsulationKey<S>,
+    expected_sender_pk: Option<&VerifyingKey<S>>,
+    expected_aad: &[u8],
+    parsed: &ParsedSingle<'_>,
+    serial: bool,
+) -> Result<Zeroizing<Vec<u8>>, CtaiError> {
+    let recipient_ek = recipient_dk.encapsulation_key();
+    let ss = if serial {
+        decapsulate_expanded_serial(recipient_dk, parsed.kem_ct)
+    } else {
+        decapsulate_expanded(recipient_dk, parsed.kem_ct)
+    }
+    .map_err(|_| CtaiError::AuthenticationFailed)?;
     let (k_root, cnsa_iv) =
-        derive_root_aead_material(&ss, EnvelopeType::SingleRecip, &recipient_ek, kem_ct)
+        derive_root_aead_material(&ss, EnvelopeType::SingleRecip, recipient_ek, parsed.kem_ct)
             .map_err(|_| CtaiError::AuthenticationFailed)?;
 
-    let a_canon = build_a_canon(wire_prefix, expected_aad);
-    let open_res = open_detached::<S>(&k_root, aead_nonce, &a_canon, ciphertext, wire_tag);
+    let aead = AeadSession::<S>::new(&k_root).map_err(|_| CtaiError::AuthenticationFailed)?;
+    let open_res = aead.open_detached_canonical(
+        parsed.aead_nonce,
+        parsed.wire_prefix,
+        expected_aad,
+        parsed.ciphertext,
+        parsed.wire_tag,
+    );
 
     let iv_ok = match cnsa_iv {
-        Some(expected_iv) => aead_nonce.ct_eq(&expected_iv),
+        Some(expected_iv) => parsed.aead_nonce.ct_eq(&expected_iv),
         None => Choice::from(1u8),
     };
     let aead_ok = Choice::from(u8::from(open_res.is_ok()));
@@ -198,7 +329,7 @@ pub fn open_envelope<S: EnvelopeSuite>(
         (_, Err(_)) => return Err(CtaiError::AuthenticationFailed),
     };
 
-    if !has_sig {
+    if !parsed.has_sig {
         return Ok(pt_inner);
     }
 

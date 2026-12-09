@@ -1,14 +1,18 @@
 //! Negative abuse and boundary regression tests across the entire CTQC stack.
 
-use ctai_combiners::{keygen_from_seed, sig_keygen_from_seed};
+use ctai_combiners::{
+    ExpandedDecapsulationKey, encapsulate, keygen_from_seed, sig_keygen_from_seed,
+};
+use ctai_envelope::wire::{EnvelopeType, FLAG_SESSION_REKEY, write_header};
 use ctai_envelope::{
-    RecipientMode, StreamOpener, StreamSealer, open_envelope, open_multi_recipient, seal_envelope,
-    seal_multi_recipient, sign_envelope, verify_signed_envelope,
+    RecipientMode, SessionChannel, StreamOpener, StreamSealer, open_envelope, open_multi_recipient,
+    seal_envelope, seal_multi_recipient, sign_envelope, verify_signed_envelope,
 };
 use ctai_primitives::drbg::{CtaiDrbg, EntropySource};
 use ctai_primitives::{
     Cnsa2Strict, CtaiError, CtaiInteropXWing, CtaiSovereignBalanced, CtaiSovereignMaxFrodo,
-    CtaiSovereignMaxHqc, DecapsulationSeed, MinimumPolicy, SigningSeed,
+    CtaiSovereignMaxHqc, CtaiSovereignStreamAegis, CtaiSovereignTurboMrae,
+    CtaiSovereignTurboSwMrae, DecapsulationSeed, MinimumPolicy, SigningSeed, Suite,
 };
 
 struct DetEntropy(u8);
@@ -306,6 +310,222 @@ fn negative_abuse_v011_policy_boundaries_and_ste_tamper() -> Result<(), CtaiErro
             Err(CtaiError::PolicyViolation)
         );
     }
+
+    Ok(())
+}
+
+#[test]
+fn negative_abuse_v03_suite_policies_and_session_channel_defenses() -> Result<(), CtaiError> {
+    let mut rng = CtaiDrbg::new_from_entropy(DetEntropy(41))?;
+    let sov = MinimumPolicy::sovereign_max(1);
+    let hft = MinimumPolicy::sovereign_stream_hft(1);
+
+    // 1. 0x0112 and 0x0113 are MRAE Cat-5 Dual-PQC suites accepted under sovereign_max
+    let t112_sk = DecapsulationSeed::<CtaiSovereignTurboMrae>::from_seed([0x51u8; 64], 2);
+    let t112_ek = keygen_from_seed(&t112_sk)?;
+    let env_112 = seal_envelope(&mut rng, &t112_ek, None, b"turbo-mrae-ok", b"aad-112", &sov)?;
+    assert_eq!(
+        open_envelope(&t112_sk, None, &env_112, b"aad-112", &sov)?.as_slice(),
+        b"turbo-mrae-ok".as_slice()
+    );
+
+    let t113_sk = DecapsulationSeed::<CtaiSovereignTurboSwMrae>::from_seed([0x52u8; 64], 2);
+    let t113_ek = keygen_from_seed(&t113_sk)?;
+    let env_113 = seal_envelope(
+        &mut rng,
+        &t113_ek,
+        None,
+        b"turbo-sw-mrae-ok",
+        b"aad-113",
+        &sov,
+    )?;
+    assert_eq!(
+        open_envelope(&t113_sk, None, &env_113, b"aad-113", &sov)?.as_slice(),
+        b"turbo-sw-mrae-ok".as_slice()
+    );
+
+    // 2. 0x0114 (non-MRAE AEGIS-256 + CTX-384) MUST be rejected under sovereign_max (seal, open, and 0x05 handshake)
+    let aegis_sk = DecapsulationSeed::<CtaiSovereignStreamAegis>::from_seed([0x53u8; 64], 2);
+    let aegis_dk = ExpandedDecapsulationKey::from_seed(&aegis_sk)?;
+    let aegis_ek = aegis_dk.encapsulation_key();
+    assert_eq!(
+        seal_envelope(&mut rng, aegis_ek, None, b"aegis-deny", b"aad-114", &sov),
+        Err(CtaiError::PolicyViolation)
+    );
+    let env_114 = seal_envelope(&mut rng, aegis_ek, None, b"aegis-hft-ok", b"aad-114", &hft)?;
+    assert_eq!(
+        open_envelope(&aegis_sk, None, &env_114, b"aad-114", &sov),
+        Err(CtaiError::PolicyViolation)
+    );
+    assert_eq!(
+        open_envelope(&aegis_sk, None, &env_114, b"aad-114", &hft)?.as_slice(),
+        b"aegis-hft-ok".as_slice()
+    );
+    assert!(matches!(
+        SessionChannel::<CtaiSovereignStreamAegis>::initiate(&mut rng, aegis_ek, b"sess-aad", &sov),
+        Err(CtaiError::PolicyViolation)
+    ));
+    let (pending_aegis, aegis_hello) = SessionChannel::<CtaiSovereignStreamAegis>::initiate(
+        &mut rng,
+        aegis_ek,
+        b"sess-aad",
+        &hft,
+    )?;
+    assert!(matches!(
+        SessionChannel::<CtaiSovereignStreamAegis>::accept_expanded(
+            &mut rng,
+            &aegis_dk,
+            &aegis_hello,
+            b"sess-aad",
+            &sov,
+        ),
+        Err(CtaiError::PolicyViolation)
+    ));
+    let (mut aegis_server, aegis_finish) =
+        SessionChannel::<CtaiSovereignStreamAegis>::accept_expanded(
+            &mut rng,
+            &aegis_dk,
+            &aegis_hello,
+            b"sess-aad",
+            &hft,
+        )?;
+    let mut aegis_client = pending_aegis.finish(&aegis_finish)?;
+
+    // 3. 0x05 SessionChannel rejects forged unauthenticated FLAG_SESSION_REKEY without damaging live session state
+    let f0 = aegis_client.seal_frame(b"pre-forged-rekey-c2s")?;
+    assert_eq!(
+        aegis_server.open_frame(&f0)?.as_slice(),
+        b"pre-forged-rekey-c2s".as_slice()
+    );
+    let s0 = aegis_server.seal_frame(b"pre-forged-rekey-s2c")?;
+    assert_eq!(
+        aegis_client.open_frame(&s0)?.as_slice(),
+        b"pre-forged-rekey-s2c".as_slice()
+    );
+
+    // 3a. Off-path forged FLAG_SESSION_REKEY built from scratch with a valid fresh KEM CT and bogus MAC
+    let (forged_kem_ct, _forged_ss) = encapsulate(aegis_ek, &mut rng)?;
+    let mut forged_rekey = Vec::new();
+    write_header(
+        &mut forged_rekey,
+        EnvelopeType::SessionChannel,
+        CtaiSovereignStreamAegis::ID,
+        aegis_ek.key_epoch(),
+        FLAG_SESSION_REKEY,
+        &[],
+    )?;
+    forged_rekey.extend_from_slice(aegis_server.session_id());
+    forged_rekey.extend_from_slice(&1u32.to_be_bytes());
+    let forged_kem_len =
+        u32::try_from(forged_kem_ct.len()).map_err(|_| CtaiError::MalformedHeader)?;
+    forged_rekey.extend_from_slice(&forged_kem_len.to_be_bytes());
+    forged_rekey.extend_from_slice(&forged_kem_ct);
+    forged_rekey.extend_from_slice(&[0xDEu8; 32]);
+
+    assert_eq!(
+        aegis_server.apply_pq_rekey_expanded(&aegis_dk, &forged_rekey, &hft),
+        Err(CtaiError::AuthenticationFailed)
+    );
+    assert_eq!(aegis_server.pq_rekey_epoch(), 0);
+
+    // 3b. Real FLAG_SESSION_REKEY with 1 bit flipped in MAC and 1 bit flipped in KEM ciphertext
+    let (_unused_pending, real_rekey) = aegis_client.initiate_pq_rekey(&mut rng, aegis_ek, &hft)?;
+    let mut bad_mac_rekey = real_rekey.clone();
+    if let Some(b) = bad_mac_rekey.last_mut() {
+        *b ^= 0x01;
+    }
+    assert_eq!(
+        aegis_server.apply_pq_rekey_expanded(&aegis_dk, &bad_mac_rekey, &hft),
+        Err(CtaiError::AuthenticationFailed)
+    );
+    assert_eq!(aegis_server.pq_rekey_epoch(), 0);
+
+    let mut bad_ct_rekey = real_rekey.clone();
+    if let Some(b) = bad_ct_rekey.get_mut(40) {
+        *b ^= 0x80;
+    }
+    assert_eq!(
+        aegis_server.apply_pq_rekey_expanded(&aegis_dk, &bad_ct_rekey, &hft),
+        Err(CtaiError::AuthenticationFailed)
+    );
+    assert_eq!(aegis_server.pq_rekey_epoch(), 0);
+
+    // Live session traffic MUST remain completely undamaged in both directions after rejected rekeys
+    let f1 = aegis_client.seal_frame(b"post-forged-rekey-c2s")?;
+    assert_eq!(
+        aegis_server.open_frame(&f1)?.as_slice(),
+        b"post-forged-rekey-c2s".as_slice()
+    );
+    let s1 = aegis_server.seal_frame(b"post-forged-rekey-s2c")?;
+    assert_eq!(
+        aegis_client.open_frame(&s1)?.as_slice(),
+        b"post-forged-rekey-s2c".as_slice()
+    );
+
+    // And a legitimate authenticated PQ PCS rekey STILL succeeds cleanly afterward
+    let (good_pending, good_rekey) = aegis_client.initiate_pq_rekey(&mut rng, aegis_ek, &hft)?;
+    aegis_server.apply_pq_rekey_expanded(&aegis_dk, &good_rekey, &hft)?;
+    aegis_client.activate_pq_rekey(good_pending)?;
+    assert_eq!(aegis_server.pq_rekey_epoch(), 1);
+    assert_eq!(aegis_client.pq_rekey_epoch(), 1);
+
+    let f2 = aegis_client.seal_frame(b"post-legit-rekey-c2s")?;
+    assert_eq!(
+        aegis_server.open_frame(&f2)?.as_slice(),
+        b"post-legit-rekey-c2s".as_slice()
+    );
+
+    // 4. 0x05 SessionChannel rejects replayed frames and does not poison replay window on tampered frames
+    // Exact duplicate replay of already-opened frames
+    assert_eq!(
+        aegis_server.open_frame(&f0),
+        Err(CtaiError::StreamStateViolation)
+    );
+    assert_eq!(
+        aegis_server.open_frame(&f1),
+        Err(CtaiError::StreamStateViolation)
+    );
+    assert_eq!(
+        aegis_server.open_frame(&f2),
+        Err(CtaiError::StreamStateViolation)
+    );
+    assert_eq!(
+        aegis_client.open_frame(&s1),
+        Err(CtaiError::StreamStateViolation)
+    );
+
+    // Tampered frame MUST fail with AuthenticationFailed without marking seq as seen
+    let f3 = aegis_client.seal_frame(b"untampered-seq3")?;
+    let mut f3_tampered = f3.clone();
+    if let Some(b) = f3_tampered.last_mut() {
+        *b ^= 0x01;
+    }
+    assert_eq!(
+        aegis_server.open_frame(&f3_tampered),
+        Err(CtaiError::AuthenticationFailed)
+    );
+    // Original untampered frame with the same seq MUST still succeed
+    assert_eq!(
+        aegis_server.open_frame(&f3)?.as_slice(),
+        b"untampered-seq3".as_slice()
+    );
+    // Replaying f3 after genuine acceptance MUST fail with StreamStateViolation
+    assert_eq!(
+        aegis_server.open_frame(&f3),
+        Err(CtaiError::StreamStateViolation)
+    );
+
+    // Stale frame older than the 64-frame RFC 6479 sliding replay window MUST be rejected
+    let stale_unopened = aegis_client.seal_frame(b"dropped-in-transit")?;
+    for i in 0u8..66u8 {
+        let frame = aegis_client.seal_frame(&[i; 16])?;
+        let opened = aegis_server.open_frame(&frame)?;
+        assert_eq!(opened.as_slice(), &[i; 16]);
+    }
+    assert_eq!(
+        aegis_server.open_frame(&stale_unopened),
+        Err(CtaiError::StreamStateViolation)
+    );
 
     Ok(())
 }

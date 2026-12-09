@@ -5,6 +5,7 @@ pub mod ed25519;
 pub mod fault_guard;
 pub mod ml_dsa;
 pub mod slh_dsa;
+mod slh_dsa_fast;
 
 use crate::error::CtaiError;
 use crate::suite::AlgId;

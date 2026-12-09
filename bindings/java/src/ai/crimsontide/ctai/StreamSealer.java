@@ -2,6 +2,7 @@ package ai.crimsontide.ctai;
 
 import java.lang.foreign.MemorySegment;
 import java.lang.ref.Cleaner;
+import java.lang.ref.Reference;
 import java.util.Objects;
 
 /**
@@ -38,8 +39,38 @@ public final class StreamSealer implements AutoCloseable {
     public byte[] sealChunk(byte[] plaintext, boolean isFinal) {
         Objects.requireNonNull(plaintext, "plaintext");
         synchronized (lock) {
-            ensureOpen();
-            return nativeBindings.streamSealerSealChunk(handle, plaintext, isFinal);
+            ensureOpen("StreamSealer.sealChunk");
+            try {
+                return nativeBindings.streamSealerSealChunk(handle, plaintext, isFinal);
+            } finally {
+                Reference.reachabilityFence(this);
+            }
+        }
+    }
+
+    /**
+     * Zero-allocation caller-buffer streaming chunk seal ({@code <= 16 MiB}).
+     *
+     * <p>Writes the authenticated {@code 0x04 StreamChunk} frame directly into {@code outBuf} and
+     * returns the number of bytes written. If {@code outBuf.length} is too small, throws
+     * {@link CtaiException} with {@link CtaiException#ERR_BUFFER_TOO_SMALL} while leaving stream
+     * state unchanged so the caller can retry with a larger buffer.
+     *
+     * @param plaintext chunk payload bytes (may be empty)
+     * @param isFinal   {@code true} on the terminal chunk; subsequent calls fail with {@link CtaiException#ERR_STREAM_STATE_VIOLATION}
+     * @param outBuf    caller-owned destination buffer
+     * @return number of sealed wire bytes written into {@code outBuf}
+     */
+    public int sealChunkInto(byte[] plaintext, boolean isFinal, byte[] outBuf) {
+        Objects.requireNonNull(plaintext, "plaintext");
+        Objects.requireNonNull(outBuf, "outBuf");
+        synchronized (lock) {
+            ensureOpen("StreamSealer.sealChunkInto");
+            try {
+                return nativeBindings.streamSealerSealChunkInto(handle, plaintext, isFinal, outBuf);
+            } finally {
+                Reference.reachabilityFence(this);
+            }
         }
     }
 
@@ -61,10 +92,10 @@ public final class StreamSealer implements AutoCloseable {
         }
     }
 
-    private void ensureOpen() {
+    private void ensureOpen(String operation) {
         if (closed) {
             int code = CtaiException.ERR_STREAM_STATE_VIOLATION;
-            throw new CtaiException(code, nativeBindings.statusMessage(code), "StreamSealer.sealChunk");
+            throw new CtaiException(code, nativeBindings.statusMessage(code), operation);
         }
     }
 

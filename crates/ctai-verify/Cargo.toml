@@ -15,6 +15,14 @@ workspace = true
 name = "ctai-verify-harness"
 path = "src/main.rs"
 
+[features]
+portable-scalar = [
+    "ctai-primitives/portable-scalar",
+    "ctai-combiners/portable-scalar",
+    "ctai-aead/portable-scalar",
+    "ctai-envelope/portable-scalar",
+]
+
 [dependencies]
 ctai-aead = { version = "0.2.0-alpha.1", path = "../ctai-aead" }
 ctai-combiners = { version = "0.2.0-alpha.1", path = "../ctai-combiners" }

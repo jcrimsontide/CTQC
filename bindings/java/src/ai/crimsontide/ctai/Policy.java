@@ -24,7 +24,9 @@ public record Policy(Preset preset, int minKeyEpoch, boolean requireSenderSignat
         /** {@code 3}: Explicit NSA CNSA 2.0 opt-in policy; permits {@code 0x0301}. */
         CNSA2_STRICT_OPT_IN(3),
         /** {@code 4}: Explicit non-MRAE opt-in policy; permits {@code 0x0103}. */
-        SOVEREIGN_BALANCED_NON_MRAE(4);
+        SOVEREIGN_BALANCED_NON_MRAE(4),
+        /** {@code 5}: Explicit non-MRAE HFT streaming policy; permits {@code 0x0114} plus sovereign MRAE suites. */
+        SOVEREIGN_STREAM_HFT(5);
 
         private final int code;
 
@@ -62,6 +64,9 @@ public record Policy(Preset preset, int minKeyEpoch, boolean requireSenderSignat
 
     /** Sovereign balanced non-MRAE opt-in policy with epoch {@code 1} and {@code requireSenderSignature = false}. */
     public static final Policy SOVEREIGN_BALANCED_NON_MRAE = new Policy(Preset.SOVEREIGN_BALANCED_NON_MRAE, 1, false);
+
+    /** Sovereign HFT streaming opt-in policy with epoch {@code 1} and {@code requireSenderSignature = false}. */
+    public static final Policy SOVEREIGN_STREAM_HFT = new Policy(Preset.SOVEREIGN_STREAM_HFT, 1, false);
 
     /** Alias for {@link #SOVEREIGN_MAX}. */
     public static final Policy DEFAULT = SOVEREIGN_MAX;
@@ -132,6 +137,16 @@ public record Policy(Preset preset, int minKeyEpoch, boolean requireSenderSignat
     /** Creates a {@link Preset#SOVEREIGN_BALANCED_NON_MRAE} policy with explicit epoch and signature enforcement. */
     public static Policy sovereignBalancedNonMrae(int minKeyEpoch, boolean requireSenderSignature) {
         return new Policy(Preset.SOVEREIGN_BALANCED_NON_MRAE, minKeyEpoch, requireSenderSignature);
+    }
+
+    /** Returns {@link #SOVEREIGN_STREAM_HFT}. */
+    public static Policy sovereignStreamHft() {
+        return SOVEREIGN_STREAM_HFT;
+    }
+
+    /** Creates a {@link Preset#SOVEREIGN_STREAM_HFT} policy with explicit epoch and signature enforcement. */
+    public static Policy sovereignStreamHft(int minKeyEpoch, boolean requireSenderSignature) {
+        return new Policy(Preset.SOVEREIGN_STREAM_HFT, minKeyEpoch, requireSenderSignature);
     }
 
     /** Returns a copy of this policy with an updated {@code minKeyEpoch}. */

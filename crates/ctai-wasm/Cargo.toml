@@ -14,6 +14,13 @@ crate-type = ["cdylib", "rlib"]
 [lints]
 workspace = true
 
+[features]
+portable-scalar = [
+    "ctai-primitives/portable-scalar",
+    "ctai-combiners/portable-scalar",
+    "ctai-envelope/portable-scalar",
+]
+
 [dependencies]
 ctai-combiners = { version = "0.2.0-alpha.1", path = "../ctai-combiners", default-features = false }
 ctai-envelope = { version = "0.2.0-alpha.1", path = "../ctai-envelope", default-features = false }

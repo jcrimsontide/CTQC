@@ -19,6 +19,12 @@ pub const CTAI_SUITE_SOVEREIGN_BALANCED: u16 = 0x0103;
 pub const CTAI_SUITE_INTEROP_XWING: u16 = 0x0201;
 /// `0x0301` (Opt-In): `NSA CNSA 2.0 Strict — ML-KEM-1024 | ML-DSA-87 | AES-256-GCM`.
 pub const CTAI_SUITE_CNSA2_STRICT: u16 = 0x0301;
+/// `0x0112`: `X448 + ML-KEM-1024 + FrodoKEM-1344-SHAKE | ML-DSA-87 + SLH-DSA-256f | AES-256-GCM-SIV + TurboSHAKE256 RtC-384`.
+pub const CTAI_SUITE_SOVEREIGN_TURBO_MRAE: u16 = 0x0112;
+/// `0x0113`: `X448 + ML-KEM-1024 + FrodoKEM-1344-SHAKE | ML-DSA-87 + SLH-DSA-256f | XChaCha20-TurboSIV + TurboSHAKE256 RtC-384`.
+pub const CTAI_SUITE_SOVEREIGN_TURBO_SW_MRAE: u16 = 0x0113;
+/// `0x0114` (Opt-In HFT Stream): `X448 + ML-KEM-1024 + FrodoKEM-1344-SHAKE | ML-DSA-87 + SLH-DSA-256f | AEGIS-256 + TurboSHAKE256 CTX-384`.
+pub const CTAI_SUITE_SOVEREIGN_STREAM_AEGIS: u16 = 0x0114;
 /// Default sovereign suite identifier (interim `0x0102`).
 pub const CTAI_SUITE_DEFAULT: u16 = CTAI_SUITE_SOVEREIGN_MAX_FRODO;
 
@@ -32,6 +38,8 @@ pub const CTAI_POLICY_INTEROP_XWING: u32 = 2;
 pub const CTAI_POLICY_CNSA2_STRICT_OPT_IN: u32 = 3;
 /// Explicit non-MRAE opt-in policy preset: permits `0x0103` (`CTAI-Sovereign-Balanced`).
 pub const CTAI_POLICY_SOVEREIGN_BALANCED_NON_MRAE: u32 = 4;
+/// Explicit opt-in high-frequency streaming/session policy preset: permits `0x0114` (`AEGIS-256 + CTX-384`).
+pub const CTAI_POLICY_SOVEREIGN_STREAM_HFT: u32 = 5;
 
 /// Multi-recipient mode emitting unlinkable KMAC256 routing hints.
 pub const CTAI_RECIPIENT_ROUTING_HINT: u32 = 0;
@@ -46,6 +54,10 @@ pub const CTAI_ENV_MULTI_RECIP: u8 = 0x02;
 pub const CTAI_ENV_SIGNED: u8 = 0x03;
 /// Envelope type `0x04 = StreamChunk`.
 pub const CTAI_ENV_STREAM_CHUNK: u8 = 0x04;
+/// Envelope type `0x05 = SessionChannel`.
+pub const CTAI_ENV_SESSION_CHANNEL: u8 = 0x05;
+/// Envelope type `0x07 = MerkleBatchSigned`.
+pub const CTAI_ENV_MERKLE_BATCH_SIGNED: u8 = 0x07;
 
 /// Flag bit 2 (`0x0004`): Sign-then-Encrypt (`StE`) inner sender signature.
 pub const CTAI_FLAG_ATTACHED_SIG: u16 = 0x0004;
@@ -79,6 +91,8 @@ pub const CTAI_ERR_NULL_POINTER: i32 = -9;
 pub const CTAI_ERR_INVALID_ARGUMENT: i32 = -10;
 /// An unexpected Rust panic was caught at the FFI boundary.
 pub const CTAI_ERR_INTERNAL_PANIC: i32 = -11;
+/// Caller-provided output buffer is smaller than the required output byte length.
+pub const CTAI_ERR_BUFFER_TOO_SMALL: i32 = -12;
 
 /// Heap-owned byte buffer allocated by Rust. Must be freed via `ctai_buffer_free`.
 #[repr(C)]
@@ -193,6 +207,20 @@ pub struct CtaiStreamOpener {
     _pinned: PhantomData<(*mut u8, PhantomPinned)>,
 }
 
+/// Opaque pre-expanded KEM decapsulation key handle (immutable, thread-safe, `ZeroizeOnDrop`).
+#[repr(C)]
+pub struct CtaiExpandedKemKey {
+    _private: [u8; 0],
+    _pinned: PhantomData<(*mut u8, PhantomPinned)>,
+}
+
+/// Opaque pre-prepared signing key handle (immutable, thread-safe, `ZeroizeOnDrop`).
+#[repr(C)]
+pub struct CtaiPreparedSigKey {
+    _private: [u8; 0],
+    _pinned: PhantomData<(*mut u8, PhantomPinned)>,
+}
+
 /// Cryptographically zeroizes the entire backing capacity `[0..v.capacity()]` without reallocating.
 pub fn zeroize_full_vec(v: &mut Vec<u8>) {
     let cap = v.capacity();
@@ -231,6 +259,9 @@ pub fn parse_policy(policy: &CtaiPolicy) -> Result<MinimumPolicy, i32> {
             require_mrae: false,
             ..MinimumPolicy::sovereign_max(policy.min_key_epoch)
         },
+        CTAI_POLICY_SOVEREIGN_STREAM_HFT => {
+            MinimumPolicy::sovereign_stream_hft(policy.min_key_epoch)
+        }
         _ => return Err(CTAI_ERR_INVALID_ARGUMENT),
     };
     out.require_sender_signature = policy.require_sender_signature != 0;

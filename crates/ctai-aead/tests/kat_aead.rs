@@ -2,7 +2,7 @@
 //! and CNSA-2.0-Strict stream nonce tests for `ctai-aead`.
 
 use ctai_aead::{
-    CNSA_MAX_STREAM_CHUNKS, aes_gcm_siv_open_detached, aes_gcm_siv_seal_detached,
+    AeadSession, CNSA_MAX_STREAM_CHUNKS, aes_gcm_siv_open_detached, aes_gcm_siv_seal_detached,
     derive_cnsa_stream_nonce, derive_wrap_nonce, open_aes256_gcm_detached, open_detached,
     seal_aes256_gcm_detached, seal_detached, unwrap_dek, unwrap_dek_ct, wrap_dek,
     xchacha20poly1305_open_detached, xchacha20poly1305_seal_detached,
@@ -446,5 +446,87 @@ fn cnsa_stream_xor_nonce_uniqueness_and_cap() -> Result<(), CtaiError> {
         derive_cnsa_stream_nonce(&base_iv, u64::MAX),
         Err(CtaiError::StreamStateViolation)
     );
+    Ok(())
+}
+
+fn check_aead_session_equivalence<S: Suite>() -> Result<(), CtaiError> {
+    let key = [0x42u8; 32];
+    let nonce = vec![0x17u8; S::AEAD_NONCE_BYTES];
+    let session = AeadSession::<S>::new(&key)?;
+
+    for wp_len in [64usize, 512] {
+        let wire_prefix = vec![0xA5u8; wp_len];
+        let ext_aad = b"ctqc-aead-session-equiv-aad";
+        let pt = vec![0x5Cu8; 1024];
+
+        let mut a_canon = Vec::new();
+        a_canon.extend_from_slice(b"CTAI-AAD-v1");
+        a_canon.extend_from_slice(&(wire_prefix.len() as u64).to_be_bytes());
+        a_canon.extend_from_slice(&wire_prefix);
+        a_canon.extend_from_slice(&(ext_aad.len() as u64).to_be_bytes());
+        a_canon.extend_from_slice(ext_aad);
+
+        let (ref_ct, ref_tag) = seal_detached::<S>(&key, &nonce, &a_canon, &pt)?;
+        let (sess_ct, sess_tag) = session.seal_detached(&nonce, &a_canon, &pt)?;
+        assert_eq!(sess_ct, ref_ct);
+        assert_eq!(sess_tag, ref_tag);
+
+        let mut combined = Vec::new();
+        session.seal_detached_canonical(&nonce, &wire_prefix, ext_aad, &pt, &mut combined)?;
+        let mut ref_combined = ref_ct.clone();
+        ref_combined.extend_from_slice(&ref_tag);
+        assert_eq!(combined, ref_combined);
+
+        let dec1 = session.open_detached(&nonce, &a_canon, &ref_ct, &ref_tag)?;
+        assert_eq!(dec1.as_slice(), pt.as_slice());
+
+        let dec2 =
+            session.open_detached_canonical(&nonce, &wire_prefix, ext_aad, &ref_ct, &ref_tag)?;
+        assert_eq!(dec2.as_slice(), pt.as_slice());
+
+        // Cross-check stateless open_detached accepts session output
+        let dec3 = open_detached::<S>(&key, &nonce, &a_canon, &sess_ct, &sess_tag)?;
+        assert_eq!(dec3.as_slice(), pt.as_slice());
+
+        // Tampered tag fails closed
+        let mut bad_tag = ref_tag.clone();
+        if let Some(last) = bad_tag.last_mut() {
+            *last ^= 0x01;
+        }
+        assert_eq!(
+            session.open_detached_canonical(&nonce, &wire_prefix, ext_aad, &ref_ct, &bad_tag),
+            Err(CtaiError::AuthenticationFailed)
+        );
+
+        // Zero-alloc in-place seal/open must match bit-for-bit and wipe buffer on failure
+        let mut in_place_buf = pt.clone();
+        let mut tag_buf = [0u8; 80];
+        let tag_len =
+            session.seal_in_place_detached(&nonce, &a_canon, &mut in_place_buf, &mut tag_buf)?;
+        assert_eq!(tag_len, S::WIRE_TAG_BYTES);
+        assert_eq!(in_place_buf, ref_ct);
+        let tag_slice = tag_buf.get(..tag_len).ok_or(CtaiError::InvalidKeyLength)?;
+        assert_eq!(tag_slice, ref_tag.as_slice());
+
+        session.open_in_place_detached(&nonce, &a_canon, &mut in_place_buf, tag_slice)?;
+        assert_eq!(in_place_buf, pt);
+
+        let mut fail_buf = ref_ct.clone();
+        assert_eq!(
+            session.open_in_place_detached(&nonce, &a_canon, &mut fail_buf, &bad_tag),
+            Err(CtaiError::AuthenticationFailed)
+        );
+        assert!(fail_buf.iter().all(|&b| b == 0));
+    }
+    Ok(())
+}
+
+#[test]
+fn aead_session_matches_stateless_seal_open_across_all_suites() -> Result<(), CtaiError> {
+    check_aead_session_equivalence::<CtaiSovereignMaxHqc>()?;
+    check_aead_session_equivalence::<CtaiSovereignMaxFrodo>()?;
+    check_aead_session_equivalence::<CtaiSovereignBalanced>()?;
+    check_aead_session_equivalence::<CtaiInteropXWing>()?;
+    check_aead_session_equivalence::<Cnsa2Strict>()?;
     Ok(())
 }

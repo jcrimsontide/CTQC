@@ -2,6 +2,7 @@ package ai.crimsontide.ctai;
 
 import java.lang.foreign.MemorySegment;
 import java.lang.ref.Cleaner;
+import java.lang.ref.Reference;
 import java.util.Objects;
 
 /**
@@ -39,7 +40,36 @@ public final class StreamOpener implements AutoCloseable {
         Objects.requireNonNull(chunk, "chunk");
         synchronized (lock) {
             ensureOpen("StreamOpener.openChunk");
-            return nativeBindings.streamOpenerOpenChunk(handle, chunk);
+            try {
+                return nativeBindings.streamOpenerOpenChunk(handle, chunk);
+            } finally {
+                Reference.reachabilityFence(this);
+            }
+        }
+    }
+
+    /**
+     * Zero-allocation caller-buffer streaming chunk open.
+     *
+     * <p>Authenticates and decrypts the next sequential {@code 0x04 StreamChunk} frame directly
+     * into {@code outBuf} and returns the number of plaintext bytes written. If {@code outBuf.length}
+     * is too small, throws {@link CtaiException} with {@link CtaiException#ERR_BUFFER_TOO_SMALL}
+     * while leaving stream state unchanged so the caller can retry with a larger buffer.
+     *
+     * @param chunk  sealed wire chunk
+     * @param outBuf caller-owned destination buffer
+     * @return number of decrypted plaintext bytes written into {@code outBuf}
+     */
+    public int openChunkInto(byte[] chunk, byte[] outBuf) {
+        Objects.requireNonNull(chunk, "chunk");
+        Objects.requireNonNull(outBuf, "outBuf");
+        synchronized (lock) {
+            ensureOpen("StreamOpener.openChunkInto");
+            try {
+                return nativeBindings.streamOpenerOpenChunkInto(handle, chunk, outBuf);
+            } finally {
+                Reference.reachabilityFence(this);
+            }
         }
     }
 
@@ -51,7 +81,11 @@ public final class StreamOpener implements AutoCloseable {
     public void finish() {
         synchronized (lock) {
             ensureOpen("StreamOpener.finish");
-            nativeBindings.streamOpenerFinish(handle);
+            try {
+                nativeBindings.streamOpenerFinish(handle);
+            } finally {
+                Reference.reachabilityFence(this);
+            }
         }
     }
 

@@ -23,6 +23,9 @@ from typing import Any, Optional, Tuple, Union
 CTAI_SUITE_SOVEREIGN_MAX_HQC: int = 0x0101
 CTAI_SUITE_SOVEREIGN_MAX_FRODO: int = 0x0102
 CTAI_SUITE_SOVEREIGN_BALANCED: int = 0x0103
+CTAI_SUITE_SOVEREIGN_TURBO_MRAE: int = 0x0112
+CTAI_SUITE_SOVEREIGN_TURBO_SW_MRAE: int = 0x0113
+CTAI_SUITE_SOVEREIGN_STREAM_AEGIS: int = 0x0114
 CTAI_SUITE_INTEROP_XWING: int = 0x0201
 CTAI_SUITE_CNSA2_STRICT: int = 0x0301
 CTAI_SUITE_DEFAULT: int = CTAI_SUITE_SOVEREIGN_MAX_FRODO
@@ -36,6 +39,7 @@ CTAI_POLICY_SOVEREIGN_MAX_NON_LATTICE: int = 1
 CTAI_POLICY_INTEROP_XWING: int = 2
 CTAI_POLICY_CNSA2_STRICT_OPT_IN: int = 3
 CTAI_POLICY_SOVEREIGN_BALANCED_NON_MRAE: int = 4
+CTAI_POLICY_SOVEREIGN_STREAM_HFT: int = 5
 
 # ---------------------------------------------------------------------------
 # Multi-Recipient Modes, Envelope Types & Flags
@@ -48,6 +52,8 @@ CTAI_ENV_SINGLE_RECIP: int = 0x01
 CTAI_ENV_MULTI_RECIP: int = 0x02
 CTAI_ENV_SIGNED: int = 0x03
 CTAI_ENV_STREAM_CHUNK: int = 0x04
+CTAI_ENV_SESSION_CHANNEL: int = 0x05
+CTAI_ENV_MERKLE_BATCH_SIGNED: int = 0x07
 
 CTAI_FLAG_ATTACHED_SIG: int = 0x0004
 CTAI_FLAG_DETACHED_SIG: int = 0x0001
@@ -70,6 +76,7 @@ CTAI_ERR_FAULT_DETECTED: int = -8
 CTAI_ERR_NULL_POINTER: int = -9
 CTAI_ERR_INVALID_ARGUMENT: int = -10
 CTAI_ERR_INTERNAL_PANIC: int = -11
+CTAI_ERR_BUFFER_TOO_SMALL: int = -12
 
 # ---------------------------------------------------------------------------
 # ABI Data Types
@@ -127,6 +134,14 @@ class CtaiStreamOpenerHandle(ctypes.Structure):
     """Opaque handle type for ``CtaiStreamOpener``."""
 
 
+class CtaiExpandedKemKeyHandle(ctypes.Structure):
+    """Opaque handle type for ``CtaiExpandedKemKey``."""
+
+
+class CtaiPreparedSigKeyHandle(ctypes.Structure):
+    """Opaque handle type for ``CtaiPreparedSigKey``."""
+
+
 # Non-null 1-byte sentinel used solely with ``len == 0`` for ``*_opt`` and required-key
 # empty slice parameters when distinguishing ``Some(&[])`` from ``None`` / C ``NULL``.
 _EMPTY_SENTINEL = (ctypes.c_uint8 * 1)(0)
@@ -137,6 +152,7 @@ _EMPTY_SLICE_SENTINEL = (CtaiByteSlice * 1)()
 EMPTY_SLICE_SENTINEL_PTR = ctypes.cast(_EMPTY_SLICE_SENTINEL, ctypes.POINTER(CtaiByteSlice))
 
 BufferLike = Union[bytes, bytearray, memoryview]
+WritableBufferLike = Union[bytearray, memoryview]
 
 
 class _WipeableCBuffer:
@@ -187,21 +203,26 @@ class CArgScope:
 def _copy_noncontiguous_memoryview(view: memoryview) -> Any:
     length = view.nbytes
     buf = (ctypes.c_uint8 * length)()
-    if view.ndim == 1 and view.format == "B":
-        dst = memoryview(buf).cast("B")
-        try:
-            dst[:] = view
-        finally:
-            dst.release()
-        return buf
+    try:
+        if view.ndim == 1 and view.format == "B":
+            dst = memoryview(buf).cast("B")
+            try:
+                dst[:] = view
+            finally:
+                dst.release()
+            return buf
 
-    fmt = view.format
-    itemsize = view.itemsize
-    pos = 0
-    for coords in itertools.product(*(range(s) for s in view.shape)):
-        struct.pack_into(fmt, buf, pos, view[coords])
-        pos += itemsize
-    return buf
+        fmt = view.format
+        itemsize = view.itemsize
+        pos = 0
+        for coords in itertools.product(*(range(s) for s in view.shape)):
+            struct.pack_into(fmt, buf, pos, view[coords])
+            pos += itemsize
+        return buf
+    except BaseException:
+        if length > 0:
+            ctypes.memset(ctypes.addressof(buf), 0, length)
+        raise
 
 _LIB_LOCK = threading.Lock()
 _CACHED_LIB: Optional[ctypes.CDLL] = None
@@ -227,6 +248,8 @@ def _repo_root_from_package() -> Optional[Path]:
 
 def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
     u8_ptr = ctypes.POINTER(ctypes.c_uint8)
+    size_t_ptr = ctypes.POINTER(ctypes.c_size_t)
+    i32_ptr = ctypes.POINTER(ctypes.c_int32)
     buf_ptr = ctypes.POINTER(CtaiBuffer)
     slice_ptr = ctypes.POINTER(CtaiByteSlice)
     policy_ptr = ctypes.POINTER(CtaiPolicy)
@@ -235,6 +258,10 @@ def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
     sealer_ptr_ptr = ctypes.POINTER(sealer_ptr)
     opener_ptr = ctypes.POINTER(CtaiStreamOpenerHandle)
     opener_ptr_ptr = ctypes.POINTER(opener_ptr)
+    expanded_kem_ptr = ctypes.POINTER(CtaiExpandedKemKeyHandle)
+    expanded_kem_ptr_ptr = ctypes.POINTER(expanded_kem_ptr)
+    prepared_sig_ptr = ctypes.POINTER(CtaiPreparedSigKeyHandle)
+    prepared_sig_ptr_ptr = ctypes.POINTER(prepared_sig_ptr)
 
     # Metadata & Memory Lifecycle
     lib.ctai_version.argtypes = []
@@ -399,6 +426,158 @@ def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
     lib.ctai_inspect_header.argtypes = [u8_ptr, ctypes.c_size_t, header_ptr]
     lib.ctai_inspect_header.restype = ctypes.c_int32
 
+    # Cached Key Handles, Caller-Buffer Streaming & Batch FFI
+    lib.ctai_kem_key_expand.argtypes = [
+        ctypes.c_uint16,
+        u8_ptr,
+        ctypes.c_uint32,
+        expanded_kem_ptr_ptr,
+    ]
+    lib.ctai_kem_key_expand.restype = ctypes.c_int32
+
+    lib.ctai_kem_key_expand_cached_matrix_a.argtypes = [
+        ctypes.c_uint16,
+        u8_ptr,
+        ctypes.c_uint32,
+        expanded_kem_ptr_ptr,
+    ]
+    lib.ctai_kem_key_expand_cached_matrix_a.restype = ctypes.c_int32
+
+    lib.ctai_kem_key_free.argtypes = [expanded_kem_ptr]
+    lib.ctai_kem_key_free.restype = None
+
+    lib.ctai_sig_key_prepare.argtypes = [
+        ctypes.c_uint16,
+        u8_ptr,
+        ctypes.c_uint32,
+        prepared_sig_ptr_ptr,
+    ]
+    lib.ctai_sig_key_prepare.restype = ctypes.c_int32
+
+    lib.ctai_sig_key_free.argtypes = [prepared_sig_ptr]
+    lib.ctai_sig_key_free.restype = None
+
+    lib.ctai_open_expanded.argtypes = [
+        expanded_kem_ptr,
+        policy_ptr,
+        u8_ptr,
+        ctypes.c_size_t,
+        u8_ptr,
+        ctypes.c_size_t,
+        u8_ptr,
+        ctypes.c_size_t,
+        buf_ptr,
+    ]
+    lib.ctai_open_expanded.restype = ctypes.c_int32
+
+    lib.ctai_multi_open_expanded.argtypes = [
+        expanded_kem_ptr,
+        policy_ptr,
+        u8_ptr,
+        ctypes.c_size_t,
+        u8_ptr,
+        ctypes.c_size_t,
+        u8_ptr,
+        ctypes.c_size_t,
+        buf_ptr,
+    ]
+    lib.ctai_multi_open_expanded.restype = ctypes.c_int32
+
+    lib.ctai_stream_opener_new_expanded.argtypes = [
+        expanded_kem_ptr,
+        policy_ptr,
+        u8_ptr,
+        ctypes.c_size_t,
+        opener_ptr_ptr,
+    ]
+    lib.ctai_stream_opener_new_expanded.restype = ctypes.c_int32
+
+    lib.ctai_seal_prepared.argtypes = [
+        prepared_sig_ptr,
+        policy_ptr,
+        u8_ptr,
+        ctypes.c_size_t,
+        u8_ptr,
+        ctypes.c_size_t,
+        u8_ptr,
+        ctypes.c_size_t,
+        buf_ptr,
+    ]
+    lib.ctai_seal_prepared.restype = ctypes.c_int32
+
+    lib.ctai_multi_seal_prepared.argtypes = [
+        prepared_sig_ptr,
+        policy_ptr,
+        slice_ptr,
+        ctypes.c_size_t,
+        ctypes.c_uint32,
+        u8_ptr,
+        ctypes.c_size_t,
+        u8_ptr,
+        ctypes.c_size_t,
+        buf_ptr,
+    ]
+    lib.ctai_multi_seal_prepared.restype = ctypes.c_int32
+
+    lib.ctai_sign_prepared.argtypes = [
+        prepared_sig_ptr,
+        policy_ptr,
+        u8_ptr,
+        ctypes.c_size_t,
+        u8_ptr,
+        ctypes.c_size_t,
+        ctypes.c_uint8,
+        buf_ptr,
+    ]
+    lib.ctai_sign_prepared.restype = ctypes.c_int32
+
+    lib.ctai_stream_sealer_seal_chunk_into.argtypes = [
+        sealer_ptr,
+        u8_ptr,
+        ctypes.c_size_t,
+        ctypes.c_uint8,
+        u8_ptr,
+        ctypes.c_size_t,
+        size_t_ptr,
+    ]
+    lib.ctai_stream_sealer_seal_chunk_into.restype = ctypes.c_int32
+
+    lib.ctai_stream_opener_open_chunk_into.argtypes = [
+        opener_ptr,
+        u8_ptr,
+        ctypes.c_size_t,
+        u8_ptr,
+        ctypes.c_size_t,
+        size_t_ptr,
+    ]
+    lib.ctai_stream_opener_open_chunk_into.restype = ctypes.c_int32
+
+    lib.ctai_open_batch_expanded.argtypes = [
+        expanded_kem_ptr,
+        policy_ptr,
+        u8_ptr,
+        ctypes.c_size_t,
+        slice_ptr,
+        slice_ptr,
+        ctypes.c_size_t,
+        buf_ptr,
+        i32_ptr,
+    ]
+    lib.ctai_open_batch_expanded.restype = ctypes.c_int32
+
+    lib.ctai_verify_batch.argtypes = [
+        ctypes.c_uint16,
+        policy_ptr,
+        u8_ptr,
+        ctypes.c_size_t,
+        slice_ptr,
+        slice_ptr,
+        slice_ptr,
+        ctypes.c_size_t,
+        i32_ptr,
+    ]
+    lib.ctai_verify_batch.restype = ctypes.c_int32
+
     return lib
 
 
@@ -512,8 +691,11 @@ def to_c_bytes(
                 return EMPTY_SENTINEL_PTR, 0, _EMPTY_SENTINEL
             return None, 0, None
         buf = (ctypes.c_uint8 * length).from_buffer_copy(data)
-        ptr = ctypes.cast(buf, ctypes.POINTER(ctypes.c_uint8))
-        return ptr, length, _WipeableCBuffer(buf, length)
+        keepalive = _WipeableCBuffer(buf, length)
+        # Cast from the raw integer address so ctypes.cast does not attach a self-referential
+        # _objects dict cycle to buf or an intermediate c_void_p.
+        ptr = ctypes.cast(ctypes.addressof(buf), ctypes.POINTER(ctypes.c_uint8))
+        return ptr, length, keepalive
 
     if isinstance(data, bytes):
         # Subclass of bytes
@@ -530,11 +712,50 @@ def to_c_bytes(
             buf = (ctypes.c_uint8 * length).from_buffer_copy(data)
         else:
             buf = _copy_noncontiguous_memoryview(data)
-        ptr = ctypes.cast(buf, ctypes.POINTER(ctypes.c_uint8))
-        return ptr, length, _WipeableCBuffer(buf, length)
+        keepalive = _WipeableCBuffer(buf, length)
+        ptr = ctypes.cast(ctypes.addressof(buf), ctypes.POINTER(ctypes.c_uint8))
+        return ptr, length, keepalive
 
     raise TypeError(
         f"{name} must be bytes, bytearray, or memoryview, got {type(data).__name__}"
+    )
+
+
+def to_writable_c_bytes(
+    data: WritableBufferLike,
+    *,
+    name: str = "out_buf",
+) -> Tuple[Any, int]:
+    """Return a zero-copy writable ``(c_array_or_none, cap)`` view into ``bytearray`` or ``memoryview``.
+
+    Passing the returned ``(ctypes.c_uint8 * cap)`` array directly to a ``POINTER(c_uint8)``
+    parameter avoids ``ctypes.cast`` self-cycles so dropping the reference immediately
+    releases the buffer export on ``bytearray``.
+    """
+    if isinstance(data, bytearray):
+        length = len(data)
+        if length == 0:
+            return None, 0
+        return (ctypes.c_uint8 * length).from_buffer(data), length
+
+    if isinstance(data, memoryview):
+        if data.readonly:
+            raise TypeError(f"{name} must be writable, got read-only memoryview")
+        if not data.c_contiguous:
+            raise ValueError(f"{name} must be a C-contiguous writable memoryview")
+        length = data.nbytes
+        if length == 0:
+            return None, 0
+        if data.ndim == 1 and data.format == "B":
+            return (ctypes.c_uint8 * length).from_buffer(data), length
+        byte_view = data.cast("B")
+        try:
+            return (ctypes.c_uint8 * length).from_buffer(byte_view), length
+        finally:
+            byte_view.release()
+
+    raise TypeError(
+        f"{name} must be a writable bytearray or memoryview, got {type(data).__name__}"
     )
 
 

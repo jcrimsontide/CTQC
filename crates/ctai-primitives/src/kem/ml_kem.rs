@@ -1,11 +1,13 @@
 //! NIST FIPS 203 `ML-KEM-768` and `ML-KEM-1024` adapters backed by F*-verified `libcrux-ml-kem`.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::CtaiError;
 use crate::hw_guard::DitGuard;
 
+#[inline(always)]
 fn zeroize_mlkem_sk<const N: usize>(sk: libcrux_ml_kem::MlKemPrivateKey<N>) {
     let mut raw: [u8; N] = sk.into();
     raw.zeroize();
@@ -22,11 +24,119 @@ pub const MLKEM_SS_BYTES: usize = 32;
 pub const MLKEM768_PK_BYTES: usize = 1184;
 /// `ML-KEM-768` ciphertext length in bytes.
 pub const MLKEM768_CT_BYTES: usize = 1088;
+/// `ML-KEM-768` expanded decapsulation key length in bytes (`2,400 B`).
+pub const MLKEM768_SK_BYTES: usize = 2400;
 
 /// `ML-KEM-1024` wire sizes (FIPS 203; used by `0x0101`–`0x0103`, `0x0301`, `0x0F01`).
 pub const MLKEM1024_PK_BYTES: usize = 1568;
 /// `ML-KEM-1024` ciphertext length in bytes.
 pub const MLKEM1024_CT_BYTES: usize = 1568;
+/// `ML-KEM-1024` expanded decapsulation key length in bytes (`3,168 B`).
+pub const MLKEM1024_SK_BYTES: usize = 3168;
+
+/// Pre-expanded `ML-KEM-1024` decapsulation key (`ZeroizeOnDrop`, zero per-decap KeyGen).
+///
+/// Deliberately omits `Clone` and `Debug` to prevent accidental secret duplication or logging.
+#[derive(ZeroizeOnDrop)]
+pub struct MlKem1024ExpandedKey {
+    sk_bytes: Box<[u8; MLKEM1024_SK_BYTES]>,
+    #[zeroize(skip)]
+    pk_bytes: Vec<u8>,
+}
+
+impl MlKem1024ExpandedKey {
+    /// Expands a `64`-byte FIPS 203 `(d || z)` seed once into a reusable decapsulation key.
+    pub fn from_seed(seed: &[u8; MLKEM_SEED_BYTES]) -> Self {
+        let _dit = DitGuard::enter();
+        #[cfg(feature = "portable-scalar")]
+        let kp = libcrux_ml_kem::mlkem1024::portable::generate_key_pair(*seed);
+        #[cfg(not(feature = "portable-scalar"))]
+        let kp = libcrux_ml_kem::mlkem1024::generate_key_pair(*seed);
+
+        let (sk, pk) = kp.into_parts();
+        let pk_bytes = pk.as_slice().to_vec();
+        let mut raw: [u8; MLKEM1024_SK_BYTES] = sk.into();
+        let sk_bytes = Box::new(raw);
+        raw.zeroize();
+        Self { sk_bytes, pk_bytes }
+    }
+
+    /// Returns the cached `1,568`-byte `ML-KEM-1024` public encapsulation key.
+    #[inline]
+    pub fn public_key_bytes(&self) -> &[u8] {
+        &self.pk_bytes
+    }
+
+    /// Decapsulates `ct_bytes` directly from the cached key without rerunning KeyGen.
+    pub fn decapsulate(&self, ct_bytes: &[u8]) -> Result<[u8; MLKEM_SS_BYTES], CtaiError> {
+        let _dit = DitGuard::enter();
+        let ct_arr: [u8; MLKEM1024_CT_BYTES] = ct_bytes
+            .try_into()
+            .map_err(|_| CtaiError::InvalidKeyLength)?;
+        let ct = libcrux_ml_kem::MlKemCiphertext::from(ct_arr);
+        let sk = libcrux_ml_kem::MlKemPrivateKey::from(&*self.sk_bytes);
+
+        #[cfg(feature = "portable-scalar")]
+        let ss = libcrux_ml_kem::mlkem1024::portable::decapsulate(&sk, &ct);
+        #[cfg(not(feature = "portable-scalar"))]
+        let ss = libcrux_ml_kem::mlkem1024::decapsulate(&sk, &ct);
+
+        zeroize_mlkem_sk(sk);
+        Ok(ss)
+    }
+}
+
+/// Pre-expanded `ML-KEM-768` decapsulation key (`ZeroizeOnDrop`, zero per-decap KeyGen).
+///
+/// Deliberately omits `Clone` and `Debug` to prevent accidental secret duplication or logging.
+#[derive(ZeroizeOnDrop)]
+pub struct MlKem768ExpandedKey {
+    sk_bytes: Box<[u8; MLKEM768_SK_BYTES]>,
+    #[zeroize(skip)]
+    pk_bytes: Vec<u8>,
+}
+
+impl MlKem768ExpandedKey {
+    /// Expands a `64`-byte FIPS 203 `(d || z)` seed once into a reusable decapsulation key.
+    pub fn from_seed(seed: &[u8; MLKEM_SEED_BYTES]) -> Self {
+        let _dit = DitGuard::enter();
+        #[cfg(feature = "portable-scalar")]
+        let kp = libcrux_ml_kem::mlkem768::portable::generate_key_pair(*seed);
+        #[cfg(not(feature = "portable-scalar"))]
+        let kp = libcrux_ml_kem::mlkem768::generate_key_pair(*seed);
+
+        let (sk, pk) = kp.into_parts();
+        let pk_bytes = pk.as_slice().to_vec();
+        let mut raw: [u8; MLKEM768_SK_BYTES] = sk.into();
+        let sk_bytes = Box::new(raw);
+        raw.zeroize();
+        Self { sk_bytes, pk_bytes }
+    }
+
+    /// Returns the cached `1,184`-byte `ML-KEM-768` public encapsulation key.
+    #[inline]
+    pub fn public_key_bytes(&self) -> &[u8] {
+        &self.pk_bytes
+    }
+
+    /// Decapsulates `ct_bytes` directly from the cached key without rerunning KeyGen.
+    pub fn decapsulate(&self, ct_bytes: &[u8]) -> Result<[u8; MLKEM_SS_BYTES], CtaiError> {
+        let _dit = DitGuard::enter();
+        let ct_arr: [u8; MLKEM768_CT_BYTES] = ct_bytes
+            .try_into()
+            .map_err(|_| CtaiError::InvalidKeyLength)?;
+        let ct = libcrux_ml_kem::MlKemCiphertext::from(ct_arr);
+        let sk = libcrux_ml_kem::MlKemPrivateKey::from(&*self.sk_bytes);
+
+        #[cfg(feature = "portable-scalar")]
+        let ss = libcrux_ml_kem::mlkem768::portable::decapsulate(&sk, &ct);
+        #[cfg(not(feature = "portable-scalar"))]
+        let ss = libcrux_ml_kem::mlkem768::decapsulate(&sk, &ct);
+
+        zeroize_mlkem_sk(sk);
+        Ok(ss)
+    }
+}
 
 /// Sealed adapter for FIPS 203 `ML-KEM-1024` (`libcrux-ml-kem`).
 pub struct MlKem1024Kem;

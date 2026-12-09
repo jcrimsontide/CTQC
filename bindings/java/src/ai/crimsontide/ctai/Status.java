@@ -3,7 +3,7 @@ package ai.crimsontide.ctai;
 import java.util.Optional;
 
 /**
- * Status codes matching {@code bindings/c/ctai.h} ({@code CTAI_OK} through {@code CTAI_ERR_INTERNAL_PANIC}).
+ * Status codes matching {@code bindings/c/ctai.h} ({@code CTAI_OK} through {@code CTAI_ERR_BUFFER_TOO_SMALL}).
  */
 public enum Status {
     /** {@code 0}: Operation succeeded. */
@@ -29,7 +29,9 @@ public enum Status {
     /** {@code -10}: Invalid scalar or enum argument. */
     INVALID_ARGUMENT(-10),
     /** {@code -11}: Unexpected Rust panic caught at the FFI boundary. */
-    INTERNAL_PANIC(-11);
+    INTERNAL_PANIC(-11),
+    /** {@code -12}: Caller-supplied output buffer is too small. */
+    BUFFER_TOO_SMALL(-12);
 
     private final int code;
 

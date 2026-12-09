@@ -27,21 +27,26 @@ pub mod kem;
 pub mod keys;
 #[forbid(unsafe_code)]
 pub mod sig;
+#[doc(hidden)]
+pub mod simd_accel;
 #[forbid(unsafe_code)]
 pub mod suite;
 #[forbid(unsafe_code)]
 pub mod transcript;
+#[forbid(unsafe_code)]
+pub mod turbo_hash;
 
 pub use cnsa_drbg::CnsaCtrDrbg;
 #[cfg(feature = "std")]
 pub use drbg::OsEntropy;
-pub use drbg::{CtaiDrbg, CtaiRng, EntropySource};
+pub use drbg::{CtaiDrbg, CtaiFastDrbg, CtaiRng, EntropySource};
 pub use error::CtaiError;
 pub use hw_guard::{DitGuard, MemoryLockGuard, MemoryLockPolicy};
 pub use keys::{DecapsulationSeed, EncapsulationKey, SigningSeed, VerifyingKey};
 pub use suite::{
     AlgId, Cnsa2Strict, CtaiInteropXWing, CtaiSovereignBalanced, CtaiSovereignMaxFrodo,
-    CtaiSovereignMaxHqc, DefaultSovereignSuite, MinimumPolicy, Suite, SuiteId,
+    CtaiSovereignMaxHqc, CtaiSovereignStreamAegis, CtaiSovereignTurboMrae,
+    CtaiSovereignTurboSwMrae, DefaultSovereignSuite, MinimumPolicy, Suite, SuiteId,
 };
 pub use transcript::CtaiTranscript;
 

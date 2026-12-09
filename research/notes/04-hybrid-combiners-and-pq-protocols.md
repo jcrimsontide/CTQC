@@ -1,6 +1,6 @@
 # Pillar 4 Research Dossier: Hybrid & Multi-PQC Combiners, Binding Security, PQ Protocols, Ratcheting & Quantum-Safe Symmetric/AEAD Layer
 
-**Project:** CTQC (OpenJM Branch: `ctai-post-quantum`)  
+**Project:** CTQC (Crimsontide Quantum Cryptographic)  
 **Pillar Scope:** KEM/Signature Combiners, Binding Security (`MAL-BIND`), Post-Quantum Transport/AKE/Messaging Protocols, Symmetric/AEAD Hardening, Hybrid CSPRNG, and Anti-Downgrade Cryptographic Agility  
 **Verification Standard:** Source-Driven Verification (every theorem, formula, RFC/draft identifier, and primary open-access URL verified against authoritative sources as of December 2026; unverified extrapolations explicitly flagged)
 

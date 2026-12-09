@@ -2,7 +2,8 @@
 //! multi-family KEM combiner roundtrip, tamper-rejection, epoch-binding & subkey tests.
 
 use ctai_combiners::kem_combiner::{
-    HybridKemSuite, decapsulate, derive_cnsa2_keys, derive_cnsa2_keys_raw,
+    ExpandedDecapsulationKey, HybridKemSuite, decapsulate, decapsulate_expanded,
+    decapsulate_expanded_serial, derive_cnsa2_keys, derive_cnsa2_keys_raw,
     derive_envelope_root_key, derive_multirecip_kek, encapsulate, keygen_from_seed,
     parse_encapsulation_key,
 };
@@ -13,7 +14,8 @@ use ctai_primitives::kem::dh_kem::X25519DhKem;
 use ctai_primitives::kem::ml_kem::{MLKEM768_CT_BYTES, MLKEM768_PK_BYTES, MlKem768Kem};
 use ctai_primitives::{
     Cnsa2Strict, CtaiError, CtaiInteropXWing, CtaiSovereignBalanced, CtaiSovereignMaxFrodo,
-    CtaiSovereignMaxHqc, DecapsulationSeed, SuiteId,
+    CtaiSovereignMaxHqc, CtaiSovereignStreamAegis, CtaiSovereignTurboMrae,
+    CtaiSovereignTurboSwMrae, DecapsulationSeed, SuiteId,
 };
 
 struct TestEntropy(u8);
@@ -271,6 +273,30 @@ fn check_suite_roundtrip<S: HybridKemSuite>() {
     };
     assert_eq!(ss_enc.as_bytes(), ss_dec.as_bytes());
 
+    let expanded_dk = match ExpandedDecapsulationKey::<S>::from_seed(&seed) {
+        Ok(k) => k,
+        Err(e) => {
+            assert_eq!(Err::<(), CtaiError>(e), Ok(()));
+            return;
+        }
+    };
+    let ss_exp = match decapsulate_expanded(&expanded_dk, &ct) {
+        Ok(v) => v,
+        Err(e) => {
+            assert_eq!(Err::<(), CtaiError>(e), Ok(()));
+            return;
+        }
+    };
+    let ss_exp_serial = match decapsulate_expanded_serial(&expanded_dk, &ct) {
+        Ok(v) => v,
+        Err(e) => {
+            assert_eq!(Err::<(), CtaiError>(e), Ok(()));
+            return;
+        }
+    };
+    assert_eq!(ss_exp.as_bytes(), ss_enc.as_bytes());
+    assert_eq!(ss_exp_serial.as_bytes(), ss_enc.as_bytes());
+
     // Tampering ciphertext changes combined secret via implicit rejection (no error oracle)
     if let Some(last) = ct.last_mut() {
         *last ^= 0x01;
@@ -283,6 +309,14 @@ fn check_suite_roundtrip<S: HybridKemSuite>() {
         }
     };
     assert_ne!(ss_tampered.as_bytes(), ss_enc.as_bytes());
+    let ss_tampered_serial = match decapsulate_expanded_serial(&expanded_dk, &ct) {
+        Ok(v) => v,
+        Err(e) => {
+            assert_eq!(Err::<(), CtaiError>(e), Ok(()));
+            return;
+        }
+    };
+    assert_eq!(ss_tampered_serial.as_bytes(), ss_tampered.as_bytes());
 
     // Epoch mismatch between DecapsulationSeed and EncapsulationKey MUST fail closed
     let wrong_epoch_seed = DecapsulationSeed::<S>::from_seed([0x5Cu8; 64], 8);
@@ -299,6 +333,9 @@ fn all_v01_suites_kem_combiner_roundtrip_and_security_properties() {
     check_suite_roundtrip::<CtaiSovereignBalanced>();
     check_suite_roundtrip::<CtaiInteropXWing>();
     check_suite_roundtrip::<Cnsa2Strict>();
+    check_suite_roundtrip::<CtaiSovereignTurboMrae>();
+    check_suite_roundtrip::<CtaiSovereignTurboSwMrae>();
+    check_suite_roundtrip::<CtaiSovereignStreamAegis>();
 }
 
 #[test]

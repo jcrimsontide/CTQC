@@ -165,6 +165,72 @@ fn fips205_slhdsa_shake256f_and_256s_native_ctx_binding() {
 }
 
 #[test]
+fn slhdsa_fast_engine_matches_upstream_slh_dsa_byte_for_byte() -> Result<(), CtaiError> {
+    use ctai_primitives::sig::slh_dsa::{SlhDsaShake256fPreparedKey, SlhDsaShake256sPreparedKey};
+    use slh_dsa::signature::Keypair;
+    use slh_dsa::{Shake256f, Shake256s, SigningKey};
+
+    let seed = [0x5Au8; 96];
+    let (sk_seed, rest) = seed.split_at(32);
+    let (sk_prf, pk_seed) = rest.split_at(32);
+    let opt_rand = [0xC3u8; 32];
+    let msg = b"ctqc-fips205-byte-for-byte-oracle-check";
+    let ctx = b"CTAI-SIG-v1\x01\x02";
+
+    // 1. SLH-DSA-SHAKE-256f: compare VK and both deterministic & hedged signatures byte-for-byte
+    let ref_sk_f = Box::new(SigningKey::<Shake256f>::slh_keygen_internal(
+        sk_seed, sk_prf, pk_seed,
+    ));
+    let fast_sk_f = SlhDsaShake256fPreparedKey::from_seed(&seed);
+    assert_eq!(
+        fast_sk_f.verifying_key_bytes().as_slice(),
+        ref_sk_f.verifying_key().to_bytes().as_slice()
+    );
+
+    let ref_sig_f_hedged = Box::new(
+        ref_sk_f
+            .try_sign_with_context(msg, ctx, Some(opt_rand.as_slice()))
+            .map_err(|_| CtaiError::FaultDetected)?,
+    );
+    let fast_sig_f_hedged = fast_sk_f.sign_deterministic(msg, ctx, Some(&opt_rand))?;
+    assert_eq!(
+        fast_sig_f_hedged.as_slice(),
+        ref_sig_f_hedged.to_bytes().as_slice()
+    );
+
+    let ref_sig_f_det = Box::new(
+        ref_sk_f
+            .try_sign_with_context(msg, b"", None)
+            .map_err(|_| CtaiError::FaultDetected)?,
+    );
+    let fast_sig_f_det = fast_sk_f.sign_deterministic(msg, b"", None)?;
+    assert_eq!(
+        fast_sig_f_det.as_slice(),
+        ref_sig_f_det.to_bytes().as_slice()
+    );
+
+    // 2. SLH-DSA-SHAKE-256s: compare VK and hedged signature byte-for-byte
+    let ref_sk_s = Box::new(SigningKey::<Shake256s>::slh_keygen_internal(
+        sk_seed, sk_prf, pk_seed,
+    ));
+    let fast_sk_s = SlhDsaShake256sPreparedKey::from_seed(&seed);
+    assert_eq!(
+        fast_sk_s.verifying_key_bytes().as_slice(),
+        ref_sk_s.verifying_key().to_bytes().as_slice()
+    );
+
+    let ref_sig_s = Box::new(
+        ref_sk_s
+            .try_sign_with_context(msg, ctx, Some(opt_rand.as_slice()))
+            .map_err(|_| CtaiError::FaultDetected)?,
+    );
+    let fast_sig_s = fast_sk_s.sign_deterministic(msg, ctx, Some(&opt_rand))?;
+    assert_eq!(fast_sig_s.as_slice(), ref_sig_s.to_bytes().as_slice());
+
+    Ok(())
+}
+
+#[test]
 fn fault_guards_catch_corrupted_signature_and_dual_exec_transient_glitch() {
     let sk = [0x42u8; 32];
     let pk = Ed25519Sig::verifying_key_from_seed(&sk);

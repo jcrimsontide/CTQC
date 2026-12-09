@@ -17,6 +17,7 @@ portable-scalar = ["ctai-primitives/portable-scalar"]
 legacy-mceliece-hybrid-only = ["ctai-primitives/legacy-mceliece-hybrid-only"]
 
 [dependencies]
+aes = { workspace = true, features = ["hazmat"] }
 aes-gcm = { workspace = true }
 aes-gcm-siv = { workspace = true }
 chacha20 = { workspace = true }

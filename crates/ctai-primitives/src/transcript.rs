@@ -5,7 +5,6 @@
 //! over `Keccak-f[1600]`, providing length-prefixed domain separation and forward-secret
 //! ratcheting with `ZeroizeOnDrop` state erasure (`SPEC.md` §1, `ADR-002`).
 
-use keccak::Keccak;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// `STROBE-256/1600` duplex rate in bytes ($200 - 2 \cdot 32 - 2 = 134$).
@@ -174,7 +173,7 @@ impl CtaiTranscript {
         for (lane, chunk) in lanes.iter_mut().zip(chunks.iter()) {
             *lane = u64::from_le_bytes(*chunk);
         }
-        Keccak::new().with_f1600(|f| f(&mut lanes));
+        crate::simd_accel::keccak_f1600(&mut lanes);
         let (chunks_mut, _) = self.state.as_chunks_mut::<8>();
         for (lane, chunk) in lanes.iter().zip(chunks_mut.iter_mut()) {
             *chunk = lane.to_le_bytes();

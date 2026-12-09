@@ -6,7 +6,9 @@
 //! flow/indexing (`sampling.rs:78-83,135-154`); `0x0101`/`0x0103` remain non-default pending
 //! finalized FIPS 207 (`0x0111`) remediation and external audit.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
+use zeroize::ZeroizeOnDrop;
 
 use crate::error::CtaiError;
 use crate::hw_guard::DitGuard;
@@ -23,6 +25,48 @@ pub const HQC256_PK_BYTES: usize = 7237;
 pub const HQC256_CT_BYTES: usize = 14421;
 /// `HQC-256` shared secret size in bytes (`32 B`).
 pub const HQC256_SS_BYTES: usize = 32;
+
+/// Pre-expanded `HQC-256` decapsulation key (`ZeroizeOnDrop`, zero per-decap KeyGen).
+///
+/// Deliberately omits `Clone` and `Debug` to prevent accidental secret duplication or logging.
+pub struct Hqc256ExpandedKey {
+    dk: Box<hqc_kem::hqc256::DecapsulationKey>,
+    pk: Vec<u8>,
+}
+
+impl ZeroizeOnDrop for Hqc256ExpandedKey {}
+
+impl Hqc256ExpandedKey {
+    /// Expands a `32`-byte `HQC-256` seed once into a reusable decapsulation key.
+    pub fn from_seed(seed: &[u8; HQC256_SEED_BYTES]) -> Self {
+        let _dit = DitGuard::enter();
+        let (ek, dk) = hqc_kem::Hqc256::generate_key_deterministic(seed);
+        let pk = ek.as_ref().to_vec();
+        Self {
+            dk: Box::new(dk),
+            pk,
+        }
+    }
+
+    /// Returns the cached `7,237`-byte `HQC-256` public encapsulation key.
+    #[inline]
+    pub fn public_key_bytes(&self) -> &[u8] {
+        &self.pk
+    }
+
+    /// Decapsulates `ct_bytes` using the cached `HQC-256` decapsulation key.
+    pub fn decapsulate(&self, ct_bytes: &[u8]) -> Result<[u8; HQC256_SS_BYTES], CtaiError> {
+        let _dit = DitGuard::enter();
+        let ct = hqc_kem::hqc256::Ciphertext::try_from(ct_bytes)
+            .map_err(|_| CtaiError::InvalidKeyLength)?;
+        let ss = self.dk.decapsulate(&ct);
+        let ss_arr: [u8; HQC256_SS_BYTES] = ss
+            .as_ref()
+            .try_into()
+            .map_err(|_| CtaiError::InvalidKeyLength)?;
+        Ok(ss_arr)
+    }
+}
 
 /// Sealed adapter for FIPS 207 `HQC-256`.
 pub struct Hqc256Kem;

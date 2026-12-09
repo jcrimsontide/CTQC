@@ -2,6 +2,27 @@
 
 All notable changes to **CTQC (Crimsontide Quantum Cryptographic)** (by CrimsontideAI Limited) are documented in this file.
 
+## [Unreleased] - High-Frequency Optimization (v0.3 Track)
+
+### Added
+- **Additive v0.3 High-Frequency Cryptographic Suites & Protocols (`100%` backward-compatible with `CTAI-PQ-ENV v1`):**
+  - **RFC 9861 `TurboSHAKE256`, `KT256` & `HopMAC256` (`crates/ctai-primitives/src/turbo_hash.rs`):** `#![no_std]`, `#![forbid(unsafe_code)]`, 12-round `Keccak-p[1600, 12]` ($c = 512$ bits) KAT-verified against official RFC 9861 §5 vectors.
+  - **RFC 10032 `AEGIS-256` + `TurboSHAKE256 CTX-384` (`crates/ctai-aead/src/aegis256.rs`) & `XChaCha20-TurboSIV` (`turbo_siv.rs`):** KAT-verified against RFC 10032 Appendix A.3 Update + TV 1–9, with runtime-checked register-resident AES-NI acceleration in `simd_accel.rs` and portable `aes::hazmat::cipher_round_par` fallback. Never exposes raw `AEGIS-256` tags on the wire; always binds a 48-byte `CTX-384` commitment.
+  - **3 New Sovereign Turbo Suites:** `0x0112` (`CtaiSovereignTurboMrae`: `AES-256-GCM-SIV + TurboSHAKE256 RtC-384`), `0x0113` (`CtaiSovereignTurboSwMrae`: `XChaCha20-TurboSIV + TurboSHAKE256 RtC-384`), and opt-in `0x0114` (`CtaiSovereignStreamAegis`: `AEGIS-256 + TurboSHAKE256 CTX-384`, requiring explicit `MinimumPolicy::sovereign_stream_hft`).
+  - **`0x05 SessionChannel` (`crates/ctai-envelope/src/session.rs`):** Genuine 2-flight 1-RTT Triple-Hedge PQ KEM handshake (fresh responder nonce + key-confirmation MAC), 40-byte fixed data headers with explicit `rekey_epoch`, zero-allocation `seal_frame_into`/`open_frame_into`, one-way forward-secrecy directional chain ratchets (`64..=2^20` frames), RFC 6479 64-bit sliding anti-replay window, and authenticated `FLAG_SESSION_REKEY` PQ PCS rekey — sustaining **`1.38M msgs/s`** (`1.41 GB/s`, 1 KiB) / **`1.67M msgs/s`** (64 B) on `0x0114` and **`1.05M msgs/s`** (`1.08 GB/s`, 1 KiB full MRAE + CMT-4) / **`1.62M msgs/s`** (64 B) on `0x0112` on a single core.
+  - **`0x07 MerkleBatchSigned` (`crates/ctai-envelope/src/merkle_batch.rs`):** Blinded RFC 9162 Merkle-batched Dual-PQC signatures (`1..=65,536` items per single `ML-DSA-87 + SLH-DSA-256f` root signature; **`307k msgs/s`** batch sign, **`3.71 µs`** per-item proof verification on `64 B` leaves).
+  - **Runnable Example 07:** `crates/ctai-envelope/examples/07_high_frequency_session_and_merkle.rs`.
+- **High-Frequency Cached Key Handles, Zero-Copy Streaming & Multi-Core Batch FFI across all 5 Languages:**
+  - `ExpandedDecapsulationKey<S>` (with opt-in `3.45 MiB` cached FrodoKEM Matrix $A$), `PreparedSigningKey<S>` (Top-tree XMSS cache), pre-keyed `AeadSession<S>` & `Kmac256KeyedState`, stack-allocated `SharedSecretMaster`, and fork-safe `CtaiFastDrbg` (`135.7 ns/op` with per-4 KiB OS entropy mixing and zero-allocation refill).
+  - 15 new C ABI symbols in `ctai-ffi` / `bindings/c/ctai.h` (`CTAI_ERR_BUFFER_TOO_SMALL (-12)`, cached key handles, zero-copy `*_into` streaming with pointer-disjointness guards, serial-worker multi-core `ctai_open_batch_expanded` & `ctai_verify_batch`), fully exposed in Python (`ctqc`), Java 22–25 FFM (zeroized virtual-thread-safe 64 KiB `ScratchArena` + `CtaiException.requiredLength()`), and WebAssembly (`+simd128`, ABA-proof 14b/18b FIFO `SlabTable`, `multiSealPrepared`, reusable 64 KiB scratch buffer with zero per-chunk WASM allocations).
+
+### Changed
+- **SIMD & Multi-Core Acceleration (Zero Wire Changes on `0x0101`–`0x0301`):**
+  - Added isolated runtime-checked AVX2/NEON/AES-NI dispatch module (`crates/ctai-primitives/src/simd_accel.rs`) preserving `#![forbid(unsafe_code)]` across all core crypto modules, pure-Rust scalar Keccak under `portable-scalar`, panic-free `Builder::spawn_scoped` fallbacks, and `0` hardware divisions across default & `portable-scalar` builds (Gate 3).
+  - Owned `#![no_std]` FIPS 205 `SLH-DSA-SHAKE-256{s,f}` engine (`slh_dsa_fast.rs`) with 4-way SIMD WOTS+/XMSS/FORS, zeroized Top-1/Top-2 XMSS cache, and LPT multi-core scheduling (**15×–19×** signing speedup).
+  - 4-way SIMD + 4-row cache-tiled AVX2 `FrodoKEM-1344-SHAKE` + opt-in cached Matrix $A$ (**7×–20×** KEM/envelope speedup).
+  - Expanded Gate 4 `dudect` constant-time suite to 17 pooled-threshold classes across 7 tests (all `|t| < 4.5`), updated `docs/tier2-audit-checklist.md` with all Tier-2 modules, and documented full results in `docs/benchmarks-v0.3.md`.
+
 ## [0.2.0-alpha.1] - 2026-12-08
 
 ### Added

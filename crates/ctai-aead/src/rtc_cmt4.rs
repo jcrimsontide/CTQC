@@ -19,7 +19,7 @@ use crate::xchacha_siv::{
     xchacha20_siv_seal_detached,
 };
 
-const DOM_AEAD_RTC: &[u8] = b"CTAI-AEAD-RTC-v1";
+pub(crate) const DOM_AEAD_RTC: &[u8] = b"CTAI-AEAD-RTC-v1";
 const DOM_WRAP_NONCE: &[u8] = b"CTAI-WRAP-NONCE-v1";
 
 /// Raw `RFC 8452` `AES-256-GCM-SIV` detached encryption (`12 B` nonce, `16 B` tag).
@@ -182,6 +182,12 @@ pub fn seal_detached<S: Suite>(
             wire_tag.extend_from_slice(&p);
             Ok((ct, wire_tag))
         }
+        SuiteId::CtaiSovereignTurboMrae
+        | SuiteId::CtaiSovereignTurboSwMrae
+        | SuiteId::CtaiSovereignStreamAegis => {
+            let session = crate::session::AeadSession::<S>::new(k_root)?;
+            session.seal_detached(nonce, a_canon, plaintext)
+        }
     }
 }
 
@@ -275,6 +281,12 @@ pub fn open_detached<S: Suite>(
                 (_, Err(_)) => Err(CtaiError::AuthenticationFailed),
             }
         }
+        SuiteId::CtaiSovereignTurboMrae
+        | SuiteId::CtaiSovereignTurboSwMrae
+        | SuiteId::CtaiSovereignStreamAegis => {
+            let session = crate::session::AeadSession::<S>::new(k_root)?;
+            session.open_detached(nonce, a_canon, ciphertext, wire_tag)
+        }
     }
 }
 
@@ -284,7 +296,7 @@ pub fn open_detached<S: Suite>(
 /// blinding `t_base` with secret-keyed `p_expected[0..16] | 0x01` whenever `p_ok == 0`
 /// forces identical failure-path execution across `bad_P` and `bad_T_base` with zero
 /// overhead on valid ciphertexts.
-fn blind_tag_on_p_mismatch(
+pub(crate) fn blind_tag_on_p_mismatch(
     t_base: &[u8; 16],
     p_expected: &[u8],
     p_ok: Choice,

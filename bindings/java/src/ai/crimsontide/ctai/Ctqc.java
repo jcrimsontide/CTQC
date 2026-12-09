@@ -496,6 +496,238 @@ public final class Ctqc {
         return nativeBindings.inspectHeader(envelope);
     }
 
+    /**
+     * Expands a 64-byte KEM private seed once into a reusable, thread-safe {@link ExpandedKemKey}.
+     */
+    public ExpandedKemKey expandKemKey(Suite suite, byte[] skSeed, int epoch) {
+        return nativeBindings.expandKemKey(suite, skSeed, epoch, false);
+    }
+
+    /**
+     * Expands a {@link KemKeypair} once into a reusable, thread-safe {@link ExpandedKemKey}
+     * (atomically copying the private seed under the keypair lock and zeroizing the transient copy).
+     */
+    public ExpandedKemKey expandKemKey(Suite suite, KemKeypair keypair) {
+        Objects.requireNonNull(keypair, "keypair");
+        byte[] seedCopy = keypair.copySeedIfOpen();
+        try {
+            return nativeBindings.expandKemKey(suite, seedCopy, keypair.epoch(), false);
+        } finally {
+            Arrays.fill(seedCopy, (byte) 0);
+        }
+    }
+
+    /**
+     * Expands a 64-byte KEM private seed into a reusable {@link ExpandedKemKey} with pre-expanded
+     * public Matrix A cached in native memory ({@code 3.45 MiB} for FrodoKEM suites where
+     * {@link Suite#usesFrodoKem()} is {@code true}).
+     */
+    public ExpandedKemKey expandKemKeyCachedMatrixA(Suite suite, byte[] skSeed, int epoch) {
+        return nativeBindings.expandKemKey(suite, skSeed, epoch, true);
+    }
+
+    /**
+     * Expands a {@link KemKeypair} into a reusable {@link ExpandedKemKey} with pre-expanded
+     * public Matrix A cached in native memory ({@code 3.45 MiB} for FrodoKEM suites where
+     * {@link Suite#usesFrodoKem()} is {@code true}).
+     */
+    public ExpandedKemKey expandKemKeyCachedMatrixA(Suite suite, KemKeypair keypair) {
+        Objects.requireNonNull(keypair, "keypair");
+        byte[] seedCopy = keypair.copySeedIfOpen();
+        try {
+            return nativeBindings.expandKemKey(suite, seedCopy, keypair.epoch(), true);
+        } finally {
+            Arrays.fill(seedCopy, (byte) 0);
+        }
+    }
+
+    /**
+     * Expands a 64-byte signing private seed once into a reusable, thread-safe {@link PreparedSigKey}
+     * (precomputing ML-DSA key material and SLH-DSA top-tree caches).
+     */
+    public PreparedSigKey prepareSigKey(Suite suite, byte[] skSeed, int epoch) {
+        return nativeBindings.prepareSigKey(suite, skSeed, epoch);
+    }
+
+    /**
+     * Expands a {@link SigKeypair} once into a reusable, thread-safe {@link PreparedSigKey}
+     * (atomically copying the private seed under the keypair lock and zeroizing the transient copy).
+     */
+    public PreparedSigKey prepareSigKey(Suite suite, SigKeypair keypair) {
+        Objects.requireNonNull(keypair, "keypair");
+        byte[] seedCopy = keypair.copySeedIfOpen();
+        try {
+            return nativeBindings.prepareSigKey(suite, seedCopy, keypair.epoch());
+        } finally {
+            Arrays.fill(seedCopy, (byte) 0);
+        }
+    }
+
+    /**
+     * Opens and authenticates a {@code 0x01 SingleRecip} envelope using a cached {@link ExpandedKemKey}.
+     */
+    public byte[] openExpanded(
+            ExpandedKemKey recipientKey,
+            Policy policy,
+            byte[] expectedSenderVk,
+            byte[] envelope,
+            byte[] aad) {
+        return nativeBindings.openExpanded(recipientKey, policy, expectedSenderVk, envelope, aad);
+    }
+
+    /**
+     * Opens and authenticates a {@code 0x01 SingleRecip} envelope using a cached {@link ExpandedKemKey}
+     * without specifying an expected sender verifying key.
+     */
+    public byte[] openExpanded(
+            ExpandedKemKey recipientKey,
+            Policy policy,
+            byte[] envelope,
+            byte[] aad) {
+        return openExpanded(recipientKey, policy, null, envelope, aad);
+    }
+
+    /**
+     * Opens and authenticates a {@code 0x02 MultiRecip} broadcast envelope using a cached {@link ExpandedKemKey}.
+     */
+    public byte[] multiOpenExpanded(
+            ExpandedKemKey recipientKey,
+            Policy policy,
+            byte[] expectedSenderVk,
+            byte[] envelope,
+            byte[] aad) {
+        return nativeBindings.multiOpenExpanded(recipientKey, policy, expectedSenderVk, envelope, aad);
+    }
+
+    /**
+     * Opens and authenticates a {@code 0x02 MultiRecip} broadcast envelope using a cached {@link ExpandedKemKey}
+     * without specifying an expected sender verifying key.
+     */
+    public byte[] multiOpenExpanded(
+            ExpandedKemKey recipientKey,
+            Policy policy,
+            byte[] envelope,
+            byte[] aad) {
+        return multiOpenExpanded(recipientKey, policy, null, envelope, aad);
+    }
+
+    /**
+     * Initializes a stateful {@code 0x04 StreamChunk} opener backed by a cached {@link ExpandedKemKey}.
+     *
+     * <p>The native opener retains an internal reference-counted handle, so {@code recipientKey}
+     * may safely be closed immediately after this call returns (even before opening chunk 0).
+     */
+    public StreamOpener streamOpenerNewExpanded(ExpandedKemKey recipientKey, Policy policy, byte[] aad) {
+        return nativeBindings.streamOpenerNewExpanded(recipientKey, policy, aad);
+    }
+
+    /**
+     * Seals a signed ({@code StE}) {@code 0x01 SingleRecip} envelope using a cached {@link PreparedSigKey}.
+     */
+    public byte[] sealPrepared(
+            PreparedSigKey senderKey,
+            Policy policy,
+            byte[] recipientEk,
+            byte[] plaintext,
+            byte[] aad) {
+        return nativeBindings.sealPrepared(senderKey, policy, recipientEk, plaintext, aad);
+    }
+
+    /**
+     * Seals a signed ({@code StE}) {@code 0x02 MultiRecip} broadcast envelope using a cached {@link PreparedSigKey}.
+     */
+    public byte[] multiSealPrepared(
+            PreparedSigKey senderKey,
+            Policy policy,
+            List<byte[]> recipientEks,
+            RecipientMode mode,
+            byte[] plaintext,
+            byte[] aad) {
+        return nativeBindings.multiSealPrepared(senderKey, policy, recipientEks, mode, plaintext, aad);
+    }
+
+    /**
+     * Creates a {@code 0x03 Signed} attached ({@code detached == false}) or detached
+     * ({@code detached == true}) signed envelope using a cached {@link PreparedSigKey}.
+     */
+    public byte[] signPrepared(
+            PreparedSigKey senderKey,
+            Policy policy,
+            byte[] message,
+            byte[] aad,
+            boolean detached) {
+        return nativeBindings.signPrepared(senderKey, policy, message, aad, detached);
+    }
+
+    /**
+     * Opens up to {@code 65,536} {@code 0x01 SingleRecip} envelopes in a single multi-core FFI
+     * crossing using a cached {@link ExpandedKemKey}.
+     *
+     * <p>Throws {@link CtaiException} on global parameter or key-parsing errors; per-envelope
+     * authentication/policy outcomes are returned in each {@link BatchOpenResult}.
+     *
+     * @param expectedSenderVk optional expected sender verifying key (pass {@code null} when not verifying a sender)
+     * @param envelopes        list of {@code 0x01} wire envelopes to open
+     * @param aads             optional list of per-envelope AADs (pass {@code null} for empty AAD on all items;
+     *                         when non-null, must match {@code envelopes.size()} and elements may be {@code null})
+     */
+    public List<BatchOpenResult> openBatchExpanded(
+            ExpandedKemKey recipientKey,
+            Policy policy,
+            byte[] expectedSenderVk,
+            List<byte[]> envelopes,
+            List<byte[]> aads) {
+        return nativeBindings.openBatchExpanded(recipientKey, policy, expectedSenderVk, envelopes, aads);
+    }
+
+    /**
+     * Opens up to {@code 65,536} {@code 0x01 SingleRecip} envelopes using a cached {@link ExpandedKemKey}
+     * without specifying an expected sender verifying key.
+     */
+    public List<BatchOpenResult> openBatchExpanded(
+            ExpandedKemKey recipientKey,
+            Policy policy,
+            List<byte[]> envelopes,
+            List<byte[]> aads) {
+        return openBatchExpanded(recipientKey, policy, null, envelopes, aads);
+    }
+
+    /**
+     * Verifies up to {@code 65,536} {@code 0x03 Signed} envelopes in a single multi-core FFI
+     * crossing, parsing {@code senderVk} once and returning per-envelope C ABI status codes.
+     *
+     * <p>Throws {@link CtaiException} on global parameter or verifying-key errors; per-envelope
+     * verification outcomes ({@link CtaiException#OK} or negative status codes) are returned in the
+     * resulting {@code int[]}.
+     *
+     * @param detachedMessages optional list of detached messages matching {@code envelopes.size()}
+     *                         (pass {@code null} when all envelopes are attached; individual elements
+     *                         may be {@code null} for attached items or {@code new byte[0]} for 0-byte detached messages)
+     * @param aads             optional list of per-envelope AADs (pass {@code null} for empty AAD on all items)
+     */
+    public int[] verifyBatch(
+            Suite suite,
+            Policy policy,
+            byte[] senderVk,
+            List<byte[]> envelopes,
+            List<byte[]> detachedMessages,
+            List<byte[]> aads) {
+        return nativeBindings.verifyBatch(suite, policy, senderVk, envelopes, detachedMessages, aads);
+    }
+
+    /**
+     * Verifies up to {@code 65,536} attached {@code 0x03 Signed} envelopes in a single multi-core
+     * FFI crossing, returning per-envelope C ABI status codes.
+     */
+    public int[] verifyBatch(
+            Suite suite,
+            Policy policy,
+            byte[] senderVk,
+            List<byte[]> envelopes,
+            List<byte[]> aads) {
+        return verifyBatch(suite, policy, senderVk, envelopes, null, aads);
+    }
+
     private static Path extractBundledLibrary() {
         String libName = mapNativeLibraryName();
         String resourcePath = nativeResourcePath(libName);

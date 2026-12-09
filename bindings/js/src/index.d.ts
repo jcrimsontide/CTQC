@@ -6,6 +6,9 @@ export declare const Suite: Readonly<{
   readonly SOVEREIGN_MAX_HQC: 0x0101;
   readonly SOVEREIGN_MAX_FRODO: 0x0102;
   readonly SOVEREIGN_BALANCED: 0x0103;
+  readonly SOVEREIGN_TURBO_MRAE: 0x0112;
+  readonly SOVEREIGN_TURBO_SW_MRAE: 0x0113;
+  readonly SOVEREIGN_STREAM_AEGIS: 0x0114;
   readonly INTEROP_XWING: 0x0201;
   readonly CNSA2_STRICT: 0x0301;
   readonly DEFAULT: 0x0102;
@@ -20,6 +23,7 @@ export declare const Policy: Readonly<{
   readonly INTEROP_XWING: 2;
   readonly CNSA2_STRICT_OPT_IN: 3;
   readonly SOVEREIGN_BALANCED_NON_MRAE: 4;
+  readonly SOVEREIGN_STREAM_HFT: 5;
 }>;
 
 export type PolicyPreset = (typeof Policy)[keyof typeof Policy];
@@ -38,6 +42,8 @@ export declare const EnvelopeType: Readonly<{
   readonly MULTI_RECIP: 0x02;
   readonly SIGNED: 0x03;
   readonly STREAM_CHUNK: 0x04;
+  readonly SESSION_CHANNEL: 0x05;
+  readonly MERKLE_BATCH_SIGNED: 0x07;
 }>;
 
 export type EnvelopeTypeCode = (typeof EnvelopeType)[keyof typeof EnvelopeType];
@@ -63,6 +69,7 @@ export declare const Status: Readonly<{
   readonly NULL_POINTER: -9;
   readonly INVALID_ARGUMENT: -10;
   readonly INTERNAL_PANIC: -11;
+  readonly BUFFER_TOO_SMALL: -12;
 }>;
 
 export type StatusCode = (typeof Status)[keyof typeof Status];
@@ -167,6 +174,72 @@ export interface StreamOpenerOptions extends PolicyOptions {
   requireSenderSignature?: boolean;
 }
 
+export interface ExpandKemKeyOptions {
+  seed: Uint8Array;
+  suite?: SuiteId;
+  epoch?: number;
+  /** Pre-expands and caches public `FrodoKEM-1344` Matrix A (`3.45 MiB`) on `0x0102`, `0x0112`, `0x0113`, and `0x0114`. */
+  cacheMatrixA?: boolean;
+}
+
+export interface PrepareSigKeyOptions {
+  seed: Uint8Array;
+  suite?: SuiteId;
+  epoch?: number;
+}
+
+export interface OpenExpandedOptions {
+  recipientKey: ExpandedKemKey;
+  policy?: PolicyPreset;
+  minEpoch?: number;
+  envelope: Uint8Array;
+  aad?: ByteInput | null;
+  expectedSenderVk?: Uint8Array | null;
+  requireSenderSignature?: boolean;
+}
+
+export interface MultiOpenExpandedOptions extends OpenExpandedOptions {}
+
+export interface StreamOpenerExpandedOptions {
+  recipientKey: ExpandedKemKey;
+  policy?: PolicyPreset;
+  minEpoch?: number;
+  aad?: ByteInput | null;
+  /** Must be `false` or omitted (`0x04 StreamChunk` has no sender signature; `true` fails closed with `POLICY_VIOLATION`). */
+  requireSenderSignature?: boolean;
+}
+
+export interface SealPreparedOptions {
+  senderKey: PreparedSigKey;
+  policy?: PolicyPreset;
+  minEpoch?: number;
+  requireSenderSignature?: boolean;
+  recipientEk: Uint8Array;
+  plaintext: ByteInput;
+  aad?: ByteInput | null;
+}
+
+export interface MultiSealPreparedOptions {
+  senderKey: PreparedSigKey;
+  policy?: PolicyPreset;
+  minEpoch?: number;
+  requireSenderSignature?: boolean;
+  recipientEks: ReadonlyArray<Uint8Array>;
+  mode?: RecipientModeValue;
+  plaintext: ByteInput;
+  aad?: ByteInput | null;
+}
+
+export interface SignPreparedOptions {
+  senderKey: PreparedSigKey;
+  policy?: PolicyPreset;
+  minEpoch?: number;
+  requireSenderSignature?: boolean;
+  message: ByteInput;
+  aad?: ByteInput | null;
+  detached?: boolean;
+}
+
 export interface HeaderInfo {
   suite: SuiteId;
   envelopeType: EnvelopeTypeCode;
@@ -206,18 +279,50 @@ export type StreamOpener = {
   close(): void;
 } & MaybeDisposable;
 
+/**
+ * Reusable cached expanded KEM decapsulation key handle.
+ *
+ * Also implements `[Symbol.dispose]()` (or `Symbol.for('Symbol.dispose')` fallback)
+ * at runtime for Explicit Resource Management (`using`).
+ */
+export type ExpandedKemKey = {
+  readonly suite: SuiteId;
+  readonly epoch: number;
+  close(): void;
+} & MaybeDisposable;
+
+/**
+ * Reusable cached prepared composite signing key handle.
+ *
+ * Also implements `[Symbol.dispose]()` (or `Symbol.for('Symbol.dispose')` fallback)
+ * at runtime for Explicit Resource Management (`using`).
+ */
+export type PreparedSigKey = {
+  readonly suite: SuiteId;
+  readonly epoch: number;
+  close(): void;
+} & MaybeDisposable;
+
 export interface CtaiClient {
   readonly version: string;
   kemKeygen(options?: KeygenOptions): KemKeypair;
   sigKeygen(options?: KeygenOptions): SigKeypair;
+  expandKemKey(options: ExpandKemKeyOptions): ExpandedKemKey;
+  prepareSigKey(options: PrepareSigKeyOptions): PreparedSigKey;
   seal(options: SealOptions): Uint8Array;
+  sealPrepared(options: SealPreparedOptions): Uint8Array;
   open(options: OpenOptions): Uint8Array;
+  openExpanded(options: OpenExpandedOptions): Uint8Array;
   multiSeal(options: MultiSealOptions): Uint8Array;
+  multiSealPrepared(options: MultiSealPreparedOptions): Uint8Array;
   multiOpen(options: MultiOpenOptions): Uint8Array;
+  multiOpenExpanded(options: MultiOpenExpandedOptions): Uint8Array;
   sign(options: SignOptions): Uint8Array;
+  signPrepared(options: SignPreparedOptions): Uint8Array;
   verify(options: VerifyOptions): Uint8Array;
   createStreamSealer(options: StreamSealerOptions): StreamSealer;
   createStreamOpener(options: StreamOpenerOptions): StreamOpener;
+  streamOpenerNewExpanded(options: StreamOpenerExpandedOptions): StreamOpener;
   inspectHeader(envelope: Uint8Array): HeaderInfo;
 }
 
