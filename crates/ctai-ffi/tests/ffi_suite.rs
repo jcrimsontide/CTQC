@@ -21,7 +21,7 @@ use ctai_ffi::{
     CTAI_SUITE_SOVEREIGN_STREAM_AEGIS, CTAI_SUITE_SOVEREIGN_TURBO_MRAE,
     CTAI_SUITE_SOVEREIGN_TURBO_SW_MRAE, CtaiBuffer, CtaiByteSlice, CtaiExpandedKemKey,
     CtaiHeaderInfo, CtaiPolicy, CtaiPreparedSigKey, CtaiStreamOpener, CtaiStreamSealer,
-    ctai_buffer_free, ctai_inspect_header, ctai_kem_key_expand,
+    MAX_BATCH_AGGREGATE_BYTES, ctai_buffer_free, ctai_inspect_header, ctai_kem_key_expand,
     ctai_kem_key_expand_cached_matrix_a, ctai_kem_key_free, ctai_kem_keygen, ctai_multi_open,
     ctai_multi_open_expanded, ctai_multi_seal, ctai_multi_seal_prepared, ctai_open,
     ctai_open_batch_expanded, ctai_open_expanded, ctai_seal, ctai_seal_prepared, ctai_sig_key_free,
@@ -3502,5 +3502,802 @@ fn turbo_mrae_and_stream_aegis_suites_policy_cached_keys_streaming_and_batch() {
             ctai_kem_key_free(exp_kem);
             ctai_sig_key_free(prep_sig);
         }
+    }
+}
+
+#[test]
+fn open_batch_rejects_overlapping_outputs_and_inputs_without_corrupting_buffers() {
+    let suite = CTAI_SUITE_INTEROP_XWING;
+    let pol_sig = policy(CTAI_POLICY_INTEROP_XWING, 1, 1);
+
+    let mut kem_sk = [0u8; CTAI_SEED_BYTES];
+    let mut kem_ek = OwnedBuf::new();
+    assert_eq!(
+        unsafe { ctai_kem_keygen(suite, 1, kem_sk.as_mut_ptr(), &mut kem_ek.0) },
+        CTAI_OK
+    );
+    let mut exp_kem: *mut CtaiExpandedKemKey = ptr::null_mut();
+    assert_eq!(
+        unsafe { ctai_kem_key_expand(suite, kem_sk.as_ptr(), 1, &mut exp_kem) },
+        CTAI_OK
+    );
+
+    let mut sig_sk = [0u8; CTAI_SEED_BYTES];
+    let mut sig_vk = OwnedBuf::new();
+    assert_eq!(
+        unsafe { ctai_sig_keygen(suite, 1, sig_sk.as_mut_ptr(), &mut sig_vk.0) },
+        CTAI_OK
+    );
+
+    let msg = b"batch-disjoint-payload";
+    let aad = b"batch-disjoint-aad";
+    let mut env = OwnedBuf::new();
+    assert_eq!(
+        unsafe {
+            ctai_seal(
+                suite,
+                &pol_sig,
+                kem_ek.0.ptr,
+                kem_ek.0.len,
+                sig_sk.as_ptr(),
+                1,
+                msg.as_ptr(),
+                msg.len(),
+                aad.as_ptr(),
+                aad.len(),
+                &mut env.0,
+            )
+        },
+        CTAI_OK
+    );
+
+    let env_slices = [env.as_byte_slice()];
+    let aad_slices = [CtaiByteSlice {
+        ptr: aad.as_ptr(),
+        len: aad.len(),
+    }];
+
+    // 1. out_plaintexts overlaps out_statuses (both start and interior)
+    let mut shared_out = [0xA5A5_A5A5_A5A5_A5A5usize; 16];
+    let shared_out_snap = shared_out;
+    assert_eq!(
+        unsafe {
+            ctai_open_batch_expanded(
+                exp_kem,
+                &pol_sig,
+                sig_vk.0.ptr,
+                sig_vk.0.len,
+                env_slices.as_ptr(),
+                aad_slices.as_ptr(),
+                1,
+                shared_out.as_mut_ptr().cast::<CtaiBuffer>(),
+                shared_out.as_mut_ptr().cast::<i32>(),
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(shared_out, shared_out_snap);
+
+    assert_eq!(
+        unsafe {
+            ctai_open_batch_expanded(
+                exp_kem,
+                &pol_sig,
+                sig_vk.0.ptr,
+                sig_vk.0.len,
+                env_slices.as_ptr(),
+                aad_slices.as_ptr(),
+                1,
+                shared_out.as_mut_ptr().cast::<CtaiBuffer>(),
+                shared_out.as_mut_ptr().cast::<i32>().add(1),
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(shared_out, shared_out_snap);
+
+    // 2. out_statuses overlaps envelopes descriptor array
+    let mut env_desc_buf = [env.as_byte_slice(); 2];
+    let mut out_pts = [CtaiBuffer::empty(), CtaiBuffer::empty()];
+    assert_eq!(
+        unsafe {
+            ctai_open_batch_expanded(
+                exp_kem,
+                &pol_sig,
+                sig_vk.0.ptr,
+                sig_vk.0.len,
+                env_desc_buf.as_ptr(),
+                ptr::null(),
+                2,
+                out_pts.as_mut_ptr(),
+                env_desc_buf.as_mut_ptr().cast::<i32>(),
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(
+        env_desc_buf.first().map(|s| (s.ptr, s.len)),
+        Some((env.0.ptr.cast_const(), env.0.len))
+    );
+
+    // 3. out_plaintexts overlaps envelopes descriptor array
+    let mut out_sts = [-77i32; 2];
+    assert_eq!(
+        unsafe {
+            ctai_open_batch_expanded(
+                exp_kem,
+                &pol_sig,
+                sig_vk.0.ptr,
+                sig_vk.0.len,
+                env_desc_buf.as_ptr(),
+                ptr::null(),
+                2,
+                env_desc_buf.as_mut_ptr().cast::<CtaiBuffer>(),
+                out_sts.as_mut_ptr(),
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(out_sts, [-77i32; 2]);
+    assert_eq!(
+        env_desc_buf.first().map(|s| (s.ptr, s.len)),
+        Some((env.0.ptr.cast_const(), env.0.len))
+    );
+
+    // 4. out_statuses overlaps aads_opt descriptor array
+    let mut aad_desc_buf = aad_slices;
+    assert_eq!(
+        unsafe {
+            ctai_open_batch_expanded(
+                exp_kem,
+                &pol_sig,
+                sig_vk.0.ptr,
+                sig_vk.0.len,
+                env_slices.as_ptr(),
+                aad_desc_buf.as_ptr(),
+                1,
+                out_pts.as_mut_ptr(),
+                aad_desc_buf.as_mut_ptr().cast::<i32>(),
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(
+        aad_desc_buf.first().map(|s| (s.ptr, s.len)),
+        Some((aad.as_ptr(), aad.len()))
+    );
+
+    // 5. out_plaintexts overlaps an individual envelope's data bytes
+    let env_words = env.0.len.div_ceil(size_of::<usize>()) + 8;
+    let mut aligned_env = vec![0usize; env_words];
+    let aligned_env_bytes = aligned_env.as_mut_ptr().cast::<u8>();
+    unsafe {
+        ptr::copy_nonoverlapping(env.0.ptr, aligned_env_bytes, env.0.len);
+    }
+    let aligned_env_snap = aligned_env.clone();
+    let item_env_slices = [CtaiByteSlice {
+        ptr: aligned_env_bytes,
+        len: env.0.len,
+    }];
+    assert_eq!(
+        unsafe {
+            ctai_open_batch_expanded(
+                exp_kem,
+                &pol_sig,
+                sig_vk.0.ptr,
+                sig_vk.0.len,
+                item_env_slices.as_ptr(),
+                aad_slices.as_ptr(),
+                1,
+                aligned_env.as_mut_ptr().add(1).cast::<CtaiBuffer>(),
+                out_sts.as_mut_ptr(),
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(aligned_env, aligned_env_snap);
+    assert_eq!(out_sts, [-77i32; 2]);
+
+    // 6. out_statuses overlaps an individual AAD's data bytes
+    let mut aligned_aad = [0x3333_3333_3333_3333usize; 8];
+    let aligned_aad_snap = aligned_aad;
+    let item_aad_slices = [CtaiByteSlice {
+        ptr: aligned_aad.as_ptr().cast::<u8>(),
+        len: size_of_val(&aligned_aad),
+    }];
+    assert_eq!(
+        unsafe {
+            ctai_open_batch_expanded(
+                exp_kem,
+                &pol_sig,
+                sig_vk.0.ptr,
+                sig_vk.0.len,
+                env_slices.as_ptr(),
+                item_aad_slices.as_ptr(),
+                1,
+                out_pts.as_mut_ptr(),
+                aligned_aad.as_mut_ptr().cast::<i32>(),
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(aligned_aad, aligned_aad_snap);
+
+    // 7. out_statuses overlaps expected_sender_vk_opt bytes
+    let vk_words = sig_vk.0.len.div_ceil(size_of::<usize>()) + 4;
+    let mut aligned_vk = vec![0usize; vk_words];
+    unsafe {
+        ptr::copy_nonoverlapping(
+            sig_vk.0.ptr,
+            aligned_vk.as_mut_ptr().cast::<u8>(),
+            sig_vk.0.len,
+        );
+    }
+    let aligned_vk_snap = aligned_vk.clone();
+    assert_eq!(
+        unsafe {
+            ctai_open_batch_expanded(
+                exp_kem,
+                &pol_sig,
+                aligned_vk.as_ptr().cast::<u8>(),
+                sig_vk.0.len,
+                env_slices.as_ptr(),
+                aad_slices.as_ptr(),
+                1,
+                out_pts.as_mut_ptr(),
+                aligned_vk.as_mut_ptr().cast::<i32>(),
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(aligned_vk, aligned_vk_snap);
+
+    // 8. out_statuses overlaps policy struct
+    let mut local_pol = pol_sig;
+    assert_eq!(
+        unsafe {
+            ctai_open_batch_expanded(
+                exp_kem,
+                &local_pol,
+                sig_vk.0.ptr,
+                sig_vk.0.len,
+                env_slices.as_ptr(),
+                aad_slices.as_ptr(),
+                1,
+                out_pts.as_mut_ptr(),
+                ptr::addr_of_mut!(local_pol).cast::<i32>(),
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(local_pol, pol_sig);
+
+    // 9. out_statuses overlaps recipient_key handle
+    assert_eq!(
+        unsafe {
+            ctai_open_batch_expanded(
+                exp_kem,
+                &pol_sig,
+                sig_vk.0.ptr,
+                sig_vk.0.len,
+                env_slices.as_ptr(),
+                aad_slices.as_ptr(),
+                1,
+                out_pts.as_mut_ptr(),
+                exp_kem.cast::<i32>(),
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+
+    // 10. Address-space wraparound pointers rejected cleanly without dereference or output writes
+    let wrap_buf = usize::MAX as *mut CtaiBuffer;
+    let wrap_st = usize::MAX as *mut i32;
+    let wrap_desc = usize::MAX as *const CtaiByteSlice;
+    let wrap_item = [CtaiByteSlice {
+        ptr: usize::MAX as *const u8,
+        len: 2,
+    }];
+    let mut untouched_sts = [-77i32; 1];
+    assert_eq!(
+        unsafe {
+            ctai_open_batch_expanded(
+                exp_kem,
+                &pol_sig,
+                sig_vk.0.ptr,
+                sig_vk.0.len,
+                env_slices.as_ptr(),
+                aad_slices.as_ptr(),
+                1,
+                wrap_buf,
+                untouched_sts.as_mut_ptr(),
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(untouched_sts, [-77i32]);
+    assert_eq!(
+        unsafe {
+            ctai_open_batch_expanded(
+                exp_kem,
+                &pol_sig,
+                sig_vk.0.ptr,
+                sig_vk.0.len,
+                env_slices.as_ptr(),
+                aad_slices.as_ptr(),
+                1,
+                out_pts.as_mut_ptr(),
+                wrap_st,
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(
+        unsafe {
+            ctai_open_batch_expanded(
+                exp_kem,
+                &pol_sig,
+                sig_vk.0.ptr,
+                sig_vk.0.len,
+                wrap_desc,
+                aad_slices.as_ptr(),
+                1,
+                out_pts.as_mut_ptr(),
+                untouched_sts.as_mut_ptr(),
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(untouched_sts, [-77i32]);
+    assert_eq!(
+        unsafe {
+            ctai_open_batch_expanded(
+                exp_kem,
+                &pol_sig,
+                sig_vk.0.ptr,
+                sig_vk.0.len,
+                wrap_item.as_ptr(),
+                aad_slices.as_ptr(),
+                1,
+                out_pts.as_mut_ptr(),
+                untouched_sts.as_mut_ptr(),
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(untouched_sts, [-77i32]);
+
+    // 11. Disjoint call still succeeds cleanly afterwards
+    let mut valid_pt = [CtaiBuffer::empty()];
+    let mut valid_st = [-99i32];
+    assert_eq!(
+        unsafe {
+            ctai_open_batch_expanded(
+                exp_kem,
+                &pol_sig,
+                sig_vk.0.ptr,
+                sig_vk.0.len,
+                env_slices.as_ptr(),
+                aad_slices.as_ptr(),
+                1,
+                valid_pt.as_mut_ptr(),
+                valid_st.as_mut_ptr(),
+            )
+        },
+        CTAI_OK
+    );
+    assert_eq!(valid_st, [CTAI_OK]);
+    let [buf0] = valid_pt;
+    let owned_pt = OwnedBuf(buf0);
+    assert_eq!(owned_pt.as_slice(), msg);
+
+    unsafe {
+        ctai_kem_key_free(exp_kem);
+    }
+}
+
+#[test]
+fn verify_batch_rejects_overlapping_outputs_and_inputs_without_corrupting_buffers() {
+    let suite = CTAI_SUITE_INTEROP_XWING;
+    let pol = policy(CTAI_POLICY_INTEROP_XWING, 1, 0);
+
+    let mut sig_sk = [0u8; CTAI_SEED_BYTES];
+    let mut sig_vk = OwnedBuf::new();
+    assert_eq!(
+        unsafe { ctai_sig_keygen(suite, 1, sig_sk.as_mut_ptr(), &mut sig_vk.0) },
+        CTAI_OK
+    );
+
+    let msg = b"detached-batch-disjoint-msg";
+    let aad = b"detached-batch-disjoint-aad";
+    let mut det_env = OwnedBuf::new();
+    assert_eq!(
+        unsafe {
+            ctai_sign(
+                suite,
+                &pol,
+                sig_sk.as_ptr(),
+                1,
+                msg.as_ptr(),
+                msg.len(),
+                aad.as_ptr(),
+                aad.len(),
+                1,
+                &mut det_env.0,
+            )
+        },
+        CTAI_OK
+    );
+
+    let env_slices = [det_env.as_byte_slice()];
+    let det_slices = [CtaiByteSlice {
+        ptr: msg.as_ptr(),
+        len: msg.len(),
+    }];
+    let aad_slices = [CtaiByteSlice {
+        ptr: aad.as_ptr(),
+        len: aad.len(),
+    }];
+
+    // 1. out_statuses overlaps envelopes descriptor array
+    let mut env_desc = env_slices;
+    assert_eq!(
+        unsafe {
+            ctai_verify_batch(
+                suite,
+                &pol,
+                sig_vk.0.ptr,
+                sig_vk.0.len,
+                env_desc.as_ptr(),
+                det_slices.as_ptr(),
+                aad_slices.as_ptr(),
+                1,
+                env_desc.as_mut_ptr().cast::<i32>(),
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(
+        env_desc.first().map(|s| (s.ptr, s.len)),
+        Some((det_env.0.ptr.cast_const(), det_env.0.len))
+    );
+
+    // 2. out_statuses overlaps aads_opt descriptor array
+    let mut aad_desc = aad_slices;
+    assert_eq!(
+        unsafe {
+            ctai_verify_batch(
+                suite,
+                &pol,
+                sig_vk.0.ptr,
+                sig_vk.0.len,
+                env_slices.as_ptr(),
+                det_slices.as_ptr(),
+                aad_desc.as_ptr(),
+                1,
+                aad_desc.as_mut_ptr().cast::<i32>(),
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(
+        aad_desc.first().map(|s| (s.ptr, s.len)),
+        Some((aad.as_ptr(), aad.len()))
+    );
+
+    // 3. out_statuses overlaps detached_msgs_opt descriptor array
+    let mut det_desc = det_slices;
+    assert_eq!(
+        unsafe {
+            ctai_verify_batch(
+                suite,
+                &pol,
+                sig_vk.0.ptr,
+                sig_vk.0.len,
+                env_slices.as_ptr(),
+                det_desc.as_ptr(),
+                aad_slices.as_ptr(),
+                1,
+                det_desc.as_mut_ptr().cast::<i32>(),
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(
+        det_desc.first().map(|s| (s.ptr, s.len)),
+        Some((msg.as_ptr(), msg.len()))
+    );
+
+    // 4. out_statuses overlaps sender_vk bytes
+    let vk_words = sig_vk.0.len.div_ceil(size_of::<usize>()) + 4;
+    let mut aligned_vk = vec![0usize; vk_words];
+    unsafe {
+        ptr::copy_nonoverlapping(
+            sig_vk.0.ptr,
+            aligned_vk.as_mut_ptr().cast::<u8>(),
+            sig_vk.0.len,
+        );
+    }
+    let aligned_vk_snap = aligned_vk.clone();
+    assert_eq!(
+        unsafe {
+            ctai_verify_batch(
+                suite,
+                &pol,
+                aligned_vk.as_ptr().cast::<u8>(),
+                sig_vk.0.len,
+                env_slices.as_ptr(),
+                det_slices.as_ptr(),
+                aad_slices.as_ptr(),
+                1,
+                aligned_vk.as_mut_ptr().cast::<i32>(),
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(aligned_vk, aligned_vk_snap);
+
+    // 5. out_statuses overlaps policy struct
+    let mut local_pol = pol;
+    assert_eq!(
+        unsafe {
+            ctai_verify_batch(
+                suite,
+                &local_pol,
+                sig_vk.0.ptr,
+                sig_vk.0.len,
+                env_slices.as_ptr(),
+                det_slices.as_ptr(),
+                aad_slices.as_ptr(),
+                1,
+                ptr::addr_of_mut!(local_pol).cast::<i32>(),
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(local_pol, pol);
+
+    // 6. out_statuses overlaps individual detached message bytes and individual envelope bytes
+    let mut aligned_msg = [0x4444_4444_4444_4444usize; 8];
+    let aligned_msg_snap = aligned_msg;
+    let item_det_slices = [CtaiByteSlice {
+        ptr: aligned_msg.as_ptr().cast::<u8>(),
+        len: size_of_val(&aligned_msg),
+    }];
+    assert_eq!(
+        unsafe {
+            ctai_verify_batch(
+                suite,
+                &pol,
+                sig_vk.0.ptr,
+                sig_vk.0.len,
+                env_slices.as_ptr(),
+                item_det_slices.as_ptr(),
+                aad_slices.as_ptr(),
+                1,
+                aligned_msg.as_mut_ptr().cast::<i32>(),
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(aligned_msg, aligned_msg_snap);
+
+    let env_words = det_env.0.len.div_ceil(size_of::<usize>()) + 4;
+    let mut aligned_env = vec![0usize; env_words];
+    unsafe {
+        ptr::copy_nonoverlapping(
+            det_env.0.ptr,
+            aligned_env.as_mut_ptr().cast::<u8>(),
+            det_env.0.len,
+        );
+    }
+    let aligned_env_snap = aligned_env.clone();
+    let item_env_slices = [CtaiByteSlice {
+        ptr: aligned_env.as_ptr().cast::<u8>(),
+        len: det_env.0.len,
+    }];
+    assert_eq!(
+        unsafe {
+            ctai_verify_batch(
+                suite,
+                &pol,
+                sig_vk.0.ptr,
+                sig_vk.0.len,
+                item_env_slices.as_ptr(),
+                det_slices.as_ptr(),
+                aad_slices.as_ptr(),
+                1,
+                aligned_env.as_mut_ptr().cast::<i32>(),
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(aligned_env, aligned_env_snap);
+
+    // 7. Address-space wraparound pointers rejected cleanly without dereference or output writes
+    let wrap_st = usize::MAX as *mut i32;
+    let wrap_desc = usize::MAX as *const CtaiByteSlice;
+    let wrap_item = [CtaiByteSlice {
+        ptr: usize::MAX as *const u8,
+        len: 2,
+    }];
+    let mut untouched_st = [-77i32; 1];
+    assert_eq!(
+        unsafe {
+            ctai_verify_batch(
+                suite,
+                &pol,
+                sig_vk.0.ptr,
+                sig_vk.0.len,
+                env_slices.as_ptr(),
+                det_slices.as_ptr(),
+                aad_slices.as_ptr(),
+                1,
+                wrap_st,
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(
+        unsafe {
+            ctai_verify_batch(
+                suite,
+                &pol,
+                sig_vk.0.ptr,
+                sig_vk.0.len,
+                wrap_desc,
+                det_slices.as_ptr(),
+                aad_slices.as_ptr(),
+                1,
+                untouched_st.as_mut_ptr(),
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(untouched_st, [-77i32]);
+    assert_eq!(
+        unsafe {
+            ctai_verify_batch(
+                suite,
+                &pol,
+                sig_vk.0.ptr,
+                sig_vk.0.len,
+                env_slices.as_ptr(),
+                wrap_item.as_ptr(),
+                aad_slices.as_ptr(),
+                1,
+                untouched_st.as_mut_ptr(),
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(untouched_st, [-77i32]);
+
+    // 8. Disjoint call still succeeds cleanly afterwards
+    let mut valid_st = [-99i32];
+    assert_eq!(
+        unsafe {
+            ctai_verify_batch(
+                suite,
+                &pol,
+                sig_vk.0.ptr,
+                sig_vk.0.len,
+                env_slices.as_ptr(),
+                det_slices.as_ptr(),
+                aad_slices.as_ptr(),
+                1,
+                valid_st.as_mut_ptr(),
+            )
+        },
+        CTAI_OK
+    );
+    assert_eq!(valid_st, [CTAI_OK]);
+}
+
+#[test]
+fn batch_rejects_aggregate_byte_amplification_above_cap() {
+    let suite = CTAI_SUITE_INTEROP_XWING;
+    let pol = policy(CTAI_POLICY_INTEROP_XWING, 1, 0);
+
+    let mut kem_sk = [0u8; CTAI_SEED_BYTES];
+    let mut kem_ek = OwnedBuf::new();
+    assert_eq!(
+        unsafe { ctai_kem_keygen(suite, 1, kem_sk.as_mut_ptr(), &mut kem_ek.0) },
+        CTAI_OK
+    );
+    let mut exp_kem: *mut CtaiExpandedKemKey = ptr::null_mut();
+    assert_eq!(
+        unsafe { ctai_kem_key_expand(suite, kem_sk.as_ptr(), 1, &mut exp_kem) },
+        CTAI_OK
+    );
+    let mut sig_sk = [0u8; CTAI_SEED_BYTES];
+    let mut sig_vk = OwnedBuf::new();
+    assert_eq!(
+        unsafe { ctai_sig_keygen(suite, 1, sig_sk.as_mut_ptr(), &mut sig_vk.0) },
+        CTAI_OK
+    );
+
+    assert_eq!(MAX_BATCH_AGGREGATE_BYTES, 256 * 1024 * 1024);
+
+    // 300 descriptors referencing a single 1 MiB slice -> 300 MiB > 256 MiB aggregate cap
+    let one_mib = vec![0u8; 1024 * 1024];
+    let slice = CtaiByteSlice {
+        ptr: one_mib.as_ptr(),
+        len: one_mib.len(),
+    };
+    let count = 300usize;
+    let env_slices = vec![slice; count];
+    let mut out_pts: Vec<CtaiBuffer> = (0..count).map(|_| CtaiBuffer::empty()).collect();
+    let mut out_sts = vec![-99i32; count];
+
+    assert_eq!(
+        unsafe {
+            ctai_open_batch_expanded(
+                exp_kem,
+                &pol,
+                ptr::null(),
+                0,
+                env_slices.as_ptr(),
+                ptr::null(),
+                count,
+                out_pts.as_mut_ptr(),
+                out_sts.as_mut_ptr(),
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    for buf in &out_pts {
+        assert!(buf.ptr.is_null());
+        assert_eq!(buf.len, 0);
+    }
+    for &st in &out_sts {
+        assert_eq!(st, CTAI_ERR_INVALID_ARGUMENT);
+    }
+
+    // Verify batch also rejects > 256 MiB aggregate envelopes and detached messages
+    let mut ver_sts = vec![-99i32; count];
+    assert_eq!(
+        unsafe {
+            ctai_verify_batch(
+                suite,
+                &pol,
+                sig_vk.0.ptr,
+                sig_vk.0.len,
+                env_slices.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                count,
+                ver_sts.as_mut_ptr(),
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+
+    let small_env_slices = vec![
+        CtaiByteSlice {
+            ptr: b"short".as_ptr(),
+            len: 5,
+        };
+        count
+    ];
+    assert_eq!(
+        unsafe {
+            ctai_verify_batch(
+                suite,
+                &pol,
+                sig_vk.0.ptr,
+                sig_vk.0.len,
+                small_env_slices.as_ptr(),
+                env_slices.as_ptr(),
+                ptr::null(),
+                count,
+                ver_sts.as_mut_ptr(),
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+
+    unsafe {
+        ctai_kem_key_free(exp_kem);
     }
 }

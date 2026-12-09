@@ -1,9 +1,11 @@
 //! RFC 9861 `TurboSHAKE256`, `KangarooTwelve-256` (`KT256`), `HopMAC256`, and pre-keyed
 //! [`TurboShake256KeyedState`] (`#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`).
 //!
-//! Uses 12-round `Keccak-p[1600, 12]` with $c = 512$ bits ($r = 136$ bytes) to preserve full
-//! 256-bit quantum collision resistance and 384-bit chosen-key `CMT-4` commitment security at
-//! ~2× the throughput of 24-round `SHAKE256` / `KMAC256`.
+//! Uses RFC 9861 12-round `Keccak-p[1600, 12]` (`256`-bit security level, $c = 512$ bits,
+//! $r = 136$ bytes) — supporting 512-bit outputs (`256`-bit classical / `~170.7`-bit generic
+//! quantum BHT collision resistance) and 384-bit commitment tags (`192`-bit classical birthday /
+//! `>= 128`-bit BHT, `>= 153.6`-bit CNS generic quantum collision resistance under QROM sponge
+//! assumptions) at ~2× the throughput of 24-round `SHAKE256` / `KMAC256`.
 
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -15,7 +17,7 @@ pub const TURBOSHAKE256_RATE: usize = 136;
 /// Default RFC 9861 domain separation byte (`0x1F`).
 pub const TURBOSHAKE_DEFAULT_DOMAIN: u8 = 0x1F;
 
-/// Minimum allowed key length for keyed `TurboSHAKE256` MAC states (256-bit security floor).
+/// Minimum allowed key length for keyed `TurboSHAKE256` MAC states (256-bit key-length floor).
 pub const TURBOSHAKE256_MIN_KEY_BYTES: usize = 32;
 
 /// `KT256` tree-hashing chunk size (`8,192 B`, RFC 9861 §3.2).
@@ -28,7 +30,8 @@ fn keccak_p1600_12(lanes: &mut [u64; 25]) {
     crate::simd_accel::keccak_p1600_12(lanes);
 }
 
-/// Incremental RFC 9861 `TurboSHAKE256` sponge (`r = 136`, `c = 512`, `Keccak-p[1600, 12]`).
+/// Incremental RFC 9861 `TurboSHAKE256` sponge (12-round `Keccak-p[1600, 12]`, 256-bit security
+/// level, `c = 512`, `r = 136`).
 pub struct TurboShake256Hasher {
     lanes: [u64; 25],
     pos: usize,
@@ -218,7 +221,8 @@ fn length_encode(mut x: usize, buf: &mut [u8; 9]) -> &[u8] {
     buf.get(..n + 1).unwrap_or(&[])
 }
 
-/// Computes RFC 9861 §3.4 `KT256(message, customization, out.len())` (KangarooTwelve-256).
+/// Computes RFC 9861 §3.4 `KT256(message, customization, out.len())` (KangarooTwelve-256 over
+/// 12-round `Keccak-p[1600, 12]`, 256-bit security level, 512-bit capacity).
 ///
 /// For `|M| + |C| + |length_encode(|C|)| <= 8192`, evaluates a single `TurboSHAKE256(..., 0x07)`
 /// pass; for larger inputs, evaluates independent 8 KiB leaves (`0x0B` -> 64 B CV) in parallel

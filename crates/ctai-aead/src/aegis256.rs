@@ -9,8 +9,11 @@
 //!
 //! For CTQC `0x0114` (`CTAI-Sovereign-Stream-AEGIS`), raw `AEGIS-256` tags are NEVER exposed on
 //! the wire: [`Aegis256Ctx384Session`] transforms the 32-byte `AEGIS-256` tag through a
-//! pre-keyed RFC 9861 `TurboSHAKE256` `CTX-384` commitment (`48 B`), achieving full 384-bit
-//! chosen-key `CMT-4` security and defeating Derbez et al.'s `ToSC 2024` FROB attack.
+//! pre-keyed RFC 9861 `TurboSHAKE256` (12-round `Keccak-p[1600, 12]`, 256-bit security level,
+//! 512-bit capacity) `CTX-384` commitment (`48 B`), producing a 384-bit commitment tag
+//! (`192`-bit classical birthday / `>= 128`-bit BHT, `>= 153.6`-bit CNS generic quantum
+//! collision resistance under QROM sponge assumptions) and defeating Derbez et al.'s
+//! `ToSC 2024` FROB attack.
 
 use aes::hazmat::{Block, Block8, cipher_round_par};
 use ctai_primitives::simd_accel::{aegis256_decrypt_hw, aegis256_encrypt_hw};
@@ -25,7 +28,9 @@ pub const AEGIS256_KEY_BYTES: usize = 32;
 pub const AEGIS256_NONCE_BYTES: usize = 32;
 /// Raw `AEGIS-256` 256-bit internal tag size (`32 B`).
 pub const AEGIS256_RAW_TAG256_BYTES: usize = 32;
-/// `TurboSHAKE256 CTX-384` committing wire tag size (`48 B`, 384-bit `CMT-4`).
+/// `TurboSHAKE256 CTX-384` committing wire tag size (`48 B`, 384-bit commitment tag: `192`-bit
+/// classical birthday / `>= 128`-bit BHT, `>= 153.6`-bit CNS generic quantum collision resistance
+/// under QROM sponge assumptions).
 pub const AEGIS256_CTX384_TAG_BYTES: usize = 48;
 
 const DOM_AEGIS_CTX: &[u8] = b"CTAI-AEGIS-CTX-v1";
@@ -372,8 +377,11 @@ pub fn raw_aegis256_decrypt_in_place_256(
 /// Pre-keyed `AEGIS-256 + TurboSHAKE256 CTX-384` committing AEAD session (`ZeroizeOnDrop`).
 ///
 /// Replaces the raw 32-byte `AEGIS-256` tag with a 48-byte key-, nonce-, AAD-, and tag-bound
-/// `TurboSHAKE256` commitment (`CTX-384`), defeating Derbez et al.'s `ToSC 2024` FROB attack
-/// while retaining ~1–1.5M+ 1 KiB msgs/sec throughput.
+/// RFC 9861 `TurboSHAKE256` (12-round `Keccak-p[1600, 12]`, 256-bit security level, 512-bit
+/// capacity) `CTX-384` 384-bit commitment tag (`192`-bit classical birthday / `>= 128`-bit BHT,
+/// `>= 153.6`-bit CNS generic quantum collision resistance under QROM sponge assumptions),
+/// defeating Derbez et al.'s `ToSC 2024` FROB attack while retaining ~1–1.5M+ 1 KiB msgs/sec
+/// throughput.
 #[derive(ZeroizeOnDrop)]
 pub struct Aegis256Ctx384Session {
     key: [u8; AEGIS256_KEY_BYTES],

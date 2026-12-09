@@ -126,10 +126,10 @@ Fixes the UtC MRAE privacy break by binding **`T_base` (the message-dependent sy
    - **Chosen-Key `CMT-4` Assumption:** Modeling Keccak-f[1600] `KMAC256` ($c = 512$ bits) as an indifferentiable random sponge in the QROM (`Bellare–Hoang §7` `ePrint 2022/268` `RtC` framework), finding distinct `(K, N, A, M)` colliding on `P` requires $\ge 2^{128}$ BHT / $\ge 2^{153.6}$ CNS / $2^{192}$ classical at 384 bits ($\ge 2^{170.7}$ BHT / $\ge 2^{204.8}$ CNS at 512 bits).
 3. **Constant-Time Decrypt:** Compute `P_expected` in `Zeroizing<Vec<u8>>`, verify `ct_eq(P, P_expected)` AND base AEAD verification unconditionally via `subtle::Choice` (using `blind_tag_on_p_mismatch` on `AES-256-GCM-SIV`/`XChaCha20-Poly1305` and branchless `xchacha20_siv_open_detached_choice` on `XChaCha20-SIV`), wipe plaintext on `0`, and return `CtaiError::AuthenticationFailed`. DEK unwrapping exposes branchless `unwrap_dek_ct` returning `(Zeroizing<[u8; 32]>, Choice)`.
 4. **v0.3 High-Frequency `TurboSHAKE256` & `AEGIS-256` Suites (`0x0112`, `0x0113`, `0x0114`):**
-   - **Pre-Keyed `TurboSHAKE256` (`TurboShake256KeyedState`):** Uses RFC 9861 `TurboSHAKE256` (`Keccak-p[1600, 12]`, rate $r = 1088$ bits / `136 B`, capacity $c = 512$ bits / `64 B`, domain separation byte `0x1F`). Absorbs `u16be(|domain_label|) || domain_label || u16be(|K|) || K` (`|K| >= 32 B`) once and pads to the `136 B` rate boundary (applying one `Keccak-p[1600, 12]` permutation if `pos != 0`); denoted `TurboShake256Keyed(K, domain_label, X, L)` squeezing `L` bits with domain byte `0x1F`.
+   - **Pre-Keyed `TurboSHAKE256` (`TurboShake256KeyedState`) & `KT256` (RFC 9861):** Uses RFC 9861 `TurboSHAKE256` / `KT256` over 12-round `Keccak-p[1600, 12]` with rate $r = 1088$ bits (`136 B`), capacity $c = 512$ bits (`64 B`, 256-bit security level), and domain separation byte `0x1F`. A 512-bit (`64 B`) `KT256` / `TurboSHAKE256` / `SHA3-512` digest provides `256-bit` classical birthday / `~170.7-bit` generic quantum BHT ($2^{512/3}$) collision resistance and `256-bit` Grover preimage resistance. `TurboShake256KeyedState` absorbs `u16be(|domain_label|) || domain_label || u16be(|K|) || K` (`|K| >= 32 B`) once and pads to the `136 B` rate boundary (applying one `Keccak-p[1600, 12]` permutation if `pos != 0`); denoted `TurboShake256Keyed(K, domain_label, X, L)` squeezing `L` bits with domain byte `0x1F`.
    - **`0x0112` (`CTAI-Sovereign-Turbo-MRAE` — `12 B` nonce, `64 B` wire tag = `16 B T_base || 48 B P`, MRAE = Yes):**
      - Base AEAD: `AES-256-GCM-SIV` (`RFC 8452`) under `K_root`.
-     - Commitment `P = TurboShake256Keyed(K_root, "CTAI-AEAD-TURBO-RTC-v1", u16be(0x0112) || u16be(|N|) || N || u64be(|A_canon|) || A_canon || T_base, 384)`.
+     - Commitment `P = TurboShake256Keyed(K_root, "CTAI-AEAD-TURBO-RTC-v1", u16be(0x0112) || u16be(|N|) || N || u64be(|A_canon|) || A_canon || T_base, 384)` (`384-bit` commitment tag providing `192-bit` classical birthday / `>= 128-bit` generic quantum BHT, `>= 153.6-bit` CNS collision resistance under QROM sponge assumptions).
      - Decrypt applies `blind_tag_on_p_mismatch` unconditionally before `Aes256GcmSiv::decrypt_inout_detached` and combines `p_ok & base_ok` via `subtle::Choice`.
    - **`0x0113` (`CTAI-Sovereign-Turbo-SW-MRAE` — `24 B` nonce, `72 B` wire tag = `24 B SIV || 48 B P`, 100% SW-CT MRAE = Yes):**
      - `K_siv = TurboShake256Keyed(K_root, "CTAI-TSIV-MAC-v1", u16be(0x0113), 256)`
@@ -137,9 +137,9 @@ Fixes the UtC MRAE privacy break by binding **`T_base` (the message-dependent sy
      - `T_base = SIV = TurboShake256Keyed(K_siv, "CTAI-TSIV-TAG-v1", u16be(24) || N || u64be(|A_canon|) || A_canon || u64be(|M|) || M, 192)` (`24 B`)
      - `C = XChaCha20(K_enc, SIV) ⊕ M`
      - Commitment `P = TurboShake256Keyed(K_root, "CTAI-AEAD-TURBO-RTC-v1", u16be(0x0113) || u16be(|N|) || N || u64be(|A_canon|) || A_canon || T_base, 384)`.
-   - **`0x0114` (`CTAI-Sovereign-Stream-AEGIS` — `32 B` nonce, `48 B` `CTX-384` wire tag, Explicitly Non-MRAE; rejected by `sovereign_max`, requires `MinimumPolicy::sovereign_stream_hft`):**
+   - **`0x0114` (`CTAI-Sovereign-Stream-AEGIS` — `32 B` nonce, `48 B` `CTX-384` wire tag, Explicitly Non-MRAE; requires `MinimumPolicy::sovereign_stream_hft` with `allow_hft_stream_aegis == true`, rejected by `sovereign_max`, `sovereign_max_non_lattice`, `interop_xwing`, `cnsa2_strict_opt_in`, and balanced non-MRAE):**
      - Base AEAD: finalized `RFC 10032` `AEGIS-256` (`32 B` key `K_root`, `32 B` nonce `N`, enforcing `< 2^61` bytes per AD/message per RFC 10032 §4.1), producing internal 256-bit `raw_tag256 [32 B]` (NEVER emitted on the wire).
-     - Committing tag (`48 B`, 384-bit `CMT-4` defeating Derbez et al. `ToSC 2024` FROB):
+     - Committing tag (`48 B`, `384-bit` `CTX-384` `CMT-4` commitment tag providing `192-bit` classical birthday / `>= 128-bit` generic quantum BHT, `>= 153.6-bit` CNS collision resistance under QROM sponge assumptions, defeating Derbez et al. `ToSC 2024` FROB):
        `CTX = TurboShake256Keyed(K_root, "CTAI-AEGIS-CTX-v1", u16be(0x0114) || N[32] || u64be(|A_canon|) || A_canon || raw_tag256[32], 384)`.
      - Decrypt computes `expected_ctx`, verifies `expected_ctx.ct_eq(ctx_tag)`, wipes decrypted plaintext in place on failure, and returns `CtaiError::AuthenticationFailed`.
    - All three suites (`0x0112`–`0x0114`) support `0x01`–`0x05` and `0x07` envelopes (using `32 B` nonce and `48 B` `CTX-384` wire tag for `0x0114` in `0x01`/`0x02`/`0x04`/`0x05`) and share the unified `56 B` `XChaCha20-SIV` DEK wrap on `0x02 MultiRecip`.
@@ -191,7 +191,7 @@ Fixes the UtC MRAE privacy break by binding **`T_base` (the message-dependent sy
   - `0x03 = Signed`: signs `SHA3-512(bytes[0 .. end_of(header_ext)] || u64be(|payload|) || payload || u64be(|ext_aad|) || ext_aad)` with `msg_domain = "CTAI-SIGNED-ENV-v1"`.
 
 #### `0x05 = SessionChannel` Normative Specification (`crates/ctai-envelope/src/session.rs`)
-- **Constants & Flag Bits:** `SESSION_ID_BYTES = 8`, `SESSION_DATA_HEADER_BYTES = 40`, `MIN_SESSION_KEY_PHASE_FRAMES = 64`, `MAX_SESSION_KEY_PHASE_FRAMES = 2^20 (1,048,576)`. Allowed flags (`0x000F`): `FLAG_SESSION_KEY_PHASE (0x0001)`, `FLAG_SESSION_HANDSHAKE (0x0002)`, `FLAG_SESSION_REKEY (0x0004)`, `FLAG_SESSION_HANDSHAKE_ACK (0x0008)`. Every `0x05` message strictly requires `header_ext_len == 0` (`header_len == 16 B`) and zero trailing bytes. Handshakes reject `policy.require_sender_signature == true` (`PolicyViolation`) and enforce `header.key_epoch == responder_dk.key_epoch()`.
+- **Constants & Flag Bits:** `SESSION_ID_BYTES = 8`, `SESSION_DATA_HEADER_BYTES = 40`, `MIN_SESSION_KEY_PHASE_FRAMES = 64`, `MAX_SESSION_KEY_PHASE_FRAMES = 2^20 (1,048,576)`, `MAX_SESSION_PHASE_CATCHUP = 8`, bounded `rx_retained` window capacity = `4` prior phases/epochs. Allowed flags (`0x000F`): `FLAG_SESSION_KEY_PHASE (0x0001)`, `FLAG_SESSION_HANDSHAKE (0x0002)`, `FLAG_SESSION_REKEY (0x0004)`, `FLAG_SESSION_HANDSHAKE_ACK (0x0008)`. Every `0x05` message strictly requires `header_ext_len == 0` (`header_len == 16 B`) and zero trailing bytes. Handshakes reject `policy.require_sender_signature == true` (`PolicyViolation`) and enforce `header.key_epoch == responder_dk.key_epoch()`.
 - **2-Flight 1-RTT Handshake (`initiate` -> `accept_expanded`/`accept` -> `PendingSessionInitiator::finish`):**
   1. **Flight 1 (`client_hello`, `FLAG_SESSION_HANDSHAKE = 0x0002`):** Initiator draws `session_id[8]` and `client_nonce[32]`, encapsulates `(kem_ct, ss_master)` to `responder_ek`, writes `common_header[16] || session_id[8] || client_nonce[32] || kem_ct_len (u32be) || kem_ct`, returns non-`Clone` `PendingSessionInitiator<S>`, and binds `hello_transcript_dig = SHA3-512(client_hello_wire || u64be(|ext_aad|) || ext_aad || responder_ek.pk_bundle_digest())`.
   2. **Flight 2 (`server_finish`, `FLAG_SESSION_HANDSHAKE_ACK = 0x0008`, fixed `88 B`):** Responder draws fresh `responder_nonce[32]`, decapsulates `ss_master`, derives `(c2s_chain[64] || s2c_chain[64] || pcs_secret[64] || confirm_mac[32]) = KMAC256(K = ss_master, X = u16be(suite_id) || session_id[8] || hello_transcript_dig[64] || responder_nonce[32], L = 1792, S = "CTAI-SESS-INIT-v2")`, and emits `common_header[16] || session_id[8] || responder_nonce[32] || confirm_mac[32]`.
@@ -200,17 +200,18 @@ Fixes the UtC MRAE privacy break by binding **`T_base` (the message-dependent sy
   - Data frame layout: `common_header[16] || session_id[8] || rekey_epoch (u32be) || seq (u64be) || pt_len (u32be, <= 16 MiB) || ciphertext[pt_len] || wire_tag[S::WIRE_TAG_BYTES]` with flags in `{0x0000, FLAG_SESSION_KEY_PHASE}`.
   - Each irreversible phase ratchet step (`TrafficPhase::step_chain`, triggered automatically every `key_phase_limit` frames in `64..=2^20`) computes `(k_aead[32] || base_iv[32] || next_chain_secret[64]) = KMAC256(K = chain_secret, X = u16be(suite_id) || session_id[8] || u8(dir) || u32be(rekey_epoch) || u64be(generation), L = 1024, S = "CTAI-SESS-PHASE-v2")` with `phase_bit = (generation & 1) != 0`.
   - Per-frame nonce: `base_iv[..S::AEAD_NONCE_BYTES]` with `u64be(seq)` XORed into its trailing 8 bytes. Multi-part zero-allocation AEAD AAD: `"CTAI-SESS-AAD-v2" || hdr[40] || u64be(|ext_aad|) || ext_aad`.
-  - Inbound frames pre-check the `RFC 6479` 64-bit sliding anti-replay window before decrypting, commit `seq` ONLY after AEAD authentication succeeds, and drop/zeroize `rx_prev` immediately once `rx_replay.highest >= rx_curr_first_seq + 64`.
+  - Inbound frames pre-check the `RFC 6479` 64-bit sliding anti-replay window before decrypting, commit `seq` ONLY after AEAD authentication succeeds, support bounded authenticated forward symmetric key-phase catch-up up to `MAX_SESSION_PHASE_CATCHUP = 8` ratchets (trial-ratcheted without mutating live state until AEAD authentication succeeds, tolerating burst packet loss across key phases without unbounded DoS work), and maintain a bounded multi-phase `rx_retained` window of up to `4` prior phases/epochs (each stamped with `retire_after_seq`) that are retired and zeroized automatically once the 64-frame replay window advances past `retire_after_seq`.
 - **Authenticated Async Triple-Hedge PQ PCS Rekey (`FLAG_SESSION_REKEY = 0x0004`):**
+  - **Initiator-Owned Single-Flight Ownership:** Only the session initiator may initiate `FLAG_SESSION_REKEY` transitions (preventing concurrent dual-initiation epoch collisions), and at most one PQ PCS rekey may be in flight at any time. If a pending rekey message is dropped or abandoned before promotion, the initiator can invoke `cancel_pending_pq_rekey` to cleanly abort and zeroize the staged rekey state before initiating a fresh rekey.
   - Wire layout: `common_header[16] || session_id[8] || next_rekey_epoch (u32be, == pcs_epoch + 1) || kem_ct_len (u32be) || kem_ct || rekey_mac[32]`.
   - `pcs_auth_key[32] = KMAC256(K = pcs_secret, X = u16be(suite_id) || session_id[8] || u32be(pcs_epoch), L = 256, S = "CTAI-SESS-PCS-AUTH-v2")`.
   - `rekey_mac[32] = KMAC256(K = pcs_auth_key, X = header_bytes[16] || session_id[8] || u32be(next_rekey_epoch) || peer_pk_bundle_dig[64] || u64be(|kem_ct|) || kem_ct, L = 256, S = "CTAI-SESS-REKEY-MAC-v2")`.
   - `rekey_transcript_dig = SHA3-512(header_bytes[16] || session_id[8] || u32be(next_rekey_epoch) || peer_pk_bundle_dig[64] || u64be(|kem_ct|) || kem_ct)`.
-  - `apply_pq_rekey_expanded` validates header, policy, `key_epoch`, `session_id`, monotonic `next_rekey_epoch`, and constant-time `rekey_mac` BEFORE decapsulating or mutating live state. On commit, `(new_pcs_secret[64] || c2s_chain[64] || s2c_chain[64]) = KMAC256(K = pcs_secret, X = u16be(suite_id) || session_id[8] || u32be(next_rekey_epoch) || rekey_transcript_dig[64] || ss_rekey, L = 1536, S = "CTAI-SESS-PCS-v2")`, installing `rx_pcs_pending` atomically so in-flight prior-epoch frames remain decryptable until promoted.
+  - `apply_pq_rekey_expanded` validates header, policy, `key_epoch`, `session_id`, monotonic `next_rekey_epoch`, and constant-time `rekey_mac` BEFORE decapsulating or mutating live state. On commit, `(new_pcs_secret[64] || c2s_chain[64] || s2c_chain[64]) = KMAC256(K = pcs_secret, X = u16be(suite_id) || session_id[8] || u32be(next_rekey_epoch) || rekey_transcript_dig[64] || ss_rekey, L = 1536, S = "CTAI-SESS-PCS-v2")`, installing `rx_pcs_pending` atomically so in-flight prior-epoch frames remain decryptable via `rx_retained` until the replay window advances past `retire_after_seq`.
   - **Security Boundary:** Symmetric `rekey_mac` blocks off-path forged rekeys and provides Post-Compromise Security (PCS) healing against **passive** compromise of prior session state; defending against an **active MitM** who already possesses prior session state requires signed peer rekey authentication.
 
 #### `0x07 = MerkleBatchSigned` Normative Specification (`crates/ctai-envelope/src/merkle_batch.rs`)
-- **Constants:** `flags == 0x0000` only, `MAX_MERKLE_BATCH_ITEMS = 65,536`, `MERKLE_DIGEST_BYTES = 64` (512-bit digests for 256-bit quantum collision resistance), `MERKLE_BLIND_BYTES = 32`.
+- **Constants:** `flags == 0x0000` only, `MAX_MERKLE_BATCH_ITEMS = 65,536`, `MERKLE_DIGEST_BYTES = 64` (`512-bit` digests over 12-round `Keccak-p[1600, 12]` `TurboSHAKE256` with 512-bit capacity / 256-bit security level, providing `256-bit` classical birthday / `~170.7-bit` generic quantum BHT ($2^{512/3}$) collision resistance and `256-bit` Grover preimage resistance), `MERKLE_BLIND_BYTES = 32`.
 - **Blinded RFC 9162 Tree Construction (`TurboSHAKE256`, domain byte `0x1F`):**
   - Draw `blind_seed[32]` from `rng`; per-leaf blinding nonce `blind_i = TurboSHAKE256("CTAI-MERKLE-BLIND-v1" || blind_seed[32] || u32be(i), 0x1F, 32 B)`.
   - Leaf hash: `leaf_i = TurboSHAKE256(0x00 || blind_i[32] || u64be(|msg_i|) || msg_i, 0x1F, 64 B)`.
@@ -238,11 +239,11 @@ See [docs/tier2-audit-checklist.md](docs/tier2-audit-checklist.md) for the exact
 | **`XChaCha20-SIV`** | Owned `crates/ctai-aead/src/xchacha_siv.rs` (`KMAC256` + `chacha20::XChaCha20`) | **Tier 2 (No External Third-Party Audit Yet — Bespoke CTAI Composition)** | Upstream `chacha20` audit does not cover CTAI's custom SIV composition; Gate 4 `dudect` PASS |
 | **`FrodoKEM-1344-SHAKE`** | Owned pure-Rust `crates/ctai-primitives/src/kem/frodokem.rs` | **Tier 2 (No External Third-Party Audit Yet — Official KAT Verified)** | Byte-for-byte verified against official ISO/IEC 18033-2 Amd 2 `PQCkemKAT_43088_shake.rsp` `COUNT=0`; Gate 4 `dudect` covers seed-only, expanded uncached, and cached Matrix A (`3.45 MiB`); awaits independent audit + Gate 5 |
 | **`SLH-DSA-SHAKE-256s/f`** | Owned `crates/ctai-primitives/src/sig/slh_dsa_fast.rs` (`slh-dsa 0.2.0` dev-only KAT oracle) | **Tier 2 (No External Third-Party Audit Yet — Owned FIPS 205 Engine)** | 4-way AVX2 / 2-way NEON batched `SHAKE256`, SP 800-230 IPD §3 Top-1/Top-2 tree caching, `std::thread::scope` parallelism, mandatory verify-after-sign |
-| **`TurboSHAKE256`, `KT256`, `HopMAC256`** | Owned `crates/ctai-primitives/src/turbo_hash.rs` | **Tier 2 (No External Third-Party Audit Yet — Owned RFC 9861 Engine)** | 12-round `Keccak-p[1600, 12]` ($c = 512$), `TurboShake256KeyedState`, parallel multi-chunk `KT256`, `HopMAC256` |
-| **`AEGIS-256` + `CTX-384`** | Owned `crates/ctai-aead/src/aegis256.rs` (`aes` `hazmat` `cipher_round_par` fallback) | **Tier 2 (No External Third-Party Audit Yet — Owned RFC 10032 + CTX-384)** | Used by opt-in `0x0114`; `48 B` `CTX-384` committing tag defeats FROB; AES-NI kernel isolated in `simd_accel.rs` |
+| **`TurboSHAKE256`, `KT256`, `HopMAC256`** | Owned `crates/ctai-primitives/src/turbo_hash.rs` | **Tier 2 (No External Third-Party Audit Yet — Owned RFC 9861 Engine)** | 12-round `Keccak-p[1600, 12]` with `512-bit` capacity (`256-bit` security level; 512-bit digest gives `256-bit` classical birthday / `~170.7-bit` generic quantum BHT collision resistance and `256-bit` Grover preimage resistance), `TurboShake256KeyedState`, parallel multi-chunk `KT256`, `HopMAC256` |
+| **`AEGIS-256` + `CTX-384`** | Owned `crates/ctai-aead/src/aegis256.rs` (`aes` `hazmat` `cipher_round_par` fallback) | **Tier 2 (No External Third-Party Audit Yet — Owned RFC 10032 + CTX-384)** | Used by opt-in `0x0114`; `48 B` (`384-bit`) `CTX-384` commitment tag (`192-bit` classical birthday / `>= 128-bit` generic quantum BHT, `>= 153.6-bit` CNS collision resistance under QROM sponge assumptions) defeats FROB; AES-NI kernel isolated in `simd_accel.rs` |
 | **`XChaCha20-TurboSIV`** | Owned `crates/ctai-aead/src/turbo_siv.rs` | **Tier 2 (No External Third-Party Audit Yet — Bespoke SW-CT MRAE)** | Used by `0x0113`; `TurboSHAKE256` SIV + `XChaCha20` + `TurboSHAKE256 RtC-384`; Gate 4 `dudect` PASS |
-| **Runtime SIMD / AES-NI Kernels** | Owned `crates/ctai-primitives/src/simd_accel.rs` (`#[allow(unsafe_code)]`) | **Tier 2 (No External Third-Party Audit Yet — Isolated `unsafe` ISA Boundary)** | One of two `#[allow(unsafe_code)]` core modules (with `hw_guard.rs`); AVX2/NEON/AES-NI runtime dispatch + `portable-scalar` `Keccak-p[1600, 12/24]` fallback |
-| **`0x05 SessionChannel` & `AeadSession`** | Owned `crates/ctai-envelope/src/session.rs` & `crates/ctai-aead/src/session.rs` | **Tier 2 (No External Third-Party Audit Yet)** | 2-flight 1-RTT KEM handshake, one-way directional Key Phase ratchets, `RFC 6479` replay window, authenticated `FLAG_SESSION_REKEY` (`rekey_mac`), zero-alloc in-place AEAD |
+| **Runtime SIMD / AES-NI Kernels** | Owned `crates/ctai-primitives/src/simd_accel.rs` (`#[allow(unsafe_code)]`) | **Tier 2 (No External Third-Party Audit Yet — Isolated `unsafe` ISA Boundary)** | One of two `#[allow(unsafe_code)]` core modules (with `hw_guard.rs`); AVX2/NEON/AES-NI runtime dispatch + `portable-scalar` `Keccak-p[1600, 12/24]` fallback (pair with RustCrypto `soft` `RUSTFLAGS` + Gate 3 `--forbid-hw-simd` for 100% pure-scalar artifacts) |
+| **`0x05 SessionChannel` & `AeadSession`** | Owned `crates/ctai-envelope/src/session.rs` & `crates/ctai-aead/src/session.rs` | **Tier 2 (No External Third-Party Audit Yet)** | 2-flight 1-RTT KEM handshake, one-way directional Key Phase ratchets (`MAX_SESSION_PHASE_CATCHUP = 8`), bounded 4-slot `rx_retained` window, `RFC 6479` replay window, initiator-owned single-flight `FLAG_SESSION_REKEY` (`cancel_pending_pq_rekey`, `rekey_mac`), zero-alloc in-place AEAD |
 | **`0x07 MerkleBatchSigned`** | Owned `crates/ctai-envelope/src/merkle_batch.rs` | **Tier 2 (No External Third-Party Audit Yet)** | Blinded RFC 9162 `TurboSHAKE256` Merkle tree, `SigDomain::MerkleBatch` root signing, canonical `MerkleInclusionProof` |
 | **`CtaiFastDrbg`** | Owned `crates/ctai-primitives/src/drbg.rs` | **Tier 2 (No External Third-Party Audit Yet)** | `4 KiB` forward-secure buffered variant of `CTAI-DRBG-v1` (amortized `32 B` entropy refill per `4 KiB` vs `CtaiDrbg` per-draw prediction resistance) |
 | **`HQC-256`, `X448`** | `hqc-kem 0.1.0-rc.0`, `x448 0.14.0-pre.12` | **Tier 2 (No External Third-Party Audit Yet)** | **`hqc-kem` pre-v1.0 blocker:** `pke.rs:147-150` regenerates secret `y` on every decrypt and `sampling.rs:78-83,135-154` has secret-dependent loop stop, rejection branch, and secret-indexed reads/writes; await FIPS 207 (`0x0111`/`0x0115`). Zero `liboqs`/`tiny-keccak`/`memsec` (`deny.toml`) |
@@ -267,14 +268,24 @@ cargo test --workspace --features legacy-mceliece-hybrid-only --locked -- --skip
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::indexing_slicing
 
-# 5. Gate 2: Portable-scalar tests + MIRI & Kani (Linux/nightly CI)
+# 5. Gate 2: Full pure-scalar tests + MIRI & Kani (Linux/nightly CI)
+# `--features portable-scalar` disables CTQC's own SIMD/ASM paths (`simd_accel.rs`, `aegis256.rs` hardware path).
+# For a 100% pure-scalar software build across all RustCrypto dependencies (zero AES-NI / VAES / PCLMULQDQ / AVX2 / NEON crypto instructions),
+# combine it with the RustCrypto `soft` backend RUSTFLAGS below:
+$env:RUSTFLAGS = '--cfg aes_backend="soft" --cfg chacha20_backend="soft" --cfg polyval_backend="soft" --cfg keccak_backend="soft"'
 cargo test --workspace --features portable-scalar --locked -- --skip dudect_
 cargo +nightly miri test --features portable-scalar -p ctai-combiners -p ctai-aead -p ctai-envelope
 cargo kani --features portable-scalar -p ctai-envelope
 
 # 6. Gate 3: Build dedicated release binary & scan crypto symbols + dependency helpers for div/idiv/udiv/sdiv
+# (and enforce 0 hardware crypto SIMD instructions on `portable-scalar` via `--forbid-hw-simd` in CI)
+Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
 cargo build --release -p ctai-verify --bin ctai-verify-harness --locked
 python ci/check_no_secret_div.py --binary target/release/ctai-verify-harness.exe --audit-all-crypto-deps
+$env:RUSTFLAGS = '--cfg aes_backend="soft" --cfg chacha20_backend="soft" --cfg polyval_backend="soft" --cfg keccak_backend="soft"'
+cargo build --release -p ctai-verify --features portable-scalar --bin ctai-verify-harness --locked
+python ci/check_no_secret_div.py --binary target/release/ctai-verify-harness.exe --audit-all-crypto-deps --forbid-hw-simd
+Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
 
 # 7. Gate 4: Empirical constant-time (dudect |t| < 4.5 across 17 classes, pooled 95th-percentile cropping) on release build
 cargo test --release -p ctai-verify --test dudect_suite --locked -- --nocapture
@@ -313,6 +324,7 @@ pub struct MinimumPolicy {
     pub min_nist_security_category: u8,            // 5 by default (3 in interop_xwing)
     pub require_cmt4_min_bits: usize,              // 384 by default
     pub require_mrae: bool,                        // true by default
+    pub allow_hft_stream_aegis: bool,              // false everywhere except sovereign_stream_hft (blocks 0x0114 under cnsa2_strict_opt_in, balanced, etc.)
     pub require_sender_signature: bool,            // false for anonymous sealed boxes, true for signed envelopes
     pub min_key_epoch: u32,                        // checked against BOTH wire epoch AND bound key epoch
     pub max_envelope_bytes: usize,                 // default 64 MiB
@@ -320,11 +332,11 @@ pub struct MinimumPolicy {
 }
 
 impl MinimumPolicy {
-    pub const fn sovereign_max(min_key_epoch: u32) -> Self;             // accepts 0x0101, 0x0102, 0x0112, 0x0113; rejects 0x0114, 0x0103, 0x0201, 0x0301
-    pub const fn sovereign_max_non_lattice(min_key_epoch: u32) -> Self; // accepts 0x0101 / 0x0F01; rejects 0x0102, 0x0112..0x0114
-    pub const fn sovereign_stream_hft(min_key_epoch: u32) -> Self;      // opt-in 0x0114 (+ sovereign MRAE suites); Cat 5, Dual-PQC, 384-bit CMT-4, require_mrae = false
-    pub const fn interop_xwing(min_key_epoch: u32) -> Self;             // accepts 0x0201 + sovereign MRAE suites
-    pub const fn cnsa2_strict_opt_in(min_key_epoch: u32) -> Self;       // opt-in 0x0301 (MultiRecip still forbidden)
+    pub const fn sovereign_max(min_key_epoch: u32) -> Self;             // allow_hft_stream_aegis = false; accepts 0x0101, 0x0102, 0x0112, 0x0113; rejects 0x0114, 0x0103, 0x0201, 0x0301
+    pub const fn sovereign_max_non_lattice(min_key_epoch: u32) -> Self; // allow_hft_stream_aegis = false; accepts 0x0101 / 0x0F01; rejects 0x0102, 0x0112..0x0114
+    pub const fn sovereign_stream_hft(min_key_epoch: u32) -> Self;      // ONLY preset with allow_hft_stream_aegis = true; opt-in 0x0114 (+ sovereign MRAE suites); Cat 5, Dual-PQC, 384-bit CMT-4, require_mrae = false
+    pub const fn interop_xwing(min_key_epoch: u32) -> Self;             // allow_hft_stream_aegis = false; accepts 0x0201 + sovereign MRAE suites
+    pub const fn cnsa2_strict_opt_in(min_key_epoch: u32) -> Self;       // allow_hft_stream_aegis = false; opt-in 0x0301 (rejects 0x0114; MultiRecip still forbidden)
 }
 
 #[derive(Zeroize, ZeroizeOnDrop)]
@@ -377,6 +389,12 @@ pub fn open_multi_recipient<S: EnvelopeSuite>(
 pub struct StreamSealer<S: EnvelopeSuite> { /* non-Clone; owns ephemeral stream key + monotonic chunk_seq */ }
 pub struct StreamOpener<'a, S: EnvelopeSuite> { /* tracks stream_id, expected_seq, bytes_opened, finalized */ }
 ```
+
+### 5.1 Multi-Language FFI & Binding Safety Contracts
+
+- **C FFI Batch Aggregate Cap & Buffer Disjointness (`crates/ctai-ffi`):** Batch APIs (`ctai_open_batch_expanded`, `ctai_verify_batch`) enforce an aggregate byte cap of `MAX_BATCH_AGGREGATE_BYTES = 256 MiB` (`268,435,456` bytes) across all items in a single batch call to prevent unbounded memory/CPU DoS, and validate strict input/output buffer disjointness across caller-supplied pointers (rejecting aliased or overlapping input/output buffers across both batch and zero-copy `*_into` streaming calls).
+- **Python `_into` Streaming Buffer Semantics (`bindings/python`):** Zero-copy streaming `_into` entry points decrypt and authenticate into an exclusive internal scratch buffer and copy plaintext into the caller's target buffer ONLY after AEAD authentication succeeds, guaranteeing that caller buffers are never exposed to unauthenticated plaintext or partial writes on failure and eliminating input/output aliasing hazards.
+- **Java FFM Batch Snapshot Semantics (`bindings/java`):** Multi-core batch entry points (`openBatchExpanded`, `verifyBatch`) defensively snapshot caller-supplied byte arrays into isolated native `Arena` memory before invoking native worker threads, preventing concurrent JVM thread mutations from causing TOCTOU races or memory corruption during parallel batch processing.
 
 ---
 

@@ -69,12 +69,12 @@ from ._ffi import (
     CtaiStreamOpenerHandle,
     CtaiStreamSealerHandle,
     EMPTY_SLICE_SENTINEL_PTR,
+    ExclusiveOutBuffer,
     WritableBufferLike,
     buffer_to_bytes,
     get_lib,
     status_message_from_lib,
     to_c_bytes,
-    to_writable_c_bytes,
 )
 
 # ---------------------------------------------------------------------------
@@ -1174,31 +1174,29 @@ class StreamSealer:
         *,
         is_final: bool = False,
     ) -> int:
-        """Encrypt and authenticate the next sequential chunk directly into ``out_buf``."""
+        """Encrypt and authenticate the next sequential chunk into ``out_buf``."""
         with self._lock:
             if not self._handle:
                 raise StreamStateViolationError(
                     CTAI_ERR_STREAM_STATE_VIOLATION,
                     "stream sealer is closed",
                 )
-            with CArgScope() as scope:
+            with CArgScope() as scope, ExclusiveOutBuffer(out_buf, name="out_buf") as out:
                 pt_ptr, pt_len, pt_keepalive = to_c_bytes(plaintext, name="plaintext")
                 scope.track(pt_keepalive)
                 out_len = ctypes.c_size_t(0)
-                c_out, out_cap = to_writable_c_bytes(out_buf, name="out_buf")
-                try:
-                    status = self._lib.ctai_stream_sealer_seal_chunk_into(
-                        self._handle,
-                        pt_ptr,
-                        pt_len,
-                        1 if is_final else 0,
-                        c_out,
-                        out_cap,
-                        ctypes.byref(out_len),
-                    )
-                    written = int(out_len.value)
-                finally:
-                    c_out = None
+                status = self._lib.ctai_stream_sealer_seal_chunk_into(
+                    self._handle,
+                    pt_ptr,
+                    pt_len,
+                    1 if is_final else 0,
+                    out.ptr,
+                    out.cap,
+                    ctypes.byref(out_len),
+                )
+                written = int(out_len.value)
+                if status == CTAI_OK:
+                    out.commit(written)
             if status == CTAI_ERR_BUFFER_TOO_SMALL:
                 raise BufferTooSmallError(
                     CTAI_ERR_BUFFER_TOO_SMALL,
@@ -1347,30 +1345,28 @@ class StreamOpener:
         chunk: BufferLike,
         out_buf: WritableBufferLike,
     ) -> int:
-        """Authenticate and decrypt the next sequential stream chunk directly into ``out_buf``."""
+        """Authenticate and decrypt the next sequential stream chunk into ``out_buf``."""
         with self._lock:
             if not self._handle:
                 raise StreamStateViolationError(
                     CTAI_ERR_STREAM_STATE_VIOLATION,
                     "stream opener is closed",
                 )
-            with CArgScope() as scope:
+            with CArgScope() as scope, ExclusiveOutBuffer(out_buf, name="out_buf") as out:
                 chunk_ptr, chunk_len, chunk_keepalive = to_c_bytes(chunk, name="chunk")
                 scope.track(chunk_keepalive)
                 out_len = ctypes.c_size_t(0)
-                c_out, out_cap = to_writable_c_bytes(out_buf, name="out_buf")
-                try:
-                    status = self._lib.ctai_stream_opener_open_chunk_into(
-                        self._handle,
-                        chunk_ptr,
-                        chunk_len,
-                        c_out,
-                        out_cap,
-                        ctypes.byref(out_len),
-                    )
-                    written = int(out_len.value)
-                finally:
-                    c_out = None
+                status = self._lib.ctai_stream_opener_open_chunk_into(
+                    self._handle,
+                    chunk_ptr,
+                    chunk_len,
+                    out.ptr,
+                    out.cap,
+                    ctypes.byref(out_len),
+                )
+                written = int(out_len.value)
+                if status == CTAI_OK:
+                    out.commit(written)
             if status == CTAI_ERR_BUFFER_TOO_SMALL:
                 raise BufferTooSmallError(
                     CTAI_ERR_BUFFER_TOO_SMALL,

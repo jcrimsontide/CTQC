@@ -49,10 +49,25 @@ jobs:
           -D clippy::panic
           -D clippy::indexing_slicing
 
-      - name: Run strict Clippy (portable-scalar & legacy-mceliece feature matrix)
-        run: |
-          cargo clippy --workspace --features portable-scalar --all-targets --locked -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::indexing_slicing
-          cargo clippy -p ctai-primitives -p ctai-aead --features legacy-mceliece-hybrid-only --all-targets --locked -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::indexing_slicing
+      - name: Run strict Clippy (portable-scalar pure-scalar backends)
+        env:
+          RUSTFLAGS: '--cfg aes_backend="soft" --cfg chacha20_backend="soft" --cfg polyval_backend="soft" --cfg keccak_backend="soft"'
+        run: >
+          cargo clippy --workspace --features portable-scalar --all-targets --locked --
+          -D warnings
+          -D clippy::unwrap_used
+          -D clippy::expect_used
+          -D clippy::panic
+          -D clippy::indexing_slicing
+
+      - name: Run strict Clippy (legacy-mceliece-hybrid-only)
+        run: >
+          cargo clippy -p ctai-primitives -p ctai-aead --features legacy-mceliece-hybrid-only --all-targets --locked --
+          -D warnings
+          -D clippy::unwrap_used
+          -D clippy::expect_used
+          -D clippy::panic
+          -D clippy::indexing_slicing
 
       - name: Run strict Clippy on ctai-wasm (wasm32-unknown-unknown default & +simd128)
         run: |
@@ -103,6 +118,8 @@ jobs:
         run: cargo test --workspace --locked -- --skip dudect_
 
       - name: Run workspace tests (portable-scalar)
+        env:
+          RUSTFLAGS: '--cfg aes_backend="soft" --cfg chacha20_backend="soft" --cfg polyval_backend="soft" --cfg keccak_backend="soft"'
         run: cargo test --workspace --features portable-scalar --locked -- --skip dudect_
 
       - name: Run workspace tests (legacy-mceliece-hybrid-only)
@@ -154,10 +171,12 @@ jobs:
           python3 ci/check_no_secret_div.py --binary target/release/libctai_ffi.so --audit-all-crypto-deps
 
       - name: Gate 3 - Build, run & scan portable-scalar release verification harness
+        env:
+          RUSTFLAGS: '--cfg aes_backend="soft" --cfg chacha20_backend="soft" --cfg polyval_backend="soft" --cfg keccak_backend="soft"'
         run: |
           cargo build --release -p ctai-verify --features portable-scalar --bin ctai-verify-harness --locked
           cargo run --release -p ctai-verify --features portable-scalar --bin ctai-verify-harness --locked
-          python3 ci/check_no_secret_div.py --binary target/release/ctai-verify-harness --audit-all-crypto-deps
+          python3 ci/check_no_secret_div.py --binary target/release/ctai-verify-harness --audit-all-crypto-deps --forbid-hw-simd
 
       - name: Gate 6 & Negative Abuse Suites (release)
         run: cargo test --release -p ctai-verify --test fault_injection_suite --test negative_abuse_suite --locked

@@ -68,6 +68,7 @@ from ctqc._ffi import (
     CtaiHeaderInfo,
     CtaiPolicy,
     CtaiPreparedSigKeyHandle,
+    ExclusiveOutBuffer,
     _WipeableCBuffer,
     _copy_noncontiguous_memoryview,
     get_lib,
@@ -1512,6 +1513,233 @@ class TestExpandedAndCallerBufferStreaming(unittest.TestCase):
         # Closed opener rejects open_chunk_into
         with self.assertRaises(StreamStateViolationError):
             opener.open_chunk_into(chunks[0], bytearray(128))
+
+    def test_stream_into_exclusive_scratch_no_provisional_leak_and_concurrent_mutation(self) -> None:
+        suite = Suite.INTEROP_XWING
+        pol = Policy.interop_xwing(min_key_epoch=1)
+        recip = kem_keygen(suite=suite, key_epoch=1)
+        aad = b"stream:exclusive-scratch-test"
+        secret_pt = b"TOP-SECRET-STREAM-PLAINTEXT-MUST-NOT-LEAK-BEFORE-AUTH!" * 4
+
+        with StreamSealer(recip.ek, aad=aad, suite=suite, policy=pol) as sealer:
+            # 1. Multi-dimensional memoryview rejected cleanly
+            mv_2d = memoryview(bytearray(4096)).cast("B", shape=(64, 64))
+            try:
+                with self.assertRaises(ValueError):
+                    sealer.seal_chunk_into(secret_pt, mv_2d, is_final=False)
+            finally:
+                mv_2d.release()
+
+            # 2. Verify seal_chunk_into passes a private scratch pointer disjoint from out_buf
+            seal_out = bytearray(4096)
+            caller_seal_view = (ctypes.c_uint8 * len(seal_out)).from_buffer(seal_out)
+            caller_seal_addr = ctypes.addressof(caller_seal_view)
+            del caller_seal_view
+
+            lib = get_lib()
+            real_seal_into = lib.ctai_stream_sealer_seal_chunk_into
+            seen_seal_addrs: list[int] = []
+
+            def spy_seal_into(
+                handle: object,
+                pt_ptr: object,
+                pt_len: int,
+                is_final: int,
+                out_ptr: object,
+                out_cap: int,
+                out_len_ptr: object,
+            ) -> int:
+                if out_ptr:
+                    seen_seal_addrs.append(ctypes.cast(out_ptr, ctypes.c_void_p).value or 0)
+                return real_seal_into(handle, pt_ptr, pt_len, is_final, out_ptr, out_cap, out_len_ptr)
+
+            with mock.patch.object(lib, "ctai_stream_sealer_seal_chunk_into", side_effect=spy_seal_into):
+                c0_len = sealer.seal_chunk_into(secret_pt, seal_out, is_final=True)
+            chunk0 = bytes(seal_out[:c0_len])
+            self.assertEqual(len(seen_seal_addrs), 1)
+            self.assertNotEqual(seen_seal_addrs[0], caller_seal_addr)
+
+        # 3. Tampered ciphertext in open_chunk_into must NEVER write provisional plaintext or modify out_buf
+        tampered = bytearray(chunk0)
+        tampered[-1] ^= 0xFF
+        sentinel = bytearray(b"\xCC" * (len(secret_pt) + 32))
+        sentinel_copy = bytes(sentinel)
+
+        with ExpandedKemKey.from_keypair(recip) as exp:
+            with StreamOpener.from_expanded(exp, pol, aad=aad) as opener:
+                mv_2d = memoryview(bytearray(4096)).cast("B", shape=(64, 64))
+                try:
+                    with self.assertRaises(ValueError):
+                        opener.open_chunk_into(chunk0, mv_2d)
+                finally:
+                    mv_2d.release()
+
+                caller_open_view = (ctypes.c_uint8 * len(sentinel)).from_buffer(sentinel)
+                caller_open_addr = ctypes.addressof(caller_open_view)
+                del caller_open_view
+
+                real_open_into = lib.ctai_stream_opener_open_chunk_into
+                seen_open_addrs: list[int] = []
+
+                def spy_open_into(
+                    handle: object,
+                    chunk_ptr: object,
+                    chunk_len: int,
+                    out_ptr: object,
+                    out_cap: int,
+                    out_len_ptr: object,
+                ) -> int:
+                    if out_ptr:
+                        seen_open_addrs.append(ctypes.cast(out_ptr, ctypes.c_void_p).value or 0)
+                    return real_open_into(handle, chunk_ptr, chunk_len, out_ptr, out_cap, out_len_ptr)
+
+                with mock.patch.object(lib, "ctai_stream_opener_open_chunk_into", side_effect=spy_open_into):
+                    with self.assertRaises(AuthenticationFailedError):
+                        opener.open_chunk_into(tampered, sentinel)
+                self.assertEqual(len(seen_open_addrs), 1)
+                self.assertNotEqual(seen_open_addrs[0], caller_open_addr)
+                self.assertEqual(bytes(sentinel), sentinel_copy)
+                self.assertNotIn(b"TOP-SECRET", bytes(sentinel))
+
+                # Confirm out_buf has zero lingering buffer exports after authentication failure
+                sentinel.extend(b"")
+
+                # Valid chunk still opens cleanly afterward into the same buffer
+                valid_len = opener.open_chunk_into(chunk0, sentinel)
+                self.assertEqual(valid_len, len(secret_pt))
+                self.assertEqual(bytes(sentinel[:valid_len]), secret_pt)
+                opener.finish()
+
+            # 4. Concurrent Python writer thread mutating shared bytearray during seal_chunk_into & open_chunk_into
+            shared_out = bytearray(8192)
+            stop_event = threading.Event()
+            writer_errors: list[BaseException] = []
+            leaked_secret = False
+
+            def concurrent_mutator() -> None:
+                nonlocal leaked_secret
+                flip = 0
+                try:
+                    while not stop_event.is_set():
+                        fill = 0xAA if (flip & 1) == 0 else 0x55
+                        shared_out[0] = fill
+                        shared_out[-1] = fill
+                        if b"TAMPERED-SECRET-NEVER-VISIBLE" in shared_out:
+                            leaked_secret = True
+                        try:
+                            shared_out.extend(b"\x00")
+                            del shared_out[8192:]
+                        except BufferError:
+                            pass
+                        flip += 1
+                except BaseException as exc:  # pragma: no cover
+                    writer_errors.append(exc)
+
+            # Build chunks for concurrent open_chunk_into + tampered rejection
+            tamp_secret = b"TAMPERED-SECRET-NEVER-VISIBLE-" * 16
+            with StreamSealer(recip.ek, aad=aad, suite=suite, policy=pol) as s_gen:
+                valid_chunks = [
+                    s_gen.seal_chunk(f"conc-chunk-{i}".encode("utf-8"), is_final=(i == 19))
+                    for i in range(20)
+                ]
+            with StreamSealer(recip.ek, aad=aad, suite=suite, policy=pol) as s_tamp:
+                tamp_chunk = bytearray(s_tamp.seal_chunk(tamp_secret, is_final=True))
+                tamp_chunk[-1] ^= 0x01
+
+            mutator_thread = threading.Thread(target=concurrent_mutator)
+            mutator_thread.start()
+            try:
+                # Concurrent seal_chunk_into with shared bytearray under mutation
+                with StreamSealer(recip.ek, aad=aad, suite=suite, policy=pol) as conc_sealer:
+                    for i in range(20):
+                        if len(shared_out) < 4096:
+                            shared_out[:] = bytearray(8192)
+                        try:
+                            written = conc_sealer.seal_chunk_into(
+                                f"seal-conc-{i}".encode("utf-8"),
+                                shared_out,
+                                is_final=(i == 19),
+                            )
+                            self.assertGreater(written, 0)
+                        except BufferTooSmallError:
+                            pass
+
+                # Concurrent open_chunk_into with tampered chunks (must never leak plaintext)
+                with StreamOpener.from_expanded(exp, pol, aad=aad) as tamp_opener:
+                    for _ in range(15):
+                        if len(shared_out) < len(tamp_secret):
+                            shared_out[:] = bytearray(8192)
+                        try:
+                            with self.assertRaises(AuthenticationFailedError):
+                                tamp_opener.open_chunk_into(tamp_chunk, shared_out)
+                        except BufferTooSmallError:
+                            pass
+
+                # Concurrent open_chunk_into with valid chunks (zero crash/UB)
+                with StreamOpener.from_expanded(exp, pol, aad=aad) as conc_opener:
+                    for c in valid_chunks:
+                        if len(shared_out) < 64:
+                            shared_out[:] = bytearray(8192)
+                        try:
+                            opened_n = conc_opener.open_chunk_into(c, shared_out)
+                            self.assertGreater(opened_n, 0)
+                        except BufferTooSmallError:
+                            pass
+            finally:
+                stop_event.set()
+                mutator_thread.join(timeout=10)
+                self.assertFalse(mutator_thread.is_alive())
+
+            self.assertEqual(writer_errors, [])
+            self.assertFalse(leaked_secret)
+
+        # 5. Verify ExclusiveOutBuffer unconditionally wipes scratch on normal & exception exit
+        #    and leaves zero cyclic references or lingering buffer exports
+        was_enabled = gc.isenabled()
+        gc.collect()
+        gc.disable()
+        try:
+            _pinned_type = ctypes.c_uint8 * 64
+            gc.collect()
+            target_ba = bytearray(b"\xEE" * 64)
+            captured_scratch: list[_WipeableCBuffer] = []
+            with ExclusiveOutBuffer(target_ba, name="target_ba") as out:
+                assert out._scratch is not None
+                captured_scratch.append(out._scratch)
+                self.assertIsNone(out._scratch.buf._objects)
+                self.assertIsNone(out.ptr._objects)
+                buf_weakref = weakref.ref(out._scratch.buf)
+                ctypes.memmove(out.ptr, b"S" * 32, 32)
+                out.commit(32)
+            self.assertEqual(bytes(target_ba[:32]), b"S" * 32)
+            self.assertEqual(bytes(target_ba[32:]), b"\xEE" * 32)
+            self.assertEqual(bytes(captured_scratch[0].buf), b"\x00" * 64)
+            captured_scratch.clear()
+            self.assertIsNone(buf_weakref())
+            self.assertEqual(gc.collect(), 0)
+            target_ba.extend(b"")
+
+            target_err = bytearray(b"\xDD" * 64)
+            captured_err: list[_WipeableCBuffer] = []
+            err_weakref: weakref.ReferenceType[object] | None = None
+            with self.assertRaises(RuntimeError):
+                with ExclusiveOutBuffer(target_err, name="target_err") as out_err:
+                    assert out_err._scratch is not None
+                    captured_err.append(out_err._scratch)
+                    err_weakref = weakref.ref(out_err._scratch.buf)
+                    ctypes.memmove(out_err.ptr, b"SECRET" * 8, 48)
+                    raise RuntimeError("simulated auth failure")
+            self.assertEqual(bytes(target_err), b"\xDD" * 64)
+            self.assertEqual(bytes(captured_err[0].buf), b"\x00" * 64)
+            captured_err.clear()
+            assert err_weakref is not None
+            self.assertIsNone(err_weakref())
+            target_err.extend(b"")
+
+            del _pinned_type
+        finally:
+            if was_enabled:
+                gc.enable()
 
 
 class TestBatchOperations(unittest.TestCase):

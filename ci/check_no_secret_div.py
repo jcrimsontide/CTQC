@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Gate 3: Symbol-Scoped Hardware Division Scanner (`SPEC.md` §4).
+"""Gate 3: Symbol-Scoped Hardware Division & Pure-Scalar SIMD Scanner (`SPEC.md` §4).
 
 Scans compiled release machine code for variable-time integer division opcodes
 (`div`, `idiv`, `udiv`, `sdiv` and width-suffixed x86 variants) inside
 CTQC crates and (with `--audit-all-crypto-deps`) cryptographic
-dependency helpers.
+dependency helpers. With `--forbid-hw-simd`, also fails if any hardware
+cryptographic SIMD instruction (x86_64 AES-NI/VAES/PCLMULQDQ/VPCLMULQDQ or
+AArch64 ARMv8 Crypto) appears in scanned symbols of a `portable-scalar` build.
 
 Supports `llvm-objdump`, GNU `objdump`, and Windows MSVC `dumpbin.exe /DISASM`.
 """
@@ -98,11 +100,25 @@ DIV_MNEMONIC_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Hardware cryptographic SIMD mnemonics forbidden in `portable-scalar` builds
+# (x86_64 AES-NI / VAES / PCLMULQDQ / VPCLMULQDQ + objdump immediate aliases; AArch64 ARMv8 Crypto)
+HW_SIMD_MNEMONIC_RE = re.compile(
+    r"\b(?:"
+    r"v?aes(?:enc|enclast|dec|declast|imc|keygenassist)|"
+    r"v?pclmul(?:qdq|lqlqdq|hqlqdq|lqhqdq|hqhqdq)|"
+    r"aes[ed]|aesmc|"
+    r"pmull2?"
+    r")\b",
+    re.IGNORECASE,
+)
+
 # Match objdump `<symbol>:` header or dumpbin `symbol:` header (including demangled `::` symbols)
 OBJDUMP_SYM_RE = re.compile(r"^[0-9a-fA-F]+\s+<(.+)>:\s*$")
 DUMPBIN_SYM_RE = re.compile(r"^([^\s].*):\s*$")
 DUMPBIN_INST_RE = re.compile(r"^\s+[0-9a-fA-F]+:\s+(?:[0-9a-fA-F]{2}\s+)*([a-zA-Z][a-zA-Z0-9]*)\b(.*)$")
-OBJDUMP_INST_RE = re.compile(r"^\s+[0-9a-fA-F]+:\s+(?:[0-9a-fA-F]{2}\s+)+\s*([a-zA-Z][a-zA-Z0-9]*)\b(.*)$")
+OBJDUMP_INST_RE = re.compile(
+    r"^\s+[0-9a-fA-F]+:\s+(?:(?:[0-9a-fA-F]{2}|[0-9a-fA-F]{8})\s+)+\s*([a-zA-Z][a-zA-Z0-9]*)\b(.*)$"
+)
 
 
 def find_disassembler() -> tuple[str, list[str]]:
@@ -165,8 +181,11 @@ def matched_allowlist_bound(symbol: str) -> int | None:
 
 
 def scan_binary(
-    binary: Path, audit_deps: bool, strict_no_allowlist: bool
-) -> tuple[int, list[tuple[str, str]], list[tuple[str, str]]]:
+    binary: Path,
+    audit_deps: bool,
+    strict_no_allowlist: bool,
+    forbid_hw_simd: bool = False,
+) -> tuple[int, list[tuple[str, str]], list[tuple[str, str]], list[tuple[str, str]]]:
     mode, base_cmd = find_disassembler()
     cmd = base_cmd + [str(binary)]
     print(f"[gate3] Disassembling {binary} with {mode}: {base_cmd[0]}")
@@ -186,6 +205,7 @@ def scan_binary(
     scanned_syms = 0
     findings: list[tuple[str, str]] = []
     allowlisted: list[tuple[str, str]] = []
+    hw_simd_findings: list[tuple[str, str]] = []
 
     for raw_line in proc.stdout:
         line = raw_line.rstrip("\r\n")
@@ -231,17 +251,21 @@ def scan_binary(
                         )
                 else:
                     findings.append((current_sym, line.strip()))
+            elif forbid_hw_simd and HW_SIMD_MNEMONIC_RE.fullmatch(mnemonic):
+                hw_simd_findings.append((current_sym, line.strip()))
 
     stderr = proc.stderr.read() if proc.stderr else ""
     rc = proc.wait()
     if rc != 0:
         raise RuntimeError(f"Disassembler exited with code {rc}: {stderr.strip()}")
 
-    return scanned_syms, findings, allowlisted
+    return scanned_syms, findings, allowlisted, hw_simd_findings
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Gate 3: Secret-path division instruction scanner")
+    parser = argparse.ArgumentParser(
+        description="Gate 3: Secret-path division and pure-scalar hardware SIMD scanner"
+    )
     parser.add_argument("--binary", required=True, type=Path, help="Path to compiled release binary")
     parser.add_argument(
         "--audit-all-crypto-deps",
@@ -253,6 +277,11 @@ def main() -> int:
         action="store_true",
         help="Report even audited upstream public-parameter divisions as failures",
     )
+    parser.add_argument(
+        "--forbid-hw-simd",
+        action="store_true",
+        help="Fail if any hardware crypto SIMD instruction (AES-NI/VAES/PCLMULQDQ/VPCLMULQDQ/ARMv8-Crypto) appears in scanned symbols",
+    )
     args = parser.parse_args()
 
     if not args.binary.is_file():
@@ -260,8 +289,11 @@ def main() -> int:
         return 2
 
     try:
-        scanned_syms, findings, allowlisted = scan_binary(
-            args.binary, args.audit_all_crypto_deps, args.strict_no_allowlist
+        scanned_syms, findings, allowlisted, hw_simd_findings = scan_binary(
+            args.binary,
+            args.audit_all_crypto_deps,
+            args.strict_no_allowlist,
+            args.forbid_hw_simd,
         )
     except RuntimeError as exc:
         print(f"[gate3] ERROR: {exc}", file=sys.stderr)
@@ -270,6 +302,7 @@ def main() -> int:
     print(
         f"[gate3] Scanned {scanned_syms} in-scope cryptographic symbols "
         f"(audit_all_crypto_deps={args.audit_all_crypto_deps}, "
+        f"forbid_hw_simd={args.forbid_hw_simd}, "
         f"audited_public_param_divs={len(allowlisted)})."
     )
     if scanned_syms == 0:
@@ -279,16 +312,36 @@ def main() -> int:
         )
         return 1
 
+    failed = False
     if findings:
         print(f"[gate3] FAIL: {len(findings)} unaudited hardware division instruction(s) found:")
         for sym, inst in findings:
             print(f"  - {sym} :: {inst}")
+        failed = True
+
+    if hw_simd_findings:
+        print(
+            f"[gate3] FAIL: {len(hw_simd_findings)} forbidden hardware crypto SIMD instruction(s) "
+            f"found (--forbid-hw-simd):"
+        )
+        for sym, inst in hw_simd_findings:
+            print(f"  - {sym} :: {inst}")
+        failed = True
+
+    if failed:
         return 1
 
-    print(
-        "[gate3] PASS: 0 hardware integer division instructions in owned CTAI crates and "
-        "0 unaudited division instructions in scanned cryptographic dependencies."
-    )
+    if args.forbid_hw_simd:
+        print(
+            "[gate3] PASS: 0 hardware integer division instructions in owned CTAI crates, "
+            "0 unaudited division instructions in scanned cryptographic dependencies, and "
+            "0 forbidden hardware crypto SIMD instructions."
+        )
+    else:
+        print(
+            "[gate3] PASS: 0 hardware integer division instructions in owned CTAI crates and "
+            "0 unaudited division instructions in scanned cryptographic dependencies."
+        )
     return 0
 
 

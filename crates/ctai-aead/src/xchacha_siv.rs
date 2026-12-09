@@ -18,6 +18,24 @@ pub const XCHACHA_SIV_NONCE_BYTES: usize = 24;
 /// `XChaCha20-SIV` synthetic IV / base tag size in bytes (`192` bits).
 pub const XCHACHA_SIV_TAG_BYTES: usize = 24;
 
+/// Conservative upper bound on a single `XChaCha20` message (`(2^32 - 2) * 64` bytes),
+/// staying strictly below the 32-bit IETF ChaCha20 block counter overflow boundary.
+const MAX_XCHACHA_MSG_BYTES: u64 = ((u32::MAX as u64) - 1) * 64;
+
+#[inline]
+const fn check_xchacha_len_u64(len_bytes: u64) -> Result<(), CtaiError> {
+    if len_bytes > MAX_XCHACHA_MSG_BYTES {
+        return Err(CtaiError::MalformedHeader);
+    }
+    Ok(())
+}
+
+#[inline]
+fn check_xchacha_len(len: usize) -> Result<(), CtaiError> {
+    let len_u64 = u64::try_from(len).map_err(|_| CtaiError::MalformedHeader)?;
+    check_xchacha_len_u64(len_u64)
+}
+
 const DOM_XSIV_MAC: &[u8] = b"CTAI-XSIV-MAC-v1";
 const DOM_XSIV_ENC: &[u8] = b"CTAI-XSIV-ENC-v1";
 const DOM_XSIV_TAG: &[u8] = b"CTAI-XSIV-TAG-v1";
@@ -87,10 +105,15 @@ impl XChaCha20SivSession {
         aad_parts: &[&[u8]],
         buffer: &mut [u8],
     ) -> Result<[u8; XCHACHA_SIV_TAG_BYTES], CtaiError> {
+        check_xchacha_len(buffer.len())?;
         let mut siv = [0u8; XCHACHA_SIV_TAG_BYTES];
         self.compute_siv_parts_into(nonce, aad_parts, buffer, &mut siv)?;
         let mut cipher = XChaCha20::new((&self.k_enc).into(), (&siv).into());
-        cipher.apply_keystream(buffer);
+        if cipher.try_apply_keystream(buffer).is_err() {
+            buffer.zeroize();
+            siv.zeroize();
+            return Err(CtaiError::MalformedHeader);
+        }
         Ok(siv)
     }
 
@@ -102,8 +125,15 @@ impl XChaCha20SivSession {
         buffer: &mut [u8],
         tag: &[u8; XCHACHA_SIV_TAG_BYTES],
     ) -> Result<Choice, CtaiError> {
+        if let Err(e) = check_xchacha_len(buffer.len()) {
+            buffer.zeroize();
+            return Err(e);
+        }
         let mut cipher = XChaCha20::new((&self.k_enc).into(), tag.into());
-        cipher.apply_keystream(buffer);
+        if cipher.try_apply_keystream(buffer).is_err() {
+            buffer.zeroize();
+            return Err(CtaiError::MalformedHeader);
+        }
 
         let mut expected_siv = Zeroizing::new([0u8; XCHACHA_SIV_TAG_BYTES]);
         if let Err(e) = self.compute_siv_parts_into(nonce, aad_parts, buffer, &mut expected_siv) {
@@ -121,6 +151,7 @@ impl XChaCha20SivSession {
         plaintext: &[u8],
         out_buf: &mut Vec<u8>,
     ) -> Result<[u8; XCHACHA_SIV_TAG_BYTES], CtaiError> {
+        check_xchacha_len(plaintext.len())?;
         let mut siv = [0u8; XCHACHA_SIV_TAG_BYTES];
         self.compute_siv_parts_into(nonce, aad_parts, plaintext, &mut siv)?;
 
@@ -128,7 +159,12 @@ impl XChaCha20SivSession {
         out_buf.extend_from_slice(plaintext);
         if let Some(ct_slice) = out_buf.get_mut(start..) {
             let mut cipher = XChaCha20::new((&self.k_enc).into(), (&siv).into());
-            cipher.apply_keystream(ct_slice);
+            if cipher.try_apply_keystream(ct_slice).is_err() {
+                ct_slice.zeroize();
+                out_buf.truncate(start);
+                siv.zeroize();
+                return Err(CtaiError::MalformedHeader);
+            }
         }
         Ok(siv)
     }
@@ -141,6 +177,7 @@ impl XChaCha20SivSession {
         plaintext: &[u8],
     ) -> Result<(Vec<u8>, [u8; XCHACHA_SIV_TAG_BYTES]), CtaiError> {
         let _dit = DitGuard::enter();
+        check_xchacha_len(plaintext.len())?;
         let mut out = Vec::with_capacity(plaintext.len());
         let siv = self.seal_into_parts(nonce, aad_parts, plaintext, &mut out)?;
         Ok((out, siv))
@@ -154,6 +191,7 @@ impl XChaCha20SivSession {
         ciphertext: &[u8],
         tag: &[u8; XCHACHA_SIV_TAG_BYTES],
     ) -> Result<(Zeroizing<Vec<u8>>, Choice), CtaiError> {
+        check_xchacha_len(ciphertext.len())?;
         let mut plaintext = Zeroizing::new(ciphertext.to_vec());
         let ok = self.open_in_place_choice_parts(nonce, aad_parts, &mut plaintext, tag)?;
         Ok((plaintext, ok))
@@ -204,5 +242,24 @@ pub fn xchacha20_siv_open_detached(
     } else {
         plaintext.zeroize();
         Err(CtaiError::AuthenticationFailed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xchacha_counter_bound_rejects_oversized_messages_without_panicking() {
+        assert_eq!(check_xchacha_len_u64(0), Ok(()));
+        assert_eq!(check_xchacha_len_u64(MAX_XCHACHA_MSG_BYTES), Ok(()));
+        assert_eq!(
+            check_xchacha_len_u64(MAX_XCHACHA_MSG_BYTES + 1),
+            Err(CtaiError::MalformedHeader)
+        );
+        assert_eq!(
+            check_xchacha_len_u64(u64::MAX),
+            Err(CtaiError::MalformedHeader)
+        );
     }
 }

@@ -22,17 +22,20 @@ import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Stream;
 
 /**
@@ -70,6 +73,7 @@ public final class CtaiTest {
         run("streamOpenerNewExpanded (closing ExpandedKemKey before chunk 0) & policy guards", () -> testStreamOpenerExpanded(ctai));
         run("sealChunkInto & openChunkInto (scratch fast-path, >64 KiB spill, aliasing, requiredLength)", () -> testStreamChunkInto(ctai));
         run("openBatchExpanded & verifyBatch (mixed valid/tampered, attached/detached, edge cases)", () -> testBatchOperations(ctai));
+        run("openBatchExpanded & verifyBatch defensive snapshot against concurrent List shrinking", () -> testBatchDefensiveSnapshot(ctai));
         run("0x0112/0x0113/0x0114 suites, SOVEREIGN_STREAM_HFT policy, and FrodoKEM cached Matrix A", () -> testTurboAndAegisSuitesAndMatrixACache(ctai));
         run("virtual-thread streaming, scratch isolation, and BUFFER_TOO_SMALL retry", () -> testVirtualThreadStreaming(ctai));
 
@@ -1423,6 +1427,201 @@ public final class CtaiTest {
             // Global error on invalid senderVk
             assertCtaiStatus(CtaiException.ERR_MALFORMED_HEADER, "verifyBatch invalid senderVk",
                     () -> ctai.verifyBatch(suite, unsignedPol, new byte[4], List.of(s0), List.of(aad0)));
+        }
+    }
+
+    private static void testBatchDefensiveSnapshot(Ctqc ctai) {
+        final class ShrinkingList extends AbstractList<byte[]> {
+            private final byte[][] items;
+            private final int shrunkSize;
+            private int sizeCalls = 0;
+
+            ShrinkingList(byte[][] items, int shrunkSize) {
+                this.items = items;
+                this.shrunkSize = shrunkSize;
+            }
+
+            @Override
+            public int size() {
+                return sizeCalls++ == 0 ? items.length : shrunkSize;
+            }
+
+            @Override
+            public byte[] get(int index) {
+                int limit = sizeCalls <= 1 ? items.length : shrunkSize;
+                if (index < 0 || index >= limit) {
+                    throw new IndexOutOfBoundsException("index=" + index + ", size=" + limit);
+                }
+                return items[index];
+            }
+        }
+
+        final class SnapshotThenShrinkList extends AbstractList<byte[]> {
+            private final byte[][] items;
+            private final int shrunkSize;
+            private boolean shrunk = false;
+
+            SnapshotThenShrinkList(byte[][] items, int shrunkSize) {
+                this.items = items;
+                this.shrunkSize = shrunkSize;
+            }
+
+            @Override
+            public int size() {
+                if (!shrunk) {
+                    shrunk = true;
+                    return items.length;
+                }
+                return shrunkSize;
+            }
+
+            @Override
+            public byte[] get(int index) {
+                int limit = shrunk ? shrunkSize : items.length;
+                if (index < 0 || index >= limit) {
+                    throw new IndexOutOfBoundsException("index=" + index + ", size=" + limit);
+                }
+                return items[index];
+            }
+
+            @Override
+            public <T> T[] toArray(T[] a) {
+                shrunk = true;
+                return Arrays.asList(items).toArray(a);
+            }
+        }
+
+        Suite suite = Suite.INTEROP_XWING;
+        Policy pol = Policy.interopXwing(1, false);
+
+        try (KemKeypair bob = ctai.kemKeygen(suite, 1);
+             SigKeypair alice = ctai.sigKeygen(suite, 1);
+             ExpandedKemKey bobExp = ctai.expandKemKey(suite, bob);
+             PreparedSigKey alicePrep = ctai.prepareSigKey(suite, alice)) {
+
+            byte[] pt0 = "snapshot-pt-0".getBytes(StandardCharsets.UTF_8);
+            byte[] pt1 = "snapshot-pt-1".getBytes(StandardCharsets.UTF_8);
+            byte[] pt2 = "snapshot-pt-2".getBytes(StandardCharsets.UTF_8);
+            byte[] aad0 = "snapshot-aad-0".getBytes(StandardCharsets.UTF_8);
+            byte[] aad1 = "snapshot-aad-1".getBytes(StandardCharsets.UTF_8);
+            byte[] aad2 = "snapshot-aad-2".getBytes(StandardCharsets.UTF_8);
+
+            byte[] env0 = ctai.seal(suite, pol, bob.ek(), pt0, null);
+            byte[] env1 = ctai.seal(suite, pol, bob.ek(), pt1, null);
+            byte[] env2 = ctai.seal(suite, pol, bob.ek(), pt2, null);
+
+            byte[] envAad0 = ctai.seal(suite, pol, bob.ek(), pt0, aad0);
+            byte[] envAad1 = ctai.seal(suite, pol, bob.ek(), pt1, aad1);
+            byte[] envAad2 = ctai.seal(suite, pol, bob.ek(), pt2, aad2);
+
+            byte[] sig0 = ctai.signPrepared(alicePrep, pol, pt0, null, false);
+            byte[] sig1 = ctai.signPrepared(alicePrep, pol, pt1, null, false);
+            byte[] sig2 = ctai.signPrepared(alicePrep, pol, pt2, null, false);
+
+            byte[] det0 = ctai.signPrepared(alicePrep, pol, pt0, aad0, true);
+            byte[] det1 = ctai.signPrepared(alicePrep, pol, pt1, aad1, true);
+            byte[] det2 = ctai.signPrepared(alicePrep, pol, pt2, aad2, true);
+
+            // 1. AbstractList whose .size() shrinks on subsequent reads (no OOB native read)
+            List<BatchOpenResult> shrunkOpen = ctai.openBatchExpanded(
+                    bobExp, pol, new ShrinkingList(new byte[][]{env0, env1, env2}, 1), null);
+            assertEquals(1, shrunkOpen.size(), "shrinking envelopes snapshot count");
+            assertTrue(shrunkOpen.get(0).isOk(), "shrinking envelopes item 0 ok");
+            assertArrayEquals(pt0, shrunkOpen.get(0).plaintext(), "shrinking envelopes item 0 plaintext");
+
+            assertThrows(IllegalArgumentException.class, "shrinking aads fails cleanly before FFI",
+                    () -> ctai.openBatchExpanded(
+                            bobExp,
+                            pol,
+                            List.of(envAad0, envAad1, envAad2),
+                            new ShrinkingList(new byte[][]{aad0, aad1, aad2}, 1)));
+
+            int[] shrunkVerify = ctai.verifyBatch(
+                    suite, pol, alice.vk(), new ShrinkingList(new byte[][]{sig0, sig1, sig2}, 1), null);
+            assertEquals(1, shrunkVerify.length, "shrinking verify envelopes snapshot count");
+            assertEquals(CtaiException.OK, shrunkVerify[0], "shrinking verify item 0 ok");
+
+            assertThrows(IllegalArgumentException.class, "shrinking verify detachedMessages fails cleanly",
+                    () -> ctai.verifyBatch(
+                            suite,
+                            pol,
+                            alice.vk(),
+                            List.of(det0, det1, det2),
+                            new ShrinkingList(new byte[][]{pt0, pt1, pt2}, 1),
+                            List.of(aad0, aad1, aad2)));
+
+            assertThrows(IllegalArgumentException.class, "shrinking verify aads fails cleanly",
+                    () -> ctai.verifyBatch(
+                            suite,
+                            pol,
+                            alice.vk(),
+                            List.of(det0, det1, det2),
+                            List.of(pt0, pt1, pt2),
+                            new ShrinkingList(new byte[][]{aad0, aad1, aad2}, 1)));
+
+            // 2. Atomic snapshot (CopyOnWriteArrayList semantics): full initial snapshot processed cleanly
+            List<BatchOpenResult> fullOpen = ctai.openBatchExpanded(
+                    bobExp,
+                    pol,
+                    new SnapshotThenShrinkList(new byte[][]{envAad0, envAad1, envAad2}, 1),
+                    new SnapshotThenShrinkList(new byte[][]{aad0, aad1, aad2}, 1));
+            assertEquals(3, fullOpen.size(), "initial snapshot openBatchExpanded count");
+            assertArrayEquals(pt0, fullOpen.get(0).plaintext(), "initial snapshot open[0]");
+            assertArrayEquals(pt1, fullOpen.get(1).plaintext(), "initial snapshot open[1]");
+            assertArrayEquals(pt2, fullOpen.get(2).plaintext(), "initial snapshot open[2]");
+
+            int[] fullVerify = ctai.verifyBatch(
+                    suite,
+                    pol,
+                    alice.vk(),
+                    new SnapshotThenShrinkList(new byte[][]{det0, det1, det2}, 1),
+                    new SnapshotThenShrinkList(new byte[][]{pt0, pt1, pt2}, 1),
+                    new SnapshotThenShrinkList(new byte[][]{aad0, aad1, aad2}, 1));
+            assertEquals(3, fullVerify.length, "initial snapshot verifyBatch count");
+            assertEquals(CtaiException.OK, fullVerify[0], "initial snapshot verify[0]");
+            assertEquals(CtaiException.OK, fullVerify[1], "initial snapshot verify[1]");
+            assertEquals(CtaiException.OK, fullVerify[2], "initial snapshot verify[2]");
+
+            // 3. Concurrent CopyOnWriteArrayList mutation stress test
+            CopyOnWriteArrayList<byte[]> liveEnvs = new CopyOnWriteArrayList<>(List.of(env0, env1, env2));
+            CopyOnWriteArrayList<byte[]> liveSigs = new CopyOnWriteArrayList<>(List.of(sig0, sig1, sig2));
+            AtomicBoolean stop = new AtomicBoolean(false);
+            Thread mutator = new Thread(() -> {
+                while (!stop.get()) {
+                    liveEnvs.remove(env2);
+                    liveSigs.remove(sig2);
+                    liveEnvs.add(env2);
+                    liveSigs.add(sig2);
+                }
+            }, "ctai-cow-mutator");
+            mutator.start();
+            try {
+                for (int i = 0; i < 20; i++) {
+                    List<BatchOpenResult> r = ctai.openBatchExpanded(bobExp, pol, liveEnvs, null);
+                    assertTrue(r.size() >= 2 && r.size() <= 3, "concurrent openBatchExpanded snapshot size");
+                    for (BatchOpenResult item : r) {
+                        assertTrue(item.isOk(), "concurrent openBatchExpanded item ok");
+                    }
+                    int[] v = ctai.verifyBatch(suite, pol, alice.vk(), liveSigs, null);
+                    assertTrue(v.length >= 2 && v.length <= 3, "concurrent verifyBatch snapshot size");
+                    for (int st : v) {
+                        assertEquals(CtaiException.OK, st, "concurrent verifyBatch item ok");
+                    }
+                }
+            } finally {
+                stop.set(true);
+                try {
+                    mutator.join(5000);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+
+            // 4. Null element inside envelopes rejected with NullPointerException
+            assertThrows(NullPointerException.class, "openBatchExpanded null envelope element",
+                    () -> ctai.openBatchExpanded(bobExp, pol, Arrays.asList(env0, null), null));
+            assertThrows(NullPointerException.class, "verifyBatch null envelope element",
+                    () -> ctai.verifyBatch(suite, pol, alice.vk(), Arrays.asList(sig0, null), null));
         }
     }
 

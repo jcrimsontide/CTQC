@@ -21,7 +21,9 @@ use crate::wire::{EnvelopeType, parse_header, read_exact, read_u32_be, write_hea
 /// Maximum number of messages signed in a single `0x07 = MerkleBatchSigned` batch (`65,536`).
 pub const MAX_MERKLE_BATCH_ITEMS: usize = 65_536;
 
-/// Merkle node digest width in bytes (`64 B` = 512 bits -> 256-bit quantum collision resistance).
+/// Merkle node digest width in bytes (`64 B`, 512-bit output via RFC 9861 `TurboSHAKE256`
+/// 12-round `Keccak-p[1600, 12]` at 256-bit security level / 512-bit capacity: `256`-bit
+/// classical / `~170.7`-bit generic quantum BHT collision resistance).
 pub const MERKLE_DIGEST_BYTES: usize = 64;
 
 /// Per-leaf blinding nonce size in bytes (`32 B` = 256 bits).
@@ -33,13 +35,16 @@ const DOM_MERKLE_BLIND: &[u8] = b"CTAI-MERKLE-BLIND-v1";
 const DOM_MERKLE_ROOT_MSG: &[u8] = b"CTAI-MERKLE-ROOT-v1";
 
 #[inline]
-fn derive_leaf_blind(blind_seed: &[u8; 32], leaf_index: u32) -> [u8; MERKLE_BLIND_BYTES] {
+fn derive_leaf_blind(
+    blind_seed: &[u8; 32],
+    leaf_index: u32,
+) -> Zeroizing<[u8; MERKLE_BLIND_BYTES]> {
     let mut h = TurboShake256Hasher::new();
     h.update(DOM_MERKLE_BLIND);
     h.update(blind_seed);
     h.update(&leaf_index.to_be_bytes());
-    let mut out = [0u8; MERKLE_BLIND_BYTES];
-    let _ = h.finalize_xof(TURBOSHAKE_DEFAULT_DOMAIN, &mut out);
+    let mut out = Zeroizing::new([0u8; MERKLE_BLIND_BYTES]);
+    let _ = h.finalize_xof(TURBOSHAKE_DEFAULT_DOMAIN, &mut *out);
     out
 }
 
@@ -110,18 +115,40 @@ fn expected_sibling_count(leaf_index: u32, leaf_count: u32) -> usize {
     count
 }
 
-/// Compact `$O(\log_2 N)$` blinded inclusion proof for a single item in a `0x07` Merkle batch.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Compact `$O(\log_2 N)$` blinded inclusion proof for a single item in a `0x07` Merkle batch
+/// (`ZeroizeOnDrop`).
+///
+/// Automatically zeroizes `blind` on drop and redacts `blind` in [`core::fmt::Debug`].
+#[derive(Clone, PartialEq, Eq)]
 pub struct MerkleInclusionProof {
     /// Zero-based leaf index (`0..leaf_count`).
     pub leaf_index: u32,
     /// Total number of leaves in the signed batch (`1..=65,536`).
     pub leaf_count: u32,
-    /// Leaf-specific 32-byte blinding nonce.
+    /// Leaf-specific 32-byte blinding nonce (zeroized on drop).
     pub blind: [u8; MERKLE_BLIND_BYTES],
     /// Bottom-up sibling hashes along the Merkle authentication path.
     pub siblings: Vec<[u8; MERKLE_DIGEST_BYTES]>,
 }
+
+impl core::fmt::Debug for MerkleInclusionProof {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MerkleInclusionProof")
+            .field("leaf_index", &self.leaf_index)
+            .field("leaf_count", &self.leaf_count)
+            .field("blind", &"[REDACTED]")
+            .field("siblings_len", &self.siblings.len())
+            .finish()
+    }
+}
+
+impl Drop for MerkleInclusionProof {
+    fn drop(&mut self) {
+        self.blind.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for MerkleInclusionProof {}
 
 impl MerkleInclusionProof {
     /// Serializes this proof into canonical wire bytes:
@@ -164,8 +191,8 @@ impl MerkleInclusionProof {
             return Err(CtaiError::MalformedHeader);
         }
         let blind_s = read_exact(&mut cursor, MERKLE_BLIND_BYTES)?;
-        let blind: [u8; MERKLE_BLIND_BYTES] =
-            blind_s.try_into().map_err(|_| CtaiError::MalformedHeader)?;
+        let mut blind = Zeroizing::new([0u8; MERKLE_BLIND_BYTES]);
+        blind.copy_from_slice(blind_s);
         let sib_cnt_s = read_exact(&mut cursor, 2)?;
         let sib_cnt = usize::from(u16::from_be_bytes(
             sib_cnt_s
@@ -189,7 +216,7 @@ impl MerkleInclusionProof {
         Ok(Self {
             leaf_index,
             leaf_count,
-            blind,
+            blind: *blind,
             siblings,
         })
     }
@@ -201,17 +228,9 @@ pub struct MerkleBatchResult<S: EnvelopeSuite> {
     header_wire: Vec<u8>,
     root: [u8; MERKLE_DIGEST_BYTES],
     leaf_count: u32,
-    blinds: Vec<[u8; MERKLE_BLIND_BYTES]>,
+    blinds: Zeroizing<Vec<[u8; MERKLE_BLIND_BYTES]>>,
     levels: Vec<Vec<[u8; MERKLE_DIGEST_BYTES]>>,
     _suite: PhantomData<S>,
-}
-
-impl<S: EnvelopeSuite> Drop for MerkleBatchResult<S> {
-    fn drop(&mut self) {
-        for blind in &mut self.blinds {
-            blind.zeroize();
-        }
-    }
 }
 
 impl<S: EnvelopeSuite> ZeroizeOnDrop for MerkleBatchResult<S> {}
@@ -319,12 +338,13 @@ pub fn sign_merkle_batch_prepared<S: EnvelopeSuite, R: CtaiRng>(
     rng.fill_bytes(&mut *blind_seed)?;
 
     let count = messages.len();
-    let mut blinds = Vec::with_capacity(count);
+    let mut blinds: Zeroizing<Vec<[u8; MERKLE_BLIND_BYTES]>> =
+        Zeroizing::new(Vec::with_capacity(count));
     let mut leaves = Vec::with_capacity(count);
     for (i, msg) in messages.iter().enumerate() {
         let blind = derive_leaf_blind(&blind_seed, i as u32);
         let leaf = hash_blinded_leaf(&blind, msg);
-        blinds.push(blind);
+        blinds.push(*blind);
         leaves.push(leaf);
     }
 
@@ -494,5 +514,83 @@ pub fn verify_merkle_item_proof<S: EnvelopeSuite>(
         Ok(())
     } else {
         Err(CtaiError::AuthenticationFailed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::format;
+    use ctai_primitives::CtaiInteropXWing;
+
+    use super::*;
+
+    struct FailAfterNBytesRng {
+        remaining: usize,
+        seed: u8,
+    }
+
+    impl CtaiRng for FailAfterNBytesRng {
+        fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), CtaiError> {
+            if dest.len() > self.remaining {
+                return Err(CtaiError::EntropyFailure);
+            }
+            for b in dest.iter_mut() {
+                self.seed = self.seed.wrapping_add(13);
+                *b = self.seed;
+            }
+            self.remaining -= dest.len();
+            Ok(())
+        }
+    }
+
+    fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+
+    #[test]
+    fn merkle_inclusion_proof_implements_zeroize_on_drop_and_redacts_debug() {
+        assert_zeroize_on_drop::<MerkleInclusionProof>();
+        assert_zeroize_on_drop::<MerkleBatchResult<CtaiInteropXWing>>();
+
+        let proof = MerkleInclusionProof {
+            leaf_index: 0,
+            leaf_count: 1,
+            blind: [0xA7u8; MERKLE_BLIND_BYTES],
+            siblings: Vec::new(),
+        };
+        let dbg = format!("{proof:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("167"));
+    }
+
+    #[test]
+    fn merkle_batch_sign_error_paths_cleanly_drop_zeroizing_blinds() -> Result<(), CtaiError> {
+        let sk = SigningSeed::<CtaiInteropXWing>::from_seed([0x55u8; 64], 2);
+        let prep = PreparedSigningKey::from_seed(&sk)?;
+        let msgs: [&[u8]; 3] = [b"m0", b"m1", b"m2"];
+
+        // 1. RNG fails after blind_seed is filled (during signing step after all blinds are derived)
+        let mut rng_fail_mid = FailAfterNBytesRng {
+            remaining: 32,
+            seed: 1,
+        };
+        let pol = MinimumPolicy::interop_xwing(1);
+        assert_eq!(
+            sign_merkle_batch_prepared(&mut rng_fail_mid, &prep, &msgs, b"aad", &pol).err(),
+            Some(CtaiError::EntropyFailure)
+        );
+
+        // 2. Policy max_envelope_bytes triggers error AFTER blinds and signature are built
+        let mut rng_ok = FailAfterNBytesRng {
+            remaining: 4096,
+            seed: 9,
+        };
+        let tiny_pol = MinimumPolicy {
+            max_envelope_bytes: 32,
+            ..pol
+        };
+        assert_eq!(
+            sign_merkle_batch_prepared(&mut rng_ok, &prep, &msgs, b"aad", &tiny_pol).err(),
+            Some(CtaiError::MalformedHeader)
+        );
+        Ok(())
     }
 }

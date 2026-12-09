@@ -721,42 +721,94 @@ def to_c_bytes(
     )
 
 
-def to_writable_c_bytes(
-    data: WritableBufferLike,
-    *,
-    name: str = "out_buf",
-) -> Tuple[Any, int]:
-    """Return a zero-copy writable ``(c_array_or_none, cap)`` view into ``bytearray`` or ``memoryview``.
+class ExclusiveOutBuffer:
+    """Private per-call ctypes output scratch buffer with post-call copy-back.
 
-    Passing the returned ``(ctypes.c_uint8 * cap)`` array directly to a ``POINTER(c_uint8)``
-    parameter avoids ``ctypes.cast`` self-cycles so dropping the reference immediately
-    releases the buffer export on ``bytearray``.
+    Validates ``out_buf`` upfront as a writable, 1-D, C-contiguous buffer and pins
+    a local byte ``memoryview`` export so ``out_buf`` cannot be resized while a
+    native call executes with the GIL released. Native code writes exclusively into
+    an isolated :class:`_WipeableCBuffer` scratch allocation; callers invoke
+    :meth:`commit` only after the native call succeeds, and exiting the context
+    manager unconditionally wipes the scratch buffer via ``ctypes.memset`` and
+    releases the temporary export view.
     """
-    if isinstance(data, bytearray):
-        length = len(data)
-        if length == 0:
-            return None, 0
-        return (ctypes.c_uint8 * length).from_buffer(data), length
 
-    if isinstance(data, memoryview):
-        if data.readonly:
-            raise TypeError(f"{name} must be writable, got read-only memoryview")
-        if not data.c_contiguous:
-            raise ValueError(f"{name} must be a C-contiguous writable memoryview")
-        length = data.nbytes
-        if length == 0:
-            return None, 0
-        if data.ndim == 1 and data.format == "B":
-            return (ctypes.c_uint8 * length).from_buffer(data), length
-        byte_view = data.cast("B")
+    __slots__ = ("ptr", "cap", "_dst_mv", "_scratch")
+
+    def __init__(self, data: WritableBufferLike, *, name: str = "out_buf") -> None:
+        self.ptr: Any = None
+        self.cap: int = 0
+        self._dst_mv: Optional[memoryview] = None
+        self._scratch: Optional[_WipeableCBuffer] = None
+
+        if not isinstance(data, (bytearray, memoryview)):
+            raise TypeError(
+                f"{name} must be a writable bytearray or memoryview, got {type(data).__name__}"
+            )
+
+        mv = memoryview(data)
         try:
-            return (ctypes.c_uint8 * length).from_buffer(byte_view), length
-        finally:
-            byte_view.release()
+            if mv.readonly:
+                raise TypeError(f"{name} must be writable, got read-only memoryview")
+            if mv.ndim != 1:
+                raise ValueError(f"{name} must be a 1-D writable buffer, got ndim={mv.ndim}")
+            if not mv.c_contiguous:
+                raise ValueError(f"{name} must be a C-contiguous writable memoryview")
+            cap = mv.nbytes
+            if cap == 0:
+                mv.release()
+                return
+            if mv.format != "B":
+                byte_mv = mv.cast("B")
+                mv.release()
+                mv = byte_mv
+            buf = (ctypes.c_uint8 * cap)()
+            self._scratch = _WipeableCBuffer(buf, cap)
+            # Cast from the integer address so ctypes.cast does not create a self-referential
+            # _objects cycle keeping the scratch buffer alive until cyclic GC.
+            self.ptr = ctypes.cast(ctypes.addressof(buf), ctypes.POINTER(ctypes.c_uint8))
+            self.cap = cap
+            self._dst_mv = mv
+        except BaseException:
+            if self._dst_mv is None:
+                mv.release()
+            self.close()
+            raise
 
-    raise TypeError(
-        f"{name} must be a writable bytearray or memoryview, got {type(data).__name__}"
-    )
+    def commit(self, written: int) -> None:
+        """Copy ``written`` bytes from the private scratch buffer into ``out_buf``."""
+        if written <= 0:
+            return
+        if self._scratch is None or self._dst_mv is None or written > self.cap:
+            raise ValueError(
+                f"written length ({written}) exceeds output buffer capacity ({self.cap})"
+            )
+        src_mv = memoryview(self._scratch.buf).cast("B")
+        try:
+            self._dst_mv[:written] = src_mv[:written]
+        finally:
+            src_mv.release()
+
+    def close(self) -> None:
+        if self._scratch is not None:
+            self._scratch.wipe()
+            self._scratch = None
+        self.ptr = None
+        if self._dst_mv is not None:
+            self._dst_mv.release()
+            self._dst_mv = None
+
+    def __enter__(self) -> ExclusiveOutBuffer:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 def buffer_to_bytes(buf: CtaiBuffer) -> bytes:

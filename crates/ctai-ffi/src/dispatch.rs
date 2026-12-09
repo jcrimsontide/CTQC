@@ -681,8 +681,54 @@ pub(crate) fn dispatch_sign_prepared(
     }
 }
 
+/// Maximum aggregate byte length summed across envelopes (and detached messages)
+/// in a single batch FFI call (256 MiB).
+///
+/// Caps total allocated plaintext memory and worker processing when multiple batch
+/// descriptors alias or repeat large input slices.
+pub const MAX_BATCH_AGGREGATE_BYTES: usize = 256 * 1024 * 1024;
+
 pub(crate) type BatchOpenItem = Result<Zeroizing<Vec<u8>>, i32>;
 type BatchOpenSlot = std::sync::Mutex<Option<BatchOpenItem>>;
+
+fn check_batch_aggregate_bytes(envelopes: &[&[u8]]) -> Result<(), i32> {
+    let mut total: usize = 0;
+    for env in envelopes {
+        total = total
+            .checked_add(env.len())
+            .ok_or(CTAI_ERR_INVALID_ARGUMENT)?;
+        if total > MAX_BATCH_AGGREGATE_BYTES {
+            return Err(CTAI_ERR_INVALID_ARGUMENT);
+        }
+    }
+    Ok(())
+}
+
+fn check_verify_batch_aggregate_bytes(
+    envelopes: &[&[u8]],
+    detached_msgs_opt: Option<&[Option<&[u8]>]>,
+) -> Result<(), i32> {
+    let mut total: usize = 0;
+    for env in envelopes {
+        total = total
+            .checked_add(env.len())
+            .ok_or(CTAI_ERR_INVALID_ARGUMENT)?;
+        if total > MAX_BATCH_AGGREGATE_BYTES {
+            return Err(CTAI_ERR_INVALID_ARGUMENT);
+        }
+    }
+    if let Some(detached) = detached_msgs_opt {
+        for msg in detached.iter().flatten() {
+            total = total
+                .checked_add(msg.len())
+                .ok_or(CTAI_ERR_INVALID_ARGUMENT)?;
+            if total > MAX_BATCH_AGGREGATE_BYTES {
+                return Err(CTAI_ERR_INVALID_ARGUMENT);
+            }
+        }
+    }
+    Ok(())
+}
 
 fn open_batch_typed<S: EnvelopeSuite + Sync>(
     dk: &ExpandedDecapsulationKey<S>,
@@ -776,6 +822,7 @@ pub(crate) fn dispatch_open_batch_expanded(
     envelopes: &[&[u8]],
     aads: &[&[u8]],
 ) -> Result<Vec<BatchOpenItem>, i32> {
+    check_batch_aggregate_bytes(envelopes)?;
     match &key.variant {
         ExpandedKemVariant::Hqc(dk) => {
             open_batch_typed(dk, policy, expected_sender_vk_opt, envelopes, aads)
@@ -882,6 +929,7 @@ pub(crate) fn dispatch_verify_batch(
     detached_msgs_opt: Option<&[Option<&[u8]>]>,
     aads: &[&[u8]],
 ) -> Result<Vec<i32>, i32> {
+    check_verify_batch_aggregate_bytes(envelopes, detached_msgs_opt)?;
     dispatch_suite!(
         suite_id,
         verify_batch_typed,
