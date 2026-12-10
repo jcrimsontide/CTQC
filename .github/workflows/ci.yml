@@ -149,8 +149,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Verify machine-generated v1.0 release inventory
-        run: python3 ci/generate_release_inventory.py --verify --check-code-bindings
+      - name: Verify machine-generated v1.0 release inventory & CycloneDX 1.7 CBOM/CDXA + OSCAL graph
+        run: |
+          python3 ci/generate_release_inventory.py --verify --check-code-bindings
+          python3 ci/generate_cbom_cdxa.py --verify
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
@@ -244,12 +246,18 @@ jobs:
           node --test bindings/js/tests/test_ctai.mjs
           node bindings/js/examples/quickstart.mjs
 
-      - name: Test Java 22–25 FFM bindings and quickstart (--release 22)
+      - name: Test Java 22–25 FFM bindings, quickstart & JEP 238 Multi-Release JAR (--release 17 + 22)
         run: |
           mkdir -p target/java-classes
           javac --release 22 -Xlint:all -Werror -d target/java-classes bindings/java/src/ai/crimsontide/ctai/*.java bindings/java/examples/Quickstart.java bindings/java/tests/CtaiTest.java
           java --enable-native-access=ALL-UNNAMED -cp target/java-classes CtaiTest
           java --enable-native-access=ALL-UNNAMED -cp target/java-classes Quickstart
+          python3 bindings/java/build_mrjar.py
+
+      - name: Test offline Dual-PQC release bundle verifier (ctqc_verify_release --self-test)
+        env:
+          PYTHONPATH: ${{ github.workspace }}/bindings/python
+        run: python3 ci/ctqc_verify_release.py --self-test
 
       - name: Cross-Language Wire Interoperability (0x0102, 0x0112, 0x0113, 0x0114 across Python -> Node.js WASM -> Python -> Java FFM)
         env:

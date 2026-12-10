@@ -1,0 +1,433 @@
+name: Verifiable Quantum-Safe Release (SLSA v1.2 + Dual-Signed)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Run reproducible builds, checks, and packaging without publishing a GitHub Release"
+        required: false
+        type: boolean
+        default: true
+      signing_epoch:
+        description: "Key epoch for dogfooded CTQC 0x0102 release signing"
+        required: false
+        type: string
+        default: "1"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_TOOLCHAIN: "1.100.1"
+
+jobs:
+  verify-assurance:
+    name: Verify Release Inventory, GSN Graph, CBOM/CDXA & OSCAL
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Verify release inventory and v1.0 code bindings
+        run: python3 ci/generate_release_inventory.py --verify --check-code-bindings
+
+      - name: Verify CycloneDX 1.7 SBOM+CBOM+CDXA, OSCAL 1.1.3 & GSN v3 graph
+        run: python3 ci/generate_cbom_cdxa.py --verify
+
+  build-native:
+    name: Build Auditable ctai-ffi (${{ matrix.target }})
+    needs: [verify-assurance]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            src_lib: libctai_ffi.so
+            out_lib: libctai_ffi-x86_64-unknown-linux-gnu.so
+            scan_gate3: true
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            src_lib: libctai_ffi.so
+            out_lib: libctai_ffi-aarch64-unknown-linux-gnu.so
+            scan_gate3: true
+          - target: aarch64-apple-darwin
+            os: macos-15
+            src_lib: libctai_ffi.dylib
+            out_lib: libctai_ffi-aarch64-apple-darwin.dylib
+            scan_gate3: false
+          - target: x86_64-pc-windows-msvc
+            os: windows-2022
+            src_lib: ctai_ffi.dll
+            out_lib: ctai_ffi-x86_64-pc-windows-msvc.dll
+            scan_gate3: false
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.100.1"
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Install cargo-auditable
+        run: cargo install --locked cargo-auditable
+
+      - name: Build auditable reproducible ctai-ffi (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          TARGET_TRIPLE: ${{ matrix.target }}
+          SRC_LIB: ${{ matrix.src_lib }}
+          OUT_LIB: ${{ matrix.out_lib }}
+        run: |
+          set -euo pipefail
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          export RUSTFLAGS="--remap-path-prefix=${PWD}=/ctqc-src --remap-path-prefix=${CARGO_HOME}=/cargo-home"
+          cargo auditable build --release -p ctai-ffi --target "${TARGET_TRIPLE}" --locked
+          mkdir -p dist/native
+          cp "target/${TARGET_TRIPLE}/release/${SRC_LIB}" "dist/native/${OUT_LIB}"
+          sha256sum "dist/native/${OUT_LIB}"
+
+      - name: Build auditable reproducible ctai-ffi (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TARGET_TRIPLE: ${{ matrix.target }}
+          SRC_LIB: ${{ matrix.src_lib }}
+          OUT_LIB: ${{ matrix.out_lib }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:SOURCE_DATE_EPOCH = (git log -1 --format=%ct).Trim()
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+          $env:RUSTFLAGS = "--remap-path-prefix=$($PWD.Path)=/ctqc-src --remap-path-prefix=$cargoHome=/cargo-home"
+          cargo auditable build --release -p ctai-ffi --target $env:TARGET_TRIPLE --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path dist/native | Out-Null
+          Copy-Item "target/$env:TARGET_TRIPLE/release/$env:SRC_LIB" "dist/native/$env:OUT_LIB"
+          Get-FileHash -Algorithm SHA256 "dist/native/$env:OUT_LIB"
+
+      - name: Gate 3 disassembly division scan on shipped Linux native library
+        if: matrix.scan_gate3
+        shell: bash
+        env:
+          OUT_LIB: ${{ matrix.out_lib }}
+        run: |
+          set -euo pipefail
+          python3 ci/check_no_secret_div.py --binary "dist/native/${OUT_LIB}" --audit-all-crypto-deps
+
+      - name: Upload native artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ctai-ffi-${{ matrix.target }}
+          path: dist/native/${{ matrix.out_lib }}
+          if-no-files-found: error
+
+  build-wasm-repro-a:
+    name: Reproducible WASM Build (Runner A)
+    needs: [verify-assurance]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain with wasm32 target
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.100.1"
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-wasm-repro-a
+
+      - name: Install cargo-auditable
+        run: cargo install --locked cargo-auditable
+
+      - name: Build deterministic ctai_wasm.wasm (+simd128)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          export RUSTFLAGS="-C target-feature=+simd128 --remap-path-prefix=${PWD}=/ctqc-src --remap-path-prefix=${CARGO_HOME}=/cargo-home"
+          cargo auditable build --release -p ctai-wasm --target wasm32-unknown-unknown --locked
+          mkdir -p dist/wasm-a
+          cp target/wasm32-unknown-unknown/release/ctai_wasm.wasm dist/wasm-a/ctai_wasm.wasm
+          (cd dist/wasm-a && sha256sum ctai_wasm.wasm > ctai_wasm.wasm.sha256)
+          cat dist/wasm-a/ctai_wasm.wasm.sha256
+
+      - name: Upload WASM Runner A artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ctai-wasm-repro-a
+          path: dist/wasm-a/
+          if-no-files-found: error
+
+  build-wasm-repro-b:
+    name: Reproducible WASM Build (Independent Runner B)
+    needs: [verify-assurance]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain with wasm32 target
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.100.1"
+          targets: wasm32-unknown-unknown
+
+      - name: Install cargo-auditable (clean runner, no shared build cache)
+        run: cargo install --locked cargo-auditable
+
+      - name: Build deterministic ctai_wasm.wasm (+simd128)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+          export RUSTFLAGS="-C target-feature=+simd128 --remap-path-prefix=${PWD}=/ctqc-src --remap-path-prefix=${CARGO_HOME}=/cargo-home"
+          cargo auditable build --release -p ctai-wasm --target wasm32-unknown-unknown --locked
+          mkdir -p dist/wasm-b
+          cp target/wasm32-unknown-unknown/release/ctai_wasm.wasm dist/wasm-b/ctai_wasm.wasm
+          (cd dist/wasm-b && sha256sum ctai_wasm.wasm > ctai_wasm.wasm.sha256)
+          cat dist/wasm-b/ctai_wasm.wasm.sha256
+
+      - name: Upload WASM Runner B artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ctai-wasm-repro-b
+          path: dist/wasm-b/
+          if-no-files-found: error
+
+  verify-wasm-reproducibility:
+    name: Dual-Runner WASM Bit-for-Bit Reproducibility Gate
+    needs: [build-wasm-repro-a, build-wasm-repro-b]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Download Runner A WASM
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e0059713726501c1f4 # v4.1.8
+        with:
+          name: ctai-wasm-repro-a
+          path: repro/a
+
+      - name: Download Runner B WASM
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e0059713726501c1f4 # v4.1.8
+        with:
+          name: ctai-wasm-repro-b
+          path: repro/b
+
+      - name: Compare SHA-256 digests (run diffoscope on mismatch)
+        shell: bash
+        run: |
+          set -euo pipefail
+          SHA_A="$(sha256sum repro/a/ctai_wasm.wasm | awk '{print $1}')"
+          SHA_B="$(sha256sum repro/b/ctai_wasm.wasm | awk '{print $1}')"
+          echo "Runner A ctai_wasm.wasm SHA-256: ${SHA_A}"
+          echo "Runner B ctai_wasm.wasm SHA-256: ${SHA_B}"
+          if [ "${SHA_A}" != "${SHA_B}" ]; then
+            echo "::error::Non-reproducible ctai_wasm.wasm build detected across independent runners!"
+            sudo apt-get update -qq
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq diffoscope >/dev/null
+            diffoscope --text - repro/a/ctai_wasm.wasm repro/b/ctai_wasm.wasm || true
+            exit 1
+          fi
+          echo "PASS: ctai_wasm.wasm is bit-for-bit reproducible across independent runners."
+
+      - name: Upload verified reproducible WASM artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ctai-wasm-verified
+          path: repro/a/ctai_wasm.wasm
+          if-no-files-found: error
+
+  build-java-jar:
+    name: Build Deterministic Java 22-25 FFM JAR
+    needs: [verify-assurance]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Java 25 (Temurin)
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Compile Java 22-25 FFM SDK and package reproducible JAR
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(python3 -c 'import json; print(json.load(open("docs/release-inventory-v1.json"))["workspace"]["version"])')"
+          COMMIT_ISO="$(git log -1 --format=%cI)"
+          mkdir -p target/java-release-classes dist/java
+          javac --release 22 -Xlint:all -Werror -d target/java-release-classes \
+            bindings/java/src/ai/crimsontide/ctai/*.java
+          printf 'Manifest-Version: 1.0\nEnable-Native-Access: ALL-UNNAMED\nImplementation-Title: CTQC Java FFM SDK\nImplementation-Version: %s\n' "${VERSION}" > target/MANIFEST.MF
+          jar --create \
+            --file "dist/java/ctqc-${VERSION}.jar" \
+            --manifest target/MANIFEST.MF \
+            --date "${COMMIT_ISO}" \
+            -C target/java-release-classes .
+          sha256sum "dist/java/ctqc-${VERSION}.jar"
+
+      - name: Upload Java JAR artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ctqc-java-jar
+          path: dist/java/*.jar
+          if-no-files-found: error
+
+  package-attest-and-sign:
+    name: Package Bundle, SLSA v1.2 Attestation & Dual-Sign (Sigstore + CTQC 0x03)
+    needs:
+      - verify-assurance
+      - build-native
+      - verify-wasm-reproducibility
+      - build-java-jar
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Download all built release artifacts
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e0059713726501c1f4 # v4.1.8
+        with:
+          path: staged-artifacts
+
+      - name: Assemble verifiable release bundle and SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/release
+          cp staged-artifacts/ctai-ffi-x86_64-unknown-linux-gnu/libctai_ffi-x86_64-unknown-linux-gnu.so dist/release/
+          cp staged-artifacts/ctai-ffi-aarch64-unknown-linux-gnu/libctai_ffi-aarch64-unknown-linux-gnu.so dist/release/
+          cp staged-artifacts/ctai-ffi-aarch64-apple-darwin/libctai_ffi-aarch64-apple-darwin.dylib dist/release/
+          cp staged-artifacts/ctai-ffi-x86_64-pc-windows-msvc/ctai_ffi-x86_64-pc-windows-msvc.dll dist/release/
+          cp staged-artifacts/ctai-wasm-verified/ctai_wasm.wasm dist/release/
+          cp staged-artifacts/ctqc-java-jar/*.jar dist/release/
+          cp bindings/c/ctai.h dist/release/ctai.h
+          cp docs/release-inventory-v1.json dist/release/release-inventory-v1.json
+          cp docs/assurance/ctqc-v1-sbom-cbom-cdxa.cdx.json dist/release/ctqc-v1-sbom-cbom-cdxa.cdx.json
+          cp docs/assurance/ctqc-v1-oscal-assessment.json dist/release/ctqc-v1-oscal-assessment.json
+          cp docs/assurance/claim-to-evidence-matrix-v1.md dist/release/claim-to-evidence-matrix-v1.md
+          (
+            cd dist/release
+            LC_ALL=C find . -maxdepth 1 -type f ! -name 'SHA256SUMS*' -printf '%f\n' | sort | xargs sha256sum > SHA256SUMS
+          )
+          cat dist/release/SHA256SUMS
+
+      - name: Emit SLSA v1.2 Build Provenance Attestation
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/release/*
+
+      - name: Dual-Sign (1/2) — Sigstore Keyless OIDC over SHA256SUMS
+        uses: sigstore/gh-action-sigstore-python@5b79a39c381910c090341a2c9b0bf022c8b387e1 # v3.4.0
+        with:
+          inputs: dist/release/SHA256SUMS
+          release-signing-artifacts: false
+
+      - name: Dual-Sign (2/2) — Dogfooded CTQC 0x03 Detached Dual-PQC (0x0102) Signature
+        shell: bash
+        env:
+          PYTHONPATH: ${{ github.workspace }}/bindings/python
+          CTAI_FFI_LIB: ${{ github.workspace }}/dist/release/libctai_ffi-x86_64-unknown-linux-gnu.so
+          CTQC_RELEASE_SIGNING_SEED_HEX: ${{ secrets.CTQC_RELEASE_SIGNING_SEED_HEX }}
+          CTQC_RELEASE_SIGNING_VK_HEX: ${{ secrets.CTQC_RELEASE_SIGNING_VK_HEX }}
+          SIGNING_EPOCH: ${{ inputs.signing_epoch || '1' }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+            IS_TAGGED_RELEASE="true"
+          else
+            RELEASE_TAG="dry-run-${GITHUB_SHA::12}"
+            IS_TAGGED_RELEASE="false"
+          fi
+
+          if [ -z "${CTQC_RELEASE_SIGNING_SEED_HEX}" ]; then
+            if [ "${IS_TAGGED_RELEASE}" = "true" ] && [ "${DRY_RUN}" != "true" ]; then
+              echo "::error::CTQC_RELEASE_SIGNING_SEED_HEX secret is mandatory for tagged production releases (fail-closed)."
+              exit 1
+            fi
+            echo "::notice::CTQC_RELEASE_SIGNING_SEED_HEX not configured on dry-run; executing offline ctqc_verify_release.py --self-test against built libctai_ffi."
+            python3 ci/ctqc_verify_release.py --self-test
+            exit 0
+          fi
+
+          VK_ARGS=()
+          if [ -n "${CTQC_RELEASE_SIGNING_VK_HEX}" ]; then
+            python3 -c 'import os, pathlib; pathlib.Path("dist/release/ctqc-release-signing.vk").write_bytes(bytes.fromhex(os.environ["CTQC_RELEASE_SIGNING_VK_HEX"].strip()))'
+            VK_ARGS=(--vk dist/release/ctqc-release-signing.vk)
+          fi
+
+          python3 ci/ctqc_verify_release.py \
+            --sign \
+            --release-dir dist/release \
+            --tag "${RELEASE_TAG}" \
+            --signing-epoch "${SIGNING_EPOCH}" \
+            "${VK_ARGS[@]}"
+
+          if [ -f dist/release/ctqc-release-signing.vk ]; then
+            python3 ci/ctqc_verify_release.py \
+              --release-dir dist/release \
+              --vk dist/release/ctqc-release-signing.vk \
+              --tag "${RELEASE_TAG}" \
+              --min-key-epoch "${SIGNING_EPOCH}"
+          fi
+
+      - name: Upload assembled verifiable release bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ctqc-verifiable-release-bundle
+          path: dist/release/
+          if-no-files-found: error
+
+      - name: Publish GitHub Release (tagged non-dry-run releases only)
+        if: startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          files: dist/release/*
+          generate_release_notes: true

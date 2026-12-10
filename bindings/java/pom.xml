@@ -9,8 +9,8 @@
     <version>0.2.0-alpha.1</version>
     <packaging>jar</packaging>
 
-    <name>CTQC Java FFM SDK</name>
-    <description>Zero-dependency Java 22-25 Foreign Function &amp; Memory (FFM) bindings for CTQC (CTAI-PQ-ENV v1).</description>
+    <name>CTQC Java Multi-Release SDK</name>
+    <description>JEP 238 Multi-Release JAR for CTQC (CTAI-PQ-ENV v1): Java 22-25 Foreign Function &amp; Memory (Panama FFM) primary fast path with surgical critical downcalls, plus Java 17/21 LTS JNI bridge compatibility layer.</description>
     <url>https://github.com/jcrimsontide/CTQC</url>
 
     <organization>
@@ -39,6 +39,7 @@
 
     <properties>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <ctqc.base.java.release>17</ctqc.base.java.release>
         <maven.compiler.release>22</maven.compiler.release>
     </properties>
 
@@ -46,6 +47,9 @@
     <dependencies/>
 
     <build>
+        <!-- Primary Java 22-25 Panama FFM sources remain under src/ for 100% compatibility
+             with direct javac &#45;&#45;release 22 invocations; the JEP 238 MR-JAR build compiles
+             src-java17/ as the Java 17 base layer and src/ into META-INF/versions/22/. -->
         <sourceDirectory>src</sourceDirectory>
         <plugins>
             <plugin>
@@ -59,6 +63,35 @@
                         <arg>-Werror</arg>
                     </compilerArgs>
                 </configuration>
+                <executions>
+                    <execution>
+                        <id>default-compile</id>
+                        <phase>compile</phase>
+                        <goals>
+                            <goal>compile</goal>
+                        </goals>
+                        <configuration>
+                            <release>${ctqc.base.java.release}</release>
+                            <compileSourceRoots>
+                                <compileSourceRoot>${project.basedir}/src-java17</compileSourceRoot>
+                            </compileSourceRoots>
+                        </configuration>
+                    </execution>
+                    <execution>
+                        <id>compile-java22-mr</id>
+                        <phase>compile</phase>
+                        <goals>
+                            <goal>compile</goal>
+                        </goals>
+                        <configuration>
+                            <release>${maven.compiler.release}</release>
+                            <multiReleaseOutput>true</multiReleaseOutput>
+                            <compileSourceRoots>
+                                <compileSourceRoot>${project.basedir}/src</compileSourceRoot>
+                            </compileSourceRoots>
+                        </configuration>
+                    </execution>
+                </executions>
             </plugin>
 
             <plugin>
@@ -68,6 +101,7 @@
                 <configuration>
                     <archive>
                         <manifestEntries>
+                            <Multi-Release>true</Multi-Release>
                             <Enable-Native-Access>ALL-UNNAMED</Enable-Native-Access>
                         </manifestEntries>
                     </archive>

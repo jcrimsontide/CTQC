@@ -529,11 +529,12 @@ CTQC/
 │   ├── c/                 # C99/C++17 header (ctai.h) & quickstart
 │   ├── python/            # Zero-dep Python 3.9+ package (ctqc)
 │   ├── js/                # Zero-dep ESM + TypeScript SDK for Node.js & Browsers
-│   └── java/              # Pure Java 22–25 FFM SDK + Maven pom.xml (ai.crimsontide:ctqc)
+│   └── java/              # JEP 238 Multi-Release JAR: Java 22–25 Panama FFM (critical fast path) + Java 17/21 LTS JNI bridge (ai.crimsontide:ctqc)
+├── assurance/             # Machine-verifiable GSN v3 claim-to-evidence graph (claims-v1.yaml)
 ├── formal/                # ProVerif 2.05 protocol models (ctai_envelope_v1.pv 16/16 + sanity 7/7; ctai_session_v1.pv 20/20 + 9/9)
 ├── fuzz/                  # Standalone cargo-fuzz workspace (5 targets incl. Plan-and-Mutate + 63-seed corpus generator, 256 KiB max_len)
-├── ci/                    # Gate 3 scanner, release inventory, 5-lang interop/conformance & Docker OpenSSL 3.5/Botan 3/TIMECOP/BINSEC scripts
-└── docs/                  # v1.0 Production Profile, release inventory, side-channel evidence, ADRs, benchmarks & Tier-2 audit checklist
+├── ci/                    # Gate 3 scanner, release inventory, CycloneDX 1.7 CBOM/CDXA + OSCAL, release verifier, SDK benchmarks & Docker oracles
+└── docs/                  # Production Profile, release inventory, CycloneDX/OSCAL assurance, side-channel evidence, benchmarks & ADRs
 ```
 
 ---
@@ -544,6 +545,9 @@ CTQC/
 |---|---|
 | [`docs/v1-production-profile.md`](docs/v1-production-profile.md) | Narrow, audit-first v1.0 Production Profile (`ctqc.prod.v1`: code-enforced `PRODUCTION_V1_*` allowlists, Shared-Failure analysis, Per-SDK Memory Ownership contract & audit exit criteria) |
 | [`docs/release-inventory-v1.md`](docs/release-inventory-v1.md) | Machine-generated v1.0 release component, RNG, formal proof SHA-256, 5-language entrypoint & pinned `Cargo.lock` dependency inventory ([JSON](docs/release-inventory-v1.json); CI-verified) |
+| [`docs/assurance/claim-to-evidence-matrix-v1.md`](docs/assurance/claim-to-evidence-matrix-v1.md) | CI-verified GSN v3 Claim-to-Evidence matrix ([`assurance/claims-v1.yaml`](assurance/claims-v1.yaml)), **CycloneDX 1.7** SBOM+CBOM+CDXA ([JSON](docs/assurance/ctqc-v1-sbom-cbom-cdxa.cdx.json)), and **NIST OSCAL 1.1.3** assessment ([JSON](docs/assurance/ctqc-v1-oscal-assessment.json)) |
+| [`docs/benchmarks-v0.4-sdk-equivalence.md`](docs/benchmarks-v0.4-sdk-equivalence.md) | Live equivalent-work authenticated object (`0x0102` & `0x0201`) & high-frequency 5-language SDK marshalling benchmarks (`ci/bench_sdk_marshalling.py`) |
+| [`docs/hax-extraction-roadmap.md`](docs/hax-extraction-roadmap.md) | Thin `hax -> F* / ProVerif` extraction roadmap for `#![no_std]` zero-`unsafe` wire, policy & combiner core |
 | [`SPEC.md`](SPEC.md) | Complete wire-format, combiner, AEAD, DRBG, security-contract, and API specification |
 | [`CAPABILITY-MAP.md`](CAPABILITY-MAP.md) | Crate-by-crate architecture and capability boundaries |
 | [`docs/decisions/`](docs/decisions/) | Architecture Decision Records (`ADR-001` through `ADR-005`) |
