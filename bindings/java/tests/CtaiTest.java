@@ -699,6 +699,13 @@ public final class CtaiTest {
                 "zeroed envelope rejected by inspectHeader",
                 () -> ctai.inspectHeader(new byte[32]));
 
+        assertEquals(EnvelopeType.SEEKABLE_ARCHIVE, EnvelopeType.fromCode(0x08),
+                "EnvelopeType.fromCode(0x08) resolves SEEKABLE_ARCHIVE");
+        assertEquals((byte) 0x08, EnvelopeType.SEEKABLE_ARCHIVE.code(),
+                "EnvelopeType.SEEKABLE_ARCHIVE.code() == 0x08");
+        assertEquals(0x08, EnvelopeType.SEEKABLE_ARCHIVE.unsignedCode(),
+                "EnvelopeType.SEEKABLE_ARCHIVE.unsignedCode() == 0x08");
+
         try (KemKeypair bob = ctai.kemKeygen(Suite.INTEROP_XWING, 1)) {
             byte[] env = ctai.seal(Suite.INTEROP_XWING, Policy.INTEROP_XWING, bob.ek(), new byte[]{42}, null);
 
@@ -3099,9 +3106,9 @@ public final class CtaiTest {
                 "STANDARD_RPC_V1 rejects not_before_unix > expires_at_unix",
                 invertedWindow::toCanonicalAad);
 
-        // Empty entry map -> ERR_INVALID_ARGUMENT
+        // Empty entry map -> ERR_POLICY_VIOLATION
         assertCtaiStatus(
-                CtaiException.ERR_INVALID_ARGUMENT,
+                CtaiException.ERR_POLICY_VIOLATION,
                 "empty entries rejected",
                 () -> ctai.encodeCanonicalContext(Ctqc.CTX_SCHEMA_CUSTOM, 1, Map.of()));
 
@@ -3119,7 +3126,7 @@ public final class CtaiTest {
 
         // Invalid schema_kind and schema_version
         assertCtaiStatus(
-                CtaiException.ERR_INVALID_ARGUMENT,
+                CtaiException.ERR_POLICY_VIOLATION,
                 "custom schema_version=0 rejected",
                 () -> ExpectedContext.customStrings(0, Map.of("k", "v")).toCanonicalAad());
         assertCtaiStatus(
@@ -3167,6 +3174,7 @@ public final class CtaiTest {
             byte[] plaintext = ("authenticated-object-" + suite).getBytes(StandardCharsets.UTF_8);
 
             try (KemKeypair recipient = ctai.kemKeygen(suite, 2);
+                 KemKeypair wrongRecipient = ctai.kemKeygen(suite, 2);
                  ExpandedKemKey recipientDk = ctai.expandKemKey(suite, recipient);
                  SigKeypair sender = ctai.sigKeygen(suite, 2);
                  PreparedSigKey senderPrep = ctai.prepareSigKey(suite, sender);
@@ -3194,10 +3202,24 @@ public final class CtaiTest {
                 assertArrayEquals(plaintext, withReceipt.plaintext(), suite + " withReceipt plaintext");
                 assertTrue(withReceipt.receipt().length > 32, suite + " withReceipt non-empty receipt");
 
-                // Third-party receipt verification requires ONLY senderVk (no recipient private key!)
-                ctai.verifySteReceipt(suite, prodAnyPol, sender.vk(), plaintext, tenantACtx, withReceipt.receipt());
+                // Third-party receipt verification requires ONLY public keys (senderVk + expectedRecipientEk; no private key!)
+                ctai.verifySteReceipt(
+                        suite, prodAnyPol, sender.vk(), recipient.ek(), plaintext, tenantACtx, withReceipt.receipt());
                 // Also verify pre-encoded canonical AAD overload
-                ctai.verifySteReceipt(suite, prodPol, sender.vk(), plaintext, canonicalAadA, withReceipt.receipt());
+                ctai.verifySteReceipt(
+                        suite, prodPol, sender.vk(), recipient.ek(), plaintext, canonicalAadA, withReceipt.receipt());
+
+                // Surreptitious-forwarding defense: another recipient's EK MUST fail with ERR_AUTHENTICATION_FAILED
+                assertCtaiStatus(
+                        CtaiException.ERR_AUTHENTICATION_FAILED,
+                        suite + " verifySteReceipt rejects wrong recipient EK (ExpectedContext)",
+                        () -> ctai.verifySteReceipt(
+                                suite, prodPol, sender.vk(), wrongRecipient.ek(), plaintext, tenantACtx, withReceipt.receipt()));
+                assertCtaiStatus(
+                        CtaiException.ERR_AUTHENTICATION_FAILED,
+                        suite + " verifySteReceipt rejects wrong recipient EK (canonical AAD)",
+                        () -> ctai.verifySteReceipt(
+                                suite, prodPol, sender.vk(), wrongRecipient.ek(), plaintext, canonicalAadA, withReceipt.receipt()));
 
                 // 3. Empty plaintext roundtrip
                 byte[] emptyEnv = ctai.sealAuthenticatedObjectPrepared(
@@ -3205,7 +3227,8 @@ public final class CtaiTest {
                 OpenedAuthenticatedObject emptyOpened = ctai.openAuthenticatedObjectExpandedWithReceipt(
                         suite, prodPol, recipientDk, sender.vk(), emptyEnv, tenantACtx);
                 assertEquals(0, emptyOpened.plaintext().length, suite + " empty auth object plaintext");
-                ctai.verifySteReceipt(suite, prodPol, sender.vk(), new byte[0], tenantACtx, emptyOpened.receipt());
+                ctai.verifySteReceipt(
+                        suite, prodPol, sender.vk(), recipient.ek(), new byte[0], tenantACtx, emptyOpened.receipt());
 
                 // 4. Negative: non-canonical raw AAD rejected everywhere with ERR_MALFORMED_HEADER
                 assertCtaiStatus(
@@ -3232,7 +3255,7 @@ public final class CtaiTest {
                         CtaiException.ERR_MALFORMED_HEADER,
                         suite + " verifySteReceipt rejects raw non-canonical AAD",
                         () -> ctai.verifySteReceipt(
-                                suite, prodPol, sender.vk(), plaintext, rawNonCanonicalAad, withReceipt.receipt()));
+                                suite, prodPol, sender.vk(), recipient.ek(), plaintext, rawNonCanonicalAad, withReceipt.receipt()));
 
                 // 5. Negative: unsigned 0x01 envelope downgrade rejected even with requireSenderSignature = false
                 byte[] unsignedEnv = ctai.seal(suite, prodPol, recipient.ek(), plaintext, canonicalAadA);
@@ -3262,7 +3285,7 @@ public final class CtaiTest {
                         CtaiException.ERR_AUTHENTICATION_FAILED,
                         suite + " verifySteReceipt rejects tenant swap",
                         () -> ctai.verifySteReceipt(
-                                suite, prodPol, sender.vk(), plaintext, tenantBCtx, withReceipt.receipt()));
+                                suite, prodPol, sender.vk(), recipient.ek(), plaintext, tenantBCtx, withReceipt.receipt()));
 
                 // 7. Negative: wrong expectedSenderVk rejected
                 assertCtaiStatus(
@@ -3274,7 +3297,7 @@ public final class CtaiTest {
                         CtaiException.ERR_AUTHENTICATION_FAILED,
                         suite + " verifySteReceipt rejects wrong sender VK",
                         () -> ctai.verifySteReceipt(
-                                suite, prodPol, impostor.vk(), plaintext, tenantACtx, withReceipt.receipt()));
+                                suite, prodPol, impostor.vk(), recipient.ek(), plaintext, tenantACtx, withReceipt.receipt()));
 
                 // 8. Negative: tampered receipt & tampered plaintext rejected
                 byte[] tamperedReceipt = withReceipt.receipt().clone();
@@ -3283,7 +3306,7 @@ public final class CtaiTest {
                         CtaiException.ERR_AUTHENTICATION_FAILED,
                         suite + " verifySteReceipt rejects tampered receipt signature byte",
                         () -> ctai.verifySteReceipt(
-                                suite, prodPol, sender.vk(), plaintext, tenantACtx, tamperedReceipt));
+                                suite, prodPol, sender.vk(), recipient.ek(), plaintext, tenantACtx, tamperedReceipt));
 
                 byte[] tamperedMagicReceipt = withReceipt.receipt().clone();
                 tamperedMagicReceipt[0] ^= (byte) 0xFF;
@@ -3291,7 +3314,7 @@ public final class CtaiTest {
                         CtaiException.ERR_MALFORMED_HEADER,
                         suite + " verifySteReceipt rejects corrupted receipt header magic",
                         () -> ctai.verifySteReceipt(
-                                suite, prodPol, sender.vk(), plaintext, tenantACtx, tamperedMagicReceipt));
+                                suite, prodPol, sender.vk(), recipient.ek(), plaintext, tenantACtx, tamperedMagicReceipt));
 
                 byte[] tamperedPt = plaintext.clone();
                 tamperedPt[0] ^= 0x01;
@@ -3299,7 +3322,7 @@ public final class CtaiTest {
                         CtaiException.ERR_AUTHENTICATION_FAILED,
                         suite + " verifySteReceipt rejects tampered plaintext",
                         () -> ctai.verifySteReceipt(
-                                suite, prodPol, sender.vk(), tamperedPt, tenantACtx, withReceipt.receipt()));
+                                suite, prodPol, sender.vk(), recipient.ek(), tamperedPt, tenantACtx, withReceipt.receipt()));
 
                 // 9. Negative: policy disallowing suite & mismatched key suite
                 assertCtaiStatus(
@@ -3311,7 +3334,7 @@ public final class CtaiTest {
                         CtaiException.ERR_POLICY_VIOLATION,
                         suite + " disallowed production policy rejected on verifySteReceipt",
                         () -> ctai.verifySteReceipt(
-                                suite, ac.disallowedPolicy(), sender.vk(), plaintext, tenantACtx, withReceipt.receipt()));
+                                suite, ac.disallowedPolicy(), sender.vk(), recipient.ek(), plaintext, tenantACtx, withReceipt.receipt()));
                 assertCtaiStatus(
                         CtaiException.ERR_INVALID_ARGUMENT,
                         suite + " sealAuthenticatedObjectPrepared rejects mismatched PreparedSigKey suite",
@@ -3465,7 +3488,8 @@ public final class CtaiTest {
                                 () -> wrongCtx.pushChunk(c0));
                     }
 
-                    // 7. Non-canonical raw AAD, requireSenderSignature=true, and negative maxOutputBytes rejected
+                    // 7. Non-canonical raw AAD, requireSenderSignature=true, negative maxOutputBytes,
+                    //    and > 256 MiB maxOutputBytes cap rejected fail-closed
                     assertCtaiStatus(
                             CtaiException.ERR_MALFORMED_HEADER,
                             suite + " atomicStreamOpenerNewExpanded rejects raw non-canonical AAD",
@@ -3476,6 +3500,10 @@ public final class CtaiTest {
                             () -> AtomicStreamOpener.openExpanded(suite, prodPol.withRequireSenderSignature(true), dk, ctx));
                     assertThrows(IllegalArgumentException.class, suite + " negative maxOutputBytes rejected",
                             () -> AtomicStreamOpener.openExpanded(suite, prodPol, dk, ctx, -1L));
+                    assertCtaiStatus(
+                            CtaiException.ERR_INVALID_ARGUMENT,
+                            suite + " atomicStreamOpenerNewExpanded rejects maxOutputBytes > 256 MiB",
+                            () -> AtomicStreamOpener.openExpanded(suite, prodPol, dk, ctx, (256L * 1024L * 1024L) + 1L));
                 }
             }
         }
@@ -3599,8 +3627,9 @@ public final class CtaiTest {
         assertTrue(CtqcRuntimeInfo.summary().contains("panama-ffm-22"),
                 "CtqcRuntimeInfo.summary() includes backend");
 
-        // 2. High-iteration virtual-thread + concurrent GC safepoint stress across all 9
-        //    Linker.Option.critical(false) downcall paths (plus >64 KiB safepoint-polling fallback).
+        // 2. High-iteration virtual-thread + concurrent GC safepoint stress across the O(1)
+        //    critical(false) metadata lookups (version, statusMessage) and safepoint-safe
+        //    session, header inspection, and Merkle verification downcalls.
         Suite suite = Suite.INTEROP_XWING;
         Policy policy = Policy.interopXwing(1, false);
         byte[] aad = "critical-gc-stress:v1".getBytes(StandardCharsets.UTF_8);

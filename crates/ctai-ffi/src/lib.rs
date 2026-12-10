@@ -14,20 +14,21 @@ pub use dispatch::MAX_BATCH_AGGREGATE_BYTES;
 pub use types::{
     CTAI_CTX_SCHEMA_CUSTOM, CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1, CTAI_CTX_SCHEMA_STANDARD_RPC_V1,
     CTAI_DEFAULT_ATOMIC_STREAM_MAX_BYTES, CTAI_ENV_MERKLE_BATCH_SIGNED, CTAI_ENV_MULTI_RECIP,
-    CTAI_ENV_SESSION_CHANNEL, CTAI_ENV_SIGNED, CTAI_ENV_SINGLE_RECIP, CTAI_ENV_STREAM_CHUNK,
-    CTAI_ERR_AUTHENTICATION_FAILED, CTAI_ERR_BUFFER_TOO_SMALL, CTAI_ERR_ENTROPY_FAILURE,
-    CTAI_ERR_FAULT_DETECTED, CTAI_ERR_INTERNAL_PANIC, CTAI_ERR_INVALID_ARGUMENT,
-    CTAI_ERR_INVALID_KEY_LENGTH, CTAI_ERR_KEY_EPOCH_EXPIRED, CTAI_ERR_MALFORMED_HEADER,
-    CTAI_ERR_NULL_POINTER, CTAI_ERR_POLICY_VIOLATION, CTAI_ERR_STREAM_STATE_VIOLATION,
-    CTAI_FLAG_ATTACHED_SIG, CTAI_FLAG_DETACHED_SIG, CTAI_MAX_MERKLE_AGGREGATE_BYTES,
-    CTAI_MAX_MERKLE_BATCH_LEAVES, CTAI_OK, CTAI_POLICY_CNSA2_STRICT_OPT_IN,
-    CTAI_POLICY_INTEROP_XWING, CTAI_POLICY_PRODUCTION_V1_ANY, CTAI_POLICY_PRODUCTION_V1_COMPACT,
-    CTAI_POLICY_PRODUCTION_V1_SOVEREIGN, CTAI_POLICY_SOVEREIGN_BALANCED_NON_MRAE,
-    CTAI_POLICY_SOVEREIGN_MAX, CTAI_POLICY_SOVEREIGN_MAX_NON_LATTICE,
-    CTAI_POLICY_SOVEREIGN_STREAM_HFT, CTAI_RECIPIENT_ANONYMOUS, CTAI_RECIPIENT_ROUTING_HINT,
-    CTAI_SEED_BYTES, CTAI_SESSION_KEY_PHASE_MAX, CTAI_SESSION_KEY_PHASE_MIN,
-    CTAI_SUITE_CNSA2_STRICT, CTAI_SUITE_DEFAULT, CTAI_SUITE_INTEROP_XWING,
-    CTAI_SUITE_SOVEREIGN_BALANCED, CTAI_SUITE_SOVEREIGN_MAX_FRODO, CTAI_SUITE_SOVEREIGN_MAX_HQC,
+    CTAI_ENV_SEEKABLE_ARCHIVE, CTAI_ENV_SESSION_CHANNEL, CTAI_ENV_SIGNED, CTAI_ENV_SINGLE_RECIP,
+    CTAI_ENV_STREAM_CHUNK, CTAI_ERR_AUTHENTICATION_FAILED, CTAI_ERR_BUFFER_TOO_SMALL,
+    CTAI_ERR_ENTROPY_FAILURE, CTAI_ERR_FAULT_DETECTED, CTAI_ERR_INTERNAL_PANIC,
+    CTAI_ERR_INVALID_ARGUMENT, CTAI_ERR_INVALID_KEY_LENGTH, CTAI_ERR_KEY_EPOCH_EXPIRED,
+    CTAI_ERR_MALFORMED_HEADER, CTAI_ERR_NULL_POINTER, CTAI_ERR_POLICY_VIOLATION,
+    CTAI_ERR_STREAM_STATE_VIOLATION, CTAI_FLAG_ATTACHED_SIG, CTAI_FLAG_DETACHED_SIG,
+    CTAI_MAX_MERKLE_AGGREGATE_BYTES, CTAI_MAX_MERKLE_BATCH_LEAVES, CTAI_OK,
+    CTAI_POLICY_CNSA2_STRICT_OPT_IN, CTAI_POLICY_INTEROP_XWING, CTAI_POLICY_PRODUCTION_V1_ANY,
+    CTAI_POLICY_PRODUCTION_V1_COMPACT, CTAI_POLICY_PRODUCTION_V1_SOVEREIGN,
+    CTAI_POLICY_SOVEREIGN_BALANCED_NON_MRAE, CTAI_POLICY_SOVEREIGN_MAX,
+    CTAI_POLICY_SOVEREIGN_MAX_NON_LATTICE, CTAI_POLICY_SOVEREIGN_STREAM_HFT,
+    CTAI_RECIPIENT_ANONYMOUS, CTAI_RECIPIENT_ROUTING_HINT, CTAI_SEED_BYTES,
+    CTAI_SESSION_KEY_PHASE_MAX, CTAI_SESSION_KEY_PHASE_MIN, CTAI_SUITE_CNSA2_STRICT,
+    CTAI_SUITE_DEFAULT, CTAI_SUITE_INTEROP_XWING, CTAI_SUITE_SOVEREIGN_BALANCED,
+    CTAI_SUITE_SOVEREIGN_MAX_FRODO, CTAI_SUITE_SOVEREIGN_MAX_HQC,
     CTAI_SUITE_SOVEREIGN_STREAM_AEGIS, CTAI_SUITE_SOVEREIGN_TURBO_MRAE,
     CTAI_SUITE_SOVEREIGN_TURBO_SW_MRAE, CtaiAtomicStreamOpener, CtaiBuffer, CtaiByteSlice,
     CtaiContextEntry, CtaiExpandedKemKey, CtaiHeaderInfo, CtaiMerkleBatch, CtaiMerkleVerifiedRoot,
@@ -90,10 +91,8 @@ mod boundary {
     }
 
     unsafe fn init_out_buffer(out: *mut CtaiBuffer) -> Result<(), i32> {
-        if out.is_null() {
-            return Err(CTAI_ERR_NULL_POINTER);
-        }
-        // SAFETY: Caller guarantees `out` is a valid aligned writable pointer to `CtaiBuffer`.
+        let _ = checked_range(out, 1)?;
+        // SAFETY: `out` is validated non-null, aligned, and non-wrapping.
         unsafe {
             *out = CtaiBuffer::empty();
         }
@@ -101,10 +100,8 @@ mod boundary {
     }
 
     unsafe fn init_out_ptr<T>(out: *mut *mut T) -> Result<(), i32> {
-        if out.is_null() {
-            return Err(CTAI_ERR_NULL_POINTER);
-        }
-        // SAFETY: Caller guarantees `out` is a valid aligned writable pointer.
+        let _ = checked_range(out, 1)?;
+        // SAFETY: `out` is validated non-null, aligned, and non-wrapping.
         unsafe {
             *out = ptr::null_mut();
         }
@@ -115,7 +112,14 @@ mod boundary {
         if policy.is_null() {
             return Err(CTAI_ERR_NULL_POINTER);
         }
-        // SAFETY: Caller guarantees `policy` is a valid aligned readable pointer to `CtaiPolicy`.
+        if !policy.is_aligned()
+            || (policy as usize)
+                .checked_add(core::mem::size_of::<CtaiPolicy>())
+                .is_none()
+        {
+            return Err(CTAI_ERR_INVALID_ARGUMENT);
+        }
+        // SAFETY: `policy` is validated non-null, aligned, and non-wrapping.
         parse_policy(unsafe { &*policy })
     }
 
@@ -644,9 +648,15 @@ mod boundary {
         out_chunk: *mut CtaiBuffer,
     ) -> i32 {
         run_ffi_i32(|| {
-            // SAFETY: Output buffer and sealer pointer are checked non-null before use.
+            // SAFETY: Output, handle, and input ranges are validated for alignment and disjointness first.
             unsafe {
-                init_out_buffer(out_chunk)?;
+                let out_rng = checked_range(out_chunk, 1)?;
+                let sealer_rng = opt_checked_range(sealer.cast::<SealerState>(), 1)?;
+                let pt_rng = opt_checked_range(plaintext, plaintext_len)?;
+                check_ranges_disjoint(&[out_rng], &[sealer_rng, pt_rng])?;
+                check_ranges_disjoint(&[sealer_rng], &[pt_rng])?;
+
+                *out_chunk = CtaiBuffer::empty();
                 if sealer.is_null() {
                     return Err(CTAI_ERR_NULL_POINTER);
                 }
@@ -724,9 +734,15 @@ mod boundary {
         out_plaintext: *mut CtaiBuffer,
     ) -> i32 {
         run_ffi_i32(|| {
-            // SAFETY: Output buffer and opener pointer are checked non-null before use.
+            // SAFETY: Output, handle, and input ranges are validated for alignment and disjointness first.
             unsafe {
-                init_out_buffer(out_plaintext)?;
+                let out_rng = checked_range(out_plaintext, 1)?;
+                let opener_rng = opt_checked_range(opener.cast::<OpenerState>(), 1)?;
+                let chunk_rng = opt_checked_range(chunk, chunk_len)?;
+                check_ranges_disjoint(&[out_rng], &[opener_rng, chunk_rng])?;
+                check_ranges_disjoint(&[opener_rng], &[chunk_rng])?;
+
+                *out_plaintext = CtaiBuffer::empty();
                 if opener.is_null() {
                     return Err(CTAI_ERR_NULL_POINTER);
                 }
@@ -749,10 +765,8 @@ mod boundary {
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn ctai_stream_opener_finish(opener: *mut CtaiStreamOpener) -> i32 {
         run_ffi_i32(|| {
-            if opener.is_null() {
-                return Err(CTAI_ERR_NULL_POINTER);
-            }
-            // SAFETY: `opener` is a valid aligned `OpenerState` allocation.
+            let _ = checked_range(opener.cast::<OpenerState>(), 1)?;
+            // SAFETY: `opener` is validated non-null, aligned, and non-wrapping.
             let state = unsafe { &mut *opener.cast::<OpenerState>() };
             state.finish()
         })
@@ -785,19 +799,17 @@ mod boundary {
         out_info: *mut CtaiHeaderInfo,
     ) -> i32 {
         run_ffi_i32(|| {
-            if !out_info.is_null() {
-                // SAFETY: Caller guarantees `out_info` is writable for `CtaiHeaderInfo`.
-                unsafe {
-                    *out_info = CtaiHeaderInfo::zeroed();
-                }
-            }
-            if out_info.is_null() {
-                return Err(CTAI_ERR_NULL_POINTER);
+            let out_rng = checked_range(out_info, 1)?;
+            let env_rng = opt_checked_range(envelope, envelope_len)?;
+            check_ranges_disjoint(&[out_rng], &[env_rng])?;
+            // SAFETY: `out_info` is validated non-null, aligned, and disjoint from `envelope`.
+            unsafe {
+                *out_info = CtaiHeaderInfo::zeroed();
             }
             // SAFETY: `envelope` slice validated via `read_bytes`.
             let bytes = unsafe { read_bytes(envelope, envelope_len)? };
             let info = inspect_header_impl(bytes)?;
-            // SAFETY: `out_info` was validated non-null above.
+            // SAFETY: `out_info` was validated non-null and aligned above.
             unsafe {
                 *out_info = info;
             }
@@ -1235,11 +1247,17 @@ mod boundary {
         out_len: *mut usize,
     ) -> i32 {
         run_ffi_i32(|| {
-            if out_len.is_null() {
-                return Err(CTAI_ERR_NULL_POINTER);
-            }
+            let out_len_rng = checked_range(out_len, 1)?;
             check_into_disjoint(plaintext, plaintext_len, out_buf, out_cap, out_len)?;
-            // SAFETY: `out_len` validated non-null and disjoint from `plaintext` and `out_buf`.
+            let out_buf_rng = if out_cap == 0 {
+                (0, 0)
+            } else {
+                checked_range(out_buf, out_cap)?
+            };
+            let pt_rng = opt_checked_range(plaintext, plaintext_len)?;
+            let sealer_rng = opt_checked_range(sealer.cast::<SealerState>(), 1)?;
+            check_ranges_disjoint(&[sealer_rng], &[pt_rng, out_buf_rng, out_len_rng])?;
+            // SAFETY: `out_len` validated non-null, aligned, and disjoint from all inputs/outputs.
             unsafe {
                 *out_len = 0;
             }
@@ -1284,11 +1302,17 @@ mod boundary {
         out_len: *mut usize,
     ) -> i32 {
         run_ffi_i32(|| {
-            if out_len.is_null() {
-                return Err(CTAI_ERR_NULL_POINTER);
-            }
+            let out_len_rng = checked_range(out_len, 1)?;
             check_into_disjoint(chunk, chunk_len, out_buf, out_cap, out_len)?;
-            // SAFETY: `out_len` validated non-null and disjoint from `chunk` and `out_buf`.
+            let out_buf_rng = if out_cap == 0 {
+                (0, 0)
+            } else {
+                checked_range(out_buf, out_cap)?
+            };
+            let chunk_rng = opt_checked_range(chunk, chunk_len)?;
+            let opener_rng = opt_checked_range(opener.cast::<OpenerState>(), 1)?;
+            check_ranges_disjoint(&[opener_rng], &[chunk_rng, out_buf_rng, out_len_rng])?;
+            // SAFETY: `out_len` validated non-null, aligned, and disjoint from all inputs/outputs.
             unsafe {
                 *out_len = 0;
             }
@@ -1733,6 +1757,7 @@ mod boundary {
                 let pend_rng = opt_checked_range(pending.cast::<SessionPendingState>(), 1)?;
                 let sh_rng = opt_checked_range(server_hello, server_hello_len)?;
                 check_ranges_disjoint(&[out_rng], &[pend_rng, sh_rng])?;
+                check_ranges_disjoint(&[pend_rng], &[sh_rng])?;
 
                 *out_channel = ptr::null_mut();
                 if pending.is_null() {
@@ -1757,10 +1782,8 @@ mod boundary {
         limit: u64,
     ) -> i32 {
         run_ffi_i32(|| {
-            if channel.is_null() {
-                return Err(CTAI_ERR_NULL_POINTER);
-            }
-            // SAFETY: `channel` is a valid aligned `SessionChannelState` allocation.
+            let _ = checked_range(channel.cast::<SessionChannelState>(), 1)?;
+            // SAFETY: `channel` is validated non-null, aligned, and non-wrapping.
             let state = unsafe { &mut *channel.cast::<SessionChannelState>() };
             state.set_key_phase_limit(limit)
         })
@@ -1819,8 +1842,9 @@ mod boundary {
             } else {
                 checked_range(out_buf, out_cap)?
             };
+            let pt_rng = opt_checked_range(plaintext, plaintext_len)?;
             let ch_rng = opt_checked_range(channel.cast::<SessionChannelState>(), 1)?;
-            check_ranges_disjoint(&[out_buf_rng, out_w_rng], &[ch_rng])?;
+            check_ranges_disjoint(&[ch_rng], &[pt_rng, out_buf_rng, out_w_rng])?;
             // SAFETY: `out_written` validated non-null, aligned, and disjoint from all inputs/outputs.
             unsafe {
                 *out_written = 0;
@@ -1872,8 +1896,9 @@ mod boundary {
             } else {
                 checked_range(out_buf, out_cap)?
             };
+            let frame_rng = opt_checked_range(frame, frame_len)?;
             let ch_rng = opt_checked_range(channel.cast::<SessionChannelState>(), 1)?;
-            check_ranges_disjoint(&[out_buf_rng, out_w_rng], &[ch_rng])?;
+            check_ranges_disjoint(&[ch_rng], &[frame_rng, out_buf_rng, out_w_rng])?;
             // SAFETY: `out_written` validated non-null, aligned, and disjoint from all inputs/outputs.
             unsafe {
                 *out_written = 0;
@@ -1923,6 +1948,7 @@ mod boundary {
                 let ek_rng = opt_checked_range(peer_ek, peer_ek_len)?;
                 check_pairwise_disjoint(&[rk_rng, wire_rng])?;
                 check_ranges_disjoint(&[rk_rng, wire_rng], &[ch_rng, pol_rng, ek_rng])?;
+                check_ranges_disjoint(&[ch_rng], &[pol_rng, ek_rng])?;
 
                 if !out_pending_rekey.is_null() {
                     *out_pending_rekey = ptr::null_mut();
@@ -2014,10 +2040,8 @@ mod boundary {
         channel: *mut CtaiSessionChannel,
     ) -> i32 {
         run_ffi_i32(|| {
-            if channel.is_null() {
-                return Err(CTAI_ERR_NULL_POINTER);
-            }
-            // SAFETY: `channel` is a valid aligned `SessionChannelState` allocation.
+            let _ = checked_range(channel.cast::<SessionChannelState>(), 1)?;
+            // SAFETY: `channel` is validated non-null, aligned, and non-wrapping.
             let state = unsafe { &mut *channel.cast::<SessionChannelState>() };
             state.cancel_pending_pq_rekey()
         })
@@ -2408,9 +2432,17 @@ mod boundary {
             // SAFETY: Output/input ranges, alignment, and disjointness validated before writes.
             unsafe {
                 let out_rng = checked_range(out_aad, 1)?;
-                if entry_count == 0 || entry_count > usize::from(u16::MAX) {
+                if entry_count == 0 {
                     *out_aad = CtaiBuffer::empty();
-                    return Err(CTAI_ERR_INVALID_ARGUMENT);
+                    let canonical =
+                        encode_canonical_context_impl(schema_kind, schema_version, &[])?;
+                    *out_aad = CtaiBuffer::from_vec(canonical);
+                    return Ok(());
+                }
+                if entry_count > usize::from(u16::MAX) {
+                    *out_aad = CtaiBuffer::empty();
+                    let _ = encode_canonical_context_impl(schema_kind, schema_version, &[])?;
+                    return Err(CTAI_ERR_POLICY_VIOLATION);
                 }
                 if entries.is_null() {
                     *out_aad = CtaiBuffer::empty();
@@ -2419,13 +2451,19 @@ mod boundary {
                 let entries_rng = checked_range(entries, entry_count)?;
                 check_ranges_disjoint(&[out_rng], &[entries_rng])?;
 
-                let outputs = [out_rng];
                 let raw_entries = core::slice::from_raw_parts(entries, entry_count);
                 for entry in raw_entries {
-                    check_disjoint_from_outputs(entry.key, entry.key_len, &outputs)?;
-                    check_disjoint_from_outputs(entry.val, entry.val_len, &outputs)?;
+                    if !entry.key.is_null() && entry.key_len > 0 {
+                        let key_rng = checked_range(entry.key, entry.key_len)?;
+                        check_ranges_disjoint(&[out_rng], &[key_rng])?;
+                    }
+                    if !entry.val.is_null() && entry.val_len > 0 {
+                        let val_rng = checked_range(entry.val, entry.val_len)?;
+                        check_ranges_disjoint(&[out_rng], &[val_rng])?;
+                    }
                 }
 
+                // `out_aad` is validated non-null, aligned, and disjoint from all input memory.
                 *out_aad = CtaiBuffer::empty();
                 let mut pairs: Vec<(&[u8], &[u8])> = Vec::with_capacity(entry_count);
                 for entry in raw_entries {
@@ -2618,7 +2656,8 @@ mod boundary {
     }
 
     /// Verifies a serialized `CTAI-RCPT-v1` Malone-Lee Sign-then-Encrypt non-repudiation receipt
-    /// using ONLY the sender's public `VerifyingKey` (zero recipient private key required).
+    /// using ONLY the sender's public `VerifyingKey` and expected recipient's public
+    /// `EncapsulationKey` (zero recipient private key required).
     ///
     /// # Safety
     /// Pointer arguments must satisfy the null and length contract in `ctai.h`.
@@ -2629,6 +2668,8 @@ mod boundary {
         policy: *const CtaiPolicy,
         sender_vk: *const u8,
         sender_vk_len: usize,
+        expected_recipient_ek: *const u8,
+        expected_recipient_ek_len: usize,
         plaintext: *const u8,
         plaintext_len: usize,
         canonical_ctx_aad: *const u8,
@@ -2644,10 +2685,12 @@ mod boundary {
                     return Err(CTAI_ERR_INVALID_ARGUMENT);
                 }
                 let vk = read_required_bytes(sender_vk, sender_vk_len)?;
+                let recip_ek =
+                    read_required_bytes(expected_recipient_ek, expected_recipient_ek_len)?;
                 let pt = read_bytes(plaintext, plaintext_len)?;
                 let ctx_aad = read_required_bytes(canonical_ctx_aad, canonical_ctx_aad_len)?;
                 let rcpt = read_required_bytes(receipt_wire, receipt_wire_len)?;
-                dispatch_verify_ste_receipt(suite_id, &pol, vk, pt, ctx_aad, rcpt)
+                dispatch_verify_ste_receipt(suite_id, &pol, vk, recip_ek, pt, ctx_aad, rcpt)
             }
         })
     }
@@ -2727,6 +2770,7 @@ mod boundary {
                 let op_rng = opt_checked_range(opener.cast::<AtomicStreamOpenerState>(), 1)?;
                 let ch_rng = opt_checked_range(chunk, chunk_len)?;
                 check_ranges_disjoint(&[out_rng], &[op_rng, ch_rng])?;
+                check_ranges_disjoint(&[op_rng], &[ch_rng])?;
 
                 if !out_is_final.is_null() {
                     *out_is_final = 0;

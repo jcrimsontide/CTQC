@@ -79,11 +79,11 @@ static void jni_bytes_free_zero(JniBytes *b) {
 
 static void throw_status(JNIEnv *env, int32_t status, const char *op) {
     const char *native_msg = ctai_status_message(status);
-    jclass ex_cls;
-    jmethodID ctor;
-    jstring jmsg;
-    jstring jop;
-    jthrowable ex;
+    jclass ex_cls = NULL;
+    jmethodID ctor = NULL;
+    jstring jmsg = NULL;
+    jstring jop = NULL;
+    jthrowable ex = NULL;
 
     if ((*env)->ExceptionCheck(env)) {
         return;
@@ -92,16 +92,20 @@ static void throw_status(JNIEnv *env, int32_t status, const char *op) {
         native_msg = "unknown status";
     }
     ex_cls = (*env)->FindClass(env, "ai/crimsontide/ctai/CtqcJniBridge$StatusException");
-    if (ex_cls != NULL) {
+    if (ex_cls != NULL && !(*env)->ExceptionCheck(env)) {
         ctor = (*env)->GetMethodID(env, ex_cls, "<init>", "(ILjava/lang/String;Ljava/lang/String;)V");
-        if (ctor != NULL) {
+        if (ctor != NULL && !(*env)->ExceptionCheck(env)) {
             jmsg = (*env)->NewStringUTF(env, native_msg);
-            jop = (op != NULL) ? (*env)->NewStringUTF(env, op) : NULL;
-            if (!(*env)->ExceptionCheck(env)) {
-                ex = (jthrowable)(*env)->NewObject(env, ex_cls, ctor, (jint)status, jmsg, jop);
-                if (ex != NULL) {
-                    (void)(*env)->Throw(env, ex);
-                    (*env)->DeleteLocalRef(env, ex);
+            if (jmsg != NULL && !(*env)->ExceptionCheck(env)) {
+                jop = (op != NULL) ? (*env)->NewStringUTF(env, op) : NULL;
+                if (!(*env)->ExceptionCheck(env)) {
+                    ex = (jthrowable)(*env)->NewObject(env, ex_cls, ctor, (jint)status, jmsg, jop);
+                    if (ex != NULL && !(*env)->ExceptionCheck(env)) {
+                        (void)(*env)->Throw(env, ex);
+                    }
+                    if (ex != NULL) {
+                        (*env)->DeleteLocalRef(env, ex);
+                    }
                 }
             }
             if (jmsg != NULL) {
@@ -112,11 +116,15 @@ static void throw_status(JNIEnv *env, int32_t status, const char *op) {
             }
         }
         (*env)->DeleteLocalRef(env, ex_cls);
+    } else if (ex_cls != NULL) {
+        (*env)->DeleteLocalRef(env, ex_cls);
     }
     if (!(*env)->ExceptionCheck(env)) {
         jclass rt = (*env)->FindClass(env, "java/lang/RuntimeException");
-        if (rt != NULL) {
+        if (rt != NULL && !(*env)->ExceptionCheck(env)) {
             (void)(*env)->ThrowNew(env, rt, native_msg);
+        }
+        if (rt != NULL) {
             (*env)->DeleteLocalRef(env, rt);
         }
     }
@@ -133,10 +141,16 @@ static int jni_copy_bytes(
     uint8_t *buf;
 
     jni_bytes_init(out);
+    if ((*env)->ExceptionCheck(env)) {
+        return 0;
+    }
     if (arr == NULL) {
         return 1;
     }
     n = (*env)->GetArrayLength(env, arr);
+    if ((*env)->ExceptionCheck(env)) {
+        return 0;
+    }
     if (n < 0) {
         throw_status(env, CTAI_ERR_INVALID_ARGUMENT, op);
         return 0;
@@ -149,8 +163,10 @@ static int jni_copy_bytes(
     buf = (uint8_t *)malloc((size_t)n);
     if (buf == NULL) {
         jclass oom = (*env)->FindClass(env, "java/lang/OutOfMemoryError");
-        if (oom != NULL) {
+        if (oom != NULL && !(*env)->ExceptionCheck(env)) {
             (void)(*env)->ThrowNew(env, oom, "Native allocation failed in ctai_jni");
+        }
+        if (oom != NULL) {
             (*env)->DeleteLocalRef(env, oom);
         }
         return 0;
@@ -170,12 +186,18 @@ static int jni_copy_bytes(
 static int jni_copy_seed64(JNIEnv *env, jbyteArray arr, uint8_t out_seed[64], const char *op) {
     jsize n;
 
+    if ((*env)->ExceptionCheck(env)) {
+        return 0;
+    }
     if (arr == NULL) {
         throw_status(env, CTAI_ERR_NULL_POINTER, op);
         return 0;
     }
     n = (*env)->GetArrayLength(env, arr);
-    if ((size_t)n != CTAI_SEED_BYTES) {
+    if ((*env)->ExceptionCheck(env)) {
+        return 0;
+    }
+    if (n < 0 || (size_t)n != CTAI_SEED_BYTES) {
         throw_status(env, CTAI_ERR_INVALID_KEY_LENGTH, op);
         return 0;
     }
@@ -190,18 +212,27 @@ static int jni_copy_seed64(JNIEnv *env, jbyteArray arr, uint8_t out_seed[64], co
 static jbyteArray buffer_to_jbytes_free(JNIEnv *env, CtaiBuffer *buf, const char *op) {
     jbyteArray out = NULL;
 
+    if ((*env)->ExceptionCheck(env)) {
+        ctai_buffer_free(buf);
+        return NULL;
+    }
     if (buf->len > (size_t)INT_MAX) {
         ctai_buffer_free(buf);
         throw_status(env, CTAI_ERR_INVALID_ARGUMENT, op);
         return NULL;
     }
     out = (*env)->NewByteArray(env, (jsize)buf->len);
-    if (out != NULL && buf->len > 0u && buf->ptr != NULL) {
-        (*env)->SetByteArrayRegion(env, out, 0, (jsize)buf->len, (const jbyte *)buf->ptr);
-        if ((*env)->ExceptionCheck(env)) {
-            (*env)->DeleteLocalRef(env, out);
-            out = NULL;
+    if (out != NULL && !(*env)->ExceptionCheck(env)) {
+        if (buf->len > 0u && buf->ptr != NULL) {
+            (*env)->SetByteArrayRegion(env, out, 0, (jsize)buf->len, (const jbyte *)buf->ptr);
+            if ((*env)->ExceptionCheck(env)) {
+                (*env)->DeleteLocalRef(env, out);
+                out = NULL;
+            }
         }
+    } else if (out != NULL) {
+        (*env)->DeleteLocalRef(env, out);
+        out = NULL;
     }
     ctai_buffer_free(buf);
     return out;
@@ -215,16 +246,30 @@ static jobjectArray make_byte_pair(JNIEnv *env, jbyteArray first, jbyteArray sec
         return NULL;
     }
     ba_cls = (*env)->FindClass(env, "[B");
-    if (ba_cls == NULL) {
+    if (ba_cls == NULL || (*env)->ExceptionCheck(env)) {
+        if (ba_cls != NULL) {
+            (*env)->DeleteLocalRef(env, ba_cls);
+        }
         return NULL;
     }
     pair = (*env)->NewObjectArray(env, 2, ba_cls, NULL);
     (*env)->DeleteLocalRef(env, ba_cls);
-    if (pair == NULL) {
+    if (pair == NULL || (*env)->ExceptionCheck(env)) {
+        if (pair != NULL) {
+            (*env)->DeleteLocalRef(env, pair);
+        }
         return NULL;
     }
     (*env)->SetObjectArrayElement(env, pair, 0, first);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->DeleteLocalRef(env, pair);
+        return NULL;
+    }
     (*env)->SetObjectArrayElement(env, pair, 1, second);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->DeleteLocalRef(env, pair);
+        return NULL;
+    }
     return pair;
 }
 
@@ -313,12 +358,18 @@ static jobjectArray keygen_common(JNIEnv *env, jint suite_id, jint epoch, int is
         return NULL;
     }
     jseed = (*env)->NewByteArray(env, (jsize)CTAI_SEED_BYTES);
-    if (jseed != NULL) {
+    if (jseed != NULL && !(*env)->ExceptionCheck(env)) {
         (*env)->SetByteArrayRegion(env, jseed, 0, (jsize)CTAI_SEED_BYTES, (const jbyte *)seed);
     }
     ctai_secure_zero(seed, sizeof(seed));
-    jpub = buffer_to_jbytes_free(env, &out_pub, op);
-    result = make_byte_pair(env, jseed, jpub);
+    if (jseed == NULL || (*env)->ExceptionCheck(env)) {
+        ctai_buffer_free(&out_pub);
+    } else {
+        jpub = buffer_to_jbytes_free(env, &out_pub, op);
+        if (jpub != NULL && !(*env)->ExceptionCheck(env)) {
+            result = make_byte_pair(env, jseed, jpub);
+        }
+    }
     if (jseed != NULL) {
         (*env)->DeleteLocalRef(env, jseed);
     }
@@ -451,9 +502,18 @@ JNIEXPORT jbyteArray JNICALL Java_ai_crimsontide_ctai_CtqcJniBridge_nativeEncode
         return NULL;
     }
     count = (*env)->GetArrayLength(env, keys);
-    if (count != (*env)->GetArrayLength(env, values) || count < 0 || count > 0xFFFF) {
-        throw_status(env, CTAI_ERR_INVALID_ARGUMENT, op);
+    if ((*env)->ExceptionCheck(env)) {
         return NULL;
+    }
+    {
+        jsize val_count = (*env)->GetArrayLength(env, values);
+        if ((*env)->ExceptionCheck(env)) {
+            return NULL;
+        }
+        if (count != val_count || count < 0 || count > 0xFFFF) {
+            throw_status(env, CTAI_ERR_INVALID_ARGUMENT, op);
+            return NULL;
+        }
     }
     if (count > 0) {
         entries = (CtaiContextEntry *)calloc((size_t)count, sizeof(CtaiContextEntry));
@@ -468,10 +528,15 @@ JNIEXPORT jbyteArray JNICALL Java_ai_crimsontide_ctai_CtqcJniBridge_nativeEncode
         }
         for (i = 0; i < count; i++) {
             jbyteArray jk = (jbyteArray)(*env)->GetObjectArrayElement(env, keys, i);
-            jbyteArray jv = (jbyteArray)(*env)->GetObjectArrayElement(env, values, i);
-            int ok = (jk != NULL && jv != NULL)
-                && jni_copy_bytes(env, jk, 1, &key_bufs[i], op)
-                && jni_copy_bytes(env, jv, 1, &val_bufs[i], op);
+            jbyteArray jv = NULL;
+            int ok = 0;
+            if (!(*env)->ExceptionCheck(env) && jk != NULL) {
+                jv = (jbyteArray)(*env)->GetObjectArrayElement(env, values, i);
+                if (!(*env)->ExceptionCheck(env) && jv != NULL) {
+                    ok = jni_copy_bytes(env, jk, 1, &key_bufs[i], op)
+                        && jni_copy_bytes(env, jv, 1, &val_bufs[i], op);
+                }
+            }
             if (jk != NULL) {
                 (*env)->DeleteLocalRef(env, jk);
             }
@@ -689,8 +754,14 @@ JNIEXPORT jobjectArray JNICALL Java_ai_crimsontide_ctai_CtqcJniBridge_nativeOpen
             throw_status(env, st, op);
         } else {
             jpt = buffer_to_jbytes_free(env, &out_pt, op);
-            jrcpt = buffer_to_jbytes_free(env, &out_rcpt, op);
-            result = make_byte_pair(env, jpt, jrcpt);
+            if (jpt == NULL || (*env)->ExceptionCheck(env)) {
+                ctai_buffer_free(&out_rcpt);
+            } else {
+                jrcpt = buffer_to_jbytes_free(env, &out_rcpt, op);
+                if (jrcpt != NULL && !(*env)->ExceptionCheck(env)) {
+                    result = make_byte_pair(env, jpt, jrcpt);
+                }
+            }
             if (jpt != NULL) {
                 (*env)->DeleteLocalRef(env, jpt);
             }
@@ -713,6 +784,7 @@ JNIEXPORT void JNICALL Java_ai_crimsontide_ctai_CtqcJniBridge_nativeVerifySteRec
     jint min_key_epoch,
     jboolean req_sig,
     jbyteArray sender_vk,
+    jbyteArray expected_recipient_ek,
     jbyteArray plaintext,
     jbyteArray canonical_ctx_aad,
     jbyteArray receipt_wire
@@ -720,11 +792,12 @@ JNIEXPORT void JNICALL Java_ai_crimsontide_ctai_CtqcJniBridge_nativeVerifySteRec
     const char *op = "ctai_verify_ste_receipt";
     uint16_t suite = 0u;
     CtaiPolicy policy;
-    JniBytes vk, pt, aad, rcpt;
+    JniBytes vk, recip_ek, pt, aad, rcpt;
     int32_t st;
 
     (void)cls;
     jni_bytes_init(&vk);
+    jni_bytes_init(&recip_ek);
     jni_bytes_init(&pt);
     jni_bytes_init(&aad);
     jni_bytes_init(&rcpt);
@@ -732,11 +805,16 @@ JNIEXPORT void JNICALL Java_ai_crimsontide_ctai_CtqcJniBridge_nativeVerifySteRec
         || !build_policy(env, policy_preset, min_key_epoch, req_sig, &policy, op)) {
         return;
     }
-    if (sender_vk == NULL || plaintext == NULL || canonical_ctx_aad == NULL || receipt_wire == NULL) {
+    if (sender_vk == NULL
+        || expected_recipient_ek == NULL
+        || plaintext == NULL
+        || canonical_ctx_aad == NULL
+        || receipt_wire == NULL) {
         throw_status(env, CTAI_ERR_NULL_POINTER, op);
         return;
     }
     if (jni_copy_bytes(env, sender_vk, 1, &vk, op)
+        && jni_copy_bytes(env, expected_recipient_ek, 1, &recip_ek, op)
         && jni_copy_bytes(env, plaintext, 0, &pt, op)
         && jni_copy_bytes(env, canonical_ctx_aad, 1, &aad, op)
         && jni_copy_bytes(env, receipt_wire, 1, &rcpt, op)) {
@@ -745,6 +823,8 @@ JNIEXPORT void JNICALL Java_ai_crimsontide_ctai_CtqcJniBridge_nativeVerifySteRec
             &policy,
             vk.ptr,
             vk.len,
+            recip_ek.ptr,
+            recip_ek.len,
             pt.ptr,
             pt.len,
             aad.ptr,
@@ -756,6 +836,7 @@ JNIEXPORT void JNICALL Java_ai_crimsontide_ctai_CtqcJniBridge_nativeVerifySteRec
         }
     }
     jni_bytes_free_zero(&vk);
+    jni_bytes_free_zero(&recip_ek);
     jni_bytes_free_zero(&pt);
     jni_bytes_free_zero(&aad);
     jni_bytes_free_zero(&rcpt);

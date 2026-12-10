@@ -21,8 +21,7 @@ use ctai_envelope::{
     seal_authenticated_object_prepared, seal_envelope, seal_envelope_prepared,
     seal_multi_recipient, seal_multi_recipient_prepared, sign_envelope, sign_envelope_prepared,
     sign_merkle_batch_prepared, verify_merkle_batch_header, verify_merkle_item_proof,
-    verify_signed_envelope, verify_signed_envelope_fault_hardened,
-    verify_ste_receipt_for_recipient_digest, wire,
+    verify_signed_envelope, verify_signed_envelope_fault_hardened, verify_ste_receipt, wire,
 };
 use ctai_primitives::drbg::{CtaiDrbg, CtaiFastDrbg, CtaiRng, OsEntropy};
 use ctai_primitives::{
@@ -1829,16 +1828,11 @@ pub(crate) fn encode_canonical_context_impl(
     schema_version: u16,
     entries: &[(&[u8], &[u8])],
 ) -> Result<Vec<u8>, i32> {
-    if entries.is_empty() || entries.len() > usize::from(u16::MAX) {
-        return Err(CTAI_ERR_INVALID_ARGUMENT);
+    if schema_version == 0 {
+        return Err(CTAI_ERR_POLICY_VIOLATION);
     }
     let schema = match schema_kind {
-        CTAI_CTX_SCHEMA_CUSTOM => {
-            if schema_version == 0 {
-                return Err(CTAI_ERR_INVALID_ARGUMENT);
-            }
-            RequiredContextSchema::new(schema_version, &[], false)
-        }
+        CTAI_CTX_SCHEMA_CUSTOM => RequiredContextSchema::new(schema_version, &[], false),
         CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1 => {
             if schema_version != 1 {
                 return Err(CTAI_ERR_INVALID_ARGUMENT);
@@ -1853,6 +1847,9 @@ pub(crate) fn encode_canonical_context_impl(
         }
         _ => return Err(CTAI_ERR_INVALID_ARGUMENT),
     };
+    if entries.is_empty() || entries.len() > usize::from(u16::MAX) {
+        return Err(CTAI_ERR_POLICY_VIOLATION);
+    }
 
     let mut builder = ExpectedContext::builder(&schema);
     let mut seen: BTreeSet<&str> = BTreeSet::new();
@@ -1862,7 +1859,7 @@ pub(crate) fn encode_canonical_context_impl(
         }
         let key_str = core::str::from_utf8(key_bytes).map_err(|_| CTAI_ERR_INVALID_ARGUMENT)?;
         if !seen.insert(key_str) {
-            return Err(CTAI_ERR_INVALID_ARGUMENT);
+            return Err(CTAI_ERR_POLICY_VIOLATION);
         }
         if key_str == "expires_at_unix" {
             let ts = parse_unix_timestamp_entry(val_bytes).ok_or(CTAI_ERR_POLICY_VIOLATION)?;
@@ -2146,18 +2143,20 @@ pub(crate) fn dispatch_open_authenticated_object_expanded_with_receipt(
 fn verify_ste_receipt_typed<S: EnvelopeSuite>(
     policy: &MinimumPolicy,
     sender_vk: &[u8],
+    expected_recipient_ek: &[u8],
     plaintext: &[u8],
     expected_ctx: &ExpectedContext,
     receipt_wire: &[u8],
 ) -> Result<(), i32> {
     let vk = parse_verifying_key::<S>(sender_vk).map_err(status_from_error)?;
+    let recipient_ek =
+        parse_encapsulation_key::<S>(expected_recipient_ek).map_err(status_from_error)?;
     let receipt =
         SteNonRepudiationReceipt::<S>::from_bytes(receipt_wire).map_err(status_from_error)?;
-    // Compatibility bridge until the C99 FFI ABI adds an explicit `expected_recipient_pk` parameter.
-    verify_ste_receipt_for_recipient_digest(
+    verify_ste_receipt(
         &receipt,
         &vk,
-        receipt.recipient_pk_digest(),
+        &recipient_ek,
         plaintext,
         expected_ctx,
         policy,
@@ -2169,6 +2168,7 @@ pub(crate) fn dispatch_verify_ste_receipt(
     suite_id: u16,
     policy: &MinimumPolicy,
     sender_vk: &[u8],
+    expected_recipient_ek: &[u8],
     plaintext: &[u8],
     canonical_ctx_aad: &[u8],
     receipt_wire: &[u8],
@@ -2180,6 +2180,7 @@ pub(crate) fn dispatch_verify_ste_receipt(
         verify_ste_receipt_typed,
         policy,
         sender_vk,
+        expected_recipient_ek,
         plaintext,
         &expected_ctx,
         receipt_wire,

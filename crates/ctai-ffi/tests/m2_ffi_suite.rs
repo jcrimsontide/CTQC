@@ -9,20 +9,28 @@ use ctai_envelope::{ExpectedContext, RequiredContextSchema};
 
 use ctai_ffi::{
     CTAI_CTX_SCHEMA_CUSTOM, CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1, CTAI_CTX_SCHEMA_STANDARD_RPC_V1,
-    CTAI_DEFAULT_ATOMIC_STREAM_MAX_BYTES, CTAI_ENV_SINGLE_RECIP, CTAI_ERR_AUTHENTICATION_FAILED,
-    CTAI_ERR_INVALID_ARGUMENT, CTAI_ERR_MALFORMED_HEADER, CTAI_ERR_NULL_POINTER,
-    CTAI_ERR_POLICY_VIOLATION, CTAI_ERR_STREAM_STATE_VIOLATION, CTAI_FLAG_ATTACHED_SIG, CTAI_OK,
-    CTAI_POLICY_PRODUCTION_V1_COMPACT, CTAI_POLICY_PRODUCTION_V1_SOVEREIGN, CTAI_SEED_BYTES,
-    CTAI_SUITE_INTEROP_XWING, CTAI_SUITE_SOVEREIGN_MAX_FRODO, CtaiAtomicStreamOpener, CtaiBuffer,
-    CtaiContextEntry, CtaiExpandedKemKey, CtaiHeaderInfo, CtaiPolicy, CtaiPreparedSigKey,
-    CtaiStreamSealer, ctai_atomic_stream_finish_and_commit, ctai_atomic_stream_opener_free,
+    CTAI_DEFAULT_ATOMIC_STREAM_MAX_BYTES, CTAI_ENV_SEEKABLE_ARCHIVE, CTAI_ENV_SINGLE_RECIP,
+    CTAI_ERR_AUTHENTICATION_FAILED, CTAI_ERR_INVALID_ARGUMENT, CTAI_ERR_MALFORMED_HEADER,
+    CTAI_ERR_NULL_POINTER, CTAI_ERR_POLICY_VIOLATION, CTAI_ERR_STREAM_STATE_VIOLATION,
+    CTAI_FLAG_ATTACHED_SIG, CTAI_OK, CTAI_POLICY_INTEROP_XWING, CTAI_POLICY_PRODUCTION_V1_COMPACT,
+    CTAI_POLICY_PRODUCTION_V1_SOVEREIGN, CTAI_SEED_BYTES, CTAI_SUITE_INTEROP_XWING,
+    CTAI_SUITE_SOVEREIGN_MAX_FRODO, CtaiAtomicStreamOpener, CtaiBuffer, CtaiContextEntry,
+    CtaiExpandedKemKey, CtaiHeaderInfo, CtaiPolicy, CtaiPreparedSigKey, CtaiSessionChannel,
+    CtaiSessionPending, CtaiSessionPendingRekey, CtaiStreamOpener, CtaiStreamSealer,
+    ctai_atomic_stream_finish_and_commit, ctai_atomic_stream_opener_free,
     ctai_atomic_stream_opener_new_expanded, ctai_atomic_stream_push_chunk, ctai_buffer_free,
     ctai_context_encode_canonical, ctai_inspect_header, ctai_kem_key_expand, ctai_kem_key_free,
     ctai_kem_keygen, ctai_open_authenticated_object_expanded,
     ctai_open_authenticated_object_expanded_with_receipt, ctai_seal,
-    ctai_seal_authenticated_object_prepared, ctai_sig_key_free, ctai_sig_key_prepare,
-    ctai_sig_keygen, ctai_sign_prepared, ctai_stream_sealer_free, ctai_stream_sealer_new,
-    ctai_stream_sealer_seal_chunk, ctai_verify_fault_hardened, ctai_verify_ste_receipt,
+    ctai_seal_authenticated_object_prepared, ctai_session_accept_expanded,
+    ctai_session_channel_free, ctai_session_finish_initiator, ctai_session_initiate,
+    ctai_session_initiate_pq_rekey, ctai_session_open_frame_into, ctai_session_pending_free,
+    ctai_session_pending_rekey_free, ctai_session_seal_frame_into, ctai_sig_key_free,
+    ctai_sig_key_prepare, ctai_sig_keygen, ctai_sign_prepared, ctai_stream_opener_free,
+    ctai_stream_opener_new_expanded, ctai_stream_opener_open_chunk,
+    ctai_stream_opener_open_chunk_into, ctai_stream_sealer_free, ctai_stream_sealer_new,
+    ctai_stream_sealer_seal_chunk, ctai_stream_sealer_seal_chunk_into, ctai_verify_fault_hardened,
+    ctai_verify_ste_receipt,
 };
 
 struct OwnedBuf(CtaiBuffer);
@@ -108,6 +116,7 @@ fn m2_abi_layout_and_constants_match_header() {
     assert_eq!(CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1, 1);
     assert_eq!(CTAI_CTX_SCHEMA_STANDARD_RPC_V1, 2);
     assert_eq!(CTAI_DEFAULT_ATOMIC_STREAM_MAX_BYTES, 64 * 1024 * 1024);
+    assert_eq!(CTAI_ENV_SEEKABLE_ARCHIVE, 0x08);
 
     assert_eq!(size_of::<CtaiContextEntry>(), 4 * size_of::<usize>());
     assert_eq!(align_of::<CtaiContextEntry>(), align_of::<usize>());
@@ -356,7 +365,7 @@ fn m2_context_encode_canonical_schemas_and_negative_validation() {
                 &mut bad_out.0,
             )
         },
-        CTAI_ERR_INVALID_ARGUMENT
+        CTAI_ERR_POLICY_VIOLATION
     );
 
     // 7. Wrong schema_version for STANDARD_*_V1 or unknown schema_kind rejected
@@ -432,10 +441,7 @@ fn m2_context_encode_canonical_schemas_and_negative_validation() {
             &mut bad_out.0,
         )
     };
-    assert!(
-        dup_status == CTAI_ERR_INVALID_ARGUMENT || dup_status == CTAI_ERR_POLICY_VIOLATION,
-        "unexpected duplicate key status: {dup_status}"
-    );
+    assert_eq!(dup_status, CTAI_ERR_POLICY_VIOLATION);
 
     // 10. Non-UTF-8 key, empty key, empty value, empty count, null pointers
     let bad_utf8 = [ctx_entry(&[0xFF, 0xFE], b"val")];
@@ -487,7 +493,7 @@ fn m2_context_encode_canonical_schemas_and_negative_validation() {
                 &mut bad_out.0,
             )
         },
-        CTAI_ERR_INVALID_ARGUMENT
+        CTAI_ERR_POLICY_VIOLATION
     );
     assert_eq!(
         unsafe {
@@ -533,6 +539,20 @@ fn m2_authenticated_object_downgrade_tenant_swap_and_ste_receipt_both_v1_suites(
         let mut recip_ek = OwnedBuf::new();
         assert_eq!(
             unsafe { ctai_kem_keygen(suite_id, 4, recip_seed.as_mut_ptr(), &mut recip_ek.0) },
+            CTAI_OK
+        );
+
+        let mut other_recip_seed = [0u8; CTAI_SEED_BYTES];
+        let mut other_recip_ek = OwnedBuf::new();
+        assert_eq!(
+            unsafe {
+                ctai_kem_keygen(
+                    suite_id,
+                    4,
+                    other_recip_seed.as_mut_ptr(),
+                    &mut other_recip_ek.0,
+                )
+            },
             CTAI_OK
         );
 
@@ -646,7 +666,7 @@ fn m2_authenticated_object_downgrade_tenant_swap_and_ste_receipt_both_v1_suites(
         assert_eq!(opened_r.as_slice(), plaintext);
         assert!(receipt.as_slice().starts_with(b"CTAI-RCPT-v1"));
 
-        // 4. Third-party verify receipt with ZERO recipient private key
+        // 4. Third-party verify receipt with ZERO recipient private key (bound to expected recipient EK)
         assert_eq!(
             unsafe {
                 ctai_verify_ste_receipt(
@@ -654,6 +674,8 @@ fn m2_authenticated_object_downgrade_tenant_swap_and_ste_receipt_both_v1_suites(
                     &pol,
                     sender_vk.0.ptr,
                     sender_vk.0.len,
+                    recip_ek.0.ptr,
+                    recip_ek.0.len,
                     plaintext.as_ptr(),
                     plaintext.len(),
                     ctx_alpha.0.ptr,
@@ -665,7 +687,46 @@ fn m2_authenticated_object_downgrade_tenant_swap_and_ste_receipt_both_v1_suites(
             CTAI_OK
         );
 
-        // 5. Negative receipt checks: tampered receipt, tampered plaintext, tenant swap, wrong sender
+        // 5. Negative receipt checks: wrong recipient EK, null recipient EK, tampered receipt,
+        //    tampered plaintext, tenant swap, wrong sender
+        assert_eq!(
+            unsafe {
+                ctai_verify_ste_receipt(
+                    suite_id,
+                    &pol,
+                    sender_vk.0.ptr,
+                    sender_vk.0.len,
+                    other_recip_ek.0.ptr,
+                    other_recip_ek.0.len,
+                    plaintext.as_ptr(),
+                    plaintext.len(),
+                    ctx_alpha.0.ptr,
+                    ctx_alpha.0.len,
+                    receipt.0.ptr,
+                    receipt.0.len,
+                )
+            },
+            CTAI_ERR_AUTHENTICATION_FAILED
+        );
+        assert_eq!(
+            unsafe {
+                ctai_verify_ste_receipt(
+                    suite_id,
+                    &pol,
+                    sender_vk.0.ptr,
+                    sender_vk.0.len,
+                    ptr::null(),
+                    0,
+                    plaintext.as_ptr(),
+                    plaintext.len(),
+                    ctx_alpha.0.ptr,
+                    ctx_alpha.0.len,
+                    receipt.0.ptr,
+                    receipt.0.len,
+                )
+            },
+            CTAI_ERR_NULL_POINTER
+        );
         let mut tampered_rcpt = receipt.as_slice().to_vec();
         if let Some(last) = tampered_rcpt.last_mut() {
             *last ^= 0x01;
@@ -677,6 +738,8 @@ fn m2_authenticated_object_downgrade_tenant_swap_and_ste_receipt_both_v1_suites(
                     &pol,
                     sender_vk.0.ptr,
                     sender_vk.0.len,
+                    recip_ek.0.ptr,
+                    recip_ek.0.len,
                     plaintext.as_ptr(),
                     plaintext.len(),
                     ctx_alpha.0.ptr,
@@ -695,6 +758,8 @@ fn m2_authenticated_object_downgrade_tenant_swap_and_ste_receipt_both_v1_suites(
                     &pol,
                     sender_vk.0.ptr,
                     sender_vk.0.len,
+                    recip_ek.0.ptr,
+                    recip_ek.0.len,
                     tampered_pt.as_ptr(),
                     tampered_pt.len(),
                     ctx_alpha.0.ptr,
@@ -712,6 +777,8 @@ fn m2_authenticated_object_downgrade_tenant_swap_and_ste_receipt_both_v1_suites(
                     &pol,
                     sender_vk.0.ptr,
                     sender_vk.0.len,
+                    recip_ek.0.ptr,
+                    recip_ek.0.len,
                     plaintext.as_ptr(),
                     plaintext.len(),
                     ctx_beta.0.ptr,
@@ -729,6 +796,8 @@ fn m2_authenticated_object_downgrade_tenant_swap_and_ste_receipt_both_v1_suites(
                     &pol,
                     other_sender_vk.0.ptr,
                     other_sender_vk.0.len,
+                    recip_ek.0.ptr,
+                    recip_ek.0.len,
                     plaintext.as_ptr(),
                     plaintext.len(),
                     ctx_alpha.0.ptr,
@@ -863,6 +932,8 @@ fn m2_authenticated_object_downgrade_tenant_swap_and_ste_receipt_both_v1_suites(
                     &pol,
                     sender_vk.0.ptr,
                     sender_vk.0.len,
+                    recip_ek.0.ptr,
+                    recip_ek.0.len,
                     plaintext.as_ptr(),
                     plaintext.len(),
                     raw_aad.as_ptr(),
@@ -1701,6 +1772,8 @@ fn m2_context_rpc_rust_parity_boundary_timestamps_and_disjointness() {
                 &pol,
                 sender_vk.0.ptr,
                 sender_vk.0.len,
+                recip_ek.0.ptr,
+                recip_ek.0.len,
                 ptr::null(),
                 0,
                 extreme_aad.0.ptr,
@@ -1712,8 +1785,8 @@ fn m2_context_rpc_rust_parity_boundary_timestamps_and_disjointness() {
         CTAI_OK
     );
 
-    // 5. Out-of-bounds max_output_bytes (> 256 MiB) clamps safely & null checks return NULL_POINTER
-    let mut clamped_op: *mut CtaiAtomicStreamOpener = ptr::null_mut();
+    // 5. Out-of-bounds max_output_bytes (> 256 MiB) is rejected fail-closed with INVALID_ARGUMENT
+    let mut over_cap_op: *mut CtaiAtomicStreamOpener = ptr::null_mut();
     assert_eq!(
         unsafe {
             ctai_atomic_stream_opener_new_expanded(
@@ -1722,14 +1795,13 @@ fn m2_context_rpc_rust_parity_boundary_timestamps_and_disjointness() {
                 dk,
                 extreme_aad.0.ptr,
                 extreme_aad.0.len,
-                512 * 1024 * 1024,
-                &mut clamped_op,
+                256 * 1024 * 1024 + 1,
+                &mut over_cap_op,
             )
         },
-        CTAI_OK
+        CTAI_ERR_INVALID_ARGUMENT
     );
-    assert!(!clamped_op.is_null());
-    unsafe { ctai_atomic_stream_opener_free(clamped_op) };
+    assert!(over_cap_op.is_null());
 
     assert_eq!(
         unsafe { ctai_atomic_stream_push_chunk(ptr::null_mut(), ptr::null(), 0, ptr::null_mut()) },
@@ -1801,4 +1873,296 @@ fn m2_context_rpc_rust_parity_boundary_timestamps_and_disjointness() {
         ctai_kem_key_free(dk);
         ctai_sig_key_free(sk);
     }
+}
+
+#[test]
+fn m2_ffi_handle_vs_input_aliasing_rejected_safely() {
+    let suite = CTAI_SUITE_INTEROP_XWING;
+    let pol_v1 = policy(CTAI_POLICY_PRODUCTION_V1_COMPACT, 1, 0);
+    let pol_sess = policy(CTAI_POLICY_INTEROP_XWING, 1, 0);
+
+    let mut recip_seed = [0u8; CTAI_SEED_BYTES];
+    let mut recip_ek = OwnedBuf::new();
+    assert_eq!(
+        unsafe { ctai_kem_keygen(suite, 1, recip_seed.as_mut_ptr(), &mut recip_ek.0) },
+        CTAI_OK
+    );
+    let mut dk: *mut CtaiExpandedKemKey = ptr::null_mut();
+    assert_eq!(
+        unsafe { ctai_kem_key_expand(suite, recip_seed.as_ptr(), 1, &mut dk) },
+        CTAI_OK
+    );
+    let ctx = encode_standard_object_ctx(b"alias-tenant");
+
+    // 1. StreamSealer: handle overlapping input plaintext rejected on seal_chunk & seal_chunk_into
+    let mut sealer: *mut CtaiStreamSealer = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            ctai_stream_sealer_new(
+                suite,
+                &pol_v1,
+                recip_ek.0.ptr,
+                recip_ek.0.len,
+                ctx.0.ptr,
+                ctx.0.len,
+                &mut sealer,
+            )
+        },
+        CTAI_OK
+    );
+    let mut chunk_out = OwnedBuf::new();
+    assert_eq!(
+        unsafe {
+            ctai_stream_sealer_seal_chunk(sealer, sealer.cast::<u8>(), 4, 0, &mut chunk_out.0)
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    let mut out_buf = [0u8; 4096];
+    let mut out_len = 0usize;
+    assert_eq!(
+        unsafe {
+            ctai_stream_sealer_seal_chunk_into(
+                sealer,
+                sealer.cast::<u8>(),
+                4,
+                0,
+                out_buf.as_mut_ptr(),
+                out_buf.len(),
+                &mut out_len,
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(
+        unsafe {
+            ctai_stream_sealer_seal_chunk_into(
+                sealer,
+                b"ok".as_ptr(),
+                2,
+                0,
+                sealer.cast::<u8>(),
+                4,
+                &mut out_len,
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    unsafe { ctai_stream_sealer_free(sealer) };
+
+    // 2. StreamOpener: handle overlapping input chunk rejected on open_chunk & open_chunk_into
+    let mut opener: *mut CtaiStreamOpener = ptr::null_mut();
+    assert_eq!(
+        unsafe { ctai_stream_opener_new_expanded(dk, &pol_v1, ctx.0.ptr, ctx.0.len, &mut opener) },
+        CTAI_OK
+    );
+    let mut pt_out = OwnedBuf::new();
+    assert_eq!(
+        unsafe { ctai_stream_opener_open_chunk(opener, opener.cast::<u8>(), 4, &mut pt_out.0) },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(
+        unsafe {
+            ctai_stream_opener_open_chunk_into(
+                opener,
+                opener.cast::<u8>(),
+                4,
+                out_buf.as_mut_ptr(),
+                out_buf.len(),
+                &mut out_len,
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    unsafe { ctai_stream_opener_free(opener) };
+
+    // 3. AtomicStreamOpener: handle overlapping input chunk rejected on push_chunk
+    let mut atomic: *mut CtaiAtomicStreamOpener = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            ctai_atomic_stream_opener_new_expanded(
+                suite,
+                &pol_v1,
+                dk,
+                ctx.0.ptr,
+                ctx.0.len,
+                0,
+                &mut atomic,
+            )
+        },
+        CTAI_OK
+    );
+    let mut is_final = 0u8;
+    assert_eq!(
+        unsafe { ctai_atomic_stream_push_chunk(atomic, atomic.cast::<u8>(), 4, &mut is_final) },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    unsafe { ctai_atomic_stream_opener_free(atomic) };
+
+    // 4. SessionPending & SessionChannel: handle overlapping inputs rejected across finish, frame_into, rekey
+    let mut pending: *mut CtaiSessionPending = ptr::null_mut();
+    let mut ch_hello = OwnedBuf::new();
+    assert_eq!(
+        unsafe {
+            ctai_session_initiate(
+                suite,
+                &pol_sess,
+                recip_ek.0.ptr,
+                recip_ek.0.len,
+                ptr::null(),
+                0,
+                &mut pending,
+                &mut ch_hello.0,
+            )
+        },
+        CTAI_OK
+    );
+    let mut dummy_chan: *mut CtaiSessionChannel = ptr::null_mut();
+    assert_eq!(
+        unsafe { ctai_session_finish_initiator(pending, pending.cast::<u8>(), 4, &mut dummy_chan) },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert!(dummy_chan.is_null());
+
+    let mut resp_chan: *mut CtaiSessionChannel = ptr::null_mut();
+    let mut sh_hello = OwnedBuf::new();
+    assert_eq!(
+        unsafe {
+            ctai_session_accept_expanded(
+                suite,
+                &pol_sess,
+                dk,
+                ch_hello.0.ptr,
+                ch_hello.0.len,
+                ptr::null(),
+                0,
+                &mut resp_chan,
+                &mut sh_hello.0,
+            )
+        },
+        CTAI_OK
+    );
+    let mut init_chan: *mut CtaiSessionChannel = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            ctai_session_finish_initiator(pending, sh_hello.0.ptr, sh_hello.0.len, &mut init_chan)
+        },
+        CTAI_OK
+    );
+
+    let mut written = 0usize;
+    assert_eq!(
+        unsafe {
+            ctai_session_seal_frame_into(
+                init_chan,
+                init_chan.cast::<u8>(),
+                4,
+                out_buf.as_mut_ptr(),
+                out_buf.len(),
+                &mut written,
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(
+        unsafe {
+            ctai_session_open_frame_into(
+                resp_chan,
+                resp_chan.cast::<u8>(),
+                4,
+                out_buf.as_mut_ptr(),
+                out_buf.len(),
+                &mut written,
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    let mut pending_rk: *mut CtaiSessionPendingRekey = ptr::null_mut();
+    let mut rk_wire = OwnedBuf::new();
+    assert_eq!(
+        unsafe {
+            ctai_session_initiate_pq_rekey(
+                init_chan,
+                &pol_sess,
+                init_chan.cast::<u8>(),
+                4,
+                &mut pending_rk,
+                &mut rk_wire.0,
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
+    assert!(pending_rk.is_null());
+
+    unsafe {
+        ctai_session_pending_rekey_free(pending_rk);
+        ctai_session_channel_free(init_chan);
+        ctai_session_channel_free(resp_chan);
+        ctai_session_pending_free(pending);
+        ctai_kem_key_free(dk);
+    }
+}
+
+#[test]
+fn m2_ffi_context_out_aad_init_and_misaligned_policy_rejected() {
+    // 1. ctai_context_encode_canonical initializes *out_aad = empty BEFORE returning entry errors
+    let bad_entry = [CtaiContextEntry {
+        key: ptr::null(),
+        key_len: 4,
+        val: b"val".as_ptr(),
+        val_len: 3,
+    }];
+    let mut stale_out = CtaiBuffer {
+        ptr: core::ptr::without_provenance_mut(0x1000),
+        len: 7,
+        cap: 7,
+    };
+    let status = unsafe {
+        ctai_context_encode_canonical(
+            CTAI_CTX_SCHEMA_CUSTOM,
+            1,
+            bad_entry.as_ptr(),
+            bad_entry.len(),
+            &mut stale_out,
+        )
+    };
+    assert_eq!(status, CTAI_ERR_NULL_POINTER);
+    assert!(stale_out.ptr.is_null());
+    assert_eq!(stale_out.len, 0);
+    assert_eq!(stale_out.cap, 0);
+
+    // 2. read_policy rejects misaligned CtaiPolicy pointers with CTAI_ERR_INVALID_ARGUMENT
+    let valid_pol = policy(CTAI_POLICY_PRODUCTION_V1_COMPACT, 1, 0);
+    let mut raw_storage = [0u8; size_of::<CtaiPolicy>() + align_of::<CtaiPolicy>()];
+    let base = raw_storage.as_mut_ptr();
+    let offset = if (base as usize).is_multiple_of(align_of::<CtaiPolicy>()) {
+        1usize
+    } else {
+        0usize
+    };
+    let misaligned_ptr = unsafe { base.add(offset) };
+    assert_ne!((misaligned_ptr as usize) % align_of::<CtaiPolicy>(), 0);
+    unsafe {
+        ptr::copy_nonoverlapping(
+            (&valid_pol as *const CtaiPolicy).cast::<u8>(),
+            misaligned_ptr,
+            size_of::<CtaiPolicy>(),
+        );
+    }
+    let mut env_out = OwnedBuf::new();
+    let pol_status = unsafe {
+        ctai_seal(
+            CTAI_SUITE_INTEROP_XWING,
+            misaligned_ptr.cast::<CtaiPolicy>(),
+            b"ek".as_ptr(),
+            2,
+            ptr::null(),
+            0,
+            b"pt".as_ptr(),
+            2,
+            ptr::null(),
+            0,
+            &mut env_out.0,
+        )
+    };
+    assert_eq!(pol_status, CTAI_ERR_INVALID_ARGUMENT);
 }

@@ -64,6 +64,8 @@ pub const CTAI_ENV_STREAM_CHUNK: u8 = 0x04;
 pub const CTAI_ENV_SESSION_CHANNEL: u8 = 0x05;
 /// Envelope type `0x07 = MerkleBatchSigned`.
 pub const CTAI_ENV_MERKLE_BATCH_SIGNED: u8 = 0x07;
+/// Envelope type `0x08 = SeekableArchive`.
+pub const CTAI_ENV_SEEKABLE_ARCHIVE: u8 = 0x08;
 
 /// Flag bit 2 (`0x0004`): Sign-then-Encrypt (`StE`) inner sender signature.
 pub const CTAI_FLAG_ATTACHED_SIG: u16 = 0x0004;

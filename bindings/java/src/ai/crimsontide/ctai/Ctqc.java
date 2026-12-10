@@ -968,34 +968,39 @@ public final class Ctqc {
 
     /**
      * Verifies a serialized {@code CTAI-RCPT-v1} Sign-then-Encrypt non-repudiation receipt over
-     * {@code (plaintext, expectedCtx)} using only the sender's public verifying key (no recipient
-     * private key required).
+     * {@code (plaintext, expectedCtx)} bound to both the sender's public verifying key and the
+     * expected recipient's public encapsulation key (no recipient private key required).
      */
     public void verifySteReceipt(
             Suite suite,
             Policy policy,
             byte[] senderVk,
+            byte[] expectedRecipientEk,
             byte[] plaintext,
             ExpectedContext expectedCtx,
             byte[] receipt) {
         Objects.requireNonNull(expectedCtx, "expectedCtx");
         byte[] canonicalAad = nativeBindings.contextEncodeCanonical(
                 expectedCtx.schemaKind(), expectedCtx.schemaVersion(), expectedCtx.rawEntries());
-        nativeBindings.verifySteReceipt(suite, policy, senderVk, plaintext, canonicalAad, receipt);
+        nativeBindings.verifySteReceipt(
+                suite, policy, senderVk, expectedRecipientEk, plaintext, canonicalAad, receipt);
     }
 
     /**
      * Verifies a serialized {@code CTAI-RCPT-v1} Sign-then-Encrypt non-repudiation receipt over
-     * {@code (plaintext, canonicalCtxAad)} using only the sender's public verifying key.
+     * {@code (plaintext, canonicalCtxAad)} bound to both the sender's public verifying key and the
+     * expected recipient's public encapsulation key (no recipient private key required).
      */
     public void verifySteReceipt(
             Suite suite,
             Policy policy,
             byte[] senderVk,
+            byte[] expectedRecipientEk,
             byte[] plaintext,
             byte[] canonicalCtxAad,
             byte[] receipt) {
-        nativeBindings.verifySteReceipt(suite, policy, senderVk, plaintext, canonicalCtxAad, receipt);
+        nativeBindings.verifySteReceipt(
+                suite, policy, senderVk, expectedRecipientEk, plaintext, canonicalCtxAad, receipt);
     }
 
     /**

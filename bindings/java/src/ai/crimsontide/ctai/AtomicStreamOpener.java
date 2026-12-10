@@ -52,7 +52,7 @@ public final class AtomicStreamOpener implements AutoCloseable {
      * @param policy         minimum security policy enforced on stream open ({@code requireSenderSignature} must be {@code false})
      * @param recipientDk    recipient's cached {@link ExpandedKemKey}
      * @param expectedCtx    required application context encoded canonically as {@code CTAI-CTX-v1}
-     * @param maxOutputBytes staging memory cap in bytes ({@code 0} defaults to 64 MiB; values above 256 MiB are capped natively)
+     * @param maxOutputBytes staging memory cap in bytes ({@code 0} defaults to 64 MiB; values above 256 MiB are rejected with {@link CtaiException#ERR_INVALID_ARGUMENT})
      * @return new {@link AtomicStreamOpener} handle
      */
     public static AtomicStreamOpener openExpanded(

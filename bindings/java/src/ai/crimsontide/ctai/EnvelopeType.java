@@ -20,7 +20,10 @@ public enum EnvelopeType {
     SESSION_CHANNEL((byte) 0x05),
 
     /** {@code 0x07}: Blinded RFC 9162 Merkle-batched Dual-PQC signature envelope. */
-    MERKLE_BATCH_SIGNED((byte) 0x07);
+    MERKLE_BATCH_SIGNED((byte) 0x07),
+
+    /** {@code 0x08}: Seekable random-access encrypted archive. */
+    SEEKABLE_ARCHIVE((byte) 0x08);
 
     private final byte code;
 

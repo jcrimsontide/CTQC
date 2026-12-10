@@ -78,7 +78,7 @@ export declare const RecipientMode: Readonly<{
 
 export type RecipientModeValue = (typeof RecipientMode)[keyof typeof RecipientMode];
 
-/** Wire envelope type identifiers (`0x01..0x07`). */
+/** Wire envelope type identifiers (`0x01..0x05`, `0x07..0x08`). */
 export declare const EnvelopeType: Readonly<{
   readonly SINGLE_RECIP: 0x01;
   readonly MULTI_RECIP: 0x02;
@@ -86,6 +86,7 @@ export declare const EnvelopeType: Readonly<{
   readonly STREAM_CHUNK: 0x04;
   readonly SESSION_CHANNEL: 0x05;
   readonly MERKLE_BATCH_SIGNED: 0x07;
+  readonly SEEKABLE_ARCHIVE: 0x08;
 }>;
 
 export type EnvelopeTypeCode = (typeof EnvelopeType)[keyof typeof EnvelopeType];
@@ -194,6 +195,7 @@ export interface VerifySteReceiptOptions {
   policy?: PolicyPreset;
   minEpoch?: number;
   senderVk: Uint8Array;
+  expectedRecipientEk: Uint8Array;
   plaintext: ByteInput;
   expectedContext: ExpectedContextInput;
   receipt: Uint8Array;
@@ -217,7 +219,7 @@ export interface OpenAtomicStreamExpandedOptions {
   minEpoch?: number;
   recipientKey: ExpandedKemKey;
   expectedContext: ExpectedContextInput;
-  /** Maximum staged plaintext bytes (`0` defaults to `64 MiB`, capped at `256 MiB`). */
+  /** Maximum staged plaintext bytes (`0` defaults to `64 MiB`; values `> 256 MiB` fail closed with `INVALID_ARGUMENT`). */
   maxOutputBytes?: number;
 }
 
@@ -678,6 +680,7 @@ export interface CtaiClient {
   verifySteReceipt(
     suiteId: SuiteId,
     senderVk: Uint8Array,
+    expectedRecipientEk: Uint8Array,
     plaintext: ByteInput,
     expectedCtx: ExpectedContextInput,
     receipt: Uint8Array,

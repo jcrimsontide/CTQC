@@ -38,6 +38,9 @@ Negative conformance matrix (ALL THREE SDKs MUST reject with identical status co
   e. Truncated `0x04` stream (only non-final chunks pushed, `finishAndCommit()`
      called early) -> `STREAM_STATE_VIOLATION (-6)` in Python, Node.js WASM,
      and Java FFM.
+  f. Surreptitious forwarding (`verifySteReceipt` presented with a different
+     recipient's public `EncapsulationKey`) -> `AUTHENTICATION_FAILED (-1)` in
+     Python, Node.js WASM, and Java FFM.
 """
 
 from __future__ import annotations
@@ -192,6 +195,7 @@ for await (const line of rl) {
         ctai.verifySteReceipt(
           req.suite,
           fromB64(req.sender_vk_b64),
+          fromB64(req.expected_recipient_ek_b64),
           fromB64(req.plaintext_b64),
           ctxInput,
           fromB64(req.receipt_b64),
@@ -644,13 +648,15 @@ public final class M2ConformanceHelper {
                         int epoch = reqInt(req, "epoch");
                         Policy policy = Policy.of(Policy.Preset.fromCode(reqInt(req, "policy")), epoch, false);
                         byte[] senderVk = b64d(req, "sender_vk_b64");
+                        byte[] expectedRecipientEk = b64d(req, "expected_recipient_ek_b64");
                         byte[] pt = b64d(req, "plaintext_b64");
                         byte[] receipt = b64d(req, "receipt_b64");
                         if (reqBool(req, "use_raw_aad")) {
-                            ctai.verifySteReceipt(suite, policy, senderVk, pt, b64d(req, "raw_aad_b64"), receipt);
+                            ctai.verifySteReceipt(
+                                    suite, policy, senderVk, expectedRecipientEk, pt, b64d(req, "raw_aad_b64"), receipt);
                         } else {
                             ExpectedContext ctx = ExpectedContext.standardObjectV1(buildOrderedEntries(req));
-                            ctai.verifySteReceipt(suite, policy, senderVk, pt, ctx, receipt);
+                            ctai.verifySteReceipt(suite, policy, senderVk, expectedRecipientEk, pt, ctx, receipt);
                         }
                         outJson = "{\"ok\":true}";
                     }
@@ -1097,6 +1103,7 @@ def test_positive_auth_object_and_receipt_rotations(
                 "policy": int(policy.preset),
                 "epoch": epoch,
                 "sender_vk_b64": b64e(sender.vk),
+                "expected_recipient_ek_b64": b64e(recip.ek),
                 "plaintext_b64": b64e(pt_1),
                 "receipt_b64": b64e(receipt_1),
                 **ctx_fields(pairs_1_verify),
@@ -1110,13 +1117,14 @@ def test_positive_auth_object_and_receipt_rotations(
     pt_2 = f"rot2-node-to-java-to-py-{tag}".encode("utf-8")
 
     with ctqc.kem_keygen(suite, key_epoch=epoch) as recip:
+        recip_ek_2 = recip.ek
         node_sealed = node_peer.call(
             {
                 "op": "seal_auth_obj",
                 "suite": int(suite),
                 "policy": int(policy.preset),
                 "epoch": epoch,
-                "recipient_ek_b64": b64e(recip.ek),
+                "recipient_ek_b64": b64e(recip_ek_2),
                 "plaintext_b64": b64e(pt_2),
                 **ctx_fields(pairs_2_seal),
             }
@@ -1160,6 +1168,7 @@ def test_positive_auth_object_and_receipt_rotations(
     ctqc.verify_ste_receipt(
         suite,
         sender_vk_2,
+        recip_ek_2,
         pt_2,
         ctqc.ExpectedContext.standard_object_v1(dict(pairs_2_verify)),
         receipt_2,
@@ -1174,13 +1183,14 @@ def test_positive_auth_object_and_receipt_rotations(
 
     with ctqc.kem_keygen(suite, key_epoch=epoch) as recip, \
          ctqc.expand_kem_key(suite, recip.sk_seed, epoch=epoch) as recip_dk:
+        recip_ek_3 = recip.ek
         java_sealed = java_peer.call(
             {
                 "op": "seal_auth_obj",
                 "suite": int(suite),
                 "policy": int(policy.preset),
                 "epoch": epoch,
-                "recipient_ek_b64": b64e(recip.ek),
+                "recipient_ek_b64": b64e(recip_ek_3),
                 "plaintext_b64": b64e(pt_3),
                 **ctx_fields(pairs_3_seal),
             }
@@ -1208,6 +1218,7 @@ def test_positive_auth_object_and_receipt_rotations(
             "policy": int(policy.preset),
             "epoch": epoch,
             "sender_vk_b64": b64e(sender_vk_3),
+            "expected_recipient_ek_b64": b64e(recip_ek_3),
             "plaintext_b64": b64e(pt_3),
             "receipt_b64": b64e(receipt_3),
             **ctx_fields(pairs_3_verify),
@@ -1501,6 +1512,7 @@ def test_negative_conformance_matrix(
     pt = f"negative-matrix-payload-{tag}".encode("utf-8")
 
     with ctqc.kem_keygen(suite, key_epoch=epoch) as recip, \
+         ctqc.kem_keygen(suite, key_epoch=epoch) as other_recip, \
          ctqc.expand_kem_key(suite, recip.sk_seed, epoch=epoch) as recip_dk, \
          ctqc.sig_keygen(suite, key_epoch=epoch) as sender, \
          ctqc.prepare_sig_key(suite, sender.sk_seed, epoch=epoch) as sender_prep:
@@ -1531,6 +1543,8 @@ def test_negative_conformance_matrix(
             _c2_dropped = sealer.seal_chunk(b"trunc-chunk-2-final", is_final=True)
 
         recip_seed_b64 = b64e(bytes(recip.sk_seed))
+        recip_ek_b64 = b64e(recip.ek)
+        other_recip_ek_b64 = b64e(other_recip.ek)
         sender_seed_b64 = b64e(bytes(sender.sk_seed))
         sender_vk_b64 = b64e(sender.vk)
 
@@ -1614,7 +1628,7 @@ def test_negative_conformance_matrix(
         )
         python_expect_status(
             lambda: ctqc.verify_ste_receipt(
-                suite, sender.vk, pt, raw_non_canonical_aad, valid_receipt, policy=policy
+                suite, sender.vk, recip.ek, pt, raw_non_canonical_aad, valid_receipt, policy=policy
             ),
             expected_status=neg_c_status,
             label=f"{tag}/neg-c-raw-aad-receipt",
@@ -1626,7 +1640,7 @@ def test_negative_conformance_matrix(
                     "suite": int(suite),
                     "policy": int(policy.preset),
                     "epoch": epoch,
-                    "recipient_ek_b64": b64e(recip.ek),
+                    "recipient_ek_b64": recip_ek_b64,
                     "sender_seed_b64": sender_seed_b64,
                     "sender_vk_b64": sender_vk_b64,
                     "plaintext_b64": b64e(pt),
@@ -1659,6 +1673,7 @@ def test_negative_conformance_matrix(
                     "policy": int(policy.preset),
                     "epoch": epoch,
                     "sender_vk_b64": sender_vk_b64,
+                    "expected_recipient_ek_b64": recip_ek_b64,
                     "plaintext_b64": b64e(pt),
                     "receipt_b64": b64e(valid_receipt),
                     "use_raw_aad": True,
@@ -1673,7 +1688,7 @@ def test_negative_conformance_matrix(
         neg_d_status = int(ctqc.StatusCode.AUTHENTICATION_FAILED)
         python_expect_status(
             lambda: ctqc.verify_ste_receipt(
-                suite, sender.vk, pt, ctx_alpha, bytes(tampered_receipt), policy=policy
+                suite, sender.vk, recip.ek, pt, ctx_alpha, bytes(tampered_receipt), policy=policy
             ),
             expected_status=neg_d_status,
             label=f"{tag}/neg-d-tampered-receipt",
@@ -1686,6 +1701,7 @@ def test_negative_conformance_matrix(
                     "policy": int(policy.preset),
                     "epoch": epoch,
                     "sender_vk_b64": sender_vk_b64,
+                    "expected_recipient_ek_b64": recip_ek_b64,
                     "plaintext_b64": b64e(pt),
                     "receipt_b64": b64e(bytes(tampered_receipt)),
                     **ctx_fields(pairs_alpha),
@@ -1725,6 +1741,33 @@ def test_negative_conformance_matrix(
                 label=f"{tag}/neg-e-truncated-stream",
             )
         print(f"[OK] Negative (e): Truncated 0x04 stream -> STREAM_STATE_VIOLATION ({neg_e_status}) across Python / Node WASM / Java FFM (suite={tag})")
+
+        # Negative (f): Surreptitious forwarding (wrong expected_recipient_ek) -> REJECTED (AUTHENTICATION_FAILED = -1)
+        neg_f_status = int(ctqc.StatusCode.AUTHENTICATION_FAILED)
+        python_expect_status(
+            lambda: ctqc.verify_ste_receipt(
+                suite, sender.vk, other_recip.ek, pt, ctx_alpha, valid_receipt, policy=policy
+            ),
+            expected_status=neg_f_status,
+            label=f"{tag}/neg-f-surreptitious-forwarding",
+        )
+        for peer in (node_peer, java_peer):
+            peer.expect_rejection(
+                {
+                    "op": "verify_ste_receipt",
+                    "suite": int(suite),
+                    "policy": int(policy.preset),
+                    "epoch": epoch,
+                    "sender_vk_b64": sender_vk_b64,
+                    "expected_recipient_ek_b64": other_recip_ek_b64,
+                    "plaintext_b64": b64e(pt),
+                    "receipt_b64": b64e(valid_receipt),
+                    **ctx_fields(pairs_alpha),
+                },
+                expected_status=neg_f_status,
+                label=f"{tag}/neg-f-surreptitious-forwarding",
+            )
+        print(f"[OK] Negative (f): Surreptitious forwarding (wrong recipient EK) -> AUTHENTICATION_FAILED ({neg_f_status}) across Python / Node WASM / Java FFM (suite={tag})")
 
 
 def main() -> int:

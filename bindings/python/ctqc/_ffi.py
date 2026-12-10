@@ -57,6 +57,7 @@ CTAI_ENV_SIGNED: int = 0x03
 CTAI_ENV_STREAM_CHUNK: int = 0x04
 CTAI_ENV_SESSION_CHANNEL: int = 0x05
 CTAI_ENV_MERKLE_BATCH_SIGNED: int = 0x07
+CTAI_ENV_SEEKABLE_ARCHIVE: int = 0x08
 
 CTAI_FLAG_ATTACHED_SIG: int = 0x0004
 CTAI_FLAG_DETACHED_SIG: int = 0x0001
@@ -864,6 +865,8 @@ def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
     lib.ctai_verify_ste_receipt.argtypes = [
         ctypes.c_uint16,
         policy_ptr,
+        u8_ptr,
+        ctypes.c_size_t,
         u8_ptr,
         ctypes.c_size_t,
         u8_ptr,
