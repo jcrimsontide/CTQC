@@ -11,6 +11,7 @@ import java.security.CodeSource;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -47,6 +48,18 @@ public final class Ctqc {
 
     /** Maximum aggregate leaf byte length across a single {@code 0x07 MerkleBatchSigned} batch ({@code CTAI_MAX_MERKLE_AGGREGATE_BYTES}). */
     public static final int MAX_MERKLE_AGGREGATE_BYTES = 256 * 1024 * 1024;
+
+    /** Custom {@code CTAI-CTX-v1} context schema kind ({@code CTAI_CTX_SCHEMA_CUSTOM}, requires {@code schemaVersion >= 1}). */
+    public static final int CTX_SCHEMA_CUSTOM = 0;
+
+    /** Standard enterprise object-storage {@code CTAI-CTX-v1} schema ({@code CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1}, {@code schemaVersion == 1}). */
+    public static final int CTX_SCHEMA_STANDARD_OBJECT_V1 = 1;
+
+    /** Standard enterprise RPC {@code CTAI-CTX-v1} schema ({@code CTAI_CTX_SCHEMA_STANDARD_RPC_V1}, {@code schemaVersion == 1}). */
+    public static final int CTX_SCHEMA_STANDARD_RPC_V1 = 2;
+
+    /** Default memory staging cap for {@link AtomicStreamOpener} ({@code CTAI_DEFAULT_ATOMIC_STREAM_MAX_BYTES}, 64 MiB). */
+    public static final long DEFAULT_ATOMIC_STREAM_MAX_BYTES = 64L * 1024L * 1024L;
 
     /** System property override for the explicit native {@code ctai_ffi} library path. */
     public static final String LIBRARY_PATH_PROPERTY = "ctai.ffi.lib";
@@ -825,6 +838,257 @@ public final class Ctqc {
             byte[] headerWire,
             byte[] aad) {
         return nativeBindings.merkleVerifyHeader(suite, policy, senderVk, headerWire, aad);
+    }
+
+    /**
+     * Validates {@code entries} against {@code schemaKind} / {@code schemaVersion} and encodes a
+     * deterministic, order-independent canonical {@code CTAI-CTX-v1} binary TLV associated-data
+     * buffer ({@code ctai_context_encode_canonical}).
+     *
+     * @param schemaKind    {@link #CTX_SCHEMA_CUSTOM}, {@link #CTX_SCHEMA_STANDARD_OBJECT_V1}, or {@link #CTX_SCHEMA_STANDARD_RPC_V1}
+     * @param schemaVersion schema version ({@code >= 1} for custom, {@code 1} for standard schemas)
+     * @param entries       non-empty map of non-empty UTF-8 keys to non-empty value byte arrays
+     * @return canonical {@code CTAI-CTX-v1} binary TLV associated data bytes
+     */
+    public byte[] encodeCanonicalContext(
+            int schemaKind,
+            int schemaVersion,
+            Map<String, byte[]> entries) {
+        return nativeBindings.contextEncodeCanonical(schemaKind, schemaVersion, entries);
+    }
+
+    /**
+     * Seals a sender-authenticated {@code 0x01 SingleRecip} object bound to a validated canonical
+     * {@link ExpectedContext} ({@code CTAI-CTX-v1}) using a cached {@link PreparedSigKey}.
+     *
+     * <p>Unconditionally enforces sender signing regardless of {@code policy.requireSenderSignature()}.
+     */
+    public byte[] sealAuthenticatedObjectPrepared(
+            Suite suite,
+            Policy policy,
+            byte[] recipientEk,
+            PreparedSigKey senderKey,
+            byte[] plaintext,
+            ExpectedContext expectedCtx) {
+        Objects.requireNonNull(expectedCtx, "expectedCtx");
+        byte[] canonicalAad = nativeBindings.contextEncodeCanonical(
+                expectedCtx.schemaKind(), expectedCtx.schemaVersion(), expectedCtx.rawEntries());
+        return nativeBindings.sealAuthenticatedObjectPrepared(
+                suite, policy, recipientEk, senderKey, plaintext, canonicalAad);
+    }
+
+    /**
+     * Seals a sender-authenticated {@code 0x01 SingleRecip} object bound to pre-encoded canonical
+     * {@code CTAI-CTX-v1} AAD bytes using a cached {@link PreparedSigKey}.
+     *
+     * <p>Non-canonical raw AAD is rejected natively with {@link CtaiException#ERR_MALFORMED_HEADER}.
+     */
+    public byte[] sealAuthenticatedObjectPrepared(
+            Suite suite,
+            Policy policy,
+            byte[] recipientEk,
+            PreparedSigKey senderKey,
+            byte[] plaintext,
+            byte[] canonicalCtxAad) {
+        return nativeBindings.sealAuthenticatedObjectPrepared(
+                suite, policy, recipientEk, senderKey, plaintext, canonicalCtxAad);
+    }
+
+    /**
+     * Opens and authenticates a sender-signed {@code 0x01 SingleRecip} object against a mandatory
+     * {@code expectedSenderVk} and validated canonical {@link ExpectedContext} using a cached
+     * {@link ExpandedKemKey}.
+     *
+     * <p>Unconditionally rejects unsigned envelopes with {@link CtaiException#ERR_POLICY_VIOLATION}
+     * regardless of {@code policy.requireSenderSignature()}.
+     */
+    public byte[] openAuthenticatedObjectExpanded(
+            Suite suite,
+            Policy policy,
+            ExpandedKemKey recipientDk,
+            byte[] expectedSenderVk,
+            byte[] envelope,
+            ExpectedContext expectedCtx) {
+        Objects.requireNonNull(expectedCtx, "expectedCtx");
+        byte[] canonicalAad = nativeBindings.contextEncodeCanonical(
+                expectedCtx.schemaKind(), expectedCtx.schemaVersion(), expectedCtx.rawEntries());
+        return nativeBindings.openAuthenticatedObjectExpanded(
+                suite, policy, recipientDk, expectedSenderVk, envelope, canonicalAad);
+    }
+
+    /**
+     * Opens and authenticates a sender-signed {@code 0x01 SingleRecip} object against a mandatory
+     * {@code expectedSenderVk} and pre-encoded canonical {@code CTAI-CTX-v1} AAD bytes.
+     */
+    public byte[] openAuthenticatedObjectExpanded(
+            Suite suite,
+            Policy policy,
+            ExpandedKemKey recipientDk,
+            byte[] expectedSenderVk,
+            byte[] envelope,
+            byte[] canonicalCtxAad) {
+        return nativeBindings.openAuthenticatedObjectExpanded(
+                suite, policy, recipientDk, expectedSenderVk, envelope, canonicalCtxAad);
+    }
+
+    /**
+     * Opens a sender-signed {@code 0x01 SingleRecip} object using a cached {@link ExpandedKemKey}
+     * and returns both verified plaintext and a third-party verifiable {@code CTAI-RCPT-v1}
+     * Sign-then-Encrypt non-repudiation receipt.
+     */
+    public OpenedAuthenticatedObject openAuthenticatedObjectExpandedWithReceipt(
+            Suite suite,
+            Policy policy,
+            ExpandedKemKey recipientDk,
+            byte[] expectedSenderVk,
+            byte[] envelope,
+            ExpectedContext expectedCtx) {
+        Objects.requireNonNull(expectedCtx, "expectedCtx");
+        byte[] canonicalAad = nativeBindings.contextEncodeCanonical(
+                expectedCtx.schemaKind(), expectedCtx.schemaVersion(), expectedCtx.rawEntries());
+        return nativeBindings.openAuthenticatedObjectExpandedWithReceipt(
+                suite, policy, recipientDk, expectedSenderVk, envelope, canonicalAad);
+    }
+
+    /**
+     * Opens a sender-signed {@code 0x01 SingleRecip} object using pre-encoded canonical
+     * {@code CTAI-CTX-v1} AAD bytes and returns both verified plaintext and its
+     * {@code CTAI-RCPT-v1} non-repudiation receipt.
+     */
+    public OpenedAuthenticatedObject openAuthenticatedObjectExpandedWithReceipt(
+            Suite suite,
+            Policy policy,
+            ExpandedKemKey recipientDk,
+            byte[] expectedSenderVk,
+            byte[] envelope,
+            byte[] canonicalCtxAad) {
+        return nativeBindings.openAuthenticatedObjectExpandedWithReceipt(
+                suite, policy, recipientDk, expectedSenderVk, envelope, canonicalCtxAad);
+    }
+
+    /**
+     * Verifies a serialized {@code CTAI-RCPT-v1} Sign-then-Encrypt non-repudiation receipt over
+     * {@code (plaintext, expectedCtx)} using only the sender's public verifying key (no recipient
+     * private key required).
+     */
+    public void verifySteReceipt(
+            Suite suite,
+            Policy policy,
+            byte[] senderVk,
+            byte[] plaintext,
+            ExpectedContext expectedCtx,
+            byte[] receipt) {
+        Objects.requireNonNull(expectedCtx, "expectedCtx");
+        byte[] canonicalAad = nativeBindings.contextEncodeCanonical(
+                expectedCtx.schemaKind(), expectedCtx.schemaVersion(), expectedCtx.rawEntries());
+        nativeBindings.verifySteReceipt(suite, policy, senderVk, plaintext, canonicalAad, receipt);
+    }
+
+    /**
+     * Verifies a serialized {@code CTAI-RCPT-v1} Sign-then-Encrypt non-repudiation receipt over
+     * {@code (plaintext, canonicalCtxAad)} using only the sender's public verifying key.
+     */
+    public void verifySteReceipt(
+            Suite suite,
+            Policy policy,
+            byte[] senderVk,
+            byte[] plaintext,
+            byte[] canonicalCtxAad,
+            byte[] receipt) {
+        nativeBindings.verifySteReceipt(suite, policy, senderVk, plaintext, canonicalCtxAad, receipt);
+    }
+
+    /**
+     * Initializes an atomic complete-stream {@code 0x04 StreamChunk} opener backed by a cached
+     * {@link ExpandedKemKey}, validated canonical {@link ExpectedContext}, and bounded in-memory
+     * staging sink.
+     *
+     * <p>The native opener retains an internal reference-counted handle so {@code recipientDk} may
+     * safely be closed before pushing chunk 0.
+     *
+     * @param maxOutputBytes staging memory cap in bytes ({@code 0} defaults to {@link #DEFAULT_ATOMIC_STREAM_MAX_BYTES})
+     */
+    public AtomicStreamOpener atomicStreamOpenerNewExpanded(
+            Suite suite,
+            Policy policy,
+            ExpandedKemKey recipientDk,
+            ExpectedContext expectedCtx,
+            long maxOutputBytes) {
+        Objects.requireNonNull(expectedCtx, "expectedCtx");
+        byte[] canonicalAad = nativeBindings.contextEncodeCanonical(
+                expectedCtx.schemaKind(), expectedCtx.schemaVersion(), expectedCtx.rawEntries());
+        return nativeBindings.atomicStreamOpenerNewExpanded(
+                suite, policy, recipientDk, canonicalAad, maxOutputBytes);
+    }
+
+    /**
+     * Initializes an atomic complete-stream {@code 0x04 StreamChunk} opener with the default
+     * 64 MiB staging cap ({@code maxOutputBytes = 0}).
+     */
+    public AtomicStreamOpener atomicStreamOpenerNewExpanded(
+            Suite suite,
+            Policy policy,
+            ExpandedKemKey recipientDk,
+            ExpectedContext expectedCtx) {
+        return atomicStreamOpenerNewExpanded(suite, policy, recipientDk, expectedCtx, 0L);
+    }
+
+    /**
+     * Initializes an atomic complete-stream {@code 0x04 StreamChunk} opener using pre-encoded
+     * canonical {@code CTAI-CTX-v1} AAD bytes.
+     */
+    public AtomicStreamOpener atomicStreamOpenerNewExpanded(
+            Suite suite,
+            Policy policy,
+            ExpandedKemKey recipientDk,
+            byte[] canonicalCtxAad,
+            long maxOutputBytes) {
+        return nativeBindings.atomicStreamOpenerNewExpanded(
+                suite, policy, recipientDk, canonicalCtxAad, maxOutputBytes);
+    }
+
+    /**
+     * Initializes an atomic complete-stream {@code 0x04 StreamChunk} opener using pre-encoded
+     * canonical {@code CTAI-CTX-v1} AAD bytes and the default 64 MiB staging cap.
+     */
+    public AtomicStreamOpener atomicStreamOpenerNewExpanded(
+            Suite suite,
+            Policy policy,
+            ExpandedKemKey recipientDk,
+            byte[] canonicalCtxAad) {
+        return atomicStreamOpenerNewExpanded(suite, policy, recipientDk, canonicalCtxAad, 0L);
+    }
+
+    /**
+     * Fault-hardened verifier for attached or detached {@code 0x03 Signed} envelopes executing
+     * double-checked verification with non-trivial verification tokens against single-skip
+     * fault-injection attacks ({@code ctai_verify_fault_hardened}).
+     *
+     * @param detachedPayload {@code null} for attached envelopes; non-null byte array (including {@code new byte[0]}) for detached signatures
+     * @param aad             optional associated data (pass {@code null} or empty array for empty AAD)
+     * @return verified message bytes for attached envelopes, or an empty {@code byte[0]} for detached envelopes
+     */
+    public byte[] verifySignedFaultHardened(
+            Suite suite,
+            Policy policy,
+            byte[] senderVk,
+            byte[] envelope,
+            byte[] detachedPayload,
+            byte[] aad) {
+        return nativeBindings.verifyFaultHardened(suite, policy, senderVk, envelope, detachedPayload, aad);
+    }
+
+    /**
+     * Fault-hardened verifier for an attached {@code 0x03 Signed} envelope returning the verified
+     * message bytes.
+     */
+    public byte[] verifySignedFaultHardened(
+            Suite suite,
+            Policy policy,
+            byte[] senderVk,
+            byte[] envelope,
+            byte[] aad) {
+        return verifySignedFaultHardened(suite, policy, senderVk, envelope, null, aad);
     }
 
     private static Path extractBundledLibrary() {

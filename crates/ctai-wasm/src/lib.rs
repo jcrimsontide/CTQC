@@ -9,10 +9,14 @@
 //! - Cached expanded KEM and prepared signing key handles for amortized decapsulation/signing
 //! - Key generation (`0x0101..0x0301`), single-recipient (`0x01`), multi-recipient (`0x02`),
 //!   attached/detached signatures (`0x03`), stateful streaming (`0x04`), bidirectional session
-//!   channels (`0x05`), Merkle-batched signatures (`0x07`), and header inspection.
+//!   channels (`0x05`), Merkle-batched signatures (`0x07`), canonical `CTAI-CTX-v1` context
+//!   encoding, misuse-resistant authenticated objects & third-party verifiable StE receipts,
+//!   atomic complete-stream openers, fault-hardened verification, and header inspection.
+//! - For workloads holding sensitive keys or staging large atomic streams, build with a pre-sized
+//!   initial linear memory (for example `RUSTFLAGS="-C target-feature=+simd128 -C link-arg=--initial-memory=16777216"`)
+//!   to avoid `memory.grow()` detaching backing `ArrayBuffer`s during active secret operations.
 
 use std::cell::{Cell, RefCell};
-#[cfg(not(target_arch = "wasm32"))]
 use std::collections::BTreeMap;
 #[cfg(any(target_arch = "wasm32", test))]
 use std::collections::VecDeque;
@@ -31,14 +35,17 @@ use ctai_envelope::wire::{
     VERSION_V1, parse_header, parse_tlvs,
 };
 use ctai_envelope::{
-    EnvelopeSuite, MAX_MERKLE_BATCH_ITEMS, MAX_SESSION_KEY_PHASE_FRAMES,
-    MIN_SESSION_KEY_PHASE_FRAMES, MerkleBatchResult, MerkleInclusionProof, PendingPqRekey,
-    PendingSessionInitiator, RecipientMode, SESSION_ID_BYTES, SessionChannel, StreamOpener,
-    StreamSealer, VerifiedMerkleRoot, open_envelope, open_envelope_expanded, open_multi_recipient,
-    open_multi_recipient_expanded, seal_envelope, seal_envelope_prepared, seal_multi_recipient,
-    seal_multi_recipient_prepared, sign_envelope, sign_envelope_prepared,
-    sign_merkle_batch_prepared, verify_merkle_batch_header, verify_merkle_item_proof,
-    verify_signed_envelope,
+    AtomicStreamOpener, BoundedMemorySink, EnvelopeSuite, ExpectedContext, MAX_MERKLE_BATCH_ITEMS,
+    MAX_SESSION_KEY_PHASE_FRAMES, MIN_SESSION_KEY_PHASE_FRAMES, MerkleBatchResult,
+    MerkleInclusionProof, PendingPqRekey, PendingSessionInitiator, RecipientMode,
+    RequiredContextSchema, SESSION_ID_BYTES, SessionChannel, SteNonRepudiationReceipt,
+    StreamOpener, StreamSealer, VerifiedMerkleRoot, open_authenticated_object_expanded,
+    open_authenticated_object_expanded_with_receipt, open_envelope, open_envelope_expanded,
+    open_multi_recipient, open_multi_recipient_expanded, seal_authenticated_object_prepared,
+    seal_envelope, seal_envelope_prepared, seal_multi_recipient, seal_multi_recipient_prepared,
+    sign_envelope, sign_envelope_prepared, sign_merkle_batch_prepared, verify_merkle_batch_header,
+    verify_merkle_item_proof, verify_signed_envelope, verify_signed_envelope_fault_hardened,
+    verify_ste_receipt,
 };
 use ctai_primitives::drbg::{CtaiDrbg, CtaiFastDrbg, CtaiRng, EntropySource};
 use ctai_primitives::{
@@ -76,9 +83,20 @@ pub const CTAI_ERR_INTERNAL_PANIC: i32 = -11;
 /// Caller-provided output buffer is too small (`CTAI_ERR_BUFFER_TOO_SMALL`).
 pub const CTAI_ERR_BUFFER_TOO_SMALL: i32 = -12;
 
+/// Custom canonical application context schema (`CTAI_CTX_SCHEMA_CUSTOM`).
+pub const CTAI_CTX_SCHEMA_CUSTOM: u32 = 0;
+/// Standard enterprise object-storage canonical context schema v1 (`CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1`).
+pub const CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1: u32 = 1;
+/// Standard enterprise RPC canonical context schema v1 (`CTAI_CTX_SCHEMA_STANDARD_RPC_V1`).
+pub const CTAI_CTX_SCHEMA_STANDARD_RPC_V1: u32 = 2;
+/// Default maximum staged plaintext budget (`64 MiB`) for atomic complete-stream openers.
+pub const CTAI_DEFAULT_ATOMIC_STREAM_MAX_BYTES: usize = 64 * 1024 * 1024;
+
 const SEED_BYTES: usize = 64;
 const SCRATCH_BYTES: usize = 65_536;
 const MAX_MERKLE_BATCH_AGGREGATE_BYTES: usize = 256 * 1024 * 1024;
+const MAX_ATOMIC_STREAM_MAX_BYTES: usize = 256 * 1024 * 1024;
+const STREAM_CHUNK_ID_BYTES: usize = 16;
 const SESSION_SERVER_FINISH_BYTES: usize = 16 + SESSION_ID_BYTES + 32 + 32;
 const PKG_VERSION_BYTES: &[u8] = env!("CARGO_PKG_VERSION").as_bytes();
 
@@ -4890,6 +4908,1056 @@ pub extern "C" fn ctai_wasm_merkle_verified_root_free(handle: u32) -> i32 {
     })
 }
 
+// ---------------------------------------------------------------------------
+// M2 Misuse-Resistant Application Layer: Canonical Context, Authenticated
+// Objects + Third-Party StE Receipts, Atomic Complete-Stream Opener &
+// Fault-Hardened Signature Verification
+// ---------------------------------------------------------------------------
+
+fn read_u16_be_cursor(cursor: &mut &[u8]) -> Result<u16, i32> {
+    if cursor.len() < 2 {
+        return Err(CTAI_ERR_MALFORMED_HEADER);
+    }
+    let (head, tail) = cursor.split_at(2);
+    *cursor = tail;
+    let arr: [u8; 2] = head.try_into().map_err(|_| CTAI_ERR_MALFORMED_HEADER)?;
+    Ok(u16::from_be_bytes(arr))
+}
+
+fn read_u32_be_cursor(cursor: &mut &[u8]) -> Result<u32, i32> {
+    if cursor.len() < 4 {
+        return Err(CTAI_ERR_MALFORMED_HEADER);
+    }
+    let (head, tail) = cursor.split_at(4);
+    *cursor = tail;
+    let arr: [u8; 4] = head.try_into().map_err(|_| CTAI_ERR_MALFORMED_HEADER)?;
+    Ok(u32::from_be_bytes(arr))
+}
+
+fn read_exact_cursor<'a>(cursor: &mut &'a [u8], len: usize) -> Result<&'a [u8], i32> {
+    if cursor.len() < len {
+        return Err(CTAI_ERR_MALFORMED_HEADER);
+    }
+    let (head, tail) = cursor.split_at(len);
+    *cursor = tail;
+    Ok(head)
+}
+
+fn parse_unix_ts_bytes(bytes: &[u8]) -> Option<i64> {
+    let is_ascii_decimal = match bytes.split_first() {
+        Some((&b'-', rest)) => !rest.is_empty() && rest.iter().all(u8::is_ascii_digit),
+        Some((first, rest)) if first.is_ascii_digit() => rest.iter().all(u8::is_ascii_digit),
+        _ => false,
+    };
+    if is_ascii_decimal
+        && let Ok(s) = core::str::from_utf8(bytes)
+        && let Ok(ts) = s.parse::<i64>()
+    {
+        return Some(ts);
+    }
+    if let Ok(arr) = <[u8; 8]>::try_from(bytes) {
+        return Some(i64::from_be_bytes(arr));
+    }
+    None
+}
+
+fn context_encode_canonical_impl(
+    schema_kind: u32,
+    schema_version: u32,
+    entries_blob: &[u8],
+) -> Result<Vec<u8>, i32> {
+    if schema_version == 0 {
+        return Err(CTAI_ERR_POLICY_VIOLATION);
+    }
+    let schema_ver_u16 = u16::try_from(schema_version).map_err(|_| CTAI_ERR_INVALID_ARGUMENT)?;
+    let schema = match schema_kind {
+        CTAI_CTX_SCHEMA_CUSTOM => RequiredContextSchema::new(schema_ver_u16, &[], false),
+        CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1 => {
+            if schema_ver_u16 != 1 {
+                return Err(CTAI_ERR_INVALID_ARGUMENT);
+            }
+            RequiredContextSchema::standard_object_v1()
+        }
+        CTAI_CTX_SCHEMA_STANDARD_RPC_V1 => {
+            if schema_ver_u16 != 1 {
+                return Err(CTAI_ERR_INVALID_ARGUMENT);
+            }
+            RequiredContextSchema::standard_rpc_v1()
+        }
+        _ => return Err(CTAI_ERR_INVALID_ARGUMENT),
+    };
+
+    let mut cursor = entries_blob;
+    let count_u32 = read_u32_be_cursor(&mut cursor)?;
+    if count_u32 == 0 {
+        return Err(CTAI_ERR_POLICY_VIOLATION);
+    }
+    let count = usize::from(u16::try_from(count_u32).map_err(|_| CTAI_ERR_POLICY_VIOLATION)?);
+
+    let mut entries: BTreeMap<&str, &[u8]> = BTreeMap::new();
+    for _ in 0..count {
+        let k_len = usize::from(read_u16_be_cursor(&mut cursor)?);
+        if k_len == 0 {
+            return Err(CTAI_ERR_POLICY_VIOLATION);
+        }
+        let k_bytes = read_exact_cursor(&mut cursor, k_len)?;
+        let k_str = core::str::from_utf8(k_bytes).map_err(|_| CTAI_ERR_MALFORMED_HEADER)?;
+        let v_len = usize::try_from(read_u32_be_cursor(&mut cursor)?)
+            .map_err(|_| CTAI_ERR_MALFORMED_HEADER)?;
+        if v_len == 0 {
+            return Err(CTAI_ERR_POLICY_VIOLATION);
+        }
+        let v_bytes = read_exact_cursor(&mut cursor, v_len)?;
+        if entries.insert(k_str, v_bytes).is_some() {
+            return Err(CTAI_ERR_POLICY_VIOLATION);
+        }
+    }
+    if !cursor.is_empty() {
+        return Err(CTAI_ERR_MALFORMED_HEADER);
+    }
+
+    let mut builder = ExpectedContext::builder(&schema);
+    for (&k, &v) in &entries {
+        builder = builder.set(k, v);
+    }
+    if let Some(&exp_bytes) = entries.get("expires_at_unix") {
+        if let Some(ts) = parse_unix_ts_bytes(exp_bytes) {
+            builder = builder.expires_at_unix_s(ts);
+        } else if schema.require_expiry_bounds {
+            return Err(CTAI_ERR_POLICY_VIOLATION);
+        }
+    }
+    if let Some(&nb_bytes) = entries.get("not_before_unix") {
+        if let Some(ts) = parse_unix_ts_bytes(nb_bytes) {
+            builder = builder.not_before_unix_s(ts);
+        } else if schema.require_expiry_bounds {
+            return Err(CTAI_ERR_POLICY_VIOLATION);
+        }
+    }
+
+    let ctx = builder.build().map_err(error_to_code)?;
+    ctx.to_canonical_aad().map_err(error_to_code)
+}
+
+fn check_distinct_out_slots(slots: &[*mut usize; 4]) -> Result<(), i32> {
+    let slot_size = core::mem::size_of::<usize>();
+    for (i, &a) in slots.iter().enumerate() {
+        if a.is_null() {
+            return Err(CTAI_ERR_NULL_POINTER);
+        }
+        if (a as usize).checked_add(slot_size).is_none() {
+            return Err(CTAI_ERR_INVALID_ARGUMENT);
+        }
+        if let Some(rest) = slots.get(i.saturating_add(1)..) {
+            for &b in rest {
+                if ranges_overlap(a as usize, slot_size, b as usize, slot_size) {
+                    return Err(CTAI_ERR_INVALID_ARGUMENT);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_two_out_zeroizing(
+    mut buf_a: Zeroizing<Vec<u8>>,
+    out_a_ptr: *mut usize,
+    out_a_len: *mut usize,
+    mut buf_b: Zeroizing<Vec<u8>>,
+    out_b_ptr: *mut usize,
+    out_b_len: *mut usize,
+) -> Result<(), i32> {
+    if let Err(code) = check_distinct_out_slots(&[out_a_ptr, out_a_len, out_b_ptr, out_b_len]) {
+        zeroize_full_vec(&mut buf_a);
+        zeroize_full_vec(&mut buf_b);
+        return Err(code);
+    }
+    write_out_zeroizing(buf_a, out_a_ptr, out_a_len)?;
+    if let Err(code) = write_out_zeroizing(buf_b, out_b_ptr, out_b_len) {
+        #[allow(unsafe_code)]
+        // SAFETY: `out_a_ptr` and `out_a_len` were just verified non-null and written above.
+        let (p, l) = unsafe {
+            (
+                core::ptr::read_unaligned(out_a_ptr),
+                core::ptr::read_unaligned(out_a_len),
+            )
+        };
+        dealloc_boxed_slice_zeroize(p as *mut u8, l);
+        clear_out_slots(out_a_ptr, out_a_len);
+        clear_out_slots(out_b_ptr, out_b_len);
+        return Err(code);
+    }
+    Ok(())
+}
+
+fn seal_authenticated_object_prepared_typed<S: EnvelopeSuite>(
+    sk: &PreparedSigningKey<S>,
+    policy: &MinimumPolicy,
+    recip_ek_bytes: &[u8],
+    pt: &[u8],
+    expected_ctx: &ExpectedContext,
+) -> Result<Vec<u8>, i32> {
+    let recip_ek = parse_encapsulation_key::<S>(recip_ek_bytes).map_err(error_to_code)?;
+    with_v1_drbg(|rng| {
+        seal_authenticated_object_prepared(rng, &recip_ek, sk, pt, expected_ctx, policy)
+            .map_err(error_to_code)
+    })
+}
+
+fn seal_authenticated_object_prepared_state(
+    suite_id: u16,
+    key: &PreparedSigState,
+    policy: &MinimumPolicy,
+    recip_ek_bytes: &[u8],
+    pt: &[u8],
+    expected_ctx: &ExpectedContext,
+) -> Result<Vec<u8>, i32> {
+    if key.suite_id() != suite_id {
+        return Err(CTAI_ERR_INVALID_ARGUMENT);
+    }
+    match key {
+        PreparedSigState::Hqc(sk) => {
+            seal_authenticated_object_prepared_typed(sk, policy, recip_ek_bytes, pt, expected_ctx)
+        }
+        PreparedSigState::Frodo(sk) => {
+            seal_authenticated_object_prepared_typed(sk, policy, recip_ek_bytes, pt, expected_ctx)
+        }
+        PreparedSigState::Balanced(sk) => {
+            seal_authenticated_object_prepared_typed(sk, policy, recip_ek_bytes, pt, expected_ctx)
+        }
+        PreparedSigState::TurboMrae(sk) => {
+            seal_authenticated_object_prepared_typed(sk, policy, recip_ek_bytes, pt, expected_ctx)
+        }
+        PreparedSigState::TurboSwMrae(sk) => {
+            seal_authenticated_object_prepared_typed(sk, policy, recip_ek_bytes, pt, expected_ctx)
+        }
+        PreparedSigState::StreamAegis(sk) => {
+            seal_authenticated_object_prepared_typed(sk, policy, recip_ek_bytes, pt, expected_ctx)
+        }
+        PreparedSigState::XWing(sk) => {
+            seal_authenticated_object_prepared_typed(sk, policy, recip_ek_bytes, pt, expected_ctx)
+        }
+        PreparedSigState::Cnsa2(sk) => {
+            seal_authenticated_object_prepared_typed(sk, policy, recip_ek_bytes, pt, expected_ctx)
+        }
+    }
+}
+
+fn open_authenticated_object_expanded_typed<S: EnvelopeSuite>(
+    dk: &ExpandedDecapsulationKey<S>,
+    policy: &MinimumPolicy,
+    exp_vk_bytes: &[u8],
+    env: &[u8],
+    expected_ctx: &ExpectedContext,
+) -> Result<Zeroizing<Vec<u8>>, i32> {
+    let exp_vk = parse_verifying_key::<S>(exp_vk_bytes).map_err(error_to_code)?;
+    open_authenticated_object_expanded(dk, &exp_vk, env, expected_ctx, policy)
+        .map_err(error_to_code)
+}
+
+fn open_authenticated_object_expanded_state(
+    suite_id: u16,
+    key: &ExpandedKemState,
+    policy: &MinimumPolicy,
+    exp_vk_bytes: &[u8],
+    env: &[u8],
+    expected_ctx: &ExpectedContext,
+) -> Result<Zeroizing<Vec<u8>>, i32> {
+    if key.suite_id() != suite_id {
+        return Err(CTAI_ERR_INVALID_ARGUMENT);
+    }
+    match key {
+        ExpandedKemState::Hqc(dk) => {
+            open_authenticated_object_expanded_typed(dk, policy, exp_vk_bytes, env, expected_ctx)
+        }
+        ExpandedKemState::Frodo(dk) => {
+            open_authenticated_object_expanded_typed(dk, policy, exp_vk_bytes, env, expected_ctx)
+        }
+        ExpandedKemState::Balanced(dk) => {
+            open_authenticated_object_expanded_typed(dk, policy, exp_vk_bytes, env, expected_ctx)
+        }
+        ExpandedKemState::TurboMrae(dk) => {
+            open_authenticated_object_expanded_typed(dk, policy, exp_vk_bytes, env, expected_ctx)
+        }
+        ExpandedKemState::TurboSwMrae(dk) => {
+            open_authenticated_object_expanded_typed(dk, policy, exp_vk_bytes, env, expected_ctx)
+        }
+        ExpandedKemState::StreamAegis(dk) => {
+            open_authenticated_object_expanded_typed(dk, policy, exp_vk_bytes, env, expected_ctx)
+        }
+        ExpandedKemState::XWing(dk) => {
+            open_authenticated_object_expanded_typed(dk, policy, exp_vk_bytes, env, expected_ctx)
+        }
+        ExpandedKemState::Cnsa2(dk) => {
+            open_authenticated_object_expanded_typed(dk, policy, exp_vk_bytes, env, expected_ctx)
+        }
+    }
+}
+
+fn open_authenticated_object_expanded_with_receipt_typed<S: EnvelopeSuite>(
+    dk: &ExpandedDecapsulationKey<S>,
+    policy: &MinimumPolicy,
+    exp_vk_bytes: &[u8],
+    env: &[u8],
+    expected_ctx: &ExpectedContext,
+) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>), i32> {
+    let exp_vk = parse_verifying_key::<S>(exp_vk_bytes).map_err(error_to_code)?;
+    let (pt, rcpt) =
+        open_authenticated_object_expanded_with_receipt(dk, &exp_vk, env, expected_ctx, policy)
+            .map_err(error_to_code)?;
+    let rcpt_bytes = rcpt.to_bytes().map_err(error_to_code)?;
+    Ok((pt, rcpt_bytes))
+}
+
+fn open_authenticated_object_expanded_with_receipt_state(
+    suite_id: u16,
+    key: &ExpandedKemState,
+    policy: &MinimumPolicy,
+    exp_vk_bytes: &[u8],
+    env: &[u8],
+    expected_ctx: &ExpectedContext,
+) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>), i32> {
+    if key.suite_id() != suite_id {
+        return Err(CTAI_ERR_INVALID_ARGUMENT);
+    }
+    match key {
+        ExpandedKemState::Hqc(dk) => open_authenticated_object_expanded_with_receipt_typed(
+            dk,
+            policy,
+            exp_vk_bytes,
+            env,
+            expected_ctx,
+        ),
+        ExpandedKemState::Frodo(dk) => open_authenticated_object_expanded_with_receipt_typed(
+            dk,
+            policy,
+            exp_vk_bytes,
+            env,
+            expected_ctx,
+        ),
+        ExpandedKemState::Balanced(dk) => open_authenticated_object_expanded_with_receipt_typed(
+            dk,
+            policy,
+            exp_vk_bytes,
+            env,
+            expected_ctx,
+        ),
+        ExpandedKemState::TurboMrae(dk) => open_authenticated_object_expanded_with_receipt_typed(
+            dk,
+            policy,
+            exp_vk_bytes,
+            env,
+            expected_ctx,
+        ),
+        ExpandedKemState::TurboSwMrae(dk) => open_authenticated_object_expanded_with_receipt_typed(
+            dk,
+            policy,
+            exp_vk_bytes,
+            env,
+            expected_ctx,
+        ),
+        ExpandedKemState::StreamAegis(dk) => open_authenticated_object_expanded_with_receipt_typed(
+            dk,
+            policy,
+            exp_vk_bytes,
+            env,
+            expected_ctx,
+        ),
+        ExpandedKemState::XWing(dk) => open_authenticated_object_expanded_with_receipt_typed(
+            dk,
+            policy,
+            exp_vk_bytes,
+            env,
+            expected_ctx,
+        ),
+        ExpandedKemState::Cnsa2(dk) => open_authenticated_object_expanded_with_receipt_typed(
+            dk,
+            policy,
+            exp_vk_bytes,
+            env,
+            expected_ctx,
+        ),
+    }
+}
+
+fn verify_ste_receipt_impl<S: EnvelopeSuite>(
+    policy: &MinimumPolicy,
+    sender_vk_bytes: &[u8],
+    pt: &[u8],
+    expected_ctx: &ExpectedContext,
+    rcpt_wire: &[u8],
+) -> Result<(), i32> {
+    let sender_vk = parse_verifying_key::<S>(sender_vk_bytes).map_err(error_to_code)?;
+    let receipt = SteNonRepudiationReceipt::<S>::from_bytes(rcpt_wire).map_err(error_to_code)?;
+    verify_ste_receipt(&receipt, &sender_vk, pt, expected_ctx, policy).map_err(error_to_code)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_fault_hardened_impl<S: EnvelopeSuite>(
+    policy: &MinimumPolicy,
+    sender_vk_bytes: &[u8],
+    env: &[u8],
+    detached_msg: Option<&[u8]>,
+    aad: &[u8],
+    out_ptr_slot: *mut usize,
+    out_len_slot: *mut usize,
+) -> Result<(), i32> {
+    let want_out = match (out_ptr_slot.is_null(), out_len_slot.is_null()) {
+        (true, true) => false,
+        (false, false) => true,
+        _ => return Err(CTAI_ERR_NULL_POINTER),
+    };
+    let sender_vk = parse_verifying_key::<S>(sender_vk_bytes).map_err(error_to_code)?;
+    let msg = verify_signed_envelope_fault_hardened(&sender_vk, env, detached_msg, aad, policy)
+        .map_err(error_to_code)?;
+    if want_out {
+        write_out_vec(msg, out_ptr_slot, out_len_slot)?;
+    }
+    Ok(())
+}
+
+trait AtomicOpenerOps: Send {
+    fn push_chunk(&mut self, chunk_wire: &[u8]) -> Result<bool, CtaiError>;
+    fn finish_and_commit(&mut self) -> Result<Zeroizing<Vec<u8>>, CtaiError>;
+}
+
+/// Owns a strong `Arc<ExpandedDecapsulationKey<S>>` alongside the
+/// `AtomicStreamOpener<'static, S, BoundedMemorySink>` borrowing it.
+///
+/// Drop order invariant: `opener` MUST always be dropped or consumed BEFORE releasing `dk_ptr`.
+struct OwnedAtomicStreamOpener<S: EnvelopeSuite> {
+    opener: Option<AtomicStreamOpener<'static, S, BoundedMemorySink>>,
+    dk_ptr: *const ExpandedDecapsulationKey<S>,
+    _marker: PhantomData<Arc<ExpandedDecapsulationKey<S>>>,
+}
+
+#[allow(unsafe_code)]
+// SAFETY: `ExpandedDecapsulationKey<S>` is `Send + Sync` (pinned via strong `Arc`),
+// `BoundedMemorySink` is `Send`, and `AtomicStreamOpener<'_, S, BoundedMemorySink>` is `Send`.
+// `dk_ptr` stays valid and immutable until `opener` is dropped or consumed before `drop_backing`.
+unsafe impl<S: EnvelopeSuite + Send + Sync> Send for OwnedAtomicStreamOpener<S> {}
+
+impl<S: EnvelopeSuite> OwnedAtomicStreamOpener<S> {
+    #[allow(unsafe_code)]
+    fn new_expanded(
+        dk: Arc<ExpandedDecapsulationKey<S>>,
+        expected_ctx: &ExpectedContext,
+        policy: MinimumPolicy,
+        max_output_bytes: usize,
+    ) -> Result<Self, CtaiError> {
+        if policy.require_sender_signature {
+            return Err(CtaiError::PolicyViolation);
+        }
+        let sink = BoundedMemorySink::new(max_output_bytes);
+        let dk_ptr = Arc::into_raw(dk);
+        // SAFETY: `dk_ptr` holds a strong `Arc` keeping the immutable heap allocation pinned
+        // until `drop_backing` runs strictly after `opener` is dropped or consumed.
+        let dk_ref: &'static ExpandedDecapsulationKey<S> = unsafe { &*dk_ptr };
+        match AtomicStreamOpener::new_expanded(dk_ref, expected_ctx, policy, sink) {
+            Ok(opener) => Ok(Self {
+                opener: Some(opener),
+                dk_ptr,
+                _marker: PhantomData,
+            }),
+            Err(err) => {
+                // SAFETY: `AtomicStreamOpener::new_expanded` failed, so zero borrows remain.
+                unsafe { drop(Arc::from_raw(dk_ptr)) };
+                Err(err)
+            }
+        }
+    }
+
+    #[allow(unsafe_code)]
+    fn drop_backing(&mut self) {
+        let ptr = core::mem::replace(&mut self.dk_ptr, core::ptr::null());
+        if !ptr.is_null() {
+            // SAFETY: `self.opener` has already been dropped or consumed, so zero references
+            // into `ptr` remain. `ptr` originated from `Arc::into_raw` and is freed at most once.
+            unsafe { drop(Arc::from_raw(ptr)) };
+        }
+    }
+}
+
+impl<S: EnvelopeSuite + Send + Sync> AtomicOpenerOps for OwnedAtomicStreamOpener<S> {
+    fn push_chunk(&mut self, chunk_wire: &[u8]) -> Result<bool, CtaiError> {
+        let opener = self
+            .opener
+            .as_mut()
+            .ok_or(CtaiError::StreamStateViolation)?;
+        let _staged = opener.push_chunk(chunk_wire)?;
+        // `chunk_wire` was just cryptographically authenticated by `opener.push_chunk`.
+        // Extract the authenticated `is_final` flag immediately following
+        // `common_header || stream_id(16) || chunk_seq(8)`.
+        let mut cursor = chunk_wire;
+        let _header = parse_header::<S>(&mut cursor)?;
+        let is_final_byte = *cursor
+            .get(STREAM_CHUNK_ID_BYTES + 8)
+            .ok_or(CtaiError::MalformedHeader)?;
+        Ok(is_final_byte == 1)
+    }
+
+    fn finish_and_commit(&mut self) -> Result<Zeroizing<Vec<u8>>, CtaiError> {
+        let opener = self.opener.take().ok_or(CtaiError::StreamStateViolation)?;
+        let res = opener.finish_and_commit().map(|(pt, _audit_receipt)| pt);
+        self.drop_backing();
+        res
+    }
+}
+
+impl<S: EnvelopeSuite> Drop for OwnedAtomicStreamOpener<S> {
+    fn drop(&mut self) {
+        // Drop `AtomicStreamOpener` first (aborting & zeroizing uncommitted sink) before releasing `Arc`.
+        self.opener = None;
+        self.drop_backing();
+    }
+}
+
+fn atomic_stream_opener_new_expanded_state(
+    suite_id: u16,
+    key: ExpandedKemState,
+    expected_ctx: &ExpectedContext,
+    policy: &MinimumPolicy,
+    max_output_bytes: usize,
+) -> Result<Box<dyn AtomicOpenerOps>, i32> {
+    if key.suite_id() != suite_id {
+        return Err(CTAI_ERR_INVALID_ARGUMENT);
+    }
+    if policy.require_sender_signature {
+        return Err(CTAI_ERR_POLICY_VIOLATION);
+    }
+    let opener: Box<dyn AtomicOpenerOps> = match key {
+        ExpandedKemState::Hqc(dk) => Box::new(
+            OwnedAtomicStreamOpener::new_expanded(dk, expected_ctx, *policy, max_output_bytes)
+                .map_err(error_to_code)?,
+        ),
+        ExpandedKemState::Frodo(dk) => Box::new(
+            OwnedAtomicStreamOpener::new_expanded(dk, expected_ctx, *policy, max_output_bytes)
+                .map_err(error_to_code)?,
+        ),
+        ExpandedKemState::Balanced(dk) => Box::new(
+            OwnedAtomicStreamOpener::new_expanded(dk, expected_ctx, *policy, max_output_bytes)
+                .map_err(error_to_code)?,
+        ),
+        ExpandedKemState::TurboMrae(dk) => Box::new(
+            OwnedAtomicStreamOpener::new_expanded(dk, expected_ctx, *policy, max_output_bytes)
+                .map_err(error_to_code)?,
+        ),
+        ExpandedKemState::TurboSwMrae(dk) => Box::new(
+            OwnedAtomicStreamOpener::new_expanded(dk, expected_ctx, *policy, max_output_bytes)
+                .map_err(error_to_code)?,
+        ),
+        ExpandedKemState::StreamAegis(dk) => Box::new(
+            OwnedAtomicStreamOpener::new_expanded(dk, expected_ctx, *policy, max_output_bytes)
+                .map_err(error_to_code)?,
+        ),
+        ExpandedKemState::XWing(dk) => Box::new(
+            OwnedAtomicStreamOpener::new_expanded(dk, expected_ctx, *policy, max_output_bytes)
+                .map_err(error_to_code)?,
+        ),
+        ExpandedKemState::Cnsa2(dk) => Box::new(
+            OwnedAtomicStreamOpener::new_expanded(dk, expected_ctx, *policy, max_output_bytes)
+                .map_err(error_to_code)?,
+        ),
+    };
+    Ok(opener)
+}
+
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static WASM_ATOMIC_OPENERS: RefCell<SlabTable<Box<dyn AtomicOpenerOps>>> =
+        const { RefCell::new(SlabTable::new()) };
+    static WASM_ATOMIC_OPENERS_DEFERRED_FREE: RefCell<Vec<u32>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(target_arch = "wasm32")]
+fn insert_atomic_opener(opener: Box<dyn AtomicOpenerOps>) -> Result<u32, i32> {
+    let (res, deferred_removed) = WASM_ATOMIC_OPENERS.with(|cell| {
+        let mut table = match cell.try_borrow_mut() {
+            Ok(t) => t,
+            Err(_) => return (Err(CTAI_ERR_STREAM_STATE_VIOLATION), Vec::new()),
+        };
+        let deferred_removed =
+            WASM_ATOMIC_OPENERS_DEFERRED_FREE.with(|q| drain_deferred_frees(&mut table, q));
+        let inserted = table.insert(opener, CTAI_ERR_STREAM_STATE_VIOLATION);
+        (inserted, deferred_removed)
+    });
+    drop(deferred_removed);
+    res
+}
+
+#[cfg(target_arch = "wasm32")]
+fn with_atomic_opener_mut<R>(
+    handle: u32,
+    f: impl FnOnce(&mut dyn AtomicOpenerOps) -> R,
+) -> Result<R, i32> {
+    WASM_ATOMIC_OPENERS.with(|cell| {
+        WASM_ATOMIC_OPENERS_DEFERRED_FREE.with(|q| flush_deferred_frees(cell, q));
+    });
+    let res = WASM_ATOMIC_OPENERS.with(|cell| {
+        let mut table = cell
+            .try_borrow_mut()
+            .map_err(|_| CTAI_ERR_STREAM_STATE_VIOLATION)?;
+        let opener = table
+            .get_mut(handle)
+            .ok_or(CTAI_ERR_STREAM_STATE_VIOLATION)?;
+        Ok(f(&mut **opener))
+    });
+    WASM_ATOMIC_OPENERS.with(|cell| {
+        WASM_ATOMIC_OPENERS_DEFERRED_FREE.with(|q| flush_deferred_frees(cell, q));
+    });
+    res
+}
+
+#[cfg(target_arch = "wasm32")]
+fn free_atomic_opener(handle: u32) {
+    WASM_ATOMIC_OPENERS.with(|cell| {
+        WASM_ATOMIC_OPENERS_DEFERRED_FREE.with(|q| free_or_defer(cell, q, handle));
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type AtomicOpenerEntry = Arc<Mutex<Box<dyn AtomicOpenerOps>>>;
+
+#[cfg(not(target_arch = "wasm32"))]
+static ATOMIC_OPENERS: Mutex<HandleTable<AtomicOpenerEntry>> = Mutex::new(HandleTable::new());
+
+#[cfg(not(target_arch = "wasm32"))]
+fn insert_atomic_opener(opener: Box<dyn AtomicOpenerOps>) -> Result<u32, i32> {
+    let entry = Arc::new(Mutex::new(opener));
+    let mut table = lock_table(&ATOMIC_OPENERS);
+    table.insert(entry)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn with_atomic_opener_mut<R>(
+    handle: u32,
+    f: impl FnOnce(&mut dyn AtomicOpenerOps) -> R,
+) -> Result<R, i32> {
+    let entry = get_handle(&ATOMIC_OPENERS, handle)?;
+    let mut opener = match entry.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            drop(poisoned);
+            remove_handle_if_same(&ATOMIC_OPENERS, handle, &entry);
+            return Err(CTAI_ERR_STREAM_STATE_VIOLATION);
+        }
+    };
+    Ok(f(&mut **opener))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn free_atomic_opener(handle: u32) {
+    if handle == 0 {
+        return;
+    }
+    let removed = {
+        let mut table = lock_table(&ATOMIC_OPENERS);
+        table.entries.remove(&handle)
+    };
+    drop(removed);
+}
+
+/// Validates a flat application-context entry blob (`u32_be(count) || repeat(u16_be(k_len) ||
+/// key_utf8 || u32_be(v_len) || val_bytes)`) against `schema_kind` / `schema_version` and emits
+/// canonical `CTAI-CTX-v1\0` AAD matching `ExpectedContext::to_canonical_aad()` byte-for-byte.
+///
+/// # Safety
+/// `entries_blob_ptr` must be readable for `entries_blob_len` bytes, and `out_ptr_ptr` /
+/// `out_len_ptr` must be writable `usize` output slots (`u32` on `wasm32`).
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ctai_wasm_context_encode_canonical(
+    schema_kind: u32,
+    schema_version: u32,
+    entries_blob_ptr: *const u8,
+    entries_blob_len: usize,
+    out_ptr_ptr: *mut usize,
+    out_len_ptr: *mut usize,
+) -> i32 {
+    run_ffi(|| {
+        clear_out_slots(out_ptr_ptr, out_len_ptr);
+        require_out_slots(out_ptr_ptr, out_len_ptr)?;
+        if entries_blob_ptr.is_null() {
+            return Err(CTAI_ERR_NULL_POINTER);
+        }
+        let entries_blob = read_slice(entries_blob_ptr, entries_blob_len)?;
+        let canonical = context_encode_canonical_impl(schema_kind, schema_version, entries_blob)?;
+        write_out_vec(canonical, out_ptr_ptr, out_len_ptr)
+    })
+}
+
+/// Seals a sender-authenticated `0x01 SingleRecip` object bound to canonical `CTAI-CTX-v1` AAD
+/// using a cached prepared signing key handle (`sender_sig_handle`) and v1.0 `CtaiDrbg`.
+///
+/// Unconditionally enforces mandatory sender signing regardless of policy defaults.
+///
+/// # Safety
+/// Non-null input pointers must be readable for their declared byte lengths, and `out_ptr_ptr` /
+/// `out_len_ptr` must be writable `usize` output slots (`u32` on `wasm32`).
+#[allow(unsafe_code, clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ctai_wasm_seal_authenticated_object_prepared(
+    suite_id: u16,
+    policy_preset: u32,
+    min_epoch: u32,
+    recip_ek_ptr: *const u8,
+    recip_ek_len: usize,
+    sender_sig_handle: u32,
+    pt_ptr: *const u8,
+    pt_len: usize,
+    ctx_aad_ptr: *const u8,
+    ctx_aad_len: usize,
+    out_ptr_ptr: *mut usize,
+    out_len_ptr: *mut usize,
+) -> i32 {
+    run_ffi(|| {
+        clear_out_slots(out_ptr_ptr, out_len_ptr);
+        require_out_slots(out_ptr_ptr, out_len_ptr)?;
+        let policy = build_policy(policy_preset, min_epoch, 1)?;
+        if recip_ek_ptr.is_null() || ctx_aad_ptr.is_null() {
+            return Err(CTAI_ERR_NULL_POINTER);
+        }
+        let recip_ek = read_slice(recip_ek_ptr, recip_ek_len)?;
+        let pt = read_slice(pt_ptr, pt_len)?;
+        let ctx_aad = read_slice(ctx_aad_ptr, ctx_aad_len)?;
+        let expected_ctx = ExpectedContext::from_canonical_aad(ctx_aad).map_err(error_to_code)?;
+        let env = with_sig_key(sender_sig_handle, |sig_key| {
+            seal_authenticated_object_prepared_state(
+                suite_id,
+                sig_key,
+                &policy,
+                recip_ek,
+                pt,
+                &expected_ctx,
+            )
+        })??;
+        write_out_vec(env, out_ptr_ptr, out_len_ptr)
+    })
+}
+
+/// Opens and authenticates a sender-signed `0x01 SingleRecip` object against a mandatory
+/// `expected_sender_vk` and canonical `CTAI-CTX-v1` AAD using a cached expanded KEM key handle.
+///
+/// Unsigned envelopes are structurally rejected with [`CTAI_ERR_POLICY_VIOLATION`].
+///
+/// # Safety
+/// Non-null input pointers must be readable for their declared byte lengths, and `out_ptr_ptr` /
+/// `out_len_ptr` must be writable `usize` output slots (`u32` on `wasm32`).
+#[allow(unsafe_code, clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ctai_wasm_open_authenticated_object_expanded(
+    suite_id: u16,
+    policy_preset: u32,
+    min_epoch: u32,
+    recip_dk_handle: u32,
+    expected_sender_vk_ptr: *const u8,
+    expected_sender_vk_len: usize,
+    env_ptr: *const u8,
+    env_len: usize,
+    ctx_aad_ptr: *const u8,
+    ctx_aad_len: usize,
+    out_ptr_ptr: *mut usize,
+    out_len_ptr: *mut usize,
+) -> i32 {
+    run_ffi(|| {
+        clear_out_slots(out_ptr_ptr, out_len_ptr);
+        require_out_slots(out_ptr_ptr, out_len_ptr)?;
+        let policy = build_policy(policy_preset, min_epoch, 1)?;
+        let key = get_kem_key(recip_dk_handle)?;
+        if expected_sender_vk_ptr.is_null() || ctx_aad_ptr.is_null() {
+            return Err(CTAI_ERR_NULL_POINTER);
+        }
+        let exp_vk = read_slice(expected_sender_vk_ptr, expected_sender_vk_len)?;
+        let env = read_slice(env_ptr, env_len)?;
+        let ctx_aad = read_slice(ctx_aad_ptr, ctx_aad_len)?;
+        let expected_ctx = ExpectedContext::from_canonical_aad(ctx_aad).map_err(error_to_code)?;
+        let pt = open_authenticated_object_expanded_state(
+            suite_id,
+            &key,
+            &policy,
+            exp_vk,
+            env,
+            &expected_ctx,
+        )?;
+        write_out_zeroizing(pt, out_ptr_ptr, out_len_ptr)
+    })
+}
+
+/// Opens a sender-signed `0x01 SingleRecip` object using a cached expanded KEM key handle and
+/// returns both the verified plaintext and a serialized third-party verifiable
+/// `SteNonRepudiationReceipt` (`SteNonRepudiationReceipt::to_bytes()`).
+///
+/// # Safety
+/// Non-null input pointers must be readable for their declared byte lengths, and all four output
+/// slots (`out_pt_ptr_ptr`, `out_pt_len_ptr`, `out_rcpt_ptr_ptr`, `out_rcpt_len_ptr`) must be
+/// distinct writable `usize` slots (`u32` on `wasm32`).
+#[allow(unsafe_code, clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ctai_wasm_open_authenticated_object_expanded_with_receipt(
+    suite_id: u16,
+    policy_preset: u32,
+    min_epoch: u32,
+    recip_dk_handle: u32,
+    expected_sender_vk_ptr: *const u8,
+    expected_sender_vk_len: usize,
+    env_ptr: *const u8,
+    env_len: usize,
+    ctx_aad_ptr: *const u8,
+    ctx_aad_len: usize,
+    out_pt_ptr_ptr: *mut usize,
+    out_pt_len_ptr: *mut usize,
+    out_rcpt_ptr_ptr: *mut usize,
+    out_rcpt_len_ptr: *mut usize,
+) -> i32 {
+    run_ffi(|| {
+        clear_out_slots(out_pt_ptr_ptr, out_pt_len_ptr);
+        clear_out_slots(out_rcpt_ptr_ptr, out_rcpt_len_ptr);
+        check_distinct_out_slots(&[
+            out_pt_ptr_ptr,
+            out_pt_len_ptr,
+            out_rcpt_ptr_ptr,
+            out_rcpt_len_ptr,
+        ])?;
+        let policy = build_policy(policy_preset, min_epoch, 1)?;
+        let key = get_kem_key(recip_dk_handle)?;
+        if expected_sender_vk_ptr.is_null() || ctx_aad_ptr.is_null() {
+            return Err(CTAI_ERR_NULL_POINTER);
+        }
+        let exp_vk = read_slice(expected_sender_vk_ptr, expected_sender_vk_len)?;
+        let env = read_slice(env_ptr, env_len)?;
+        let ctx_aad = read_slice(ctx_aad_ptr, ctx_aad_len)?;
+        let expected_ctx = ExpectedContext::from_canonical_aad(ctx_aad).map_err(error_to_code)?;
+        let (pt, rcpt_bytes) = open_authenticated_object_expanded_with_receipt_state(
+            suite_id,
+            &key,
+            &policy,
+            exp_vk,
+            env,
+            &expected_ctx,
+        )?;
+        write_two_out_zeroizing(
+            pt,
+            out_pt_ptr_ptr,
+            out_pt_len_ptr,
+            Zeroizing::new(rcpt_bytes),
+            out_rcpt_ptr_ptr,
+            out_rcpt_len_ptr,
+        )
+    })
+}
+
+/// Verifies a serialized `SteNonRepudiationReceipt` over `(plaintext, ctx_aad)` using ONLY the
+/// sender's public verifying key (`sender_vk`), requiring zero recipient private key material.
+///
+/// # Safety
+/// Non-null input pointers must be readable for their declared byte lengths.
+#[allow(unsafe_code, clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ctai_wasm_verify_ste_receipt(
+    suite_id: u16,
+    policy_preset: u32,
+    min_epoch: u32,
+    sender_vk_ptr: *const u8,
+    sender_vk_len: usize,
+    pt_ptr: *const u8,
+    pt_len: usize,
+    ctx_aad_ptr: *const u8,
+    ctx_aad_len: usize,
+    rcpt_ptr: *const u8,
+    rcpt_len: usize,
+) -> i32 {
+    run_ffi(|| {
+        let policy = build_policy(policy_preset, min_epoch, 0)?;
+        if sender_vk_ptr.is_null() || ctx_aad_ptr.is_null() || rcpt_ptr.is_null() {
+            return Err(CTAI_ERR_NULL_POINTER);
+        }
+        let sender_vk = read_slice(sender_vk_ptr, sender_vk_len)?;
+        let pt = read_slice(pt_ptr, pt_len)?;
+        let ctx_aad = read_slice(ctx_aad_ptr, ctx_aad_len)?;
+        let rcpt_wire = read_slice(rcpt_ptr, rcpt_len)?;
+        let expected_ctx = ExpectedContext::from_canonical_aad(ctx_aad).map_err(error_to_code)?;
+        dispatch_suite!(
+            suite_id,
+            verify_ste_receipt_impl,
+            &policy,
+            sender_vk,
+            pt,
+            &expected_ctx,
+            rcpt_wire
+        )
+    })
+}
+
+/// Creates an atomic complete-stream opener (`AtomicStreamOpener` + `BoundedMemorySink`) backed
+/// by a cached expanded KEM key handle (`recip_dk_handle`) and canonical `CTAI-CTX-v1` AAD.
+///
+/// `max_output_bytes == 0` defaults to [`CTAI_DEFAULT_ATOMIC_STREAM_MAX_BYTES`] (`64 MiB`), and
+/// values exceeding `256 MiB` are rejected with [`CTAI_ERR_INVALID_ARGUMENT`].
+///
+/// # Safety
+/// `ctx_aad_ptr` must be readable for `ctx_aad_len` bytes and `out_handle_ptr` must be a writable
+/// `u32` slot.
+#[allow(unsafe_code, clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ctai_wasm_atomic_stream_opener_new_expanded(
+    suite_id: u16,
+    policy_preset: u32,
+    min_epoch: u32,
+    recip_dk_handle: u32,
+    ctx_aad_ptr: *const u8,
+    ctx_aad_len: usize,
+    max_output_bytes: usize,
+    out_handle_ptr: *mut u32,
+) -> i32 {
+    run_ffi(|| {
+        clear_opt_slot(out_handle_ptr);
+        if out_handle_ptr.is_null() || ctx_aad_ptr.is_null() {
+            return Err(CTAI_ERR_NULL_POINTER);
+        }
+        let effective_max = if max_output_bytes == 0 {
+            CTAI_DEFAULT_ATOMIC_STREAM_MAX_BYTES
+        } else if max_output_bytes > MAX_ATOMIC_STREAM_MAX_BYTES {
+            return Err(CTAI_ERR_INVALID_ARGUMENT);
+        } else {
+            max_output_bytes
+        };
+        let policy = build_policy(policy_preset, min_epoch, 0)?;
+        let key = get_kem_key(recip_dk_handle)?;
+        let ctx_aad = read_slice(ctx_aad_ptr, ctx_aad_len)?;
+        let expected_ctx = ExpectedContext::from_canonical_aad(ctx_aad).map_err(error_to_code)?;
+        let opener = atomic_stream_opener_new_expanded_state(
+            suite_id,
+            key,
+            &expected_ctx,
+            &policy,
+            effective_max,
+        )?;
+        let handle = insert_atomic_opener(opener)?;
+        if let Err(code) = write_slot(out_handle_ptr, handle) {
+            free_atomic_opener(handle);
+            clear_opt_slot(out_handle_ptr);
+            return Err(code);
+        }
+        Ok(())
+    })
+}
+
+/// Authenticates and stages the next sequential stream chunk into an atomic opener without
+/// exposing decrypted plaintext. Writes `1` to `*out_is_final_ptr` (if non-null) when the
+/// authenticated chunk carried `is_final == 1`, or `0` otherwise.
+///
+/// # Safety
+/// Non-null `chunk_ptr` must be readable for `chunk_len` bytes, and non-null `out_is_final_ptr`
+/// must be writable for `u8`.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ctai_wasm_atomic_stream_push_chunk(
+    handle: u32,
+    chunk_ptr: *const u8,
+    chunk_len: usize,
+    out_is_final_ptr: *mut u8,
+) -> i32 {
+    run_ffi(|| {
+        clear_opt_slot(out_is_final_ptr);
+        let chunk = read_slice(chunk_ptr, chunk_len)?;
+        let is_final = with_atomic_opener_mut(handle, |opener| {
+            opener.push_chunk(chunk).map_err(error_to_code)
+        })??;
+        if !out_is_final_ptr.is_null() {
+            write_slot(out_is_final_ptr, u8::from(is_final))?;
+        }
+        Ok(())
+    })
+}
+
+/// Verifies stream completion via linear `VerifiedStreamReceipt`, commits the staged memory sink,
+/// and returns the full authenticated plaintext. Aborts and zeroizes staged bytes on early call,
+/// prior error, or double commit.
+///
+/// # Safety
+/// `out_ptr_ptr` and `out_len_ptr` must be writable `usize` slots (`u32` on `wasm32`).
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ctai_wasm_atomic_stream_finish_and_commit(
+    handle: u32,
+    out_ptr_ptr: *mut usize,
+    out_len_ptr: *mut usize,
+) -> i32 {
+    run_ffi(|| {
+        clear_out_slots(out_ptr_ptr, out_len_ptr);
+        require_out_slots(out_ptr_ptr, out_len_ptr)?;
+        let pt = with_atomic_opener_mut(handle, |opener| {
+            opener.finish_and_commit().map_err(error_to_code)
+        })??;
+        write_out_zeroizing(pt, out_ptr_ptr, out_len_ptr)
+    })
+}
+
+/// Aborts any uncommitted staged buffer (zeroizing memory) and frees an atomic stream opener
+/// handle. Safe idempotent no-op on `0` or already-freed handles.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub extern "C" fn ctai_wasm_atomic_stream_opener_free(handle: u32) -> i32 {
+    run_ffi(|| {
+        free_atomic_opener(handle);
+        Ok(())
+    })
+}
+
+/// Fault-hardened verifier for `0x03 Signed` envelopes executing double-checked verification
+/// (`verify_signed_envelope_fault_hardened`).
+///
+/// Pass `detached_ptr == null && detached_len == 0` for attached envelopes, or a non-null
+/// `detached_ptr` (even when `detached_len == 0` for an empty detached payload) for detached ones.
+///
+/// # Safety
+/// Non-null input pointers must be readable for their declared byte lengths, and `out_ptr_ptr` /
+/// `out_len_ptr` must both be either null or writable `usize` slots (`u32` on `wasm32`).
+#[allow(unsafe_code, clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ctai_wasm_verify_fault_hardened(
+    suite_id: u16,
+    policy_preset: u32,
+    min_epoch: u32,
+    sender_vk_ptr: *const u8,
+    sender_vk_len: usize,
+    env_ptr: *const u8,
+    env_len: usize,
+    detached_ptr: *const u8,
+    detached_len: usize,
+    aad_ptr: *const u8,
+    aad_len: usize,
+    out_ptr_ptr: *mut usize,
+    out_len_ptr: *mut usize,
+) -> i32 {
+    run_ffi(|| {
+        clear_out_slots(out_ptr_ptr, out_len_ptr);
+        if out_ptr_ptr.is_null() != out_len_ptr.is_null() {
+            return Err(CTAI_ERR_NULL_POINTER);
+        }
+        let policy = build_policy(policy_preset, min_epoch, 0)?;
+        if sender_vk_ptr.is_null() {
+            return Err(CTAI_ERR_NULL_POINTER);
+        }
+        let sender_vk = read_slice(sender_vk_ptr, sender_vk_len)?;
+        let env = read_slice(env_ptr, env_len)?;
+        let detached_msg = read_opt_slice(detached_ptr, detached_len)?;
+        let aad = read_slice(aad_ptr, aad_len)?;
+        dispatch_suite!(
+            suite_id,
+            verify_fault_hardened_impl,
+            &policy,
+            sender_vk,
+            env,
+            detached_msg,
+            aad,
+            out_ptr_ptr,
+            out_len_ptr
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9598,6 +10666,1381 @@ mod tests {
         assert!(fast_thread.join().is_ok());
 
         ctai_wasm_kem_key_free(dk_h);
+        ctai_wasm_sig_key_free(sk_h);
+    }
+
+    fn pack_ctx_entries(entries: &[(&[u8], &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+        for &(k, v) in entries {
+            out.extend_from_slice(&(k.len() as u16).to_be_bytes());
+            out.extend_from_slice(k);
+            out.extend_from_slice(&(v.len() as u32).to_be_bytes());
+            out.extend_from_slice(v);
+        }
+        out
+    }
+
+    #[allow(unsafe_code)]
+    fn encode_standard_object_ctx(tenant: &[u8]) -> Vec<u8> {
+        let blob = pack_ctx_entries(&[
+            (b"tenant", tenant),
+            (b"application", b"billing-wasm"),
+            (b"purpose", b"object-seal"),
+            (b"record_type", b"invoice"),
+            (b"object_id", b"obj-001"),
+            (b"policy_version", b"2026.1"),
+        ]);
+        let mut ptr = 0usize;
+        let mut len = 0usize;
+        // SAFETY: Valid input blob and writable output slots.
+        let rc = unsafe {
+            ctai_wasm_context_encode_canonical(
+                CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1,
+                1,
+                blob.as_ptr(),
+                blob.len(),
+                &mut ptr,
+                &mut len,
+            )
+        };
+        assert_eq!(rc, CTAI_OK);
+        // SAFETY: Buffer allocated by `ctai_wasm_context_encode_canonical`.
+        unsafe { take_buf(ptr, len) }
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn m2_context_encode_canonical_schemas_parity_and_rejections() {
+        // 1. STANDARD_OBJECT_V1 parity with ExpectedContext::to_canonical_aad & order independence
+        let blob_a = pack_ctx_entries(&[
+            (b"tenant", b"acme"),
+            (b"application", b"vault"),
+            (b"purpose", b"backup"),
+            (b"record_type", b"snapshot"),
+            (b"object_id", b"snap-1"),
+            (b"policy_version", b"v1"),
+            (b"region", b"eu-west-1"),
+        ]);
+        let blob_b = pack_ctx_entries(&[
+            (b"region", b"eu-west-1"),
+            (b"policy_version", b"v1"),
+            (b"object_id", b"snap-1"),
+            (b"record_type", b"snapshot"),
+            (b"purpose", b"backup"),
+            (b"application", b"vault"),
+            (b"tenant", b"acme"),
+        ]);
+
+        let mut ptr_a = 0usize;
+        let mut len_a = 0usize;
+        // SAFETY: Valid blob and output slots.
+        assert_eq!(
+            unsafe {
+                ctai_wasm_context_encode_canonical(
+                    CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1,
+                    1,
+                    blob_a.as_ptr(),
+                    blob_a.len(),
+                    &mut ptr_a,
+                    &mut len_a,
+                )
+            },
+            CTAI_OK
+        );
+        // SAFETY: Buffer allocated by `ctai_wasm_context_encode_canonical`.
+        let aad_a = unsafe { take_buf(ptr_a, len_a) };
+
+        let mut ptr_b = 0usize;
+        let mut len_b = 0usize;
+        // SAFETY: Valid blob and output slots.
+        assert_eq!(
+            unsafe {
+                ctai_wasm_context_encode_canonical(
+                    CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1,
+                    1,
+                    blob_b.as_ptr(),
+                    blob_b.len(),
+                    &mut ptr_b,
+                    &mut len_b,
+                )
+            },
+            CTAI_OK
+        );
+        // SAFETY: Buffer allocated by `ctai_wasm_context_encode_canonical`.
+        let aad_b = unsafe { take_buf(ptr_b, len_b) };
+        assert_eq!(aad_a, aad_b);
+
+        let schema_obj = RequiredContextSchema::standard_object_v1();
+        let rust_ctx = ExpectedContext::builder(&schema_obj)
+            .set("tenant", b"acme")
+            .set("application", b"vault")
+            .set("purpose", b"backup")
+            .set("record_type", b"snapshot")
+            .set("object_id", b"snap-1")
+            .set("policy_version", b"v1")
+            .set("region", b"eu-west-1")
+            .build();
+        assert!(rust_ctx.is_ok());
+        if let Ok(ctx) = rust_ctx {
+            let rust_aad = ctx.to_canonical_aad();
+            assert_eq!(rust_aad.as_deref(), Ok(aad_a.as_slice()));
+        }
+
+        // 2. STANDARD_RPC_V1 with 8-byte BE i64 matches Rust ExpectedContextBuilder byte-for-byte
+        let nb_be = 1_700_000_000i64.to_be_bytes();
+        let exp_be = 1_700_000_600i64.to_be_bytes();
+        let rpc_be_blob = pack_ctx_entries(&[
+            (b"tenant", b"acme"),
+            (b"application", b"rpc"),
+            (b"purpose", b"cmd"),
+            (b"record_type", b"frame"),
+            (b"object_id", b"req-1"),
+            (b"policy_version", b"v1"),
+            (b"message_id", b"msg-1"),
+            (b"not_before_unix", &nb_be),
+            (b"expires_at_unix", &exp_be),
+        ]);
+        let mut p = 0usize;
+        let mut l = 0usize;
+        // SAFETY: Valid blob and output slots.
+        assert_eq!(
+            unsafe {
+                ctai_wasm_context_encode_canonical(
+                    CTAI_CTX_SCHEMA_STANDARD_RPC_V1,
+                    1,
+                    rpc_be_blob.as_ptr(),
+                    rpc_be_blob.len(),
+                    &mut p,
+                    &mut l,
+                )
+            },
+            CTAI_OK
+        );
+        // SAFETY: Buffer allocated by `ctai_wasm_context_encode_canonical`.
+        let rpc_be_aad = unsafe { take_buf(p, l) };
+
+        let schema_rpc = RequiredContextSchema::standard_rpc_v1();
+        let rust_rpc = ExpectedContext::builder(&schema_rpc)
+            .set("tenant", b"acme")
+            .set("application", b"rpc")
+            .set("purpose", b"cmd")
+            .set("record_type", b"frame")
+            .set("object_id", b"req-1")
+            .set("policy_version", b"v1")
+            .set("message_id", b"msg-1")
+            .not_before_unix_s(1_700_000_000)
+            .expires_at_unix_s(1_700_000_600)
+            .build();
+        assert!(rust_rpc.is_ok());
+        if let Ok(ctx) = rust_rpc {
+            assert_eq!(ctx.to_canonical_aad().as_deref(), Ok(rpc_be_aad.as_slice()));
+        }
+
+        // 3. STANDARD_RPC_V1 with ASCII decimal timestamps (including 8-digit ASCII edge case)
+        let rpc_ascii_blob = pack_ctx_entries(&[
+            (b"tenant", b"acme"),
+            (b"application", b"rpc"),
+            (b"purpose", b"cmd"),
+            (b"record_type", b"frame"),
+            (b"object_id", b"req-2"),
+            (b"policy_version", b"v1"),
+            (b"message_id", b"msg-2"),
+            (b"not_before_unix", b"10000001"),
+            (b"expires_at_unix", b"100000000"),
+        ]);
+        // SAFETY: Valid blob and output slots.
+        assert_eq!(
+            unsafe {
+                ctai_wasm_context_encode_canonical(
+                    CTAI_CTX_SCHEMA_STANDARD_RPC_V1,
+                    1,
+                    rpc_ascii_blob.as_ptr(),
+                    rpc_ascii_blob.len(),
+                    &mut p,
+                    &mut l,
+                )
+            },
+            CTAI_OK
+        );
+        // SAFETY: Buffer allocated by `ctai_wasm_context_encode_canonical`.
+        let rpc_ascii_aad = unsafe { take_buf(p, l) };
+        assert!(ExpectedContext::from_canonical_aad(&rpc_ascii_aad).is_ok());
+
+        // 4. STANDARD_RPC_V1 rejects not_before > expires_at (ASCII & BE) and non-numeric expiry
+        let rpc_inverted_ascii = pack_ctx_entries(&[
+            (b"tenant", b"acme"),
+            (b"application", b"rpc"),
+            (b"purpose", b"cmd"),
+            (b"record_type", b"frame"),
+            (b"object_id", b"req-3"),
+            (b"policy_version", b"v1"),
+            (b"message_id", b"msg-3"),
+            (b"not_before_unix", b"1700000900"),
+            (b"expires_at_unix", b"1700000100"),
+        ]);
+        // SAFETY: Valid blob and output slots.
+        assert_eq!(
+            unsafe {
+                ctai_wasm_context_encode_canonical(
+                    CTAI_CTX_SCHEMA_STANDARD_RPC_V1,
+                    1,
+                    rpc_inverted_ascii.as_ptr(),
+                    rpc_inverted_ascii.len(),
+                    &mut p,
+                    &mut l,
+                )
+            },
+            CTAI_ERR_POLICY_VIOLATION
+        );
+
+        let rpc_bad_exp = pack_ctx_entries(&[
+            (b"tenant", b"acme"),
+            (b"application", b"rpc"),
+            (b"purpose", b"cmd"),
+            (b"record_type", b"frame"),
+            (b"object_id", b"req-4"),
+            (b"policy_version", b"v1"),
+            (b"message_id", b"msg-4"),
+            (b"expires_at_unix", b"not-a-timestamp"),
+        ]);
+        // SAFETY: Valid blob and output slots.
+        assert_eq!(
+            unsafe {
+                ctai_wasm_context_encode_canonical(
+                    CTAI_CTX_SCHEMA_STANDARD_RPC_V1,
+                    1,
+                    rpc_bad_exp.as_ptr(),
+                    rpc_bad_exp.len(),
+                    &mut p,
+                    &mut l,
+                )
+            },
+            CTAI_ERR_POLICY_VIOLATION
+        );
+
+        // 5. CUSTOM schema succeeds for schema_version >= 1 and count > 0, rejects version 0 / count 0
+        let custom_blob = pack_ctx_entries(&[(b"custom_key", b"custom_val")]);
+        // SAFETY: Valid blob and output slots.
+        assert_eq!(
+            unsafe {
+                ctai_wasm_context_encode_canonical(
+                    CTAI_CTX_SCHEMA_CUSTOM,
+                    2,
+                    custom_blob.as_ptr(),
+                    custom_blob.len(),
+                    &mut p,
+                    &mut l,
+                )
+            },
+            CTAI_OK
+        );
+        // SAFETY: Buffer allocated by `ctai_wasm_context_encode_canonical`.
+        let custom_aad = unsafe { take_buf(p, l) };
+        let parsed_custom = ExpectedContext::from_canonical_aad(&custom_aad);
+        assert!(parsed_custom.is_ok());
+        if let Ok(ctx) = parsed_custom {
+            assert_eq!(ctx.schema_version(), 2);
+            assert_eq!(ctx.get("custom_key"), Some(b"custom_val".as_slice()));
+        }
+
+        // SAFETY: Valid blob and output slots.
+        assert_eq!(
+            unsafe {
+                ctai_wasm_context_encode_canonical(
+                    CTAI_CTX_SCHEMA_CUSTOM,
+                    0,
+                    custom_blob.as_ptr(),
+                    custom_blob.len(),
+                    &mut p,
+                    &mut l,
+                )
+            },
+            CTAI_ERR_POLICY_VIOLATION
+        );
+
+        let empty_entries = pack_ctx_entries(&[]);
+        // SAFETY: Valid blob and output slots.
+        assert_eq!(
+            unsafe {
+                ctai_wasm_context_encode_canonical(
+                    CTAI_CTX_SCHEMA_CUSTOM,
+                    1,
+                    empty_entries.as_ptr(),
+                    empty_entries.len(),
+                    &mut p,
+                    &mut l,
+                )
+            },
+            CTAI_ERR_POLICY_VIOLATION
+        );
+
+        // 6. Rejects duplicate keys, missing required key, empty key/value, invalid UTF-8, trailing bytes
+        let dup_blob = pack_ctx_entries(&[(b"k", b"1"), (b"k", b"2")]);
+        // SAFETY: Valid blob and output slots.
+        assert_eq!(
+            unsafe {
+                ctai_wasm_context_encode_canonical(
+                    CTAI_CTX_SCHEMA_CUSTOM,
+                    1,
+                    dup_blob.as_ptr(),
+                    dup_blob.len(),
+                    &mut p,
+                    &mut l,
+                )
+            },
+            CTAI_ERR_POLICY_VIOLATION
+        );
+
+        let missing_req = pack_ctx_entries(&[(b"tenant", b"acme"), (b"application", b"vault")]);
+        // SAFETY: Valid blob and output slots.
+        assert_eq!(
+            unsafe {
+                ctai_wasm_context_encode_canonical(
+                    CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1,
+                    1,
+                    missing_req.as_ptr(),
+                    missing_req.len(),
+                    &mut p,
+                    &mut l,
+                )
+            },
+            CTAI_ERR_POLICY_VIOLATION
+        );
+
+        let empty_key = pack_ctx_entries(&[(b"", b"val")]);
+        // SAFETY: Valid blob and output slots.
+        assert_eq!(
+            unsafe {
+                ctai_wasm_context_encode_canonical(
+                    CTAI_CTX_SCHEMA_CUSTOM,
+                    1,
+                    empty_key.as_ptr(),
+                    empty_key.len(),
+                    &mut p,
+                    &mut l,
+                )
+            },
+            CTAI_ERR_POLICY_VIOLATION
+        );
+
+        let empty_val = pack_ctx_entries(&[(b"k", b"")]);
+        // SAFETY: Valid blob and output slots.
+        assert_eq!(
+            unsafe {
+                ctai_wasm_context_encode_canonical(
+                    CTAI_CTX_SCHEMA_CUSTOM,
+                    1,
+                    empty_val.as_ptr(),
+                    empty_val.len(),
+                    &mut p,
+                    &mut l,
+                )
+            },
+            CTAI_ERR_POLICY_VIOLATION
+        );
+
+        let bad_utf8 = pack_ctx_entries(&[(b"\xff\xfe", b"val")]);
+        // SAFETY: Valid blob and output slots.
+        assert_eq!(
+            unsafe {
+                ctai_wasm_context_encode_canonical(
+                    CTAI_CTX_SCHEMA_CUSTOM,
+                    1,
+                    bad_utf8.as_ptr(),
+                    bad_utf8.len(),
+                    &mut p,
+                    &mut l,
+                )
+            },
+            CTAI_ERR_MALFORMED_HEADER
+        );
+
+        let mut trailing = custom_blob;
+        trailing.push(0x99);
+        // SAFETY: Valid blob and output slots.
+        assert_eq!(
+            unsafe {
+                ctai_wasm_context_encode_canonical(
+                    CTAI_CTX_SCHEMA_CUSTOM,
+                    1,
+                    trailing.as_ptr(),
+                    trailing.len(),
+                    &mut p,
+                    &mut l,
+                )
+            },
+            CTAI_ERR_MALFORMED_HEADER
+        );
+
+        // SAFETY: Null blob pointer test.
+        assert_eq!(
+            unsafe {
+                ctai_wasm_context_encode_canonical(
+                    CTAI_CTX_SCHEMA_CUSTOM,
+                    1,
+                    core::ptr::null(),
+                    0,
+                    &mut p,
+                    &mut l,
+                )
+            },
+            CTAI_ERR_NULL_POINTER
+        );
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn m2_authenticated_object_prepared_expanded_receipt_and_negative_cases() {
+        for (suite_id, policy_preset) in [(0x0102u16, 6u32), (0x0201u16, 7u32)] {
+            let mut recip_seed = [0u8; SEED_BYTES];
+            let mut ek_ptr = 0usize;
+            let mut ek_len = 0usize;
+            // SAFETY: Valid seed buffer and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_kem_keygen(
+                        suite_id,
+                        2,
+                        recip_seed.as_mut_ptr(),
+                        &mut ek_ptr,
+                        &mut ek_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_kem_keygen`.
+            let recip_ek = unsafe { take_buf(ek_ptr, ek_len) };
+
+            let mut sender_seed = [0u8; SEED_BYTES];
+            let mut vk_ptr = 0usize;
+            let mut vk_len = 0usize;
+            // SAFETY: Valid seed buffer and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_sig_keygen(
+                        suite_id,
+                        2,
+                        sender_seed.as_mut_ptr(),
+                        &mut vk_ptr,
+                        &mut vk_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_sig_keygen`.
+            let sender_vk = unsafe { take_buf(vk_ptr, vk_len) };
+
+            let mut other_seed = [0u8; SEED_BYTES];
+            let mut other_vk_ptr = 0usize;
+            let mut other_vk_len = 0usize;
+            // SAFETY: Valid seed buffer and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_sig_keygen(
+                        suite_id,
+                        2,
+                        other_seed.as_mut_ptr(),
+                        &mut other_vk_ptr,
+                        &mut other_vk_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_sig_keygen`.
+            let other_vk = unsafe { take_buf(other_vk_ptr, other_vk_len) };
+
+            let mut dk_h = 0u32;
+            let mut sig_h = 0u32;
+            // SAFETY: Valid seeds and output slots.
+            assert_eq!(
+                unsafe { ctai_wasm_kem_key_expand(suite_id, recip_seed.as_ptr(), 2, &mut dk_h) },
+                CTAI_OK
+            );
+            // SAFETY: Valid seed and output slot.
+            assert_eq!(
+                unsafe { ctai_wasm_sig_key_prepare(suite_id, sender_seed.as_ptr(), 2, &mut sig_h) },
+                CTAI_OK
+            );
+
+            let ctx_alpha = encode_standard_object_ctx(b"tenant-alpha");
+            let ctx_beta = encode_standard_object_ctx(b"tenant-beta");
+            let raw_aad = b"non-canonical-raw-aad";
+            let pt = b"authenticated-m2-wasm-payload";
+
+            // Raw non-canonical AAD rejected on seal
+            let mut env_ptr = 0usize;
+            let mut env_len = 0usize;
+            // SAFETY: Valid slices and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_seal_authenticated_object_prepared(
+                        suite_id,
+                        policy_preset,
+                        2,
+                        recip_ek.as_ptr(),
+                        recip_ek.len(),
+                        sig_h,
+                        pt.as_ptr(),
+                        pt.len(),
+                        raw_aad.as_ptr(),
+                        raw_aad.len(),
+                        &mut env_ptr,
+                        &mut env_len,
+                    )
+                },
+                CTAI_ERR_MALFORMED_HEADER
+            );
+
+            // Seal authenticated object with canonical context
+            // SAFETY: Valid slices and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_seal_authenticated_object_prepared(
+                        suite_id,
+                        policy_preset,
+                        2,
+                        recip_ek.as_ptr(),
+                        recip_ek.len(),
+                        sig_h,
+                        pt.as_ptr(),
+                        pt.len(),
+                        ctx_alpha.as_ptr(),
+                        ctx_alpha.len(),
+                        &mut env_ptr,
+                        &mut env_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_seal_authenticated_object_prepared`.
+            let env = unsafe { take_buf(env_ptr, env_len) };
+
+            // Open authenticated object
+            let mut out_ptr = 0usize;
+            let mut out_len = 0usize;
+            // SAFETY: Valid handle, slices, and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_open_authenticated_object_expanded(
+                        suite_id,
+                        policy_preset,
+                        2,
+                        dk_h,
+                        sender_vk.as_ptr(),
+                        sender_vk.len(),
+                        env.as_ptr(),
+                        env.len(),
+                        ctx_alpha.as_ptr(),
+                        ctx_alpha.len(),
+                        &mut out_ptr,
+                        &mut out_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_open_authenticated_object_expanded`.
+            let opened = unsafe { take_buf(out_ptr, out_len) };
+            assert_eq!(opened.as_slice(), pt.as_slice());
+
+            // Tenant swap rejected
+            // SAFETY: Valid handle, slices, and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_open_authenticated_object_expanded(
+                        suite_id,
+                        policy_preset,
+                        2,
+                        dk_h,
+                        sender_vk.as_ptr(),
+                        sender_vk.len(),
+                        env.as_ptr(),
+                        env.len(),
+                        ctx_beta.as_ptr(),
+                        ctx_beta.len(),
+                        &mut out_ptr,
+                        &mut out_len,
+                    )
+                },
+                CTAI_ERR_AUTHENTICATION_FAILED
+            );
+
+            // Raw non-canonical AAD rejected on open
+            // SAFETY: Valid handle, slices, and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_open_authenticated_object_expanded(
+                        suite_id,
+                        policy_preset,
+                        2,
+                        dk_h,
+                        sender_vk.as_ptr(),
+                        sender_vk.len(),
+                        env.as_ptr(),
+                        env.len(),
+                        raw_aad.as_ptr(),
+                        raw_aad.len(),
+                        &mut out_ptr,
+                        &mut out_len,
+                    )
+                },
+                CTAI_ERR_MALFORMED_HEADER
+            );
+
+            // Unsigned downgrade rejected with POLICY_VIOLATION
+            let mut unsigned_ptr = 0usize;
+            let mut unsigned_len = 0usize;
+            // SAFETY: Valid slices and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_seal(
+                        suite_id,
+                        policy_preset,
+                        2,
+                        0,
+                        recip_ek.as_ptr(),
+                        recip_ek.len(),
+                        core::ptr::null(),
+                        0,
+                        pt.as_ptr(),
+                        pt.len(),
+                        ctx_alpha.as_ptr(),
+                        ctx_alpha.len(),
+                        &mut unsigned_ptr,
+                        &mut unsigned_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_seal`.
+            let unsigned_env = unsafe { take_buf(unsigned_ptr, unsigned_len) };
+            // SAFETY: Valid handle, slices, and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_open_authenticated_object_expanded(
+                        suite_id,
+                        policy_preset,
+                        2,
+                        dk_h,
+                        sender_vk.as_ptr(),
+                        sender_vk.len(),
+                        unsigned_env.as_ptr(),
+                        unsigned_env.len(),
+                        ctx_alpha.as_ptr(),
+                        ctx_alpha.len(),
+                        &mut out_ptr,
+                        &mut out_len,
+                    )
+                },
+                CTAI_ERR_POLICY_VIOLATION
+            );
+
+            // Open with receipt + third-party receipt verification (zero recipient key!)
+            let mut pt_ptr = 0usize;
+            let mut pt_len = 0usize;
+            let mut rcpt_ptr = 0usize;
+            let mut rcpt_len = 0usize;
+            // SAFETY: Valid handle, slices, and distinct output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_open_authenticated_object_expanded_with_receipt(
+                        suite_id,
+                        policy_preset,
+                        2,
+                        dk_h,
+                        sender_vk.as_ptr(),
+                        sender_vk.len(),
+                        env.as_ptr(),
+                        env.len(),
+                        ctx_alpha.as_ptr(),
+                        ctx_alpha.len(),
+                        &mut pt_ptr,
+                        &mut pt_len,
+                        &mut rcpt_ptr,
+                        &mut rcpt_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffers allocated by `ctai_wasm_open_authenticated_object_expanded_with_receipt`.
+            let opened_pt = unsafe { take_buf(pt_ptr, pt_len) };
+            let rcpt = unsafe { take_buf(rcpt_ptr, rcpt_len) };
+            assert_eq!(opened_pt.as_slice(), pt.as_slice());
+            assert!(!rcpt.is_empty());
+
+            // Third-party verify succeeds with ONLY public sender_vk
+            // SAFETY: Valid slices.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_verify_ste_receipt(
+                        suite_id,
+                        policy_preset,
+                        2,
+                        sender_vk.as_ptr(),
+                        sender_vk.len(),
+                        pt.as_ptr(),
+                        pt.len(),
+                        ctx_alpha.as_ptr(),
+                        ctx_alpha.len(),
+                        rcpt.as_ptr(),
+                        rcpt.len(),
+                    )
+                },
+                CTAI_OK
+            );
+
+            // Receipt verification rejects wrong sender VK, tenant swap, tampered plaintext, tampered receipt
+            // SAFETY: Valid slices.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_verify_ste_receipt(
+                        suite_id,
+                        policy_preset,
+                        2,
+                        other_vk.as_ptr(),
+                        other_vk.len(),
+                        pt.as_ptr(),
+                        pt.len(),
+                        ctx_alpha.as_ptr(),
+                        ctx_alpha.len(),
+                        rcpt.as_ptr(),
+                        rcpt.len(),
+                    )
+                },
+                CTAI_ERR_AUTHENTICATION_FAILED
+            );
+            // SAFETY: Valid slices.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_verify_ste_receipt(
+                        suite_id,
+                        policy_preset,
+                        2,
+                        sender_vk.as_ptr(),
+                        sender_vk.len(),
+                        pt.as_ptr(),
+                        pt.len(),
+                        ctx_beta.as_ptr(),
+                        ctx_beta.len(),
+                        rcpt.as_ptr(),
+                        rcpt.len(),
+                    )
+                },
+                CTAI_ERR_AUTHENTICATION_FAILED
+            );
+            let mut tampered_rcpt = rcpt.clone();
+            if let Some(last) = tampered_rcpt.last_mut() {
+                *last ^= 0x01;
+            }
+            // SAFETY: Valid slices.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_verify_ste_receipt(
+                        suite_id,
+                        policy_preset,
+                        2,
+                        sender_vk.as_ptr(),
+                        sender_vk.len(),
+                        pt.as_ptr(),
+                        pt.len(),
+                        ctx_alpha.as_ptr(),
+                        ctx_alpha.len(),
+                        tampered_rcpt.as_ptr(),
+                        tampered_rcpt.len(),
+                    )
+                },
+                CTAI_ERR_AUTHENTICATION_FAILED
+            );
+
+            ctai_wasm_kem_key_free(dk_h);
+            ctai_wasm_sig_key_free(sig_h);
+        }
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn m2_atomic_stream_opener_expanded_commit_truncation_cap_and_free() {
+        for (suite_id, policy_preset) in [(0x0102u16, 6u32), (0x0201u16, 7u32)] {
+            let mut recip_seed = [0u8; SEED_BYTES];
+            let mut ek_ptr = 0usize;
+            let mut ek_len = 0usize;
+            // SAFETY: Valid buffers and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_kem_keygen(
+                        suite_id,
+                        1,
+                        recip_seed.as_mut_ptr(),
+                        &mut ek_ptr,
+                        &mut ek_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_kem_keygen`.
+            let recip_ek = unsafe { take_buf(ek_ptr, ek_len) };
+
+            let ctx = encode_standard_object_ctx(b"stream-tenant");
+
+            let mut status = 0i32;
+            // SAFETY: Valid slices and status pointer.
+            let sealer_h = unsafe {
+                ctai_wasm_stream_sealer_new(
+                    suite_id,
+                    policy_preset,
+                    1,
+                    0,
+                    recip_ek.as_ptr(),
+                    recip_ek.len(),
+                    ctx.as_ptr(),
+                    ctx.len(),
+                    &mut status,
+                )
+            };
+            assert_eq!(status, CTAI_OK);
+            assert_ne!(sealer_h, 0);
+
+            let seal_part = |part: &[u8], is_final: u8| -> Vec<u8> {
+                let mut cp = 0usize;
+                let mut cl = 0usize;
+                // SAFETY: Valid handle, slice, and output slots.
+                assert_eq!(
+                    unsafe {
+                        ctai_wasm_stream_sealer_seal_chunk(
+                            sealer_h,
+                            part.as_ptr(),
+                            part.len(),
+                            is_final,
+                            &mut cp,
+                            &mut cl,
+                        )
+                    },
+                    CTAI_OK
+                );
+                // SAFETY: Buffer allocated by `ctai_wasm_stream_sealer_seal_chunk`.
+                unsafe { take_buf(cp, cl) }
+            };
+
+            let c0 = seal_part(b"part-0|", 0);
+            let c1 = seal_part(b"part-1|", 0);
+            let c2 = seal_part(b"part-2-end", 1);
+            ctai_wasm_stream_sealer_free(sealer_h);
+
+            // 1. Happy path + freeing expanded KEM handle before chunk processing (Arc pinning)
+            let mut dk_h = 0u32;
+            // SAFETY: Valid seed and output slot.
+            assert_eq!(
+                unsafe { ctai_wasm_kem_key_expand(suite_id, recip_seed.as_ptr(), 1, &mut dk_h) },
+                CTAI_OK
+            );
+
+            // Exceeding 256 MiB max_output_bytes rejected
+            let mut bad_h = 0u32;
+            // SAFETY: Valid handle, slice, and output slot.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_atomic_stream_opener_new_expanded(
+                        suite_id,
+                        policy_preset,
+                        1,
+                        dk_h,
+                        ctx.as_ptr(),
+                        ctx.len(),
+                        MAX_ATOMIC_STREAM_MAX_BYTES + 1,
+                        &mut bad_h,
+                    )
+                },
+                CTAI_ERR_INVALID_ARGUMENT
+            );
+
+            // Raw non-canonical AAD rejected
+            let raw = b"raw-aad";
+            // SAFETY: Valid handle, slice, and output slot.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_atomic_stream_opener_new_expanded(
+                        suite_id,
+                        policy_preset,
+                        1,
+                        dk_h,
+                        raw.as_ptr(),
+                        raw.len(),
+                        0,
+                        &mut bad_h,
+                    )
+                },
+                CTAI_ERR_MALFORMED_HEADER
+            );
+
+            let mut atomic_h = 0u32;
+            // SAFETY: Valid handle, slice, and output slot.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_atomic_stream_opener_new_expanded(
+                        suite_id,
+                        policy_preset,
+                        1,
+                        dk_h,
+                        ctx.as_ptr(),
+                        ctx.len(),
+                        0,
+                        &mut atomic_h,
+                    )
+                },
+                CTAI_OK
+            );
+            assert_ne!(atomic_h, 0);
+            // Release caller's KEM handle immediately to confirm Arc retention inside opener.
+            ctai_wasm_kem_key_free(dk_h);
+
+            let mut is_final = 99u8;
+            // SAFETY: Valid handle, chunk, and output slot.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_atomic_stream_push_chunk(
+                        atomic_h,
+                        c0.as_ptr(),
+                        c0.len(),
+                        &mut is_final,
+                    )
+                },
+                CTAI_OK
+            );
+            assert_eq!(is_final, 0);
+
+            // SAFETY: Valid handle, chunk, and output slot.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_atomic_stream_push_chunk(
+                        atomic_h,
+                        c1.as_ptr(),
+                        c1.len(),
+                        &mut is_final,
+                    )
+                },
+                CTAI_OK
+            );
+            assert_eq!(is_final, 0);
+
+            // SAFETY: Valid handle, chunk, and output slot.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_atomic_stream_push_chunk(
+                        atomic_h,
+                        c2.as_ptr(),
+                        c2.len(),
+                        &mut is_final,
+                    )
+                },
+                CTAI_OK
+            );
+            assert_eq!(is_final, 1);
+
+            let mut out_ptr = 0usize;
+            let mut out_len = 0usize;
+            // SAFETY: Valid handle and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_atomic_stream_finish_and_commit(atomic_h, &mut out_ptr, &mut out_len)
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_atomic_stream_finish_and_commit`.
+            let full_pt = unsafe { take_buf(out_ptr, out_len) };
+            assert_eq!(full_pt.as_slice(), b"part-0|part-1|part-2-end");
+
+            // Double commit rejected
+            // SAFETY: Valid handle and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_atomic_stream_finish_and_commit(atomic_h, &mut out_ptr, &mut out_len)
+                },
+                CTAI_ERR_STREAM_STATE_VIOLATION
+            );
+            assert_eq!(ctai_wasm_atomic_stream_opener_free(atomic_h), CTAI_OK);
+            assert_eq!(ctai_wasm_atomic_stream_opener_free(atomic_h), CTAI_OK);
+
+            // 2. Truncated stream (early finish_and_commit) rejected & aborted
+            let mut dk_h2 = 0u32;
+            // SAFETY: Valid seed and output slot.
+            assert_eq!(
+                unsafe { ctai_wasm_kem_key_expand(suite_id, recip_seed.as_ptr(), 1, &mut dk_h2) },
+                CTAI_OK
+            );
+            let mut trunc_h = 0u32;
+            // SAFETY: Valid handle, slice, and output slot.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_atomic_stream_opener_new_expanded(
+                        suite_id,
+                        policy_preset,
+                        1,
+                        dk_h2,
+                        ctx.as_ptr(),
+                        ctx.len(),
+                        1024,
+                        &mut trunc_h,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Valid handle and chunk.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_atomic_stream_push_chunk(
+                        trunc_h,
+                        c0.as_ptr(),
+                        c0.len(),
+                        core::ptr::null_mut(),
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Valid handle and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_atomic_stream_finish_and_commit(trunc_h, &mut out_ptr, &mut out_len)
+                },
+                CTAI_ERR_STREAM_STATE_VIOLATION
+            );
+            assert_eq!(out_ptr, 0);
+            assert_eq!(out_len, 0);
+            assert_eq!(ctai_wasm_atomic_stream_opener_free(trunc_h), CTAI_OK);
+
+            // 3. Max output budget exceeded rejected
+            let mut cap_h = 0u32;
+            // SAFETY: Valid handle, slice, and output slot.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_atomic_stream_opener_new_expanded(
+                        suite_id,
+                        policy_preset,
+                        1,
+                        dk_h2,
+                        ctx.as_ptr(),
+                        ctx.len(),
+                        10,
+                        &mut cap_h,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Valid handle and chunk.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_atomic_stream_push_chunk(cap_h, c0.as_ptr(), c0.len(), &mut is_final)
+                },
+                CTAI_OK
+            );
+            // SAFETY: Valid handle and chunk (exceeds 10-byte cap).
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_atomic_stream_push_chunk(cap_h, c1.as_ptr(), c1.len(), &mut is_final)
+                },
+                CTAI_ERR_STREAM_STATE_VIOLATION
+            );
+            assert_eq!(ctai_wasm_atomic_stream_opener_free(cap_h), CTAI_OK);
+            ctai_wasm_kem_key_free(dk_h2);
+        }
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn m2_verify_fault_hardened_attached_detached_and_tamper() {
+        for (suite_id, policy_preset) in [(0x0102u16, 6u32), (0x0201u16, 7u32)] {
+            let mut sig_seed = [0u8; SEED_BYTES];
+            let mut vk_ptr = 0usize;
+            let mut vk_len = 0usize;
+            // SAFETY: Valid buffer and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_sig_keygen(
+                        suite_id,
+                        3,
+                        sig_seed.as_mut_ptr(),
+                        &mut vk_ptr,
+                        &mut vk_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_sig_keygen`.
+            let vk = unsafe { take_buf(vk_ptr, vk_len) };
+
+            let msg = b"fault-hardened-manifest-v1";
+            let aad = b"manifest-aad";
+
+            // Attached
+            let mut env_ptr = 0usize;
+            let mut env_len = 0usize;
+            // SAFETY: Valid buffers and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_sign(
+                        suite_id,
+                        policy_preset,
+                        3,
+                        sig_seed.as_ptr(),
+                        3,
+                        msg.as_ptr(),
+                        msg.len(),
+                        aad.as_ptr(),
+                        aad.len(),
+                        0,
+                        &mut env_ptr,
+                        &mut env_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_sign`.
+            let attached_env = unsafe { take_buf(env_ptr, env_len) };
+
+            let mut out_ptr = 0usize;
+            let mut out_len = 0usize;
+            // SAFETY: Valid slices and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_verify_fault_hardened(
+                        suite_id,
+                        policy_preset,
+                        3,
+                        vk.as_ptr(),
+                        vk.len(),
+                        attached_env.as_ptr(),
+                        attached_env.len(),
+                        core::ptr::null(),
+                        0,
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut out_ptr,
+                        &mut out_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_verify_fault_hardened`.
+            let recovered = unsafe { take_buf(out_ptr, out_len) };
+            assert_eq!(recovered.as_slice(), msg.as_slice());
+
+            // Tampered signature byte rejected
+            let mut tampered = attached_env.clone();
+            if let Some(last) = tampered.last_mut() {
+                *last ^= 0x80;
+            }
+            // SAFETY: Valid slices and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_verify_fault_hardened(
+                        suite_id,
+                        policy_preset,
+                        3,
+                        vk.as_ptr(),
+                        vk.len(),
+                        tampered.as_ptr(),
+                        tampered.len(),
+                        core::ptr::null(),
+                        0,
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut out_ptr,
+                        &mut out_len,
+                    )
+                },
+                CTAI_ERR_AUTHENTICATION_FAILED
+            );
+
+            // Detached (including verify-only with null out slots and empty detached payload)
+            // SAFETY: Valid buffers and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_sign(
+                        suite_id,
+                        policy_preset,
+                        3,
+                        sig_seed.as_ptr(),
+                        3,
+                        msg.as_ptr(),
+                        msg.len(),
+                        aad.as_ptr(),
+                        aad.len(),
+                        1,
+                        &mut env_ptr,
+                        &mut env_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_sign`.
+            let detached_env = unsafe { take_buf(env_ptr, env_len) };
+
+            // SAFETY: Valid slices and null output slots (verify-only).
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_verify_fault_hardened(
+                        suite_id,
+                        policy_preset,
+                        3,
+                        vk.as_ptr(),
+                        vk.len(),
+                        detached_env.as_ptr(),
+                        detached_env.len(),
+                        msg.as_ptr(),
+                        msg.len(),
+                        aad.as_ptr(),
+                        aad.len(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                    )
+                },
+                CTAI_OK
+            );
+
+            // Detached tampered payload rejected
+            let bad_msg = b"fault-hardened-manifest-v2";
+            // SAFETY: Valid slices.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_verify_fault_hardened(
+                        suite_id,
+                        policy_preset,
+                        3,
+                        vk.as_ptr(),
+                        vk.len(),
+                        detached_env.as_ptr(),
+                        detached_env.len(),
+                        bad_msg.as_ptr(),
+                        bad_msg.len(),
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut out_ptr,
+                        &mut out_len,
+                    )
+                },
+                CTAI_ERR_AUTHENTICATION_FAILED
+            );
+
+            // Detached empty 0-byte payload with non-null dangling/valid ptr
+            let empty_sentinel = [0u8; 1];
+            // SAFETY: Valid buffers and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_sign(
+                        suite_id,
+                        policy_preset,
+                        3,
+                        sig_seed.as_ptr(),
+                        3,
+                        empty_sentinel.as_ptr(),
+                        0,
+                        aad.as_ptr(),
+                        aad.len(),
+                        1,
+                        &mut env_ptr,
+                        &mut env_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_sign`.
+            let empty_det_env = unsafe { take_buf(env_ptr, env_len) };
+            // SAFETY: Non-null detached ptr with len 0 selects detached empty payload.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_verify_fault_hardened(
+                        suite_id,
+                        policy_preset,
+                        3,
+                        vk.as_ptr(),
+                        vk.len(),
+                        empty_det_env.as_ptr(),
+                        empty_det_env.len(),
+                        empty_sentinel.as_ptr(),
+                        0,
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut out_ptr,
+                        &mut out_len,
+                    )
+                },
+                CTAI_OK
+            );
+        }
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn m2_seal_authenticated_object_uses_v1_drbg_never_fast_drbg() {
+        let suite_id = 0x0201u16;
+        let mut kem_seed = [0u8; SEED_BYTES];
+        let mut ek_ptr = 0usize;
+        let mut ek_len = 0usize;
+        // SAFETY: Valid buffers and output slots.
+        assert_eq!(
+            unsafe {
+                ctai_wasm_kem_keygen(suite_id, 1, kem_seed.as_mut_ptr(), &mut ek_ptr, &mut ek_len)
+            },
+            CTAI_OK
+        );
+        // SAFETY: Buffer allocated by `ctai_wasm_kem_keygen`.
+        let ek = unsafe { take_buf(ek_ptr, ek_len) };
+
+        let mut sig_seed = [0u8; SEED_BYTES];
+        let mut vk_ptr = 0usize;
+        let mut vk_len = 0usize;
+        // SAFETY: Valid buffers and output slots.
+        assert_eq!(
+            unsafe {
+                ctai_wasm_sig_keygen(suite_id, 1, sig_seed.as_mut_ptr(), &mut vk_ptr, &mut vk_len)
+            },
+            CTAI_OK
+        );
+        // SAFETY: Buffer allocated by `ctai_wasm_sig_keygen`.
+        let _vk = unsafe { take_buf(vk_ptr, vk_len) };
+
+        let mut sk_h = 0u32;
+        // SAFETY: Valid seed and output slot.
+        assert_eq!(
+            unsafe { ctai_wasm_sig_key_prepare(suite_id, sig_seed.as_ptr(), 1, &mut sk_h) },
+            CTAI_OK
+        );
+        let ctx = encode_standard_object_ctx(b"drbg-isolation-tenant");
+
+        let v1_thread = std::thread::spawn(move || {
+            assert!(WASM_V1_DRBG.with(|c| c.borrow().is_none()));
+            assert!(WASM_FAST_DRBG.with(|c| c.borrow().is_none()));
+
+            let pt = b"v1-drbg-check";
+            let mut env_ptr = 0usize;
+            let mut env_len = 0usize;
+            // SAFETY: Valid slices, handle, and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_seal_authenticated_object_prepared(
+                        suite_id,
+                        7,
+                        1,
+                        ek.as_ptr(),
+                        ek.len(),
+                        sk_h,
+                        pt.as_ptr(),
+                        pt.len(),
+                        ctx.as_ptr(),
+                        ctx.len(),
+                        &mut env_ptr,
+                        &mut env_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_seal_authenticated_object_prepared`.
+            let _ = unsafe { take_buf(env_ptr, env_len) };
+
+            assert!(WASM_V1_DRBG.with(|c| c.borrow().is_some()));
+            assert!(WASM_FAST_DRBG.with(|c| c.borrow().is_none()));
+        });
+        assert!(v1_thread.join().is_ok());
+
         ctai_wasm_sig_key_free(sk_h);
     }
 }

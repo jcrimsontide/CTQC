@@ -205,6 +205,95 @@ SHARED_CORE_COMPONENTS: tuple[dict[str, Any], ...] = (
         "secret_containers": ["ZeroizeOnDrop"],
     },
     {
+        "component": "ctai-primitives::sig::fault_guard::{verify_twice_hardened, FaultCircuitBreaker}",
+        "module": "crates/ctai-primitives/src/sig/fault_guard.rs",
+        "profile_scope": "ctqc.prod.v1",
+        "in_v1_audit_scope": True,
+        "role": (
+            "Signature fault defenses: fixed-hedged-nonce ML-DSA dual execution, "
+            "PreparedSigningKey SHA3-256 DRAM integrity digest, complementary-token "
+            "verify_twice_hardened double verification, and latching FaultCircuitBreaker."
+        ),
+        "secret_containers": ["ZeroizeOnDrop", "Zeroizing<T>"],
+    },
+    {
+        "component": "ctai-combiners::split_custody::{SplitKemCustody, SplitSigCustody}",
+        "module": "crates/ctai-combiners/src/split_custody.rs",
+        "profile_scope": "ctqc.prod.v1",
+        "in_v1_audit_scope": True,
+        "role": (
+            "Zero-MPC split-custody hybrid KEM decapsulation and composite signing "
+            "using independent per-component ComponentSeed custody (zero shared root "
+            "seed, wire-identical CTAI-PQ-ENV v1 output)."
+        ),
+        "secret_containers": [
+            "ComponentSeed",
+            "LocalSplitKemCustody<S>",
+            "LocalSplitSigCustody<S>",
+            "ZeroizeOnDrop",
+        ],
+    },
+    {
+        "component": "ctai-envelope::context::{ExpectedContext, RequiredContextSchema}",
+        "module": "crates/ctai-envelope/src/context.rs",
+        "profile_scope": "ctqc.prod.v1",
+        "in_v1_audit_scope": True,
+        "role": (
+            "Deterministic, order-independent CTAI-CTX-v1 canonical binary TLV AAD "
+            "encoder/validator (STANDARD_OBJECT_V1, STANDARD_RPC_V1, CUSTOM) and "
+            "typed UntrustedHeaderHint routing wrapper (5-language parity)."
+        ),
+        "secret_containers": ["Non-secret application context metadata"],
+    },
+    {
+        "component": "ctai-envelope::object_api::{SteNonRepudiationReceipt, authenticated object APIs}",
+        "module": "crates/ctai-envelope/src/object_api.rs",
+        "profile_scope": "ctqc.prod.v1",
+        "in_v1_audit_scope": True,
+        "role": (
+            "Distinct mandatory-sender Authenticated vs. Anonymous 0x01 object APIs "
+            "enforcing canonical CTAI-CTX-v1 AAD and third-party verifiable Malone-Lee "
+            "CTAI-RCPT-v1 SteNonRepudiationReceipt (5-language parity; zero wire change)."
+        ),
+        "secret_containers": ["Zeroizing<Vec<u8>>", "ExpandedDecapsulationKey<S>", "PreparedSigningKey<S>"],
+    },
+    {
+        "component": "ctai-envelope::atomic_stream::{AtomicStreamOpener, AtomicFileSink, BoundedMemorySink}",
+        "module": "crates/ctai-envelope/src/atomic_stream.rs",
+        "profile_scope": "ctqc.prod.v1",
+        "in_v1_audit_scope": True,
+        "role": (
+            "Linear-token (VerifiedStreamReceipt) atomic complete-stream adapters "
+            "staging 0x04 chunks without revealing unverified plaintext until "
+            "finish_and_commit() (5-language AtomicStreamOpener + Rust std AtomicFileSink)."
+        ),
+        "secret_containers": ["BoundedMemorySink", "ZeroizeOnDrop", "Zeroizing<Vec<u8>>"],
+    },
+    {
+        "component": "ctai-envelope::keyring::{CtqcKeyring, LifecyclePolicy}",
+        "module": "crates/ctai-envelope/src/keyring.rs",
+        "profile_scope": "ctqc.prod.v1",
+        "in_v1_audit_scope": True,
+        "role": (
+            "Four-floor key-lifecycle keyring (min_seal, min_open, min_sign, min_verify "
+            "+ capability-gated archive_open_floor) with Primary/ActiveLegacy/Quarantined/"
+            "ArchiveOnly/Destroyed states, tombstones, and zero-leakage telemetry."
+        ),
+        "secret_containers": ["CtqcKeyring<S>", "ZeroizeOnDrop", "ExpandedDecapsulationKey<S>", "PreparedSigningKey<S>"],
+    },
+    {
+        "component": "ctai-envelope::replay::{TransactionalReplayStore, DurableFileReplayStore}",
+        "module": "crates/ctai-envelope/src/replay.rs",
+        "profile_scope": "ctqc.prod.v1",
+        "in_v1_audit_scope": True,
+        "role": (
+            "Authenticate-before-claim transactional replay prevention (compute_replay_id, "
+            "open_authenticated_object_once) and crash-safe WAL DurableFileReplayStore "
+            "with sync_all() and atomic temp+rename watermark compaction."
+        ),
+        "secret_containers": ["Zeroizing<Vec<u8>>"],
+    },
+    {
         "component": "ctai-primitives::drbg::CtaiFastDrbg",
         "module": "crates/ctai-primitives/src/drbg.rs",
         "profile_scope": "v0.3-track",
@@ -607,6 +696,11 @@ def build_operations_inventory(
                     "ctai_envelope::seal_envelope_prepared",
                     "ctai_envelope::open_envelope",
                     "ctai_envelope::open_envelope_expanded",
+                    "ctai_envelope::seal_authenticated_object_prepared",
+                    "ctai_envelope::open_authenticated_object_expanded",
+                    "ctai_envelope::open_authenticated_object_expanded_with_receipt",
+                    "ctai_envelope::verify_ste_receipt",
+                    "ctai_envelope::{seal,open}_authenticated_split_custody",
                 ],
                 "c99_ffi": [
                     "ctai_seal",
@@ -614,6 +708,11 @@ def build_operations_inventory(
                     "ctai_open",
                     "ctai_open_expanded",
                     "ctai_open_batch_expanded",
+                    "ctai_context_encode_canonical",
+                    "ctai_seal_authenticated_object_prepared",
+                    "ctai_open_authenticated_object_expanded",
+                    "ctai_open_authenticated_object_expanded_with_receipt",
+                    "ctai_verify_ste_receipt",
                 ],
                 "python": [
                     "ctqc.seal",
@@ -621,12 +720,22 @@ def build_operations_inventory(
                     "ctqc.open_envelope",
                     "ctqc.open_expanded",
                     "ctqc.open_batch_expanded",
+                    "ctqc.encode_canonical_context",
+                    "ctqc.seal_authenticated_object_prepared",
+                    "ctqc.open_authenticated_object_expanded",
+                    "ctqc.open_authenticated_object_expanded_with_receipt",
+                    "ctqc.verify_ste_receipt",
                 ],
                 "js_wasm": [
                     "client.seal",
                     "client.sealPrepared",
                     "client.open",
                     "client.openExpanded",
+                    "client.encodeCanonicalContext",
+                    "client.sealAuthenticatedObjectPrepared",
+                    "client.openAuthenticatedObjectExpanded",
+                    "client.openAuthenticatedObjectExpandedWithReceipt",
+                    "client.verifySteReceipt",
                 ],
                 "java_ffm": [
                     "Ctqc.seal",
@@ -634,6 +743,11 @@ def build_operations_inventory(
                     "Ctqc.open",
                     "Ctqc.openExpanded",
                     "Ctqc.openBatchExpanded",
+                    "Ctqc.encodeCanonicalContext",
+                    "Ctqc.sealAuthenticatedObjectPrepared",
+                    "Ctqc.openAuthenticatedObjectExpanded",
+                    "Ctqc.openAuthenticatedObjectExpandedWithReceipt",
+                    "Ctqc.verifySteReceipt",
                 ],
             },
         },
@@ -724,30 +838,36 @@ def build_operations_inventory(
                 "rust": [
                     "ctai_envelope::sign_envelope",
                     "ctai_envelope::sign_envelope_prepared",
+                    "ctai_envelope::sign_envelope_split_custody",
                     "ctai_envelope::verify_signed_envelope",
+                    "ctai_envelope::verify_signed_envelope_fault_hardened",
                 ],
                 "c99_ffi": [
                     "ctai_sign",
                     "ctai_sign_prepared",
                     "ctai_verify",
                     "ctai_verify_batch",
+                    "ctai_verify_fault_hardened",
                 ],
                 "python": [
                     "ctqc.sign",
                     "ctqc.sign_prepared",
                     "ctqc.verify",
                     "ctqc.verify_batch",
+                    "ctqc.verify_signed_fault_hardened",
                 ],
                 "js_wasm": [
                     "client.sign",
                     "client.signPrepared",
                     "client.verify",
+                    "client.verifySignedFaultHardened",
                 ],
                 "java_ffm": [
                     "Ctqc.sign",
                     "Ctqc.signPrepared",
                     "Ctqc.verify",
                     "Ctqc.verifyBatch",
+                    "Ctqc.verifySignedFaultHardened",
                 ],
             },
         },
@@ -776,7 +896,8 @@ def build_operations_inventory(
             "sdk_entrypoints": {
                 "rust": [
                     "ctai_envelope::StreamSealer::{new, seal_chunk, seal_chunk_into}",
-                    "ctai_envelope::StreamOpener::{new, new_expanded, open_chunk, open_chunk_into, finish}",
+                    "ctai_envelope::StreamOpener::{new, new_expanded, open_chunk, open_chunk_into, finish, finish_with_receipt}",
+                    "ctai_envelope::AtomicStreamOpener::{new, new_expanded, push_chunk, finish_and_commit}",
                 ],
                 "c99_ffi": [
                     "ctai_stream_sealer_new",
@@ -787,18 +908,24 @@ def build_operations_inventory(
                     "ctai_stream_opener_open_chunk",
                     "ctai_stream_opener_open_chunk_into",
                     "ctai_stream_opener_finish",
+                    "ctai_atomic_stream_opener_new_expanded",
+                    "ctai_atomic_stream_push_chunk",
+                    "ctai_atomic_stream_finish_and_commit",
                 ],
                 "python": [
                     "ctqc.StreamSealer.{seal_chunk, seal_chunk_into}",
                     "ctqc.StreamOpener.{open_chunk, open_chunk_into, finish}",
+                    "ctqc.AtomicStreamOpener.{open_expanded, push_chunk, finish_and_commit}",
                 ],
                 "js_wasm": [
                     "client.createStreamSealer -> StreamSealer.sealChunk",
                     "client.createStreamOpener / client.streamOpenerNewExpanded -> StreamOpener.{openChunk, finish}",
+                    "client.openAtomicStreamExpanded -> AtomicStreamOpener.{pushChunk, finishAndCommit}",
                 ],
                 "java_ffm": [
                     "Ctqc.createStreamSealer -> StreamSealer.{sealChunk, sealChunkInto}",
                     "Ctqc.createStreamOpener / Ctqc.streamOpenerNewExpanded -> StreamOpener.{openChunk, openChunkInto, finish}",
+                    "Ctqc.atomicStreamOpenerNewExpanded / AtomicStreamOpener.{openExpanded, pushChunk, finishAndCommit}",
                 ],
             },
         },
@@ -936,13 +1063,20 @@ def verify_static_invariants(
         elif "AeadSession" not in env_path.read_text(encoding="utf-8"):
             errors.append(f"{env_rel} does not reference AeadSession")
 
-    # 2. Verify v0.3-track envelope modules and DRBG / hw_guard sources exist.
+    # 2. Verify M2, v0.3-track envelope modules, and DRBG / hw_guard sources exist.
     for rel, token in (
         ("crates/ctai-envelope/src/session.rs", "pub struct SessionChannel"),
         ("crates/ctai-envelope/src/merkle_batch.rs", "verify_merkle_batch_header"),
         ("crates/ctai-primitives/src/drbg.rs", "pub struct CtaiDrbg"),
         ("crates/ctai-primitives/src/drbg.rs", "pub struct CtaiFastDrbg"),
         ("crates/ctai-primitives/src/hw_guard.rs", "pub struct DitGuard"),
+        ("crates/ctai-primitives/src/sig/fault_guard.rs", "pub fn verify_twice_hardened"),
+        ("crates/ctai-combiners/src/split_custody.rs", "pub trait SplitKemCustody"),
+        ("crates/ctai-envelope/src/context.rs", "pub struct ExpectedContext"),
+        ("crates/ctai-envelope/src/object_api.rs", "pub struct SteNonRepudiationReceipt"),
+        ("crates/ctai-envelope/src/atomic_stream.rs", "pub struct AtomicStreamOpener"),
+        ("crates/ctai-envelope/src/keyring.rs", "pub struct CtqcKeyring"),
+        ("crates/ctai-envelope/src/replay.rs", "pub struct DurableFileReplayStore"),
     ):
         path = REPO_ROOT / rel
         if not path.is_file():
@@ -1015,9 +1149,37 @@ def verify_static_invariants(
         if "CtaiDrbg" not in ffi_dispatch:
             errors.append("--check-code-bindings: `CtaiDrbg` not referenced in crates/ctai-ffi/src/dispatch.rs")
 
+        ffi_lib = (REPO_ROOT / "crates/ctai-ffi/src/lib.rs").read_text(encoding="utf-8")
+        for sym in (
+            "ctai_context_encode_canonical",
+            "ctai_seal_authenticated_object_prepared",
+            "ctai_open_authenticated_object_expanded",
+            "ctai_open_authenticated_object_expanded_with_receipt",
+            "ctai_verify_ste_receipt",
+            "ctai_atomic_stream_opener_new_expanded",
+            "ctai_atomic_stream_push_chunk",
+            "ctai_atomic_stream_finish_and_commit",
+            "ctai_verify_fault_hardened",
+        ):
+            if sym not in ffi_lib:
+                errors.append(f"--check-code-bindings: `{sym}` not found in crates/ctai-ffi/src/lib.rs")
+
         wasm_lib = (REPO_ROOT / "crates/ctai-wasm/src/lib.rs").read_text(encoding="utf-8")
         if "CtaiDrbg" not in wasm_lib:
             errors.append("--check-code-bindings: `CtaiDrbg` not referenced in crates/ctai-wasm/src/lib.rs")
+        for sym in (
+            "ctai_wasm_context_encode_canonical",
+            "ctai_wasm_seal_authenticated_object_prepared",
+            "ctai_wasm_open_authenticated_object_expanded",
+            "ctai_wasm_open_authenticated_object_expanded_with_receipt",
+            "ctai_wasm_verify_ste_receipt",
+            "ctai_wasm_atomic_stream_opener_new_expanded",
+            "ctai_wasm_atomic_stream_push_chunk",
+            "ctai_wasm_atomic_stream_finish_and_commit",
+            "ctai_wasm_verify_fault_hardened",
+        ):
+            if sym not in wasm_lib:
+                errors.append(f"--check-code-bindings: `{sym}` not found in crates/ctai-wasm/src/lib.rs")
 
     return errors
 

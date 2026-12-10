@@ -19,6 +19,7 @@ import java.util.function.Function;
  */
 public final class ExpandedKemKey implements AutoCloseable {
 
+    private final NativeBindings nativeBindings;
     private final Suite suite;
     private final int epoch;
     private final boolean cachedMatrixA;
@@ -33,7 +34,7 @@ public final class ExpandedKemKey implements AutoCloseable {
             int epoch,
             boolean cachedMatrixA,
             MemorySegment handle) {
-        Objects.requireNonNull(nativeBindings, "nativeBindings");
+        this.nativeBindings = Objects.requireNonNull(nativeBindings, "nativeBindings");
         this.suite = Objects.requireNonNull(suite, "suite");
         if (epoch < 0) {
             throw new IllegalArgumentException("epoch must be non-negative: " + epoch);
@@ -80,6 +81,10 @@ public final class ExpandedKemKey implements AutoCloseable {
         } finally {
             readLock.unlock();
         }
+    }
+
+    NativeBindings nativeBindings() {
+        return nativeBindings;
     }
 
     /**

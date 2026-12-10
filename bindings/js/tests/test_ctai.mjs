@@ -2,12 +2,19 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { describe, it } from 'node:test';
 import {
+  CTAI_CTX_SCHEMA_CUSTOM,
+  CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1,
+  CTAI_CTX_SCHEMA_STANDARD_RPC_V1,
+  CTAI_DEFAULT_ATOMIC_STREAM_MAX_BYTES,
   CtaiError,
   EnvelopeFlags,
   EnvelopeType,
+  ExpectedContext,
   Policy,
   RecipientMode,
   SEED_BYTES,
+  STANDARD_OBJECT_V1_KEYS,
+  STANDARD_RPC_V1_KEYS,
   Status,
   Suite,
   initCtai,
@@ -3073,6 +3080,699 @@ describe('CTQC WebAssembly SDK', async () => {
       for (const fx of fixtures) {
         fx.kem.zeroize();
         fx.sig.zeroize();
+      }
+    }
+  });
+
+  it('exports all M2 WASM ABI symbols in compiled ctai_wasm.wasm', async () => {
+    const wasmUrl = new URL(
+      '../../../target/wasm32-unknown-unknown/release/ctai_wasm.wasm',
+      import.meta.url,
+    );
+    const bytes = await readFile(wasmUrl);
+    const mod = await WebAssembly.compile(bytes);
+    const names = new Set(WebAssembly.Module.exports(mod).map((e) => e.name));
+    const expected = [
+      'ctai_wasm_context_encode_canonical',
+      'ctai_wasm_seal_authenticated_object_prepared',
+      'ctai_wasm_open_authenticated_object_expanded',
+      'ctai_wasm_open_authenticated_object_expanded_with_receipt',
+      'ctai_wasm_verify_ste_receipt',
+      'ctai_wasm_atomic_stream_opener_new_expanded',
+      'ctai_wasm_atomic_stream_push_chunk',
+      'ctai_wasm_atomic_stream_finish_and_commit',
+      'ctai_wasm_atomic_stream_opener_free',
+      'ctai_wasm_verify_fault_hardened',
+    ];
+    for (const sym of expected) {
+      assert.ok(names.has(sym), `Missing WASM export: ${sym}`);
+    }
+  });
+
+  it('encodes canonical CTAI-CTX-v1 contexts and rejects schema, duplicate, and expiry violations', () => {
+    assert.equal(CTAI_CTX_SCHEMA_CUSTOM, 0);
+    assert.equal(CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1, 1);
+    assert.equal(CTAI_CTX_SCHEMA_STANDARD_RPC_V1, 2);
+    assert.equal(CTAI_DEFAULT_ATOMIC_STREAM_MAX_BYTES, 64 * 1024 * 1024);
+    assert.deepEqual(STANDARD_OBJECT_V1_KEYS, [
+      'tenant',
+      'application',
+      'purpose',
+      'record_type',
+      'object_id',
+      'policy_version',
+    ]);
+    assert.deepEqual(STANDARD_RPC_V1_KEYS, [
+      'tenant',
+      'application',
+      'purpose',
+      'record_type',
+      'object_id',
+      'policy_version',
+      'message_id',
+      'expires_at_unix',
+    ]);
+
+    // Order-independent encoding via plain object, Map, options object, and ExpectedContext
+    const ctxObj = ExpectedContext.standardObjectV1({
+      tenant: 'acme-corp',
+      application: 'ledger',
+      purpose: 'archive',
+      record_type: 'invoice',
+      object_id: 'inv-42',
+      policy_version: '2026.1',
+      region: encoder.encode('eu-central-1'),
+    });
+    const ctxMap = ExpectedContext.standardObjectV1(
+      new Map([
+        ['region', 'eu-central-1'],
+        ['policy_version', '2026.1'],
+        ['object_id', 'inv-42'],
+        ['record_type', 'invoice'],
+        ['purpose', 'archive'],
+        ['application', 'ledger'],
+        ['tenant', 'acme-corp'],
+      ]),
+    );
+    const aad1 = ctxObj.toCanonicalAad(ctai);
+    const aad2 = ctai.encodeCanonicalContext(ctxMap);
+    const aad3 = ctai.encodeCanonicalContext(
+      {
+        tenant: 'acme-corp',
+        application: 'ledger',
+        purpose: 'archive',
+        record_type: 'invoice',
+        object_id: 'inv-42',
+        policy_version: '2026.1',
+        region: 'eu-central-1',
+      },
+      { schemaKind: CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1, schemaVersion: 1 },
+    );
+    const aad4 = ctai.encodeCanonicalContext({
+      schemaKind: CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1,
+      schemaVersion: 1,
+      entries: {
+        region: 'eu-central-1',
+        tenant: 'acme-corp',
+        application: 'ledger',
+        purpose: 'archive',
+        record_type: 'invoice',
+        object_id: 'inv-42',
+        policy_version: '2026.1',
+      },
+    });
+    assert.deepEqual(aad1, aad2);
+    assert.deepEqual(aad1, aad3);
+    assert.deepEqual(aad1, aad4);
+    assert.equal(decoder.decode(aad1.subarray(0, 11)), 'CTAI-CTX-v1');
+    assert.equal(aad1[11], 0);
+
+    // STANDARD_RPC_V1 with integer (8-byte BE i64) and ASCII decimal timestamps
+    const rpcInt = ExpectedContext.standardRpcV1({
+      tenant: 'acme-rpc',
+      application: 'settlement',
+      purpose: 'command',
+      record_type: 'rpc',
+      object_id: 'req-1',
+      policy_version: '1',
+      message_id: 'msg-1',
+      not_before_unix: 1700000000,
+      expires_at_unix: 1700000600,
+    });
+    const rpcIntAad = rpcInt.toCanonicalAad(ctai);
+    assert.ok(rpcIntAad.byteLength > 16);
+
+    const rpcAscii = ExpectedContext.standardRpcV1({
+      tenant: 'acme-rpc',
+      application: 'settlement',
+      purpose: 'command',
+      record_type: 'rpc',
+      object_id: 'req-2',
+      policy_version: '1',
+      message_id: 'msg-2',
+      not_before_unix: '1700000000',
+      expires_at_unix: '1700000600',
+    });
+    assert.ok(rpcAscii.toCanonicalAad(ctai).byteLength > 16);
+
+    // Inverted RPC time bounds rejected (both integer and ASCII)
+    assertCtaiStatus(
+      () =>
+        ExpectedContext.standardRpcV1({
+          tenant: 'acme-rpc',
+          application: 'settlement',
+          purpose: 'command',
+          record_type: 'rpc',
+          object_id: 'req-3',
+          policy_version: '1',
+          message_id: 'msg-3',
+          not_before_unix: 1700000900,
+          expires_at_unix: 1700000100,
+        }).toCanonicalAad(ctai),
+      Status.POLICY_VIOLATION,
+      'STANDARD_RPC_V1 rejects not_before > expires_at (int64)',
+    );
+    assertCtaiStatus(
+      () =>
+        ExpectedContext.standardRpcV1({
+          tenant: 'acme-rpc',
+          application: 'settlement',
+          purpose: 'command',
+          record_type: 'rpc',
+          object_id: 'req-4',
+          policy_version: '1',
+          message_id: 'msg-4',
+          not_before_unix: '1700000900',
+          expires_at_unix: '1700000100',
+        }).toCanonicalAad(ctai),
+      Status.POLICY_VIOLATION,
+      'STANDARD_RPC_V1 rejects not_before > expires_at (ASCII)',
+    );
+
+    // Missing required key rejected
+    assertCtaiStatus(
+      () =>
+        ctai.encodeCanonicalContext(
+          { tenant: 'acme', application: 'ledger' },
+          { schemaKind: CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1, schemaVersion: 1 },
+        ),
+      Status.POLICY_VIOLATION,
+      'STANDARD_OBJECT_V1 rejects missing required keys',
+    );
+
+    // Duplicate key rejected
+    assertCtaiStatus(
+      () =>
+        ctai.encodeCanonicalContext(
+          [
+            ['k', 'v1'],
+            ['k', 'v2'],
+          ],
+          { schemaKind: CTAI_CTX_SCHEMA_CUSTOM, schemaVersion: 1 },
+        ),
+      Status.POLICY_VIOLATION,
+      'CUSTOM rejects duplicate keys',
+    );
+
+    // Empty value, empty entry list, and schemaVersion 0 rejected
+    assertCtaiStatus(
+      () =>
+        ctai.encodeCanonicalContext(
+          { k: '' },
+          { schemaKind: CTAI_CTX_SCHEMA_CUSTOM, schemaVersion: 1 },
+        ),
+      Status.POLICY_VIOLATION,
+      'CUSTOM rejects empty value',
+    );
+    assertCtaiStatus(
+      () =>
+        ctai.encodeCanonicalContext({}, { schemaKind: CTAI_CTX_SCHEMA_CUSTOM, schemaVersion: 1 }),
+      Status.POLICY_VIOLATION,
+      'CUSTOM rejects empty entries',
+    );
+    assertCtaiStatus(
+      () =>
+        ctai.encodeCanonicalContext(
+          { k: 'v' },
+          { schemaKind: CTAI_CTX_SCHEMA_CUSTOM, schemaVersion: 0 },
+        ),
+      Status.POLICY_VIOLATION,
+      'CUSTOM rejects schemaVersion 0',
+    );
+
+    // CUSTOM schemaVersion >= 1 succeeds
+    const customAad = ExpectedContext.custom({ domain: 'audit', seq: '7' }, 3).toCanonicalAad(ctai);
+    assert.ok(customAad.byteLength > 16);
+  });
+
+  it('enforces M2 authenticated objects, third-party StE receipts, and negative guards across 0x0102 and 0x0201', () => {
+    const matrix = [
+      { suite: Suite.SOVEREIGN_MAX_FRODO, policy: Policy.PRODUCTION_V1_SOVEREIGN, name: '0x0102' },
+      { suite: Suite.INTEROP_XWING, policy: Policy.PRODUCTION_V1_COMPACT, name: '0x0201' },
+    ];
+
+    for (const { suite, policy, name } of matrix) {
+      const recip = ctai.kemKeygen({ suite, epoch: 2 });
+      const sender = ctai.sigKeygen({ suite, epoch: 2 });
+      const otherSender = ctai.sigKeygen({ suite, epoch: 2 });
+      const recipExpanded = ctai.expandKemKey({ seed: recip.seed, suite, epoch: 2 });
+      const senderPrepared = ctai.prepareSigKey({ seed: sender.seed, suite, epoch: 2 });
+
+      try {
+        const ctxAlpha = ExpectedContext.standardObjectV1({
+          tenant: 'tenant-alpha',
+          application: 'billing',
+          purpose: 'invoice',
+          record_type: 'pdf',
+          object_id: `obj-${name}`,
+          policy_version: '2026.1',
+        });
+        const ctxAlphaAad = ctxAlpha.toCanonicalAad(ctai);
+        const ctxBeta = ExpectedContext.standardObjectV1({
+          tenant: 'tenant-beta',
+          application: 'billing',
+          purpose: 'invoice',
+          record_type: 'pdf',
+          object_id: `obj-${name}`,
+          policy_version: '2026.1',
+        });
+        const rawNonCanonical = encoder.encode('raw-non-canonical-aad');
+        const pt = encoder.encode(`m2-authenticated-payload-${name}`);
+
+        // Positional API with ExpectedContext
+        const env = ctai.sealAuthenticatedObjectPrepared(
+          suite,
+          recip.ek,
+          senderPrepared,
+          pt,
+          ctxAlpha,
+          { policy, minEpoch: 2 },
+        );
+
+        // Open with pre-encoded Uint8Array canonical AAD (positional)
+        const opened = ctai.openAuthenticatedObjectExpanded(
+          suite,
+          recipExpanded,
+          sender.vk,
+          env,
+          ctxAlphaAad,
+          { policy, minEpoch: 2 },
+        );
+        assert.deepEqual(opened, pt);
+
+        // Options-object API with receipt extraction
+        const { plaintext, receipt } = ctai.openAuthenticatedObjectExpandedWithReceipt({
+          suite,
+          policy,
+          minEpoch: 2,
+          recipientKey: recipExpanded,
+          expectedSenderVk: sender.vk,
+          envelope: env,
+          expectedContext: ctxAlpha,
+        });
+        assert.deepEqual(plaintext, pt);
+        assert.ok(receipt.byteLength > 0);
+
+        // Third-party receipt verification with ZERO recipient private key
+        ctai.verifySteReceipt(suite, sender.vk, plaintext, ctxAlpha, receipt, {
+          policy,
+          minEpoch: 2,
+        });
+        ctai.verifySteReceipt({
+          suite,
+          policy,
+          minEpoch: 2,
+          senderVk: sender.vk,
+          plaintext,
+          expectedContext: ctxAlphaAad,
+          receipt,
+        });
+
+        // Raw non-canonical AAD rejected on seal, open, openWithReceipt, and verifySteReceipt
+        assertCtaiStatus(
+          () =>
+            ctai.sealAuthenticatedObjectPrepared(
+              suite,
+              recip.ek,
+              senderPrepared,
+              pt,
+              rawNonCanonical,
+              { policy, minEpoch: 2 },
+            ),
+          Status.MALFORMED_HEADER,
+          `${name} seal rejects raw non-canonical AAD`,
+        );
+        assertCtaiStatus(
+          () =>
+            ctai.openAuthenticatedObjectExpanded(
+              suite,
+              recipExpanded,
+              sender.vk,
+              env,
+              rawNonCanonical,
+              { policy, minEpoch: 2 },
+            ),
+          Status.MALFORMED_HEADER,
+          `${name} open rejects raw non-canonical AAD`,
+        );
+        assertCtaiStatus(
+          () =>
+            ctai.verifySteReceipt(suite, sender.vk, plaintext, rawNonCanonical, receipt, {
+              policy,
+              minEpoch: 2,
+            }),
+          Status.MALFORMED_HEADER,
+          `${name} verifySteReceipt rejects raw non-canonical AAD`,
+        );
+
+        // Unsigned downgrade structurally rejected with POLICY_VIOLATION
+        const unsignedEnv = ctai.seal({
+          suite,
+          policy,
+          minEpoch: 2,
+          requireSenderSignature: false,
+          recipientEk: recip.ek,
+          plaintext: pt,
+          aad: ctxAlphaAad,
+        });
+        assertCtaiStatus(
+          () =>
+            ctai.openAuthenticatedObjectExpanded(
+              suite,
+              recipExpanded,
+              sender.vk,
+              unsignedEnv,
+              ctxAlpha,
+              { policy, minEpoch: 2 },
+            ),
+          Status.POLICY_VIOLATION,
+          `${name} openAuthenticatedObjectExpanded rejects unsigned downgrade`,
+        );
+        assertCtaiStatus(
+          () =>
+            ctai.openAuthenticatedObjectExpandedWithReceipt(
+              suite,
+              recipExpanded,
+              sender.vk,
+              unsignedEnv,
+              ctxAlpha,
+              { policy, minEpoch: 2 },
+            ),
+          Status.POLICY_VIOLATION,
+          `${name} openAuthenticatedObjectExpandedWithReceipt rejects unsigned downgrade`,
+        );
+
+        // Tenant swap rejected on open & verifySteReceipt
+        assertCtaiStatus(
+          () =>
+            ctai.openAuthenticatedObjectExpanded(suite, recipExpanded, sender.vk, env, ctxBeta, {
+              policy,
+              minEpoch: 2,
+            }),
+          Status.AUTHENTICATION_FAILED,
+          `${name} open rejects tenant swap`,
+        );
+        assertCtaiStatus(
+          () =>
+            ctai.verifySteReceipt(suite, sender.vk, plaintext, ctxBeta, receipt, {
+              policy,
+              minEpoch: 2,
+            }),
+          Status.AUTHENTICATION_FAILED,
+          `${name} verifySteReceipt rejects tenant swap`,
+        );
+
+        // Tampered receipt, tampered plaintext, and wrong sender VK rejected
+        const tamperedReceipt = receipt.slice();
+        tamperedReceipt[tamperedReceipt.length - 1] ^= 0x01;
+        assertCtaiStatus(
+          () =>
+            ctai.verifySteReceipt(suite, sender.vk, plaintext, ctxAlpha, tamperedReceipt, {
+              policy,
+              minEpoch: 2,
+            }),
+          Status.AUTHENTICATION_FAILED,
+          `${name} verifySteReceipt rejects tampered receipt`,
+        );
+        assertCtaiStatus(
+          () =>
+            ctai.verifySteReceipt(suite, sender.vk, 'tampered-pt', ctxAlpha, receipt, {
+              policy,
+              minEpoch: 2,
+            }),
+          Status.AUTHENTICATION_FAILED,
+          `${name} verifySteReceipt rejects tampered plaintext`,
+        );
+        assertCtaiStatus(
+          () =>
+            ctai.verifySteReceipt(suite, otherSender.vk, plaintext, ctxAlpha, receipt, {
+              policy,
+              minEpoch: 2,
+            }),
+          Status.AUTHENTICATION_FAILED,
+          `${name} verifySteReceipt rejects wrong sender VK`,
+        );
+      } finally {
+        recipExpanded.close();
+        senderPrepared.close();
+        recip.zeroize();
+        sender.zeroize();
+        otherSender.zeroize();
+      }
+    }
+  });
+
+  it('stages 0x04 streams atomically and rejects truncation, tampering, and over-cap buffers across 0x0102 and 0x0201', () => {
+    const matrix = [
+      { suite: Suite.SOVEREIGN_MAX_FRODO, policy: Policy.PRODUCTION_V1_SOVEREIGN, name: '0x0102' },
+      { suite: Suite.INTEROP_XWING, policy: Policy.PRODUCTION_V1_COMPACT, name: '0x0201' },
+    ];
+
+    for (const { suite, policy, name } of matrix) {
+      const recip = ctai.kemKeygen({ suite, epoch: 1 });
+      const ctx = ExpectedContext.standardObjectV1({
+        tenant: 'stream-tenant',
+        application: 'media-vault',
+        purpose: 'upload',
+        record_type: 'blob',
+        object_id: `stream-${name}`,
+        policy_version: '2026.1',
+      });
+      const ctxAad = ctx.toCanonicalAad(ctai);
+
+      const sealer = ctai.createStreamSealer({
+        suite,
+        policy,
+        minEpoch: 1,
+        recipientEk: recip.ek,
+        aad: ctxAad,
+      });
+      const c0 = sealer.sealChunk('alpha|', false);
+      const c1 = sealer.sealChunk('beta|', false);
+      const c2 = sealer.sealChunk('gamma', true);
+      sealer.close();
+
+      try {
+        // Happy path + closing ExpandedKemKey before pushChunk (proving internal Arc retention)
+        const dk1 = ctai.expandKemKey({ seed: recip.seed, suite, epoch: 1 });
+        const atomic = ctai.openAtomicStreamExpanded(suite, dk1, ctx, policy, 0);
+        dk1.close();
+        try {
+          assert.equal(atomic.pushChunk(c0), false);
+          assert.equal(atomic.pushChunk(c1), false);
+          assert.equal(atomic.pushChunk(c2), true);
+          const committed = atomic.finishAndCommit();
+          assert.equal(decoder.decode(committed), 'alpha|beta|gamma');
+          // Double commit rejected
+          assertCtaiStatus(
+            () => atomic.finishAndCommit(),
+            Status.STREAM_STATE_VIOLATION,
+            `${name} atomic double commit rejected`,
+          );
+        } finally {
+          atomic.close();
+          atomic.close();
+        }
+
+        // Truncated stream rejected on finishAndCommit
+        const dk2 = ctai.expandKemKey({ seed: recip.seed, suite, epoch: 1 });
+        try {
+          const trunc = ctai.openAtomicStreamExpanded({
+            suite,
+            policy,
+            minEpoch: 1,
+            recipientKey: dk2,
+            expectedContext: ctx,
+            maxOutputBytes: 4096,
+          });
+          try {
+            assert.equal(trunc.pushChunk(c0), false);
+            assertCtaiStatus(
+              () => trunc.finishAndCommit(),
+              Status.STREAM_STATE_VIOLATION,
+              `${name} truncated atomic stream rejected`,
+            );
+            assertCtaiStatus(
+              () => trunc.pushChunk(c1),
+              Status.STREAM_STATE_VIOLATION,
+              `${name} poisoned atomic stream rejects further pushChunk`,
+            );
+          } finally {
+            trunc.close();
+          }
+
+          // Tampered chunk rejected and poisons opener
+          const badOpener = ctai.openAtomicStreamExpanded(suite, dk2, ctx, policy);
+          try {
+            assert.equal(badOpener.pushChunk(c0), false);
+            const tamperedC1 = c1.slice();
+            tamperedC1[tamperedC1.length - 1] ^= 0x01;
+            assertCtaiStatus(
+              () => badOpener.pushChunk(tamperedC1),
+              Status.AUTHENTICATION_FAILED,
+              `${name} tampered atomic chunk rejected`,
+            );
+            assertCtaiStatus(
+              () => badOpener.finishAndCommit(),
+              Status.STREAM_STATE_VIOLATION,
+              `${name} poisoned atomic stream rejects finishAndCommit`,
+            );
+          } finally {
+            badOpener.close();
+          }
+
+          // Budget cap exceeded & > 256 MiB rejected & raw AAD rejected
+          const tinyCap = ctai.openAtomicStreamExpanded(suite, dk2, ctx, policy, 8);
+          try {
+            assert.equal(tinyCap.pushChunk(c0), false);
+            assertCtaiStatus(
+              () => tinyCap.pushChunk(c1),
+              Status.STREAM_STATE_VIOLATION,
+              `${name} atomic stream over maxOutputBytes rejected`,
+            );
+          } finally {
+            tinyCap.close();
+          }
+
+          assertCtaiStatus(
+            () => ctai.openAtomicStreamExpanded(suite, dk2, ctx, policy, 256 * 1024 * 1024 + 1),
+            Status.INVALID_ARGUMENT,
+            `${name} atomic stream maxOutputBytes > 256 MiB rejected`,
+          );
+          assertCtaiStatus(
+            () => ctai.openAtomicStreamExpanded(suite, dk2, encoder.encode('raw-aad'), policy),
+            Status.MALFORMED_HEADER,
+            `${name} atomic stream rejects raw non-canonical AAD`,
+          );
+        } finally {
+          dk2.close();
+        }
+      } finally {
+        recip.zeroize();
+      }
+    }
+  });
+
+  it('verifies 0x03 Signed envelopes with verifySignedFaultHardened across 0x0102 and 0x0201', () => {
+    const matrix = [
+      { suite: Suite.SOVEREIGN_MAX_FRODO, policy: Policy.PRODUCTION_V1_SOVEREIGN, name: '0x0102' },
+      { suite: Suite.INTEROP_XWING, policy: Policy.PRODUCTION_V1_COMPACT, name: '0x0201' },
+    ];
+
+    for (const { suite, policy, name } of matrix) {
+      const signer = ctai.sigKeygen({ suite, epoch: 3 });
+      const msg = encoder.encode(`fault-hardened-payload-${name}`);
+      const ctx = ExpectedContext.custom({ purpose: 'manifest', suite: name }, 1);
+      const aad = ctx.toCanonicalAad(ctai);
+
+      try {
+        // Attached
+        const attached = ctai.sign({
+          suite,
+          policy,
+          minEpoch: 3,
+          senderSeed: signer.seed,
+          senderEpoch: 3,
+          message: msg,
+          aad,
+          detached: false,
+        });
+        const recoveredPos = ctai.verifySignedFaultHardened(
+          suite,
+          signer.vk,
+          attached,
+          ctx,
+          { policy, minEpoch: 3 },
+        );
+        assert.deepEqual(recoveredPos, msg);
+
+        const recoveredOpt = ctai.verifySignedFaultHardened({
+          suite,
+          policy,
+          minEpoch: 3,
+          senderVk: signer.vk,
+          envelope: attached,
+          aad,
+        });
+        assert.deepEqual(recoveredOpt, msg);
+
+        const tamperedAttached = attached.slice();
+        tamperedAttached[tamperedAttached.length - 1] ^= 0x40;
+        assertCtaiStatus(
+          () =>
+            ctai.verifySignedFaultHardened(suite, signer.vk, tamperedAttached, aad, {
+              policy,
+              minEpoch: 3,
+            }),
+          Status.AUTHENTICATION_FAILED,
+          `${name} fault-hardened attached tamper rejected`,
+        );
+
+        // Detached (non-empty and empty 0-byte payload)
+        const detached = ctai.sign({
+          suite,
+          policy,
+          minEpoch: 3,
+          senderSeed: signer.seed,
+          senderEpoch: 3,
+          message: msg,
+          aad,
+          detached: true,
+        });
+        const detOut = ctai.verifySignedFaultHardened(
+          suite,
+          signer.vk,
+          detached,
+          aad,
+          { policy, minEpoch: 3 },
+          msg,
+        );
+        assert.equal(detOut.byteLength, 0);
+
+        assertCtaiStatus(
+          () =>
+            ctai.verifySignedFaultHardened(
+              suite,
+              signer.vk,
+              detached,
+              aad,
+              { policy, minEpoch: 3 },
+              'tampered-detached',
+            ),
+          Status.AUTHENTICATION_FAILED,
+          `${name} fault-hardened detached tamper rejected`,
+        );
+        assertCtaiStatus(
+          () =>
+            ctai.verifySignedFaultHardened(suite, signer.vk, detached, aad, {
+              policy,
+              minEpoch: 3,
+            }),
+          Status.MALFORMED_HEADER,
+          `${name} fault-hardened detached missing payload rejected`,
+        );
+
+        const emptyDet = ctai.sign({
+          suite,
+          policy,
+          minEpoch: 3,
+          senderSeed: signer.seed,
+          senderEpoch: 3,
+          message: new Uint8Array(0),
+          aad,
+          detached: true,
+        });
+        const emptyOut = ctai.verifySignedFaultHardened(
+          suite,
+          signer.vk,
+          emptyDet,
+          aad,
+          { policy, minEpoch: 3 },
+          new Uint8Array(0),
+        );
+        assert.equal(emptyOut.byteLength, 0);
+      } finally {
+        signer.zeroize();
       }
     }
   });

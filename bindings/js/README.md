@@ -9,8 +9,9 @@ Zero-dependency WebAssembly (`wasm32-unknown-unknown`) ESM + TypeScript bindings
   - Keygen (`kemKeygen`, `sigKeygen`) and cached handles (`expandKemKey`, `prepareSigKey`) across all 8 suites (`0x0101..0x0301`).
   - `0x01 SingleRecip` Sign-then-Encrypt (`seal`, `sealPrepared`, `open`, `openExpanded`).
   - `0x02 MultiRecip` Broadcast (`multiSeal`, `multiSealPrepared`, `multiOpen`, `multiOpenExpanded` in `RoutingHint` & `Anonymous` modes).
-  - `0x03 Signed` Attached & Detached Containers (`sign`, `signPrepared`, `verify`).
-  - `0x04 StreamChunk` Stateful Streaming AEAD (`createStreamSealer`, `createStreamOpener`, `streamOpenerNewExpanded`).
+  - `0x03 Signed` Attached & Detached Containers (`sign`, `signPrepared`, `verify`, `verifySignedFaultHardened`).
+  - `0x04 StreamChunk` Stateful Streaming AEAD (`createStreamSealer`, `createStreamOpener`, `streamOpenerNewExpanded`) and atomic complete-stream staging (`openAtomicStreamExpanded`).
+  - Misuse-resistant application layer: deterministic `CTAI-CTX-v1` canonical context (`ExpectedContext`, `encodeCanonicalContext`), mandatory-signature authenticated objects & third-party verifiable Sign-then-Encrypt non-repudiation receipts (`sealAuthenticatedObjectPrepared`, `openAuthenticatedObjectExpanded`, `openAuthenticatedObjectExpandedWithReceipt`, `verifySteReceipt`).
   - Cleartext header metadata inspection (`inspectHeader`).
 - **CSPRNG & Zeroization**: Host CSPRNG bridge (`env.ctai_get_random`) uses `globalThis.crypto.getRandomValues` chunked at `<= 64 KiB`; every WASM heap allocation containing seeds, plaintexts, or envelopes (as well as temporary UTF-8 string buffers encoded for `plaintext`/`message`) is cryptographically zeroized before deallocation in `finally {}` blocks. Use `kp.zeroize()` or `zeroize(bytes)` to wipe JS-side private seeds and plaintext buffers when finished.
 
@@ -26,6 +27,20 @@ RUSTFLAGS="-C target-feature=+simd128" cargo build --release -p ctai-wasm --targ
 ```
 
 This emits `target/wasm32-unknown-unknown/release/ctai_wasm.wasm`. In a git checkout, calling `initCtai()` with no arguments in Node.js automatically resolves `CTAI_WASM_PATH` if set, or falls back to the workspace release binary at `target/wasm32-unknown-unknown/release/ctai_wasm.wasm`.
+
+### Pre-Sizing WASM Linear Memory for Secret Hygiene
+
+When WebAssembly grows linear memory via `memory.grow()`, the host engine allocates a new backing `ArrayBuffer` and detaches old `TypedArray` / `DataView` views; any previously allocated engine buffer is no longer addressable by WASM zeroization routines until reclaimed by the JS runtime.
+
+For production workloads holding cached keys (`expandKemKey` with `cacheMatrixA: true`), sealing authenticated objects, or staging large streams via `openAtomicStreamExpanded`, pre-size initial linear memory at link time so `memory.grow()` does not trigger during active secret operations:
+
+```sh
+# Pre-size initial linear memory to 16 MiB (or larger when staging multi-MiB atomic streams)
+RUSTFLAGS="-C target-feature=+simd128 -C link-arg=--initial-memory=16777216" \
+  cargo build --release -p ctai-wasm --target wasm32-unknown-unknown
+```
+
+For custom hosts using imported memory (`-C link-arg=--import-memory`), allocate a `WebAssembly.Memory` with sufficient `initial` pages (each page is `64 KiB`, e.g., `initial: 256` for `16 MiB`) up front so the backing `ArrayBuffer` never detaches mid-operation.
 
 ### Standalone npm Install (`ctqc`)
 
@@ -84,6 +99,72 @@ Run the included Node.js quickstart and test suite:
 ```sh
 node bindings/js/examples/quickstart.mjs
 node --test bindings/js/tests/test_ctai.mjs
+```
+
+## Misuse-Resistant Application Layer (`ExpectedContext`, Receipts & Atomic Streams)
+
+Use `ExpectedContext` to bind mandatory application metadata into canonical `CTAI-CTX-v1` associated data (never emitted in cleartext headers), enforce mandatory sender authentication with third-party verifiable Sign-then-Encrypt receipts, verify signatures with double-checked fault hardening, and stage streamed plaintexts atomically until the terminal chunk authenticates:
+
+```js
+import {
+  ExpectedContext,
+  Policy,
+  Suite,
+  initCtai,
+  zeroize,
+} from 'ctqc';
+
+const ctai = await initCtai();
+const bob = ctai.kemKeygen({ suite: Suite.SOVEREIGN_MAX_FRODO, epoch: 1 });
+const alice = ctai.sigKeygen({ suite: Suite.SOVEREIGN_MAX_FRODO, epoch: 1 });
+const bobExpanded = ctai.expandKemKey({ seed: bob.seed, suite: Suite.SOVEREIGN_MAX_FRODO, epoch: 1 });
+const alicePrepared = ctai.prepareSigKey({ seed: alice.seed, suite: Suite.SOVEREIGN_MAX_FRODO, epoch: 1 });
+
+try {
+  const ctx = ExpectedContext.standardObjectV1({
+    tenant: 'acme-corp',
+    application: 'billing-service',
+    purpose: 'invoice-storage',
+    record_type: 'ledger-entry',
+    object_id: 'inv-2026-0001',
+    policy_version: '2026.1',
+  });
+
+  const envelope = ctai.sealAuthenticatedObjectPrepared(
+    Suite.SOVEREIGN_MAX_FRODO,
+    bob.ek,
+    alicePrepared,
+    'Confidential signed invoice',
+    ctx,
+    Policy.PRODUCTION_V1_SOVEREIGN,
+  );
+
+  const { plaintext, receipt } = ctai.openAuthenticatedObjectExpandedWithReceipt(
+    Suite.SOVEREIGN_MAX_FRODO,
+    bobExpanded,
+    alice.vk,
+    envelope,
+    ctx,
+    Policy.PRODUCTION_V1_SOVEREIGN,
+  );
+
+  // Any third-party verifier checks the receipt with ZERO recipient private key:
+  ctai.verifySteReceipt(
+    Suite.SOVEREIGN_MAX_FRODO,
+    alice.vk,
+    plaintext,
+    ctx,
+    receipt,
+    Policy.PRODUCTION_V1_SOVEREIGN,
+  );
+
+  zeroize(plaintext);
+} finally {
+  bobExpanded.close();
+  alicePrepared.close();
+  bob.zeroize();
+  alice.zeroize();
+}
 ```
 
 ## Browser Usage

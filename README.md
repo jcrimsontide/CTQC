@@ -67,6 +67,16 @@ flowchart LR
 4. **Hardened AEAD (`RtC CMT-4`)** — Encrypts with `XChaCha20-SIV` (designed for constant-time software execution — empirically tested via 17-class `dudect`, Gate 3 zero-div, and Docker Valgrind TIMECOP) or `AES-256-GCM-SIV`, binding every ciphertext to one unique key, nonce, header, and message.
 5. **Canonical Wire Envelope (`CTAI-PQ-ENV v1`)** — Strict binary format supporting single-recipient (`0x01`), named or anonymous group broadcast (`0x02`), attached/detached signatures (`0x03`), truncation-proof streams (`0x04`), persistent sessions (`0x05`, v0.3 track), and blinded Merkle batch signatures (`0x07`, v0.3 track) — all with full 5-language SDK parity.
 
+### Misuse-Resistant Application Layer, Split Custody & Fault Defense
+
+Layered strictly **above** the frozen `CTAI-PQ-ENV v1` wire format (zero wire changes to `0x01`–`0x04` and unchanged [`formal/ctai_envelope_v1.pv`](formal/ctai_envelope_v1.pv)):
+
+- **Zero-MPC Split Custody (`SplitKemCustody` / `SplitSigCustody`):** Places independent `ComponentSeed` keys across distinct trust boundaries (e.g., HSM/KMS + enclave) with zero shared root seed, zero interactive rounds, and wire-identical `CTAI-PQ-ENV v1` output.
+- **Signature Fault Defense:** Combines mandatory recomputed-$M'$ verify-after-sign with fixed-hedged-nonce `ML-DSA` dual execution, `PreparedSigningKey` `SHA3-256` DRAM integrity digests, complementary-token `verify_twice_hardened` double verification (exposed across all 5 SDKs), and a latching `FaultCircuitBreaker`.
+- **Canonical Required Context (`CTAI-CTX-v1`) & Mandatory-Sender Objects:** `ExpectedContext` (`STANDARD_OBJECT_V1`, `STANDARD_RPC_V1`, `CUSTOM`) deterministically encodes required application metadata into `ext_aad` (never emitted in cleartext wire headers), paired with distinct Authenticated vs. Anonymous object APIs and third-party verifiable Malone-Lee `SteNonRepudiationReceipt` (`CTAI-RCPT-v1`) proofs requiring no recipient private key.
+- **Lifecycle, Replay & Atomic Streams:** Four-floor `CtqcKeyring` (`min_seal`, `min_open`, `min_sign`, `min_verify`, capability-gated `archive_open_floor`, quarantine/destruction tombstones, zero-leakage telemetry), crash-safe WAL `DurableFileReplayStore` (`TransactionalReplayStore` with authenticate-before-claim and atomic watermark compaction), and linear `VerifiedStreamReceipt` adapters (`AtomicStreamOpener` across all 5 SDKs + crash-safe `AtomicFileSink` in Rust `std`).
+- **5-Language Positive & Negative Conformance Matrix:** Continuously verified across Rust, C99, Python, Node.js WASM, and Java 22–25 FFM in CI (`ci/test_cross_lang_m2_conformance.py`) for both `0x0102` (`production_v1_sovereign`) and `0x0201` (`production_v1_compact`).
+
 ---
 
 ## Operation-Level Security Contract
@@ -287,8 +297,9 @@ Every SDK calls the **same Rust cryptographic core** with **100% byte-for-byte w
 | **Code-Enforced `ctqc.prod.v1` Allowlist** *(`0x0102`/`0x0201` & `0x01`–`0x04` only; rejects `0x05`/`0x07`)* | `MinimumPolicy::production_v1_{sovereign,compact,any}` + `AuditedV1Suite` | `CTAI_POLICY_PRODUCTION_V1_{SOVEREIGN,COMPACT,ANY}` | `Policy.production_v1_{sovereign,compact,any}` | `Policy.PRODUCTION_V1_{SOVEREIGN,COMPACT,ANY}` | `Policy.PRODUCTION_V1_{SOVEREIGN,COMPACT,ANY}` |
 | **`0x01 SingleRecip`** *(Unsigned & Signed `StE`)* | Yes | Yes | Yes | Yes | Yes |
 | **`0x02 MultiRecip`** *(`RoutingHint` & `Anonymous`)* | Yes | Yes | Yes | Yes | Yes |
-| **`0x03 Signed`** *(Attached & Detached)* | Yes | Yes | Yes | Yes | Yes |
-| **`0x04 StreamChunk`** *(`StreamSealer` / `StreamOpener` + `finish()`)* | Yes *(incl. `*_into`)* | Yes *(incl. `*_into`)* | Yes *(incl. `*_into`)* | Yes *(reusable 64 KiB scratch)* | Yes *(incl. `*Into`)* |
+| **`0x03 Signed`** *(Attached & Detached)* | Yes *(+ `verify_signed_envelope_fault_hardened`)* | Yes *(+ `ctai_verify_fault_hardened`)* | Yes *(+ `verify_signed_fault_hardened`)* | Yes *(+ `verifySignedFaultHardened`)* | Yes *(+ `verifySignedFaultHardened`)* |
+| **`0x04 StreamChunk`** *(`StreamSealer` / `StreamOpener` + `AtomicStreamOpener`)* | Yes *(incl. `*_into`, `VerifiedStreamReceipt`, `AtomicFileSink`)* | Yes *(incl. `*_into`, `CtaiAtomicStreamOpener`)* | Yes *(incl. `*_into`, `AtomicStreamOpener`)* | Yes *(64 KiB scratch + `AtomicStreamOpener`)* | Yes *(incl. `*Into`, `AtomicStreamOpener`)* |
+| **Canonical Context & Authenticated Objects** *(`CTAI-CTX-v1`, mandatory `StE`, `CTAI-RCPT-v1` receipts)* | Yes *(+ `CtqcKeyring`, `DurableFileReplayStore`, Zero-MPC Split Custody)* | Yes *(10 M2 C ABI symbols)* | Yes *(`ExpectedContext`, receipts, `AtomicStreamOpener`)* | Yes *(`ExpectedContext`, receipts, `AtomicStreamOpener`)* | Yes *(`ExpectedContext`, receipts, `AtomicStreamOpener`)* |
 | **Cached Key Handles** *(`ExpandedKemKey` w/ Matrix $A$ cache, `PreparedSigKey`)* | Yes | Yes | Yes | Yes | Yes |
 | **Multi-Core Batch APIs** *(`open_batch_expanded`, `verify_batch`)* | Yes | Yes | Yes | No *(single-thread WASM)* | Yes *(defensive Arena snapshot)* |
 | **Cleartext Header Inspection** *(`inspect_header`, incl. `0x05`/`0x07`)* | Yes | Yes | Yes | Yes | Yes |
@@ -425,7 +436,7 @@ ctai_buffer_free(&alice_vk); ctai_buffer_free(&bob_ek);
 
 | Assurance Gate | What Is Verified | Status |
 |---|---|---|
-| **KATs, Tests & Cross-Platform CI** | FIPS 203/204/205, ISO `FrodoKEM-1344`, `X-Wing`, `RFC 10073`, `RFC 9861`, `RFC 10032` KATs; Linux/macOS/Windows CI; bare-metal ARM Cortex-M4F (`no_std + alloc`); SDK test suites (C99 `7/7` demos, Python `35/35`, Node 24 WASM `23/23`, Java 22–25 FFM `24/24`) & 3-way cross-interop across `0x01`, `0x05`, and `0x07` | **PASS** (`7/7` CI jobs) |
+| **KATs, Tests & Cross-Platform CI** | FIPS 203/204/205, ISO `FrodoKEM-1344`, `X-Wing`, `RFC 10073`, `RFC 9861`, `RFC 10032` KATs; Linux/macOS/Windows CI; bare-metal ARM Cortex-M4F (`no_std + alloc`); 5-language SDK test suites, 3-way wire interop (`0x01`, `0x05`, `0x07`), and **5-language M2 positive & negative conformance matrix** (`ci/test_cross_lang_m2_conformance.py`) | **PASS** (`7/7` CI jobs) |
 | **Formal Protocol Proofs (`ProVerif 2.05`)** | Official INRIA ProVerif 2.05 in Docker (`0` warnings/errors): [`ctai_envelope_v1.pv`](formal/ctai_envelope_v1.pv) (`16/16` true) + [`ctai_envelope_v1_sanity.pv`](formal/ctai_envelope_v1_sanity.pv) (`7/7` non-vacuity, `84s`) for `0x01`–`0x04` v0.1; [`ctai_session_v1.pv`](formal/ctai_session_v1.pv) (`20/20` true in `17s` + `9/9` non-vacuity in `5s`) for `0x05 SessionChannel` (`0x0102`). *`0x07` and `0x0112`–`0x0114` remain outside ProVerif scope.* | **PASS** (`16/16 + 7/7` envelope; `20/20 + 9/9` session) |
 | **Secret Division & Pure-Scalar Scan (`Gate 3`)** | Release disassembly across `ctai-verify-harness` (`1,012` symbols), `ctai_ffi.dll` (`980` symbols), and `portable-scalar` + RustCrypto `soft` `ctai-verify-harness --forbid-hw-simd` (`846` symbols) proving `0` secret-path CPU `div` and `0` AES-NI/VAES/PCLMULQDQ/AVX2/NEON crypto ops in pure-scalar builds | **PASS** (`0` owned / `0` unaudited / `0` hw-simd) |
 | **Constant-Time Timing (`Gate 4 — dudect`)** | Pooled 95th-percentile Welch's *t*-test across `17` secret paths (local release run on `942a4f8`; empirical regression test on tested host/builds, not a universal proof across all microarchitectures) | **PASS** (`17/17`, `max \|t\| = 2.240 < 4.5`) |

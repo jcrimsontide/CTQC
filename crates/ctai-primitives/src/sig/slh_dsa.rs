@@ -10,8 +10,9 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+use crate::ct_eq;
 use crate::error::CtaiError;
 use crate::hw_guard::DitGuard;
 use crate::sig::fault_guard::verify_after_sign;
@@ -28,13 +29,21 @@ pub const SLHDSA256F_SIG_BYTES: usize = 49856;
 /// Maximum FIPS 205 context length (`255 B`).
 pub const SLHDSA_MAX_CONTEXT_BYTES: usize = 255;
 
-/// Pre-expanded `SLH-DSA-SHAKE-256s` signing key (`ZeroizeOnDrop`).
+/// Pre-expanded `SLH-DSA-SHAKE-256s` signing key (`ZeroizeOnDrop`) with `SHA3-256` DRAM
+/// integrity verification over the signing seeds and cached top XMSS tree (`SLasH-DSA arXiv:2509.13048`).
 ///
 /// Caches the full top XMSS tree (layer `7`, `16 KiB`, NIST SP 800-230 IPD §3) and `PK.root`
 /// so repeated signings avoid re-computing the top XMSS tree on every call.
 /// Deliberately omits `Clone` and `Debug`.
 pub struct SlhDsaShake256sPreparedKey {
     inner: Box<FastSlhSigningKey>,
+    integrity_digest: [u8; 32],
+}
+
+impl Drop for SlhDsaShake256sPreparedKey {
+    fn drop(&mut self) {
+        self.integrity_digest.zeroize();
+    }
 }
 
 impl ZeroizeOnDrop for SlhDsaShake256sPreparedKey {}
@@ -43,8 +52,11 @@ impl SlhDsaShake256sPreparedKey {
     /// Expands a `96`-byte `SLH-DSA-SHAKE-256s` seed once into a reusable signing key.
     pub fn from_seed(seed: &[u8; SLHDSA256_SEED_BYTES]) -> Self {
         let _dit = DitGuard::enter();
+        let inner = Box::new(FastSlhSigningKey::from_seed(PARAMS_256S, seed));
+        let integrity_digest = inner.compute_integrity_digest();
         Self {
-            inner: Box::new(FastSlhSigningKey::from_seed(PARAMS_256S, seed)),
+            inner,
+            integrity_digest,
         }
     }
 
@@ -54,7 +66,31 @@ impl SlhDsaShake256sPreparedKey {
         self.inner.vk_bytes()
     }
 
-    /// Signs `(message, ctx)` with mandatory verify-after-sign before returning.
+    /// Recomputes a fresh `SHA3-256` integrity digest over the live DRAM seeds and cached top XMSS tree.
+    #[doc(hidden)]
+    pub fn key_integrity_digest(&self) -> [u8; 32] {
+        self.inner.compute_integrity_digest()
+    }
+
+    /// Verifies in constant time that no bit in the signing seeds or cached top XMSS tree has
+    /// flipped in DRAM since [`Self::from_seed`].
+    pub fn verify_key_integrity(&self) -> Result<(), CtaiError> {
+        let live = Zeroizing::new(self.inner.compute_integrity_digest());
+        if ct_eq(&*live, &self.integrity_digest) {
+            Ok(())
+        } else {
+            Err(CtaiError::FaultDetected)
+        }
+    }
+
+    /// Test-only helper simulating a single-bit DRAM / Rowhammer flip inside the cached top XMSS tree.
+    #[cfg(any(test, feature = "deterministic-testing"))]
+    #[doc(hidden)]
+    pub fn flip_cached_tree_bit_for_test(&mut self, node_idx: usize, bit_mask: u8) {
+        self.inner.flip_cache_bit_for_test(node_idx, bit_mask);
+    }
+
+    /// Signs `(message, ctx)` with mandatory DRAM key-integrity check and verify-after-sign.
     pub fn sign_deterministic(
         &self,
         message: &[u8],
@@ -83,18 +119,33 @@ impl SlhDsaShake256sPreparedKey {
         opt_rand: Option<&[u8; 32]>,
     ) -> Result<Vec<u8>, CtaiError> {
         let _dit = DitGuard::enter();
-        self.inner
-            .sign_with_context_unverified(message, ctx, opt_rand)
+        self.verify_key_integrity()?;
+        let mut sig = self
+            .inner
+            .sign_with_context_unverified(message, ctx, opt_rand)?;
+        if let Err(e) = self.verify_key_integrity() {
+            sig.zeroize();
+            return Err(e);
+        }
+        Ok(sig)
     }
 }
 
-/// Pre-expanded `SLH-DSA-SHAKE-256f` signing key (`ZeroizeOnDrop`).
+/// Pre-expanded `SLH-DSA-SHAKE-256f` signing key (`ZeroizeOnDrop`) with `SHA3-256` DRAM
+/// integrity verification over the signing seeds and cached Top-2 XMSS trees (`SLasH-DSA arXiv:2509.13048`).
 ///
 /// Caches the Top-2 XMSS trees (layers `16` and `15`, `17 KiB`, NIST SP 800-230 IPD §3)
 /// and `PK.root` so repeated signings skip both top hypertree layers on every call.
 /// Deliberately omits `Clone` and `Debug`.
 pub struct SlhDsaShake256fPreparedKey {
     inner: Box<FastSlhSigningKey>,
+    integrity_digest: [u8; 32],
+}
+
+impl Drop for SlhDsaShake256fPreparedKey {
+    fn drop(&mut self) {
+        self.integrity_digest.zeroize();
+    }
 }
 
 impl ZeroizeOnDrop for SlhDsaShake256fPreparedKey {}
@@ -103,8 +154,11 @@ impl SlhDsaShake256fPreparedKey {
     /// Expands a `96`-byte `SLH-DSA-SHAKE-256f` seed once into a reusable signing key.
     pub fn from_seed(seed: &[u8; SLHDSA256_SEED_BYTES]) -> Self {
         let _dit = DitGuard::enter();
+        let inner = Box::new(FastSlhSigningKey::from_seed(PARAMS_256F, seed));
+        let integrity_digest = inner.compute_integrity_digest();
         Self {
-            inner: Box::new(FastSlhSigningKey::from_seed(PARAMS_256F, seed)),
+            inner,
+            integrity_digest,
         }
     }
 
@@ -114,7 +168,31 @@ impl SlhDsaShake256fPreparedKey {
         self.inner.vk_bytes()
     }
 
-    /// Signs `(message, ctx)` with mandatory verify-after-sign before returning.
+    /// Recomputes a fresh `SHA3-256` integrity digest over the live DRAM seeds and cached Top-2 XMSS trees.
+    #[doc(hidden)]
+    pub fn key_integrity_digest(&self) -> [u8; 32] {
+        self.inner.compute_integrity_digest()
+    }
+
+    /// Verifies in constant time that no bit in the signing seeds or cached Top-2 XMSS trees has
+    /// flipped in DRAM since [`Self::from_seed`].
+    pub fn verify_key_integrity(&self) -> Result<(), CtaiError> {
+        let live = Zeroizing::new(self.inner.compute_integrity_digest());
+        if ct_eq(&*live, &self.integrity_digest) {
+            Ok(())
+        } else {
+            Err(CtaiError::FaultDetected)
+        }
+    }
+
+    /// Test-only helper simulating a single-bit DRAM / Rowhammer flip inside the cached top XMSS tree.
+    #[cfg(any(test, feature = "deterministic-testing"))]
+    #[doc(hidden)]
+    pub fn flip_cached_tree_bit_for_test(&mut self, node_idx: usize, bit_mask: u8) {
+        self.inner.flip_cache_bit_for_test(node_idx, bit_mask);
+    }
+
+    /// Signs `(message, ctx)` with mandatory DRAM key-integrity check and verify-after-sign.
     pub fn sign_deterministic(
         &self,
         message: &[u8],
@@ -143,8 +221,15 @@ impl SlhDsaShake256fPreparedKey {
         opt_rand: Option<&[u8; 32]>,
     ) -> Result<Vec<u8>, CtaiError> {
         let _dit = DitGuard::enter();
-        self.inner
-            .sign_with_context_unverified(message, ctx, opt_rand)
+        self.verify_key_integrity()?;
+        let mut sig = self
+            .inner
+            .sign_with_context_unverified(message, ctx, opt_rand)?;
+        if let Err(e) = self.verify_key_integrity() {
+            sig.zeroize();
+            return Err(e);
+        }
+        Ok(sig)
     }
 }
 
@@ -237,5 +322,24 @@ impl SlhDsaShake256fSig {
         sig_bytes: &[u8],
     ) -> Result<(), CtaiError> {
         verify_fast(PARAMS_256F, vk_bytes, message, ctx, sig_bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slh_dsa_prepared_key_catches_single_bit_flip_in_cached_top_xmss_tree() {
+        let seed = [0x5Au8; SLHDSA256_SEED_BYTES];
+        let mut prep_f = SlhDsaShake256fPreparedKey::from_seed(&seed);
+        assert_eq!(prep_f.verify_key_integrity(), Ok(()));
+
+        prep_f.flip_cached_tree_bit_for_test(3, 0x04);
+        assert_eq!(prep_f.verify_key_integrity(), Err(CtaiError::FaultDetected));
+        assert_eq!(
+            prep_f.sign_deterministic(b"msg", b"ctx", Some(&[0x11u8; 32])),
+            Err(CtaiError::FaultDetected)
+        );
     }
 }

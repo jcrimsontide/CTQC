@@ -10,6 +10,7 @@ extern crate std;
 pub mod kem_combiner;
 pub mod rfc10073;
 pub mod sig_combiner;
+pub mod split_custody;
 pub mod xwing;
 
 pub use kem_combiner::{
@@ -21,6 +22,12 @@ pub use kem_combiner::{
 pub use rfc10073::{Rfc10073MlDsa65Ed25519, Rfc10073PreparedKey};
 pub use sig_combiner::{
     CompositeSigSuite, PreparedSigningKey, SigDomain, parse_verifying_key, sig_keygen_from_seed,
-    sign_message, sign_message_prepared, verify_message,
+    sign_message, sign_message_fault_hardened, sign_message_prepared,
+    sign_message_prepared_fault_hardened, verify_message, verify_message_fault_hardened,
+};
+pub use split_custody::{
+    ComponentSeed, IndependentComponentKeygen, LocalSplitKemCustody, LocalSplitSigCustody,
+    SplitKemCustody, SplitSigCustody, decapsulate_split_custody, sign_split_custody,
+    sign_split_custody_fault_hardened,
 };
 pub use xwing::{XWingExpandedKey, XWingKem};

@@ -320,8 +320,97 @@ impl<S: EnvelopeSuite> OpenerKey<'_, S> {
     }
 }
 
+/// Linear proof token minted exclusively by [`StreamOpener::finish_with_receipt`] after
+/// authenticating the terminal `is_final == 1` chunk of a `0x04 = StreamChunk` stream.
+///
+/// Deliberately omits `Clone` and `Copy` and has a crate-private constructor so callers cannot
+/// forge completion receipts or reuse a consumed receipt across distinct staged sinks.
+#[must_use = "VerifiedStreamReceipt proves complete stream authentication and should be consumed by StagedSink::commit"]
+pub struct VerifiedStreamReceipt {
+    stream_id: [u8; STREAM_ID_BYTES],
+    suite_id: SuiteId,
+    key_epoch: u32,
+    total_chunks: u64,
+    total_bytes: u64,
+    consumed: bool,
+}
+
+impl core::fmt::Debug for VerifiedStreamReceipt {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("VerifiedStreamReceipt")
+            .field("stream_id", &self.stream_id)
+            .field("suite_id", &self.suite_id)
+            .field("key_epoch", &self.key_epoch)
+            .field("total_chunks", &self.total_chunks)
+            .field("total_bytes", &self.total_bytes)
+            .finish()
+    }
+}
+
+impl PartialEq for VerifiedStreamReceipt {
+    fn eq(&self, other: &Self) -> bool {
+        self.stream_id == other.stream_id
+            && self.suite_id == other.suite_id
+            && self.key_epoch == other.key_epoch
+            && self.total_chunks == other.total_chunks
+            && self.total_bytes == other.total_bytes
+    }
+}
+
+impl Eq for VerifiedStreamReceipt {}
+
+impl VerifiedStreamReceipt {
+    /// Returns the 16-byte authenticated stream identifier.
+    #[inline]
+    pub const fn stream_id(&self) -> &[u8; STREAM_ID_BYTES] {
+        &self.stream_id
+    }
+
+    /// Returns the authenticated cryptographic suite identifier.
+    #[inline]
+    pub const fn suite_id(&self) -> SuiteId {
+        self.suite_id
+    }
+
+    /// Returns the authenticated key rotation epoch bound to this stream.
+    #[inline]
+    pub const fn key_epoch(&self) -> u32 {
+        self.key_epoch
+    }
+
+    /// Returns the exact count of authenticated chunks processed (including the terminal chunk).
+    #[inline]
+    pub const fn total_chunks(&self) -> u64 {
+        self.total_chunks
+    }
+
+    /// Returns the exact count of authenticated plaintext bytes processed across the entire stream.
+    #[inline]
+    pub const fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    #[inline]
+    pub(crate) const fn is_consumed(&self) -> bool {
+        self.consumed
+    }
+
+    #[inline]
+    pub(crate) const fn duplicate_as_consumed_audit(&self) -> Self {
+        Self {
+            stream_id: self.stream_id,
+            suite_id: self.suite_id,
+            key_epoch: self.key_epoch,
+            total_chunks: self.total_chunks,
+            total_bytes: self.total_bytes,
+            consumed: true,
+        }
+    }
+}
+
 /// Non-`Clone` stateful stream opener enforcing monotonic `chunk_seq`, `stream_id` consistency,
 /// aggregate byte caps, rejection of post-final chunks, and mandatory `finish()` confirmation.
+#[must_use = "StreamOpener must be finalized via finish() or finish_with_receipt() to detect truncation"]
 pub struct StreamOpener<'a, S: EnvelopeSuite> {
     key: OpenerKey<'a, S>,
     expected_aad: Vec<u8>,
@@ -330,6 +419,7 @@ pub struct StreamOpener<'a, S: EnvelopeSuite> {
     cnsa_base_iv: Option<[u8; 12]>,
     stream_id: Option<[u8; STREAM_ID_BYTES]>,
     expected_seq: u64,
+    chunks_opened: u64,
     exhausted: bool,
     bytes_opened: u64,
     finalized: bool,
@@ -362,6 +452,7 @@ impl<'a, S: EnvelopeSuite> StreamOpener<'a, S> {
             cnsa_base_iv: None,
             stream_id: None,
             expected_seq: 0,
+            chunks_opened: 0,
             exhausted: false,
             bytes_opened: 0,
             finalized: false,
@@ -387,6 +478,7 @@ impl<'a, S: EnvelopeSuite> StreamOpener<'a, S> {
             cnsa_base_iv: None,
             stream_id: None,
             expected_seq: 0,
+            chunks_opened: 0,
             exhausted: false,
             bytes_opened: 0,
             finalized: false,
@@ -620,6 +712,7 @@ impl<'a, S: EnvelopeSuite> StreamOpener<'a, S> {
             Some(next) => self.expected_seq = next,
             None => self.exhausted = true,
         }
+        self.chunks_opened = self.chunks_opened.saturating_add(1);
         self.bytes_opened = next_bytes;
         self.finalized = is_final;
         Ok(ct_len)
@@ -639,10 +732,25 @@ impl<'a, S: EnvelopeSuite> StreamOpener<'a, S> {
     ///
     /// Rejects silent transport-close truncation with [`CtaiError::StreamStateViolation`].
     pub fn finish(self) -> Result<(), CtaiError> {
-        if self.finalized {
-            Ok(())
-        } else {
-            Err(CtaiError::StreamStateViolation)
+        self.finish_with_receipt().map(|_| ())
+    }
+
+    /// Consumes the opener, verifies the terminal `is_final == 1` chunk was authenticated,
+    /// and mints a linear [`VerifiedStreamReceipt`] proving end-to-end stream completion.
+    ///
+    /// Rejects silent transport-close truncation with [`CtaiError::StreamStateViolation`].
+    pub fn finish_with_receipt(self) -> Result<VerifiedStreamReceipt, CtaiError> {
+        if !self.finalized {
+            return Err(CtaiError::StreamStateViolation);
         }
+        let stream_id = self.stream_id.ok_or(CtaiError::StreamStateViolation)?;
+        Ok(VerifiedStreamReceipt {
+            stream_id,
+            suite_id: S::ID,
+            key_epoch: self.key.key_epoch(),
+            total_chunks: self.chunks_opened,
+            total_bytes: self.bytes_opened,
+            consumed: false,
+        })
     }
 }

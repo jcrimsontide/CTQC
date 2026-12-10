@@ -80,6 +80,14 @@ pub const CTAI_SESSION_KEY_PHASE_MAX: u64 = 1_048_576;
 pub const CTAI_MAX_MERKLE_BATCH_LEAVES: usize = 65_536;
 /// Maximum aggregate leaf byte length across a single `0x07 = MerkleBatchSigned` batch (`256 MiB`).
 pub const CTAI_MAX_MERKLE_AGGREGATE_BYTES: usize = 256 * 1024 * 1024;
+/// Custom `CTAI-CTX-v1` context schema kind (requires `schema_version >= 1`).
+pub const CTAI_CTX_SCHEMA_CUSTOM: u16 = 0;
+/// Standard enterprise object-storage `CTAI-CTX-v1` context schema (`schema_version == 1`).
+pub const CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1: u16 = 1;
+/// Standard enterprise RPC `CTAI-CTX-v1` context schema (`schema_version == 1`, mandatory expiry).
+pub const CTAI_CTX_SCHEMA_STANDARD_RPC_V1: u16 = 2;
+/// Default memory staging cap for `CtaiAtomicStreamOpener` (`64 MiB`).
+pub const CTAI_DEFAULT_ATOMIC_STREAM_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 /// Operation succeeded.
 pub const CTAI_OK: i32 = 0;
@@ -158,6 +166,21 @@ pub struct CtaiByteSlice {
     pub ptr: *const u8,
     /// Byte length of the slice.
     pub len: usize,
+}
+
+/// Non-owning read-only `CTAI-CTX-v1` context key/value entry passed into
+/// `ctai_context_encode_canonical`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CtaiContextEntry {
+    /// UTF-8 key bytes (must be non-null and non-empty).
+    pub key: *const u8,
+    /// Byte length of `key`.
+    pub key_len: usize,
+    /// Opaque value bytes (must be non-null and non-empty).
+    pub val: *const u8,
+    /// Byte length of `val`.
+    pub val_len: usize,
 }
 
 /// Symmetric minimum security policy enforced on both seal and open.
@@ -266,6 +289,13 @@ pub struct CtaiMerkleBatch {
 /// Opaque authenticated `0x07 = MerkleBatchSigned` Merkle root handle.
 #[repr(C)]
 pub struct CtaiMerkleVerifiedRoot {
+    _private: [u8; 0],
+    _pinned: PhantomData<(*mut u8, PhantomPinned)>,
+}
+
+/// Opaque atomic complete-stream opener handle (`0x04 StreamChunk`, zeroized on free).
+#[repr(C)]
+pub struct CtaiAtomicStreamOpener {
     _private: [u8; 0],
     _pinned: PhantomData<(*mut u8, PhantomPinned)>,
 }

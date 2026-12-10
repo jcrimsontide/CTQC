@@ -66,6 +66,10 @@ CTAI_SESSION_KEY_PHASE_MIN: int = 64
 CTAI_SESSION_KEY_PHASE_MAX: int = 1_048_576
 CTAI_MAX_MERKLE_BATCH_LEAVES: int = 65_536
 CTAI_MAX_MERKLE_AGGREGATE_BYTES: int = 256 * 1024 * 1024
+CTAI_CTX_SCHEMA_CUSTOM: int = 0
+CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1: int = 1
+CTAI_CTX_SCHEMA_STANDARD_RPC_V1: int = 2
+CTAI_DEFAULT_ATOMIC_STREAM_MAX_BYTES: int = 64 * 1024 * 1024
 
 # ---------------------------------------------------------------------------
 # Status Codes (1-to-1 with bindings/c/ctai.h and Rust CtaiError)
@@ -106,6 +110,17 @@ class CtaiByteSlice(ctypes.Structure):
     _fields_ = [
         ("ptr", ctypes.POINTER(ctypes.c_uint8)),
         ("len", ctypes.c_size_t),
+    ]
+
+
+class CtaiContextEntry(ctypes.Structure):
+    """Non-owning read-only ``CTAI-CTX-v1`` context key/value entry."""
+
+    _fields_ = [
+        ("key", ctypes.POINTER(ctypes.c_uint8)),
+        ("key_len", ctypes.c_size_t),
+        ("val", ctypes.POINTER(ctypes.c_uint8)),
+        ("val_len", ctypes.c_size_t),
     ]
 
 
@@ -167,6 +182,10 @@ class CtaiMerkleBatchHandle(ctypes.Structure):
 
 class CtaiMerkleVerifiedRootHandle(ctypes.Structure):
     """Opaque handle type for ``CtaiMerkleVerifiedRoot``."""
+
+
+class CtaiAtomicStreamOpenerHandle(ctypes.Structure):
+    """Opaque handle type for ``CtaiAtomicStreamOpener``."""
 
 
 # Non-null 1-byte sentinel used solely with ``len == 0`` for ``*_opt`` and required-key
@@ -282,6 +301,7 @@ def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
     i32_ptr = ctypes.POINTER(ctypes.c_int32)
     buf_ptr = ctypes.POINTER(CtaiBuffer)
     slice_ptr = ctypes.POINTER(CtaiByteSlice)
+    ctx_entry_ptr = ctypes.POINTER(CtaiContextEntry)
     policy_ptr = ctypes.POINTER(CtaiPolicy)
     header_ptr = ctypes.POINTER(CtaiHeaderInfo)
     sealer_ptr = ctypes.POINTER(CtaiStreamSealerHandle)
@@ -302,6 +322,8 @@ def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
     merkle_batch_ptr_ptr = ctypes.POINTER(merkle_batch_ptr)
     merkle_verified_root_ptr = ctypes.POINTER(CtaiMerkleVerifiedRootHandle)
     merkle_verified_root_ptr_ptr = ctypes.POINTER(merkle_verified_root_ptr)
+    atomic_opener_ptr = ctypes.POINTER(CtaiAtomicStreamOpenerHandle)
+    atomic_opener_ptr_ptr = ctypes.POINTER(atomic_opener_ptr)
 
     # Metadata & Memory Lifecycle
     lib.ctai_version.argtypes = []
@@ -784,6 +806,117 @@ def _configure_signatures(lib: ctypes.CDLL) -> ctypes.CDLL:
 
     lib.ctai_merkle_verified_root_free.argtypes = [merkle_verified_root_ptr]
     lib.ctai_merkle_verified_root_free.restype = None
+
+    # Misuse-Resistant Application Layer (CTAI-CTX-v1, Authenticated Objects,
+    # Non-Repudiation Receipts, Atomic Streaming, Fault-Hardened Verification)
+    lib.ctai_context_encode_canonical.argtypes = [
+        ctypes.c_uint16,
+        ctypes.c_uint16,
+        ctx_entry_ptr,
+        ctypes.c_size_t,
+        buf_ptr,
+    ]
+    lib.ctai_context_encode_canonical.restype = ctypes.c_int32
+
+    lib.ctai_seal_authenticated_object_prepared.argtypes = [
+        ctypes.c_uint16,
+        policy_ptr,
+        u8_ptr,
+        ctypes.c_size_t,
+        prepared_sig_ptr,
+        u8_ptr,
+        ctypes.c_size_t,
+        u8_ptr,
+        ctypes.c_size_t,
+        buf_ptr,
+    ]
+    lib.ctai_seal_authenticated_object_prepared.restype = ctypes.c_int32
+
+    lib.ctai_open_authenticated_object_expanded.argtypes = [
+        ctypes.c_uint16,
+        policy_ptr,
+        expanded_kem_ptr,
+        u8_ptr,
+        ctypes.c_size_t,
+        u8_ptr,
+        ctypes.c_size_t,
+        u8_ptr,
+        ctypes.c_size_t,
+        buf_ptr,
+    ]
+    lib.ctai_open_authenticated_object_expanded.restype = ctypes.c_int32
+
+    lib.ctai_open_authenticated_object_expanded_with_receipt.argtypes = [
+        ctypes.c_uint16,
+        policy_ptr,
+        expanded_kem_ptr,
+        u8_ptr,
+        ctypes.c_size_t,
+        u8_ptr,
+        ctypes.c_size_t,
+        u8_ptr,
+        ctypes.c_size_t,
+        buf_ptr,
+        buf_ptr,
+    ]
+    lib.ctai_open_authenticated_object_expanded_with_receipt.restype = ctypes.c_int32
+
+    lib.ctai_verify_ste_receipt.argtypes = [
+        ctypes.c_uint16,
+        policy_ptr,
+        u8_ptr,
+        ctypes.c_size_t,
+        u8_ptr,
+        ctypes.c_size_t,
+        u8_ptr,
+        ctypes.c_size_t,
+        u8_ptr,
+        ctypes.c_size_t,
+    ]
+    lib.ctai_verify_ste_receipt.restype = ctypes.c_int32
+
+    lib.ctai_atomic_stream_opener_new_expanded.argtypes = [
+        ctypes.c_uint16,
+        policy_ptr,
+        expanded_kem_ptr,
+        u8_ptr,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        atomic_opener_ptr_ptr,
+    ]
+    lib.ctai_atomic_stream_opener_new_expanded.restype = ctypes.c_int32
+
+    lib.ctai_atomic_stream_push_chunk.argtypes = [
+        atomic_opener_ptr,
+        u8_ptr,
+        ctypes.c_size_t,
+        u8_ptr,
+    ]
+    lib.ctai_atomic_stream_push_chunk.restype = ctypes.c_int32
+
+    lib.ctai_atomic_stream_finish_and_commit.argtypes = [
+        atomic_opener_ptr,
+        buf_ptr,
+    ]
+    lib.ctai_atomic_stream_finish_and_commit.restype = ctypes.c_int32
+
+    lib.ctai_atomic_stream_opener_free.argtypes = [atomic_opener_ptr]
+    lib.ctai_atomic_stream_opener_free.restype = None
+
+    lib.ctai_verify_fault_hardened.argtypes = [
+        ctypes.c_uint16,
+        policy_ptr,
+        u8_ptr,
+        ctypes.c_size_t,
+        u8_ptr,
+        ctypes.c_size_t,
+        u8_ptr,
+        ctypes.c_size_t,
+        u8_ptr,
+        ctypes.c_size_t,
+        buf_ptr,
+    ]
+    lib.ctai_verify_fault_hardened.restype = ctypes.c_int32
 
     return lib
 
