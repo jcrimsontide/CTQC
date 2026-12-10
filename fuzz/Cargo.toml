@@ -17,6 +17,7 @@ path = "src/lib.rs"
 arbitrary = { version = "1", features = ["derive"] }
 libfuzzer-sys = "0.4"
 ctai-primitives = { path = "../crates/ctai-primitives" }
+ctai-aead = { path = "../crates/ctai-aead" }
 ctai-combiners = { path = "../crates/ctai-combiners" }
 ctai-envelope = { path = "../crates/ctai-envelope" }
 

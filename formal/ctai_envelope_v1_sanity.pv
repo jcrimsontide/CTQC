@@ -1,5 +1,5 @@
 (* ========================================================================== *)
-(* CTAI-PostQuantum v0.1.1 Non-Vacuity Reachability Sanity Model (ProVerif)   *)
+(* CTQC v0.1.1 Non-Vacuity Reachability Sanity Model (ProVerif)               *)
 (*                                                                            *)
 (* Companion reachability witness for formal/ctai_envelope_v1.pv.             *)
 (* Keeps the exact same types, cryptographic equations, events, and honest    *)

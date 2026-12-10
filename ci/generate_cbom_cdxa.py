@@ -82,13 +82,17 @@ def _parse_yaml_scalar(raw: str, lineno: int) -> Any:
         if len(text) < 2 or not text.endswith("'"):
             raise ValueError(f"Unterminated single-quoted YAML scalar at line {lineno}")
         return text[1:-1].replace("''", "'")
+    # Strict YAML 1.2 JSON/core scalar rules: only lowercase true/false/null/~ and
+    # canonical base-10 integers without leading zeros. Unquoted strings with leading
+    # zeros (e.g. `0102`), hex (`0x0102`), capitalized `True`/`False`, or dotted
+    # version/float-like tokens (`1.10`) remain strings without implicit coercion.
     if text == "true":
         return True
     if text == "false":
         return False
     if text in ("null", "~"):
         return None
-    if re.fullmatch(r"-?[0-9]+", text):
+    if re.fullmatch(r"0|-?[1-9][0-9]*", text):
         return int(text)
     if text.startswith("[") and text.endswith("]"):
         try:
@@ -169,16 +173,35 @@ def _strip_yaml_comment(line: str) -> str:
 
 
 def parse_yaml_subset(text: str) -> Any:
-    """Parse canonical 2-space indented YAML 1.2 block documents using stdlib only."""
+    """Parse canonical 2-space indented single-document YAML 1.2 block documents using stdlib only."""
     tokens: List[Tuple[int, int, str]] = []
+    seen_doc_start = False
+    seen_doc_end = False
     for lineno, raw_line in enumerate(text.splitlines(), start=1):
         if "\t" in raw_line[: len(raw_line) - len(raw_line.lstrip(" \t"))]:
             raise ValueError(f"Tab indentation is forbidden in YAML at line {lineno}")
         stripped = _strip_yaml_comment(raw_line)
-        if not stripped.strip():
+        content_trim = stripped.strip()
+        if not content_trim:
             continue
-        if stripped.strip() in ("---", "..."):
+        if content_trim == "---":
+            if tokens or seen_doc_start or seen_doc_end:
+                raise ValueError(
+                    f"Multi-document YAML separator '---' is forbidden at line {lineno}"
+                )
+            seen_doc_start = True
             continue
+        if content_trim == "...":
+            if seen_doc_end:
+                raise ValueError(
+                    f"Duplicate YAML document end marker '...' at line {lineno}"
+                )
+            seen_doc_end = True
+            continue
+        if seen_doc_end:
+            raise ValueError(
+                f"Unexpected YAML content after document end marker '...' at line {lineno}"
+            )
         indent = len(stripped) - len(stripped.lstrip(" "))
         tokens.append((lineno, indent, stripped.lstrip(" ")))
 
@@ -306,68 +329,304 @@ def parse_yaml_subset(text: str) -> Any:
 # ---------------------------------------------------------------------------
 
 
-def load_toml_compat(path: Path) -> Dict[str, Any]:
-    if tomllib is not None:
-        with path.open("rb") as fh:
-            return tomllib.load(fh)
-    # Minimal stdlib fallback for Cargo.toml / Cargo.lock on Python 3.9 / 3.10.
-    text = path.read_text(encoding="utf-8")
+def _strip_toml_comment(line: str) -> str:
+    in_double = False
+    in_single = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if in_double:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            continue
+        if ch == '"':
+            in_double = True
+        elif ch == "'":
+            in_single = True
+        elif ch == "#":
+            return line[:idx].rstrip()
+    return line.rstrip()
+
+
+def _split_toml_key_path(raw_key: str, lineno: int) -> List[str]:
+    """Split a dotted TOML key/header path respecting basic and literal quoted segments."""
+    parts: List[str] = []
+    i = 0
+    n = len(raw_key)
+    while i < n:
+        while i < n and raw_key[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        ch = raw_key[i]
+        if ch == '"':
+            j = i + 1
+            esc = False
+            while j < n:
+                c = raw_key[j]
+                if esc:
+                    esc = False
+                elif c == "\\":
+                    esc = True
+                elif c == '"':
+                    break
+                j += 1
+            if j >= n or raw_key[j] != '"':
+                raise ValueError(f"Unterminated double-quoted TOML key at line {lineno}")
+            parts.append(json.loads(raw_key[i : j + 1]))
+            i = j + 1
+        elif ch == "'":
+            j = raw_key.find("'", i + 1)
+            if j == -1:
+                raise ValueError(f"Unterminated single-quoted TOML key at line {lineno}")
+            parts.append(raw_key[i + 1 : j])
+            i = j + 1
+        else:
+            j = i
+            while j < n and raw_key[j] != ".":
+                j += 1
+            seg = raw_key[i:j].strip()
+            if not seg:
+                raise ValueError(f"Empty TOML key segment in {raw_key!r} at line {lineno}")
+            parts.append(seg)
+            i = j
+        while i < n and raw_key[i].isspace():
+            i += 1
+        if i < n:
+            if raw_key[i] != ".":
+                raise ValueError(f"Expected '.' in TOML key path {raw_key!r} at line {lineno}")
+            i += 1
+    if not parts:
+        raise ValueError(f"Empty TOML key path at line {lineno}")
+    return parts
+
+
+def _split_toml_top_level(expr: str, sep: str, lineno: int) -> List[str]:
+    """Split a TOML array/inline-table body on `sep` at nesting depth 0."""
+    items: List[str] = []
+    buf: List[str] = []
+    in_double = False
+    in_single = False
+    escaped = False
+    depth = 0
+    for ch in expr:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if in_double:
+            buf.append(ch)
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+            continue
+        if in_single:
+            buf.append(ch)
+            if ch == "'":
+                in_single = False
+            continue
+        if ch == '"':
+            in_double = True
+            buf.append(ch)
+        elif ch == "'":
+            in_single = True
+            buf.append(ch)
+        elif ch in ("[", "{"):
+            depth += 1
+            buf.append(ch)
+        elif ch in ("]", "}"):
+            depth -= 1
+            if depth < 0:
+                raise ValueError(f"Unbalanced closing bracket in TOML at line {lineno}")
+            buf.append(ch)
+        elif ch == sep and depth == 0:
+            items.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    if in_double or in_single or depth != 0:
+        raise ValueError(f"Unterminated string or bracket in TOML expression at line {lineno}")
+    items.append("".join(buf))
+    return items
+
+
+def _find_toml_eq(expr: str, lineno: int) -> int:
+    in_double = False
+    in_single = False
+    escaped = False
+    for idx, ch in enumerate(expr):
+        if escaped:
+            escaped = False
+            continue
+        if in_double:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            continue
+        if ch == '"':
+            in_double = True
+        elif ch == "'":
+            in_single = True
+        elif ch == "=":
+            return idx
+    raise ValueError(f"Expected '=' in TOML assignment at line {lineno}: {expr!r}")
+
+
+def _parse_toml_value(raw_val: str, lineno: int) -> Any:
+    val = raw_val.strip()
+    if not val:
+        raise ValueError(f"Empty TOML value at line {lineno}")
+    if val.startswith('"') and val.endswith('"') and len(val) >= 2:
+        return json.loads(val)
+    if val.startswith("'") and val.endswith("'") and len(val) >= 2:
+        return val[1:-1]
+    if val == "true":
+        return True
+    if val == "false":
+        return False
+    if val.startswith("[") and val.endswith("]"):
+        inner = val[1:-1].strip()
+        if not inner:
+            return []
+        result: List[Any] = []
+        for elem in _split_toml_top_level(inner, ",", lineno):
+            elem_s = elem.strip()
+            if not elem_s:
+                continue
+            result.append(_parse_toml_value(elem_s, lineno))
+        return result
+    if val.startswith("{") and val.endswith("}"):
+        inner = val[1:-1].strip()
+        table: Dict[str, Any] = {}
+        if not inner:
+            return table
+        for entry in _split_toml_top_level(inner, ",", lineno):
+            entry_s = entry.strip()
+            if not entry_s:
+                continue
+            eq_idx = _find_toml_eq(entry_s, lineno)
+            key_parts = _split_toml_key_path(entry_s[:eq_idx], lineno)
+            parsed_val = _parse_toml_value(entry_s[eq_idx + 1 :], lineno)
+            target = table
+            for part in key_parts[:-1]:
+                target = target.setdefault(part, {})
+            target[key_parts[-1]] = parsed_val
+        return table
+    if re.fullmatch(r"[+-]?(?:0|[1-9](?:_?[0-9])*)", val):
+        return int(val.replace("_", ""))
+    if re.fullmatch(r"[+-]?(?:0|[1-9](?:_?[0-9])*)\.[0-9](?:_?[0-9])*(?:[eE][+-]?[0-9]+)?", val):
+        return float(val.replace("_", ""))
+    raise ValueError(f"Unsupported TOML value at line {lineno}: {val!r}")
+
+
+def _toml_bracket_balance(text: str) -> int:
+    in_double = False
+    in_single = False
+    escaped = False
+    depth = 0
+    for ch in text:
+        if escaped:
+            escaped = False
+            continue
+        if in_double:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            continue
+        if ch == '"':
+            in_double = True
+        elif ch == "'":
+            in_single = True
+        elif ch in ("[", "{"):
+            depth += 1
+        elif ch in ("]", "}"):
+            depth -= 1
+    return depth
+
+
+def _parse_toml_fallback(text: str) -> Dict[str, Any]:
+    """Stdlib TOML parser fallback for Cargo.toml / Cargo.lock on Python 3.9 / 3.10."""
     root: Dict[str, Any] = {}
     current: Dict[str, Any] = root
-    in_array_key: Optional[str] = None
-    array_buf: List[str] = []
-
-    def assign_section(header: str) -> Dict[str, Any]:
-        target = root
-        for part in header.split("."):
-            target = target.setdefault(part.strip(), {})
-        return target
-
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if in_array_key is not None:
-            if line.startswith("]"):
-                current[in_array_key] = array_buf
-                in_array_key = None
-                array_buf = []
-                continue
-            item = line.rstrip(",").strip()
-            if item.startswith('"') and item.endswith('"'):
-                array_buf.append(json.loads(item))
+    lines = text.splitlines()
+    idx = 0
+    while idx < len(lines):
+        lineno = idx + 1
+        line = _strip_toml_comment(lines[idx]).strip()
+        idx += 1
+        if not line:
             continue
         if line.startswith("[[") and line.endswith("]]"):
-            sec_name = line[2:-2].strip()
-            lst = root.setdefault(sec_name, [])
+            path_parts = _split_toml_key_path(line[2:-2].strip(), lineno)
+            target = root
+            for part in path_parts[:-1]:
+                nxt = target.setdefault(part, {})
+                if isinstance(nxt, list):
+                    nxt = nxt[-1]
+                target = nxt
+            lst = target.setdefault(path_parts[-1], [])
+            if not isinstance(lst, list):
+                raise ValueError(f"Expected array-of-tables for {line!r} at line {lineno}")
             entry: Dict[str, Any] = {}
             lst.append(entry)
             current = entry
             continue
         if line.startswith("[") and line.endswith("]"):
-            current = assign_section(line[1:-1].strip())
+            path_parts = _split_toml_key_path(line[1:-1].strip(), lineno)
+            target = root
+            for part in path_parts:
+                nxt = target.setdefault(part, {})
+                if isinstance(nxt, list):
+                    nxt = nxt[-1]
+                target = nxt
+            current = target
             continue
-        if "=" in line:
-            k, v = line.split("=", 1)
-            k = k.strip().strip('"')
-            v = v.strip()
-            if v == "[":
-                in_array_key = k
-                array_buf = []
-            elif v.startswith('"') and v.endswith('"'):
-                current[k] = json.loads(v)
-            elif re.fullmatch(r"[0-9]+", v):
-                current[k] = int(v)
-            elif v in ("true", "false"):
-                current[k] = v == "true"
-            elif v.startswith("[") and v.endswith("]"):
-                try:
-                    current[k] = json.loads(v)
-                except json.JSONDecodeError:
-                    current[k] = v
-            else:
-                current[k] = v
+
+        eq_idx = _find_toml_eq(line, lineno)
+        key_parts = _split_toml_key_path(line[:eq_idx], lineno)
+        val_buf = line[eq_idx + 1 :].strip()
+        balance = _toml_bracket_balance(val_buf)
+        while balance > 0:
+            if idx >= len(lines):
+                raise ValueError(f"Unterminated multiline TOML value starting at line {lineno}")
+            cont = _strip_toml_comment(lines[idx]).strip()
+            idx += 1
+            if not cont:
+                continue
+            val_buf = f"{val_buf} {cont}"
+            balance = _toml_bracket_balance(val_buf)
+        parsed_val = _parse_toml_value(val_buf, lineno)
+        target = current
+        for part in key_parts[:-1]:
+            target = target.setdefault(part, {})
+        target[key_parts[-1]] = parsed_val
     return root
+
+
+def load_toml_compat(path: Path) -> Dict[str, Any]:
+    if tomllib is not None:
+        with path.open("rb") as fh:
+            return tomllib.load(fh)
+    return _parse_toml_fallback(path.read_text(encoding="utf-8"))
 
 
 def normalized_lf_sha256_and_lines(path: Path) -> Tuple[str, int]:
@@ -605,9 +864,9 @@ def build_cbom_crypto_components() -> Tuple[List[Dict[str, Any]], List[Dict[str,
             "name": "ML-KEM-1024",
             "description": "NIST FIPS 203 ML-KEM-1024 post-quantum key encapsulation mechanism (Category 5, F*-verified via libcrux-ml-kem).",
             "oid": "2.16.840.1.101.3.4.4.3",
+            "algorithm_family": "ML-KEM",
             "algorithmProperties": {
                 "primitive": "kem",
-                "algorithmFamily": "ML-KEM",
                 "parameterSetIdentifier": "1024",
                 "executionEnvironment": "software-plain-ram",
                 "cryptoFunctions": ["keygen", "encapsulate", "decapsulate"],
@@ -624,9 +883,9 @@ def build_cbom_crypto_components() -> Tuple[List[Dict[str, Any]], List[Dict[str,
             "name": "ML-KEM-768",
             "description": "NIST FIPS 203 ML-KEM-768 post-quantum key encapsulation mechanism used in X-Wing (Category 3, F*-verified via libcrux-ml-kem).",
             "oid": "2.16.840.1.101.3.4.4.2",
+            "algorithm_family": "ML-KEM",
             "algorithmProperties": {
                 "primitive": "kem",
-                "algorithmFamily": "ML-KEM",
                 "parameterSetIdentifier": "768",
                 "executionEnvironment": "software-plain-ram",
                 "cryptoFunctions": ["keygen", "encapsulate", "decapsulate"],
@@ -642,9 +901,9 @@ def build_cbom_crypto_components() -> Tuple[List[Dict[str, Any]], List[Dict[str,
             "bom_ref": "crypto-alg-frodokem-1344-shake",
             "name": "FrodoKEM-1344-SHAKE",
             "description": "ISO/IEC 18033-2:2006/Amd 2:2026 unstructured plain-LWE post-quantum KEM (Category 5, owned #![no_std] constant-time Rust implementation).",
+            "algorithm_family": "FrodoKEM",
             "algorithmProperties": {
                 "primitive": "kem",
-                "algorithmFamily": "FrodoKEM",
                 "parameterSetIdentifier": "1344-SHAKE",
                 "executionEnvironment": "software-plain-ram",
                 "cryptoFunctions": ["keygen", "encapsulate", "decapsulate"],
@@ -661,9 +920,9 @@ def build_cbom_crypto_components() -> Tuple[List[Dict[str, Any]], List[Dict[str,
             "name": "ML-DSA-87",
             "description": "NIST FIPS 204 ML-DSA-87 lattice digital signature (Category 5, libcrux-ml-dsa with fixed-hedged dual-exec and verify-after-sign).",
             "oid": "2.16.840.1.101.3.4.3.19",
+            "algorithm_family": "ML-DSA",
             "algorithmProperties": {
                 "primitive": "signature",
-                "algorithmFamily": "ML-DSA",
                 "parameterSetIdentifier": "87",
                 "executionEnvironment": "software-plain-ram",
                 "cryptoFunctions": ["keygen", "sign", "verify"],
@@ -680,9 +939,9 @@ def build_cbom_crypto_components() -> Tuple[List[Dict[str, Any]], List[Dict[str,
             "name": "ML-DSA-65",
             "description": "NIST FIPS 204 ML-DSA-65 lattice digital signature used in RFC 10073 composite signing (Category 3, libcrux-ml-dsa).",
             "oid": "2.16.840.1.101.3.4.3.18",
+            "algorithm_family": "ML-DSA",
             "algorithmProperties": {
                 "primitive": "signature",
-                "algorithmFamily": "ML-DSA",
                 "parameterSetIdentifier": "65",
                 "executionEnvironment": "software-plain-ram",
                 "cryptoFunctions": ["keygen", "sign", "verify"],
@@ -699,9 +958,9 @@ def build_cbom_crypto_components() -> Tuple[List[Dict[str, Any]], List[Dict[str,
             "name": "SLH-DSA-SHAKE-256f",
             "description": "NIST FIPS 205 stateless hash-based post-quantum signature (Category 5, owned #![no_std] fast implementation with verify-after-sign).",
             "oid": "2.16.840.1.101.3.4.3.31",
+            "algorithm_family": "SLH-DSA",
             "algorithmProperties": {
                 "primitive": "signature",
-                "algorithmFamily": "SLH-DSA",
                 "parameterSetIdentifier": "SHAKE-256f",
                 "executionEnvironment": "software-plain-ram",
                 "cryptoFunctions": ["keygen", "sign", "verify"],
@@ -718,11 +977,11 @@ def build_cbom_crypto_components() -> Tuple[List[Dict[str, Any]], List[Dict[str,
             "name": "X448",
             "description": "RFC 7748 Curve448 ECDH instantiated as RFC 9180 DH-KEM with constant-time KMAC256 implicit rejection (classical hedge leg in 0x0102).",
             "oid": "1.3.101.111",
+            "algorithm_family": "X448",
+            "elliptic_curve": "curve448",
             "algorithmProperties": {
-                "primitive": "key-agreement",
-                "algorithmFamily": "X448",
+                "primitive": "key-agree",
                 "parameterSetIdentifier": "448",
-                "curve": "Curve448",
                 "executionEnvironment": "software-plain-ram",
                 "cryptoFunctions": ["keygen", "keyderive"],
                 "classicalSecurityLevel": 224,
@@ -738,11 +997,11 @@ def build_cbom_crypto_components() -> Tuple[List[Dict[str, Any]], List[Dict[str,
             "name": "X25519",
             "description": "RFC 7748 Curve25519 ECDH used as the raw classical leg inside X-Wing (0x0201).",
             "oid": "1.3.101.110",
+            "algorithm_family": "X25519",
+            "elliptic_curve": "curve25519",
             "algorithmProperties": {
-                "primitive": "key-agreement",
-                "algorithmFamily": "X25519",
+                "primitive": "key-agree",
                 "parameterSetIdentifier": "25519",
-                "curve": "Curve25519",
                 "executionEnvironment": "software-plain-ram",
                 "cryptoFunctions": ["keygen", "keyderive"],
                 "classicalSecurityLevel": 128,
@@ -758,11 +1017,11 @@ def build_cbom_crypto_components() -> Tuple[List[Dict[str, Any]], List[Dict[str,
             "name": "Ed25519",
             "description": "RFC 8032 Ed25519 classical signature component inside RFC 10073 ML-DSA-65 + Ed25519 (0x0201).",
             "oid": "1.3.101.112",
+            "algorithm_family": "EdDSA",
+            "elliptic_curve": "edwards25519",
             "algorithmProperties": {
                 "primitive": "signature",
-                "algorithmFamily": "EdDSA",
                 "parameterSetIdentifier": "Ed25519",
-                "curve": "Edwards25519",
                 "executionEnvironment": "software-plain-ram",
                 "cryptoFunctions": ["keygen", "sign", "verify"],
                 "classicalSecurityLevel": 128,
@@ -777,9 +1036,9 @@ def build_cbom_crypto_components() -> Tuple[List[Dict[str, Any]], List[Dict[str,
             "bom_ref": "crypto-alg-xchacha20-siv",
             "name": "XChaCha20-SIV",
             "description": "100% software constant-time MRAE composition (KMAC256 192-bit SIV + XChaCha20) with Bellare-Hoang §7 RtC-384 CMT-4 commitment (0x0102 payload AEAD and unified 56 B MultiRecip DEK wrap).",
+            "algorithm_family": "XChaCha20-SIV",
             "algorithmProperties": {
                 "primitive": "ae",
-                "algorithmFamily": "XChaCha20-SIV",
                 "parameterSetIdentifier": "256",
                 "mode": "other",
                 "executionEnvironment": "software-plain-ram",
@@ -796,9 +1055,9 @@ def build_cbom_crypto_components() -> Tuple[List[Dict[str, Any]], List[Dict[str,
             "bom_ref": "crypto-alg-aes-256-gcm-siv",
             "name": "AES-256-GCM-SIV",
             "description": "RFC 8452 Q1 MRAE authenticated encryption paired with Bellare-Hoang §7 RtC-384 CMT-4 commitment and blind_tag_on_p_mismatch (0x0201 payload AEAD).",
+            "algorithm_family": "AES",
             "algorithmProperties": {
                 "primitive": "ae",
-                "algorithmFamily": "AES",
                 "parameterSetIdentifier": "256",
                 "mode": "other",
                 "executionEnvironment": "software-plain-ram",
@@ -816,9 +1075,9 @@ def build_cbom_crypto_components() -> Tuple[List[Dict[str, Any]], List[Dict[str,
             "name": "KMAC256",
             "description": "NIST SP 800-185 Keccak Message Authentication Code used for CTAI-KEM-COMB-v1 Stage-1 PRF extraction, subkey derivation, RtC-384 CMT-4 commitment, and XChaCha20-SIV tagging.",
             "oid": "2.16.840.1.101.3.4.2.22",
+            "algorithm_family": "KMAC",
             "algorithmProperties": {
                 "primitive": "mac",
-                "algorithmFamily": "KMAC",
                 "parameterSetIdentifier": "256",
                 "executionEnvironment": "software-plain-ram",
                 "cryptoFunctions": ["tag", "keyderive"],
@@ -835,9 +1094,9 @@ def build_cbom_crypto_components() -> Tuple[List[Dict[str, Any]], List[Dict[str,
             "name": "SHA3-512",
             "description": "NIST FIPS 202 SHA3-512 cryptographic hash used for epoch-bound public key digests, recipient-set commitments, and StE/Signed envelope message digests.",
             "oid": "2.16.840.1.101.3.4.2.10",
+            "algorithm_family": "SHA-3",
             "algorithmProperties": {
                 "primitive": "hash",
-                "algorithmFamily": "SHA-3",
                 "parameterSetIdentifier": "512",
                 "executionEnvironment": "software-plain-ram",
                 "cryptoFunctions": ["digest"],
@@ -854,9 +1113,9 @@ def build_cbom_crypto_components() -> Tuple[List[Dict[str, Any]], List[Dict[str,
             "name": "SHA3-256",
             "description": "NIST FIPS 202 SHA3-256 cryptographic hash used in X-Wing combiner (draft-connolly-cfrg-xwing-kem-11) and PreparedSigningKey DRAM integrity digests.",
             "oid": "2.16.840.1.101.3.4.2.8",
+            "algorithm_family": "SHA-3",
             "algorithmProperties": {
                 "primitive": "hash",
-                "algorithmFamily": "SHA-3",
                 "parameterSetIdentifier": "256",
                 "executionEnvironment": "software-plain-ram",
                 "cryptoFunctions": ["digest"],
@@ -873,9 +1132,9 @@ def build_cbom_crypto_components() -> Tuple[List[Dict[str, Any]], List[Dict[str,
             "name": "SHAKE256",
             "description": "NIST FIPS 202 SHAKE256 extendable-output function used for CTAI-KEM-COMB-v1 Stage-2 QROM binding, X-Wing seed expansion, FrodoKEM-1344-SHAKE, and SLH-DSA-SHAKE-256f.",
             "oid": "2.16.840.1.101.3.4.2.12",
+            "algorithm_family": "SHA-3",
             "algorithmProperties": {
                 "primitive": "xof",
-                "algorithmFamily": "SHA-3",
                 "parameterSetIdentifier": "256",
                 "executionEnvironment": "software-plain-ram",
                 "cryptoFunctions": ["digest", "keyderive"],
@@ -891,9 +1150,9 @@ def build_cbom_crypto_components() -> Tuple[List[Dict[str, Any]], List[Dict[str,
             "bom_ref": "crypto-alg-ctai-drbg-v1",
             "name": "CTAI-DRBG-v1",
             "description": "Per-draw fork-safe dual-PRNG (Keccak1600-SpongePRNG with post-draw forget() XOR ChaCha20-FastKeyErasure with SHA-512 decoupled reseed), mixing 32 B OS entropy per call on all ctqc.prod.v1 paths.",
+            "algorithm_family": "CTAI-DRBG-v1",
             "algorithmProperties": {
                 "primitive": "drbg",
-                "algorithmFamily": "CTAI-DRBG-v1",
                 "parameterSetIdentifier": "Keccak1600-SpongePRNG-XOR-ChaCha20-FKE",
                 "executionEnvironment": "software-plain-ram",
                 "cryptoFunctions": ["generate"],
@@ -909,9 +1168,9 @@ def build_cbom_crypto_components() -> Tuple[List[Dict[str, Any]], List[Dict[str,
             "bom_ref": "crypto-alg-ctai-kem-comb-v1",
             "name": "CTAI-KEM-COMB-v1",
             "description": "Two-stage hybrid KEM combiner: Stage-1 GHP18 Split-Key XOR-of-KMAC256 followed by Stage-2 QROM collision-resistant SHAKE256 outer binding over full transcript.",
+            "algorithm_family": "CTAI-KEM-COMB-v1",
             "algorithmProperties": {
                 "primitive": "combiner",
-                "algorithmFamily": "CTAI-KEM-COMB-v1",
                 "parameterSetIdentifier": "GHP18-KMAC256-XOR-SHAKE256-Bind",
                 "executionEnvironment": "software-plain-ram",
                 "cryptoFunctions": ["encapsulate", "decapsulate", "keyderive"],
@@ -927,9 +1186,9 @@ def build_cbom_crypto_components() -> Tuple[List[Dict[str, Any]], List[Dict[str,
             "bom_ref": "crypto-alg-x-wing",
             "name": "X-Wing",
             "description": "IETF draft-connolly-cfrg-xwing-kem-11 hybrid KEM combiner pairing ML-KEM-768 and raw X25519 via SHA3-256 and XWingLabel.",
+            "algorithm_family": "X-Wing",
             "algorithmProperties": {
                 "primitive": "combiner",
-                "algorithmFamily": "X-Wing",
                 "parameterSetIdentifier": "X25519-ML-KEM-768",
                 "executionEnvironment": "software-plain-ram",
                 "cryptoFunctions": ["keygen", "encapsulate", "decapsulate"],
@@ -946,9 +1205,9 @@ def build_cbom_crypto_components() -> Tuple[List[Dict[str, Any]], List[Dict[str,
             "name": "RFC-10073-MLDSA65-Ed25519",
             "description": "Exact IETF RFC 10073 id-MLDSA65-Ed25519-SHA512 composite signature scheme used by 0x0201 CTAI-Interop-XWing.",
             "oid": "1.3.6.1.5.5.7.6.48",
+            "algorithm_family": "Composite-ML-DSA-Ed25519",
             "algorithmProperties": {
                 "primitive": "combiner",
-                "algorithmFamily": "Composite-ML-DSA-Ed25519",
                 "parameterSetIdentifier": "id-MLDSA65-Ed25519-SHA512",
                 "executionEnvironment": "software-plain-ram",
                 "cryptoFunctions": ["sign", "verify"],
@@ -970,6 +1229,16 @@ def build_cbom_crypto_components() -> Tuple[List[Dict[str, Any]], List[Dict[str,
         }
         if "oid" in spec:
             crypto_props["oid"] = spec["oid"]
+        comp_props: List[Dict[str, str]] = [
+            {"name": "ctqc:algorithm_family", "value": spec["algorithm_family"]},
+            {"name": "ctqc:profile_scope", "value": "ctqc.prod.v1"},
+            {"name": "ctqc:suites", "value": spec["suites"]},
+            {"name": "ctqc:standard_ref", "value": spec["standard"]},
+            {"name": "ctqc:audit_tier", "value": spec["audit_tier"]},
+            {"name": "ctqc:implementation_module", "value": spec["impl"]},
+        ]
+        if "elliptic_curve" in spec:
+            comp_props.insert(1, {"name": "ctqc:elliptic_curve", "value": spec["elliptic_curve"]})
         components.append(
             {
                 "type": "cryptographic-asset",
@@ -977,13 +1246,7 @@ def build_cbom_crypto_components() -> Tuple[List[Dict[str, Any]], List[Dict[str,
                 "name": spec["name"],
                 "description": spec["description"],
                 "cryptoProperties": crypto_props,
-                "properties": [
-                    {"name": "ctqc:profile_scope", "value": "ctqc.prod.v1"},
-                    {"name": "ctqc:suites", "value": spec["suites"]},
-                    {"name": "ctqc:standard_ref", "value": spec["standard"]},
-                    {"name": "ctqc:audit_tier", "value": spec["audit_tier"]},
-                    {"name": "ctqc:implementation_module", "value": spec["impl"]},
-                ],
+                "properties": comp_props,
             }
         )
 
@@ -1111,6 +1374,7 @@ def build_cyclonedx_17(
     )
 
     root_bom_ref = f"pkg:cargo/ctqc@{ws_version}?profile={profile_id}"
+    target_bom_ref = f"ctqc-core-target@{ws_version}"
     components: List[Dict[str, Any]] = []
     dependencies: List[Dict[str, Any]] = []
 
@@ -1259,7 +1523,7 @@ def build_cyclonedx_17(
         cdxa_claims.append(
             {
                 "bom-ref": claim_ref,
-                "target": root_bom_ref,
+                "target": target_bom_ref,
                 "predicate": str(claim["property"]),
                 "reasoning": (
                     f"Backed by {len(claim['code_refs'])} verified source files and "
@@ -1317,11 +1581,33 @@ def build_cyclonedx_17(
     cdxa_claims.append(
         {
             "bom-ref": ext_claim_ref,
-            "target": root_bom_ref,
+            "target": target_bom_ref,
             "predicate": "Independent third-party audit over ctqc.prod.v1 is pending_independent_external_audit and MUST be completed before removing the alpha label for v1.0.0.",
             "reasoning": "Honest release transparency: internal automated gates do not substitute for external cryptographic review.",
             "evidence": [ext_ev_ref],
         }
+    )
+
+    # Mitigation strategy claims referenced by bom-ref in conformance.mitigationStrategies
+    mit_ext_ref = "mitigation-external-audit-v1"
+    mit_zeroize_ci_ref = "mitigation-upstream-zeroize-and-linux-ci"
+    cdxa_claims.extend(
+        [
+            {
+                "bom-ref": mit_ext_ref,
+                "target": target_bom_ref,
+                "predicate": "Complete independent third-party cryptographic and Rust/FFI implementation audit scoped to docs/v1-production-profile.md §5.1 prior to tagging v1.0.0.",
+                "reasoning": "Tracked as OPEN-1 in assurance/claims-v1.yaml and docs/v1-production-profile.md.",
+                "evidence": [ext_ev_ref],
+            },
+            {
+                "bom-ref": mit_zeroize_ci_ref,
+                "target": target_bom_ref,
+                "predicate": "Close upstream libcrux-sha3 0.0.12 sponge/SIMD stack zeroization and execute Linux CI Kani/Miri/BINSEC and sustained libFuzzer campaigns prior to tagging v1.0.0.",
+                "reasoning": "Tracked as OPEN-2, OPEN-3, and OPEN-4 in assurance/claims-v1.yaml.",
+                "evidence": [ext_ev_ref],
+            },
+        ]
     )
 
     bom: Dict[str, Any] = {
@@ -1412,8 +1698,8 @@ def build_cyclonedx_17(
                                 "score": 0.0,
                                 "rationale": "Independent external third-party cryptographic and Rust/FFI implementation audit has not yet been performed (pending_independent_external_audit).",
                                 "mitigationStrategies": [
-                                    "Complete independent third-party audit scoped to docs/v1-production-profile.md §5.1 prior to tagging v1.0.0.",
-                                    "Close upstream libcrux-sha3 0.0.12 sponge/SIMD stack zeroization and run Linux CI Kani/Miri/BINSEC campaigns.",
+                                    mit_ext_ref,
+                                    mit_zeroize_ci_ref,
                                 ],
                             },
                             "confidence": {
@@ -1430,7 +1716,7 @@ def build_cyclonedx_17(
                 "components": [
                     {
                         "type": "library",
-                        "bom-ref": root_bom_ref,
+                        "bom-ref": target_bom_ref,
                         "name": "ctqc",
                         "version": ws_version,
                         "purl": root_bom_ref,
@@ -1485,7 +1771,7 @@ def build_oscal_113(
 
         claim_auto_obs_uuids: List[str] = []
         claim_all_obs_uuids: List[str] = []
-        auto_all_verified = True
+        non_ext_statuses: List[str] = []
 
         for idx, eref in enumerate(claim["evidence_refs"], start=1):
             obs_uuid = deterministic_uuid(seed_prefix, f"oscal-obs-{cid}-{idx}")
@@ -1493,10 +1779,33 @@ def build_oscal_113(
             claim_all_obs_uuids.append(obs_uuid)
             if status != "pending_external_audit":
                 claim_auto_obs_uuids.append(obs_uuid)
-                if status not in ("verified_in_ci", "verified_locally_docker"):
-                    auto_all_verified = False
+                non_ext_statuses.append(status)
 
-            methods = ["TEST", "EXAMINE"] if status != "pending_external_audit" else ["EXAMINE"]
+            # Only gates executed automatically in per-PR CI are classified as TEST.
+            # Manual local/Docker campaigns, unexecuted pending harnesses, and pending
+            # external audits are recorded honestly as EXAMINE with explicit remarks.
+            if status == "verified_in_ci":
+                methods = ["TEST"]
+                obs_remarks: Optional[str] = None
+            elif status == "verified_locally_docker":
+                methods = ["EXAMINE"]
+                obs_remarks = (
+                    "Verified via manually invoked local/Docker verification campaign; "
+                    "not executed automatically on per-PR GitHub Actions CI."
+                )
+            elif status == "harness_ready_linux_ci_pending":
+                methods = ["EXAMINE"]
+                obs_remarks = (
+                    "Verification harness implemented and syntax/dry-run checked, "
+                    "but full execution in Linux CI is pending (unexecuted)."
+                )
+            else:
+                methods = ["EXAMINE"]
+                obs_remarks = (
+                    "Independent third-party external audit has not yet been executed "
+                    "(pending_independent_external_audit)."
+                )
+
             props: List[Dict[str, str]] = [
                 {"name": "claim-id", "value": cid},
                 {"name": "gate", "value": str(eref["gate"])},
@@ -1508,43 +1817,67 @@ def build_oscal_113(
                     {"name": "formal-model-sha256", "value": str(eref["expected_sha256"])}
                 )
 
-            observations.append(
-                {
-                    "uuid": obs_uuid,
-                    "title": f"{cid} — {eref['gate']}",
-                    "description": str(eref["summary"]),
-                    "methods": methods,
-                    "collected": epoch,
-                    "relevant-evidence": [
-                        {
-                            "href": f"../../{eref['artifact_or_test']}"
-                            if "/" in str(eref["artifact_or_test"])
-                            else str(eref["artifact_or_test"]),
-                            "description": f"{eref['gate']} ({status})",
-                        }
-                    ],
-                    "props": props,
-                }
+            obs_entry: Dict[str, Any] = {
+                "uuid": obs_uuid,
+                "title": f"{cid} — {eref['gate']}",
+                "description": str(eref["summary"]),
+                "methods": methods,
+                "collected": epoch,
+                "relevant-evidence": [
+                    {
+                        "href": f"../../{eref['artifact_or_test']}"
+                        if "/" in str(eref["artifact_or_test"])
+                        else str(eref["artifact_or_test"]),
+                        "description": f"{eref['gate']} ({status})",
+                    }
+                ],
+                "props": props,
+            }
+            if obs_remarks is not None:
+                obs_entry["remarks"] = obs_remarks
+            observations.append(obs_entry)
+
+        # Finding A: Per-PR CI automated verification objective for claim G1.x.
+        # Satisfied ONLY when every non-external gate for the claim is verified_in_ci.
+        ci_all_verified = bool(non_ext_statuses) and all(
+            s == "verified_in_ci" for s in non_ext_statuses
+        )
+        has_pending_harness = any(
+            s == "harness_ready_linux_ci_pending" for s in non_ext_statuses
+        )
+        has_local_docker = any(
+            s == "verified_locally_docker" for s in non_ext_statuses
+        )
+        auto_state = "satisfied" if ci_all_verified else "not-satisfied"
+        if ci_all_verified:
+            auto_reason = "all-per-pr-ci-gates-verified"
+            auto_desc_tail = "All automated per-PR CI verification gates for this claim passed."
+        elif has_pending_harness and has_local_docker:
+            auto_reason = "manual-local-docker-and-pending-linux-ci-gates"
+            auto_desc_tail = (
+                "Per-PR CI gates passed, while local/Docker campaigns are manual (not per-PR CI) "
+                "and Linux CI harness execution (Kani/BINSEC/libFuzzer) remains pending."
+            )
+        elif has_pending_harness:
+            auto_reason = "harness-ready-linux-ci-pending"
+            auto_desc_tail = (
+                "Per-PR CI gates passed, while Linux CI harness execution "
+                "(Kani/BINSEC/libFuzzer) remains pending (unexecuted)."
+            )
+        else:
+            auto_reason = "manual-local-docker-not-in-per-pr-ci"
+            auto_desc_tail = (
+                "Per-PR CI gates passed, while additional assurance evidence relies on "
+                "manually invoked local/Docker verification campaigns rather than per-PR CI."
             )
 
-        # Finding A: Automated verification objective for claim G1.x
-        auto_state = "satisfied" if auto_all_verified else "not-satisfied"
-        auto_reason = (
-            "all-automated-gates-verified"
-            if auto_all_verified
-            else "harness-ready-linux-ci-pending"
-        )
         findings.append(
             {
                 "uuid": deterministic_uuid(seed_prefix, f"oscal-finding-{cid}-auto"),
-                "title": f"{cid} Automated Verification Gates ({claim['title']})",
+                "title": f"{cid} Automated Per-PR CI Verification Gates ({claim['title']})",
                 "description": (
-                    f"Evaluates automated internal verification evidence for {cid}. "
-                    + (
-                        "All automated CI/Docker verification gates passed."
-                        if auto_all_verified
-                        else "Core CI/Docker gates passed, while Linux CI harness execution (Kani/BINSEC/libFuzzer) remains pending."
-                    )
+                    f"Evaluates automated per-PR CI verification evidence for {cid}. "
+                    + auto_desc_tail
                 ),
                 "target": {
                     "type": "objective-id",
@@ -1559,7 +1892,7 @@ def build_oscal_113(
                 ],
                 "props": [
                     {"name": "gsn-claim-id", "value": cid},
-                    {"name": "scope", "value": "automated-internal-gates"},
+                    {"name": "scope", "value": "automated-per-pr-ci-gates"},
                 ],
             }
         )
@@ -1679,8 +2012,8 @@ def build_oscal_113(
                 ],
             },
             "import-ap": {
-                "href": "../../assurance/claims-v1.yaml",
-                "remarks": "GSN v3 machine-verifiable claim-to-evidence graph defining ctqc.prod.v1 assurance objectives.",
+                "href": "#ctqc-v1-assessment-plan",
+                "remarks": "References the internal back-matter resource describing the CTQC v1.0 GSN v3 assurance plan (assurance/claims-v1.yaml).",
             },
             "results": [
                 {
@@ -1701,6 +2034,35 @@ def build_oscal_113(
                     "findings": findings,
                 }
             ],
+            "back-matter": {
+                "resources": [
+                    {
+                        "uuid": deterministic_uuid(seed_prefix, "oscal-ap-resource"),
+                        "title": "CTQC v1.0 Production Profile Assurance Plan (GSN v3 Claim Graph)",
+                        "description": (
+                            "Canonical machine-verifiable claim-to-evidence graph (assurance/claims-v1.yaml) "
+                            "defining ctqc.prod.v1 assurance objectives G1.1-G1.10 and pre-v1.0 exit criteria."
+                        ),
+                        "props": [
+                            {"name": "id", "value": "ctqc-v1-assessment-plan"},
+                            {"name": "profile-id", "value": profile_id},
+                            {"name": "source-path", "value": CLAIMS_YAML_REL.as_posix()},
+                        ],
+                        "rlinks": [
+                            {
+                                "href": CLAIMS_YAML_REL.as_posix(),
+                                "media-type": "application/yaml",
+                                "hashes": [
+                                    {
+                                        "algorithm": "SHA-256",
+                                        "value": meta["claims_lf_sha256"],
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                ]
+            },
         }
     }
 
@@ -1755,7 +2117,7 @@ def build_matrix_markdown(
         f"| **Workspace Version** | `{ws_version}` |",
         f"| **GSN v3 Sub-Claims** | `{len(claims_doc['claims'])}` (`G1.1`–`G1.10`) |",
         f"| **Verified Source Files / Symbols** | `{meta['code_ref_count']}` file references / `{meta['symbol_check_count']}` live symbol assertions |",
-        f"| **Automated Gate Findings Satisfied** | `{satisfied_auto} / {total_auto}` (`{total_auto - satisfied_auto}` have Linux CI Kani/BINSEC/libFuzzer harnesses ready & pending execution) |",
+        f"| **Per-PR CI-Only Claim Findings Satisfied** | `{satisfied_auto} / {total_auto}` (`{total_auto - satisfied_auto}` include manual local/Docker campaigns or pending Linux CI Kani/BINSEC/libFuzzer harnesses) |",
         f"| **CycloneDX 1.7 Cryptographic Assets (CBOM)** | `{len(crypto_assets)}` (`docs/assurance/ctqc-v1-sbom-cbom-cdxa.cdx.json`) |",
         f"| **Pinned Third-Party Crates (`Cargo.lock`)** | `{len(third_party_crates)}` (exact SHA-256 verified) |",
         f"| **`Cargo.lock` LF SHA-256** | `{meta['cargo_lock_lf_sha256']}` |",
@@ -1880,6 +2242,274 @@ def build_matrix_markdown(
 # ---------------------------------------------------------------------------
 
 
+CDX_VALID_PRIMITIVES = frozenset(
+    {
+        "drbg",
+        "mac",
+        "block-cipher",
+        "stream-cipher",
+        "signature",
+        "hash",
+        "pke",
+        "xof",
+        "kdf",
+        "key-agree",
+        "kem",
+        "ae",
+        "combiner",
+        "other",
+        "unknown",
+    }
+)
+
+CDX_VALID_CRYPTO_FUNCTIONS = frozenset(
+    {
+        "generate",
+        "keygen",
+        "encrypt",
+        "decrypt",
+        "digest",
+        "tag",
+        "keyderive",
+        "sign",
+        "verify",
+        "encapsulate",
+        "decapsulate",
+        "other",
+        "unknown",
+    }
+)
+
+BOM_REF_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
+
+
+def _collect_bom_refs(obj: Any, acc: List[str]) -> None:
+    if isinstance(obj, dict):
+        if "bom-ref" in obj:
+            acc.append(str(obj["bom-ref"]))
+        for val in obj.values():
+            _collect_bom_refs(val, acc)
+    elif isinstance(obj, list):
+        for item in obj:
+            _collect_bom_refs(item, acc)
+
+
+def validate_generated_artifacts(
+    cdx_doc: Dict[str, Any],
+    oscal_doc: Dict[str, Any],
+    repo_root: Path,
+) -> None:
+    """Enforce CycloneDX 1.7 schema validity, OSCAL 1.1.3 honesty, and TOML fallback parity."""
+    errors: List[str] = []
+
+    cdx_raw = json.dumps(cdx_doc)
+    if "key-agreement" in cdx_raw:
+        errors.append("CycloneDX 1.7 violation: invalid enum 'key-agreement' present (must use 'key-agree')")
+
+    # 1. Global bom-ref uniqueness across metadata.component, components[], targets[], declarations
+    all_refs: List[str] = []
+    _collect_bom_refs(cdx_doc, all_refs)
+    seen_refs: set[str] = set()
+    dup_refs: set[str] = set()
+    for ref in all_refs:
+        if ref in seen_refs:
+            dup_refs.add(ref)
+        seen_refs.add(ref)
+    if dup_refs:
+        errors.append(f"CycloneDX 1.7 violation: duplicate bom-ref(s): {sorted(dup_refs)}")
+
+    # 2. Algorithm properties schema compliance
+    for comp in cdx_doc.get("components", []):
+        if comp.get("type") != "cryptographic-asset":
+            continue
+        cp = comp.get("cryptoProperties", {})
+        if cp.get("assetType") != "algorithm":
+            continue
+        ap = cp.get("algorithmProperties", {})
+        if "algorithmFamily" in ap:
+            errors.append(f"CycloneDX 1.7 violation: non-schema algorithmFamily in {comp.get('name')}")
+        if "curve" in ap:
+            errors.append(f"CycloneDX 1.7 violation: deprecated 'curve' field in {comp.get('name')}")
+        prim = ap.get("primitive")
+        if prim not in CDX_VALID_PRIMITIVES:
+            errors.append(f"CycloneDX 1.7 violation: invalid primitive {prim!r} in {comp.get('name')}")
+        for fn in ap.get("cryptoFunctions", []):
+            if fn not in CDX_VALID_CRYPTO_FUNCTIONS:
+                errors.append(f"CycloneDX 1.7 violation: invalid cryptoFunction {fn!r} in {comp.get('name')}")
+        prop_names = {p.get("name") for p in comp.get("properties", []) if isinstance(p, dict)}
+        if "ctqc:algorithm_family" not in prop_names:
+            errors.append(f"CycloneDX 1.7 violation: missing ctqc:algorithm_family property in {comp.get('name')}")
+
+    # 3. mitigationStrategies must be valid bom-ref identifiers referencing declarations.claims
+    claim_refs = {c.get("bom-ref") for c in cdx_doc.get("declarations", {}).get("claims", [])}
+    for att in cdx_doc.get("declarations", {}).get("attestations", []):
+        for entry in att.get("map", []):
+            for strat in entry.get("conformance", {}).get("mitigationStrategies", []):
+                if not isinstance(strat, str) or not BOM_REF_RE.fullmatch(strat):
+                    errors.append(
+                        f"CycloneDX 1.7 violation: mitigationStrategies entry is not a valid bom-ref: {strat!r}"
+                    )
+                elif strat not in claim_refs:
+                    errors.append(
+                        f"CycloneDX 1.7 violation: mitigationStrategies ref {strat!r} missing from declarations.claims"
+                    )
+
+    # 4. OSCAL 1.1.3 import-ap and honest TEST/satisfied classification
+    ar = oscal_doc.get("assessment-results", {})
+    import_href = str(ar.get("import-ap", {}).get("href", ""))
+    if not import_href or ".." in import_href or not (
+        import_href.startswith("#") or import_href.startswith("https://") or import_href.startswith("urn:")
+    ):
+        errors.append(f"OSCAL 1.1.3 violation: invalid import-ap href {import_href!r}")
+    if import_href.startswith("#"):
+        bm_resources = ar.get("back-matter", {}).get("resources", [])
+        if not bm_resources:
+            errors.append("OSCAL 1.1.3 violation: fragment import-ap href requires back-matter.resources")
+
+    results = ar.get("results", [])
+    if results:
+        obs_by_uuid = {o["uuid"]: o for o in results[0].get("observations", [])}
+        for obs in results[0].get("observations", []):
+            props = {p.get("name"): p.get("value") for p in obs.get("props", [])}
+            status = props.get("verification-status", "")
+            methods = obs.get("methods", [])
+            if status == "verified_in_ci":
+                if methods != ["TEST"]:
+                    errors.append(f"OSCAL violation: CI gate {obs.get('title')} must use methods=['TEST']")
+            else:
+                if "TEST" in methods:
+                    errors.append(
+                        f"OSCAL violation: non-CI/pending gate {obs.get('title')} ({status}) must not claim TEST"
+                    )
+        for finding in results[0].get("findings", []):
+            if finding.get("target", {}).get("target-id", "").endswith("-automated"):
+                rel_statuses = []
+                for ro in finding.get("related-observations", []):
+                    obs = obs_by_uuid.get(ro.get("observation-uuid"), {})
+                    props = {p.get("name"): p.get("value") for p in obs.get("props", [])}
+                    rel_statuses.append(props.get("verification-status", ""))
+                expected_state = (
+                    "satisfied"
+                    if rel_statuses and all(s == "verified_in_ci" for s in rel_statuses)
+                    else "not-satisfied"
+                )
+                actual_state = finding.get("target", {}).get("status", {}).get("state")
+                if actual_state != expected_state:
+                    errors.append(
+                        f"OSCAL violation: finding {finding['target']['target-id']} state={actual_state!r} "
+                        f"expected={expected_state!r}"
+                    )
+
+    # 5. Python 3.9/3.10 TOML fallback parity against stdlib tomllib (when available)
+    if tomllib is not None:
+        for rel in (CARGO_TOML_REL, CARGO_LOCK_REL):
+            raw_text = (repo_root / rel).read_text(encoding="utf-8")
+            ref_parsed = tomllib.loads(raw_text)
+            fb_parsed = _parse_toml_fallback(raw_text)
+            if fb_parsed != ref_parsed:
+                errors.append(f"TOML fallback parser diverged from tomllib on {rel.as_posix()}")
+
+    if errors:
+        raise RuntimeError(
+            "Generated assurance artifact validation failed:\n" + "\n".join(f"  - {e}" for e in errors)
+        )
+
+
+def run_self_test(repo_root: Path) -> int:
+    """Run offline self-tests covering CycloneDX 1.7, OSCAL 1.1.3, YAML 1.2, and TOML fallback parity."""
+    # 1. YAML scalar & multi-document hardening checks
+    sample = parse_yaml_subset(
+        "suite: 0102\n"
+        "hex: 0x0102\n"
+        "cap_t: True\n"
+        "cap_f: False\n"
+        "ver: 1.10\n"
+        "real_t: true\n"
+        "real_f: false\n"
+        "zero: 0\n"
+        "num: -42\n"
+        "nil: null\n"
+    )
+    assert sample["suite"] == "0102" and isinstance(sample["suite"], str)
+    assert sample["hex"] == "0x0102" and isinstance(sample["hex"], str)
+    assert sample["cap_t"] == "True" and isinstance(sample["cap_t"], str)
+    assert sample["cap_f"] == "False" and isinstance(sample["cap_f"], str)
+    assert sample["ver"] == "1.10" and isinstance(sample["ver"], str)
+    assert sample["real_t"] is True and sample["real_f"] is False
+    assert sample["zero"] == 0 and type(sample["zero"]) is int
+    assert sample["num"] == -42 and type(sample["num"]) is int
+    assert sample["nil"] is None
+
+    try:
+        parse_yaml_subset("first: 1\n---\nsecond: 2\n")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Multi-document YAML mid-file '---' was NOT rejected")
+
+    # 2. Build CycloneDX 1.7 + OSCAL 1.1.3 from live repo docs and run strict schema + TOML parity checks
+    claims_doc = parse_yaml_subset((repo_root / CLAIMS_YAML_REL).read_text(encoding="utf-8"))
+    inventory = json.loads((repo_root / INVENTORY_JSON_REL).read_text(encoding="utf-8"))
+    cargo_toml = load_toml_compat(repo_root / CARGO_TOML_REL)
+    ws_version = str(cargo_toml.get("workspace", {}).get("package", {}).get("version", ""))
+    lock_sha, _ = normalized_lf_sha256_and_lines(repo_root / CARGO_LOCK_REL)
+    claims_sha, _ = normalized_lf_sha256_and_lines(repo_root / CLAIMS_YAML_REL)
+    inv_sha, _ = normalized_lf_sha256_and_lines(repo_root / INVENTORY_JSON_REL)
+    meta = {
+        "workspace_version": ws_version,
+        "cargo_lock_lf_sha256": lock_sha,
+        "claims_lf_sha256": claims_sha,
+        "inventory_lf_sha256": inv_sha,
+    }
+    cdx_doc = build_cyclonedx_17(claims_doc, inventory, meta)
+    oscal_doc = build_oscal_113(claims_doc, meta)
+    validate_generated_artifacts(cdx_doc, oscal_doc, repo_root)
+
+    # 3. Negative schema assertions: prove validator fails closed on known schema bugs
+    import copy
+
+    bad_cdx = copy.deepcopy(cdx_doc)
+    bad_cdx["declarations"]["targets"]["components"][0]["bom-ref"] = bad_cdx["metadata"]["component"]["bom-ref"]
+    try:
+        validate_generated_artifacts(bad_cdx, oscal_doc, repo_root)
+    except RuntimeError as exc:
+        assert "duplicate bom-ref" in str(exc)
+    else:
+        raise AssertionError("Duplicate bom-ref was NOT rejected by validate_generated_artifacts")
+
+    bad_cdx2 = copy.deepcopy(cdx_doc)
+    bad_cdx2["declarations"]["attestations"][1]["map"][0]["conformance"]["mitigationStrategies"] = [
+        "Raw prose string with spaces"
+    ]
+    try:
+        validate_generated_artifacts(bad_cdx2, oscal_doc, repo_root)
+    except RuntimeError as exc:
+        assert "mitigationStrategies" in str(exc)
+    else:
+        raise AssertionError("Raw prose mitigationStrategies was NOT rejected")
+
+    bad_oscal = copy.deepcopy(oscal_doc)
+    for obs in bad_oscal["assessment-results"]["results"][0]["observations"]:
+        props = {p["name"]: p["value"] for p in obs["props"]}
+        if props.get("verification-status") == "harness_ready_linux_ci_pending":
+            obs["methods"] = ["TEST"]
+            break
+    try:
+        validate_generated_artifacts(cdx_doc, bad_oscal, repo_root)
+    except RuntimeError as exc:
+        assert "must not claim TEST" in str(exc)
+    else:
+        raise AssertionError("Pending harness marked TEST was NOT rejected")
+
+    cbom_count = sum(1 for c in cdx_doc["components"] if c.get("type") == "cryptographic-asset")
+    print(
+        f"[generate_cbom_cdxa] SELF-TEST PASS "
+        f"(claims={len(claims_doc['claims'])}, cbom_assets={cbom_count}, "
+        f"total_components={len(cdx_doc['components'])}, toml_fallback_parity=OK)."
+    )
+    return 0
+
+
 def render_all(repo_root: Path) -> Tuple[Dict[Path, str], Dict[str, Any]]:
     claims_text = (repo_root / CLAIMS_YAML_REL).read_text(encoding="utf-8")
     claims_doc = parse_yaml_subset(claims_text)
@@ -1894,6 +2524,7 @@ def render_all(repo_root: Path) -> Tuple[Dict[Path, str], Dict[str, Any]]:
 
     cdx_doc = build_cyclonedx_17(claims_doc, inventory, meta)
     oscal_doc = build_oscal_113(claims_doc, meta)
+    validate_generated_artifacts(cdx_doc, oscal_doc, repo_root)
     matrix_md = build_matrix_markdown(claims_doc, cdx_doc, oscal_doc, meta)
 
     outputs: Dict[Path, str] = {
@@ -1924,7 +2555,19 @@ def main(argv: Optional[List[str]] = None) -> int:
         action="store_true",
         help="Validate graph and verify committed artifacts match byte-for-byte.",
     )
+    mode.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run in-memory CycloneDX 1.7 / OSCAL 1.1.3 schema, YAML 1.2, and TOML fallback parity self-tests.",
+    )
     args = parser.parse_args(argv)
+
+    if args.self_test:
+        try:
+            return run_self_test(REPO_ROOT)
+        except Exception as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
 
     try:
         outputs, meta = render_all(REPO_ROOT)

@@ -38,6 +38,19 @@ This report publishes live, reproducible **equivalent-work** measurements across
   - **Native `ctai_ffi` (C99, Java 25 FFM, Python `ctypes`):** `SLH-DSA-SHAKE-256f` signing uses multi-core `std::thread::scope` work-stealing (**up to `8` worker threads** on this 16-thread host) plus 4-way AVX2 batched `SHAKE256`; `FrodoKEM-1344` and hybrid KEM combiners use multi-threaded fan-out; `0x0201`, `0x0112`, and `0x0114` use x86-64 AES-NI / PCLMULQDQ hardware acceleration. **All of Workload 3** (`CTAI-CTX-v1` encode and `0x05 SessionChannel` `1 KiB` frames) and `CTAI-RCPT-v1` verification execute strictly on **1 thread**.
   - **Node.js 24 WebAssembly (`ctai_wasm.wasm`, `+simd128`):** Executes strictly on **1 thread** (standard `wasm32-unknown-unknown` has no OS worker threads) and has **no access to x86-64 AVX2, AES-NI, VAES, or PCLMULQDQ instructions** (AES-256-GCM-SIV and AEGIS-256 run in constant-time software / bitsliced WASM code with LLVM `+simd128` lowering).
 
+### 1.3 Post-Hardening Benchmark Harness Update & Cold-JIT Artifact Disclosure
+
+The numerical tables in Sections 2–4 below record the original **`1e3d7e2` (`2026-12-10T07:16:56Z`)** snapshot. Since that snapshot, [`ci/bench_sdk_marshalling.py`](../ci/bench_sdk_marshalling.py) has been hardened with six methodology and safety fixes (verified offline via `python ci/bench_sdk_marshalling.py --self-test`):
+
+1. **Workload 3 Batching (`--w3-batch-size 64`, min `32`):** Times `64` consecutive calls per observation and divides elapsed nanoseconds by `w3_batch_size`, eliminating the `~100 ns` Windows QPC quantization step on sub-microsecond C99/Rust frames.
+2. **Higher Configurable Warmup & Cold-JIT Stabilization:** Exposes explicit `--warmup-heavy`, `--warmup-cold-0102`, `--warmup-compact`, and `--warmup-fast` controls so HotSpot C2 and V8 TurboFan reach steady-state compilation before sampling cold vs. prepared paths.
+3. **Symmetric C99 Caller Copy (`copy_ctai_buffer_to_caller`):** C99 now performs an owned caller buffer `memcpy` plus volatile zeroization alongside `ctai_buffer_free(&buf)` inside timed regions, matching the managed-heap copy lifecycle paid by Java FFM, Python `ctypes`, and Node.js WASM.
+4. **C99 `samples_cold_0102` Buffer/Overflow Hardening:** Tracks `if (samples_cold_0102 > max_samples) max_samples = samples_cold_0102;` and checks `SIZE_MAX` multiplication bounds before allocating timing arrays or batched session frame buffers.
+5. **Recipient-Bound Receipt Parity (`expected_recipient_ek`):** All four runtimes now pass `expected_recipient_ek` into `verify_ste_receipt` matching the hardened 12-argument C ABI.
+6. **Apples-to-Apples Break-Even Guards (`clamped_min_1_call`):** `compute_amortization_summary` computes both mean and `p50` break-even call counts, clamps physically impossible `< 1.0` cold-JIT/variance ratios to `1.0` (`status: "clamped_min_1_call"`, `sub_one_guarded: true`), and flags negative deltas as `no_measured_saving`.
+
+> **Transparent Note on Earlier `1e3d7e2` Table 2.2 `< 1.0` Break-Even Entries:** In the `1e3d7e2` snapshot below, several rows report mathematical `setup / (cold - prepared)` ratios slightly below `1.0` (`0.77`, `0.89`, `0.91`, `0.92`, `0.98` calls). Because one-time key setup is strictly a subset of a cold raw-seed operation, a true steady-state break-even ratio is always `>= 1.0`; those sub-`1.0` numbers were cold-JIT / small-sample variance artifacts prior to the harness hardening above. To generate fresh post-hardening measurements with batching, symmetric C99 copies, and guarded break-even reporting, run `python ci/bench_sdk_marshalling.py --w3-batch-size 64 --json-out bench-v0.4-sdk.json`.
+
 ---
 
 ## 2. Workload 1: Cold vs. Prepared Key-Handle Setup & Amortization
@@ -89,7 +102,7 @@ Every row below executes the full misuse-resistant `ctqc.prod.v1` application wo
 - **Seal:** Mandatory attached `StE` sender signature (with mandatory recomputed-$M'$ verify-after-sign), `CtaiDrbg` dual-PRNG entropy, `CTAI-KEM-COMB-v1` / `X-Wing`, and `MRAE` + `RtC-384` `CMT-4` key commitment.
 - **Open:** Mandatory `expected_sender_vk` verification (structurally rejecting unsigned downgrades with `POLICY_VIOLATION`), full KEM decapsulation, `RtC-384` `CMT-4` verification, AEAD open, and inner `CTAI-STE-v2` signature verification.
 - **Open + Receipt:** Extracts the serialized Malone-Lee third-party verifiable `CTAI-RCPT-v1` non-repudiation receipt alongside the plaintext.
-- **Verify Receipt:** Third-party non-repudiation verification over `(plaintext, CTAI-CTX-v1, CTAI-RCPT-v1)` using **only the sender's public `VerifyingKey`** (zero recipient private key).
+- **Verify Receipt:** Third-party non-repudiation verification over `(plaintext, CTAI-CTX-v1, CTAI-RCPT-v1)` bound to **both** the sender's public `VerifyingKey` and the expected recipient's public `EncapsulationKey` (`expected_recipient_ek`, zero recipient private key required).
 
 ### 3.1 `0x0102` (`production_v1_sovereign`, `N = 40`, Wire `79,001 B` + Receipt `54,715 B`)
 
@@ -193,7 +206,7 @@ Every Workload 2 measurement in Section 3 delivers **all six** of the following 
 Choosing CTQC involves concrete, measurable trade-offs that engineering teams must evaluate candidly:
 
 1. **Wire Size & Signing Latency on `0x0102` (`production_v1_sovereign`):** Defending against both structured-lattice cryptanalysis (via `FrodoKEM-1344-SHAKE`) and lattice-signature breaks (via `SLH-DSA-SHAKE-256f`) carries real physical cost: **`79,001 B` (`77.15 KiB`)** per signed `1 KiB` object, **`54,715 B`** per `CTAI-RCPT-v1` receipt, **`12.77–14.05 ms`** native multi-core seal (`377.56 ms` single-threaded WASM), and **`~3.45 MiB`** RAM per opt-in `Frodo1344MatrixACache`. Deployments that cannot absorb `~77 KiB` envelopes or `~13 ms` sealing should select **`0x0201` (`production_v1_compact`)** (`5,665 B` wire, `~0.49–0.55 ms` native seal, `~0.19–0.26 ms` native open), accepting its single-PQ-algorithm trade-off documented in [`docs/v1-production-profile.md`](v1-production-profile.md) §2.3.
-2. **Pre-v1.0 Alpha Status & Pending Independent Audit:** CTQC (`0.2.0-alpha.1`) has **not yet completed an independent third-party cryptographic and implementation audit** and is **not FIPS 140-3 validated**. While internal assurance includes ProVerif 2.05 proofs (`16/16 + 7/7` envelope; `20/20 + 9/9` session), Gate 3 disassembly scans, Gate 4 `dudect` (`17/17` classes), and Gate 5 Docker Valgrind TIMECOP across default and `portable-scalar` builds (summarized in [`docs/benchmarks-v0.3.md`](benchmarks-v0.3.md) §6), several pre-v1.0 exit criteria remain open in [`docs/v1-production-profile.md`](v1-production-profile.md) §5.2 and [`docs/tier2-audit-checklist.md`](tier2-audit-checklist.md):
+2. **Pre-v1.0 Alpha Status & Pending Independent Audit:** CTQC (`0.2.0-alpha.1`) has **not yet completed an independent third-party cryptographic and implementation audit** and is **not FIPS 140-3 validated**. While internal assurance includes ProVerif 2.05 proofs (`16/16 + 7/7` envelope; `20/20 + 9/9` session), Gate 3 disassembly scans (`1,164` symbols linking M2 + M5), Gate 4 `dudect` / 10-quantile `SILENT`/`RTLF` (`21/21` classes, manual/local), and Gate 5 Docker Valgrind TIMECOP across default and `portable-scalar` builds (see [`docs/side-channel-evidence-v1.md`](side-channel-evidence-v1.md)), several pre-v1.0 exit criteria remain open in [`docs/v1-production-profile.md`](v1-production-profile.md) §5.2 and [`docs/tier2-audit-checklist.md`](tier2-audit-checklist.md):
    - Upstream `libcrux-sha3` sponge/SIMD stack zeroization closure,
    - `Miri`, `Kani`, and symbolic constant-time `BINSEC/Rel` + `BINSEC/Haunted` runs,
    - Sustained `cargo-fuzz` / `libFuzzer` campaigns, and
@@ -217,8 +230,9 @@ Then run the cross-OS benchmark driver (automatically discovers `ctai_ffi.{dll,s
 python ci/bench_sdk_marshalling.py
 ```
 
-To export full machine-readable JSON (including `min`/`max`, `ops/s`, marshalling deltas, and amortization tables) or customize sample counts:
+To export full machine-readable JSON (including `min`/`max`, `ops/s`, marshalling deltas, and guarded amortization tables) or customize sample counts and Workload 3 batching:
 
 ```bash
-python ci/bench_sdk_marshalling.py --json-out bench-v0.4-sdk.json --samples-heavy 40 --samples-compact 100 --samples-fast 2000
+python ci/bench_sdk_marshalling.py --w3-batch-size 64 --json-out bench-v0.4-sdk.json --samples-heavy 40 --samples-compact 100 --samples-fast 2000
+python ci/bench_sdk_marshalling.py --self-test
 ```

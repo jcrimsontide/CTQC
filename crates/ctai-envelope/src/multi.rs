@@ -11,6 +11,7 @@ use ctai_primitives::drbg::CtaiRng;
 use ctai_primitives::hash::{Kmac256Hasher, sha3_512};
 use ctai_primitives::{
     CtaiError, DecapsulationSeed, EncapsulationKey, MinimumPolicy, SigningSeed, VerifyingKey,
+    declassify_auth_verdict,
 };
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 use zeroize::{Zeroize, Zeroizing};
@@ -500,12 +501,12 @@ fn open_multi_parsed<S: EnvelopeSuite>(
     recovered_dek.zeroize();
 
     let aead_ok = Choice::from(u8::from(open_res.is_ok()));
-    let ok = found & aead_ok;
+    let verdict = declassify_auth_verdict(found & aead_ok);
     let mut pt_inner = match open_res {
         Ok(pt) => pt,
         Err(_) => return Err(CtaiError::AuthenticationFailed),
     };
-    if !bool::from(ok) {
+    if !verdict {
         pt_inner.zeroize();
         return Err(CtaiError::AuthenticationFailed);
     }
@@ -544,7 +545,7 @@ fn open_multi_parsed<S: EnvelopeSuite>(
     for dig in &sorted_digs {
         recip_in_set |= dig.ct_eq(my_dig);
     }
-    if !bool::from(recip_in_set) {
+    if !declassify_auth_verdict(recip_in_set) {
         return Err(CtaiError::AuthenticationFailed);
     }
 

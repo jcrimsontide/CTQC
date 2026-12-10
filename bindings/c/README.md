@@ -1,6 +1,6 @@
 # CTQC C / C++ Bindings (`ctai-ffi` 0.2.0-alpha.1)
 
-C99/C++17 Foreign Function Interface for **CTQC / CTQC** (`0.2.0-alpha.1`, `CTAI-PQ-ENV v1`).
+C99/C++17 Foreign Function Interface for **CTQC** (`0.2.0-alpha.1`, `CTAI-PQ-ENV v1`).
 
 - Header: [`ctai.h`](./ctai.h)
 - Example: [`examples/quickstart.c`](./examples/quickstart.c)
@@ -149,19 +149,37 @@ target_link_libraries(my_app PRIVATE ctai_ffi)
    - `ctai_kem_keygen` and `ctai_sig_keygen` write 64-byte private seeds into caller-provided `uint8_t out_sk_seed[64]`. Callers are responsible for wiping `out_sk_seed` from their own memory when done.
    - Internally, `ctai-ffi` copies caller-supplied 64-byte seeds into `Zeroizing<[u8; 64]>` / `ZeroizeOnDrop` containers so Rust-side copies are zeroized on every success, error, and panic path.
 
-4. **Streaming handles (`CtaiStreamSealer` / `CtaiStreamOpener`):**
+4. **Streaming & Atomic Stream handles (`CtaiStreamSealer` / `CtaiStreamOpener` / `CtaiAtomicStreamOpener`):**
    - `ctai_stream_sealer_new` allocates an opaque `CtaiStreamSealer *`; release it with `ctai_stream_sealer_free(sealer)` (which zeroizes internal root keys and DRBG state).
    - `ctai_stream_opener_new` allocates an opaque `CtaiStreamOpener *`. Call `ctai_stream_opener_finish(opener)` after the `is_final != 0` chunk to verify the stream was not truncated, and **always** call `ctai_stream_opener_free(opener)` afterwards to release the handle and zeroize internal key state.
+   - `ctai_atomic_stream_opener_new_expanded(..., size_t max_output_bytes, CtaiAtomicStreamOpener **out_opener)` stages chunks in a chunked `BoundedMemorySink` without releasing plaintext until `ctai_atomic_stream_finish_and_commit`. Passing `max_output_bytes == 0` defaults to `64 MiB` (`CTAI_DEFAULT_ATOMIC_STREAM_MAX_BYTES`); passing **`max_output_bytes > 256 MiB` (`268,435,456` bytes) fails closed with `CTAI_ERR_INVALID_ARGUMENT` (`-10`)**.
 
-5. **Panic & ABI safety:**
+5. **Misuse-Resistant Context & Recipient-Bound Receipts (`CTAI-CTX-v1`, `CTAI-RCPT-v1`):**
+   - `ctai_context_encode_canonical` encodes sorted canonical `CTAI-CTX-v1` TLV bytes and normalizes ASCII-decimal `expires_at_unix` / `not_before_unix` entries to strict canonical **8-byte big-endian `i64`** values.
+   - `ctai_verify_ste_receipt` takes **12 arguments** including mandatory `const uint8_t *expected_recipient_ek, size_t expected_recipient_ek_len` right after `sender_vk`/`sender_vk_len`, binding third-party non-repudiation verification to both the sender's `VerifyingKey` and the expected recipient's `EncapsulationKey` without requiring the recipient private key:
+     ```c
+     int32_t ctai_verify_ste_receipt(
+         uint16_t suite_id, const CtaiPolicy *policy,
+         const uint8_t *sender_vk, size_t sender_vk_len,
+         const uint8_t *expected_recipient_ek, size_t expected_recipient_ek_len,
+         const uint8_t *plaintext, size_t plaintext_len,
+         const uint8_t *canonical_ctx_aad, size_t canonical_ctx_aad_len,
+         const uint8_t *receipt_wire, size_t receipt_wire_len);
+     ```
+
+6. **Panic & ABI safety:**
    - Every `extern "C"` entry point catches Rust unwinds with `std::panic::catch_unwind`; a panic never unwinds across the C ABI (`CTAI_ERR_INTERNAL_PANIC = -11`).
 
 ---
 
-## 5. Suites & Policy Presets
+## 5. Suites, Envelope Types & Policy Presets
 
-- **Default sovereign suite (`CTAI_SUITE_DEFAULT = 0x0102`):** `CTAI-Sovereign-Max-Frodo` (`X448 + ML-KEM-1024 + FrodoKEM-1344-SHAKE | ML-DSA-87 + SLH-DSA-256f | XChaCha20-SIV + RtC-384`), permitted under `CTAI_POLICY_SOVEREIGN_MAX` (`0`).
-- **Non-lattice sovereign (`0x0101`):** `CTAI-Sovereign-Max-HQC`, required by `CTAI_POLICY_SOVEREIGN_MAX_NON_LATTICE` (`1`).
-- **Balanced non-MRAE (`0x0103`):** `CTAI-Sovereign-Balanced`, requires explicit `CTAI_POLICY_SOVEREIGN_BALANCED_NON_MRAE` (`4`).
-- **IETF Interop (`0x0201`):** `CTAI-Interop-XWing` (`X-Wing + RFC 10073 ML-DSA-65 + Ed25519`), requires `CTAI_POLICY_INTEROP_XWING` (`2`).
-- **NSA CNSA 2.0 (`0x0301`):** `CNSA-2.0-Strict`, rejected by default sovereign policy and permitted only with `CTAI_POLICY_CNSA2_STRICT_OPT_IN` (`3`). Multi-recipient envelopes (`0x02`) are always forbidden under `0x0301`.
+- **Code-enforced `ctqc.prod.v1` presets (recommended for production — permit ONLY `0x01`–`0x04` and reject `0x05`/`0x07`/`0x08` and non-v1 suites with `CTAI_ERR_POLICY_VIOLATION`):**
+  - `CTAI_POLICY_PRODUCTION_V1_SOVEREIGN` (`6`): `0x0102` only
+  - `CTAI_POLICY_PRODUCTION_V1_COMPACT` (`7`): `0x0201` only
+  - `CTAI_POLICY_PRODUCTION_V1_ANY` (`8`): `{0x0102, 0x0201}` only
+- **Default sovereign suite (`CTAI_SUITE_DEFAULT = 0x0102`):** `CTAI-Sovereign-Max-Frodo` (`X448 + ML-KEM-1024 + FrodoKEM-1344-SHAKE | ML-DSA-87 + SLH-DSA-256f | XChaCha20-SIV + RtC-384`), permitted under `CTAI_POLICY_PRODUCTION_V1_SOVEREIGN` (`6`) and `CTAI_POLICY_SOVEREIGN_MAX` (`0`).
+- **IETF Interop (`0x0201`):** `CTAI-Interop-XWing` (`X-Wing + RFC 10073 ML-DSA-65 + Ed25519`), permitted under `CTAI_POLICY_PRODUCTION_V1_COMPACT` (`7`) and `CTAI_POLICY_INTEROP_XWING` (`2`).
+- **v0.3 high-frequency suites (`0x0112`, `0x0113`, `0x0114`):** `CTAI_SUITE_SOVEREIGN_TURBO_MRAE` / `TURBO_SW_MRAE` (`CTAI_POLICY_SOVEREIGN_MAX` `0`) and opt-in non-MRAE `CTAI_SUITE_SOVEREIGN_STREAM_AEGIS` (`CTAI_POLICY_SOVEREIGN_STREAM_HFT` `5`).
+- **Pre-FIPS-207 / Opt-In Suites:** `0x0101` (`CTAI_POLICY_SOVEREIGN_MAX_NON_LATTICE` `1`), `0x0103` (`CTAI_POLICY_SOVEREIGN_BALANCED_NON_MRAE` `4`), and `0x0301` (`CTAI_POLICY_CNSA2_STRICT_OPT_IN` `3`; `MultiRecip` `0x02` always forbidden).
+- **Envelope Types (`ctai_inspect_header`):** `CTAI_ENV_SINGLE_RECIP` (`0x01`), `CTAI_ENV_MULTI_RECIP` (`0x02`), `CTAI_ENV_SIGNED` (`0x03`), `CTAI_ENV_STREAM_CHUNK` (`0x04`), `CTAI_ENV_SESSION_CHANNEL` (`0x05`), `CTAI_ENV_MERKLE_BATCH_SIGNED` (`0x07`), and `CTAI_ENV_SEEKABLE_ARCHIVE` (`0x08`, opt-in M5 frontier header type).

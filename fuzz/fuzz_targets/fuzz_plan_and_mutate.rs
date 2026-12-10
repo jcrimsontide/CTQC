@@ -4,14 +4,21 @@
 use std::sync::OnceLock;
 
 use arbitrary::{Arbitrary, Unstructured};
-use ctai_combiners::{ExpandedDecapsulationKey, PreparedSigningKey, sig_keygen_from_seed};
+use ctai_aead::{FLIGHTDECK_NONCE_BYTES, FLIGHTDECK_TAG_BYTES, FlightDeckSession};
+use ctai_combiners::{
+    ExpandedDecapsulationKey, PreparedSigningKey, SigDomain, buff_sign_prepared, buff_verify,
+    sig_keygen_from_seed,
+};
 use ctai_envelope::{
-    AtomicStreamOpener, BoundedMemorySink, ExpectedContext, RecipientMode, SessionChannel,
-    StagedSink, SteNonRepudiationReceipt, StreamSealer, inspect_header_untrusted,
-    open_anonymous_object_expanded, open_authenticated_object_expanded,
-    open_authenticated_object_expanded_with_receipt, open_multi_recipient_expanded,
-    seal_authenticated_object_prepared, seal_multi_recipient, seal_multi_recipient_prepared,
-    sign_envelope_prepared, verify_signed_envelope, verify_ste_receipt,
+    AtomicStreamOpener, BoundedMemorySink, ExpectedContext, MIN_ARCHIVE_CHUNK_BYTES, RecipientMode,
+    SealedArchive, SeekableArchiveReader, SessionChannel, StagedSink, SteNonRepudiationReceipt,
+    StreamSealer, inspect_header_untrusted, open_anonymous_object_expanded,
+    open_authenticated_object_expanded, open_authenticated_object_expanded_with_receipt,
+    open_multi_recipient_expanded, open_padded_authenticated_object_expanded, padme_pad,
+    padme_unpad, seal_authenticated_object_prepared, seal_multi_recipient,
+    seal_multi_recipient_prepared, seal_padded_authenticated_object_prepared,
+    seal_seekable_archive_prepared, sign_envelope_prepared, verify_chunk_proof_public,
+    verify_chunk_proof_with_pinned_root, verify_signed_envelope, verify_ste_receipt,
 };
 use ctai_fuzz::{
     ENVELOPE_AAD, SESSION_AAD, det_rng, standard_object_context, standard_rpc_context,
@@ -31,16 +38,36 @@ enum ObjectFamily {
     SteReceipt,
     CanonicalContext,
     SessionChannel,
+    SeekableArchive,
+    Padme,
+    FlightDeck,
+    BuffSignature,
 }
 
 #[derive(Debug, Clone, Copy, Arbitrary)]
 enum MutationOp {
-    BitFlip { offset_ratio: u16, bit: u8 },
-    ByteSplice { offset_ratio: u16, bytes: [u8; 8], len: u8 },
-    Truncate { keep_ratio: u16 },
-    AppendTrailing { bytes: [u8; 8], len: u8 },
-    EpochBump { delta: i16 },
-    FlagToggle { mask: u16 },
+    BitFlip {
+        offset_ratio: u16,
+        bit: u8,
+    },
+    ByteSplice {
+        offset_ratio: u16,
+        bytes: [u8; 8],
+        len: u8,
+    },
+    Truncate {
+        keep_ratio: u16,
+    },
+    AppendTrailing {
+        bytes: [u8; 8],
+        len: u8,
+    },
+    EpochBump {
+        delta: i16,
+    },
+    FlagToggle {
+        mask: u16,
+    },
     ContextTenantSwap,
     ChunkReorder,
     EarlyFinish,
@@ -52,6 +79,7 @@ struct FuzzPlan {
     family: ObjectFamily,
     use_sovereign_frodo: bool,
     use_alt_variant: bool,
+    stream_chunk_selector: u8,
     ops: Vec<MutationOp>,
 }
 
@@ -85,6 +113,20 @@ struct PlanFixtures {
     stream_xw_chunks: [Vec<u8>; 3],
     stream_frodo_chunks: [Vec<u8>; 3],
     stream_expected_pt: Vec<u8>,
+
+    // M5 fixtures: 0x08 SeekableArchive, PADMÉ, FlightDeck, and Sandwich BUFF
+    archive_pt: Vec<u8>,
+    archive_xw_signed: SealedArchive,
+    archive_xw_unsigned: SealedArchive,
+    padme_raw: Vec<u8>,
+    padme_obj_xw: Vec<u8>,
+    padme_obj_frodo: Vec<u8>,
+    flightdeck_key: [u8; 32],
+    flightdeck_nonce: [u8; FLIGHTDECK_NONCE_BYTES],
+    flightdeck_ct: Vec<u8>,
+    flightdeck_tag: [u8; FLIGHTDECK_TAG_BYTES],
+    buff_sig_xw: Vec<u8>,
+    buff_sig_frodo: Vec<u8>,
 }
 
 fn fixtures() -> Option<&'static PlanFixtures> {
@@ -108,14 +150,14 @@ fn fixtures() -> Option<&'static PlanFixtures> {
         let xw_sig_prep = PreparedSigningKey::from_seed(&xw_sig_seed).ok()?;
         let xw_vk = sig_keygen_from_seed(&xw_sig_seed).ok()?;
 
-        let frodo_dk = ExpandedDecapsulationKey::from_seed(
-            &DecapsulationSeed::<CtaiSovereignMaxFrodo>::from_seed([0x31u8; 64], 1),
-        )
+        let frodo_dk = ExpandedDecapsulationKey::from_seed(&DecapsulationSeed::<
+            CtaiSovereignMaxFrodo,
+        >::from_seed([0x31u8; 64], 1))
         .ok()?
         .with_cached_frodo_matrix_a();
-        let frodo_dk2 = ExpandedDecapsulationKey::from_seed(
-            &DecapsulationSeed::<CtaiSovereignMaxFrodo>::from_seed([0x39u8; 64], 1),
-        )
+        let frodo_dk2 = ExpandedDecapsulationKey::from_seed(&DecapsulationSeed::<
+            CtaiSovereignMaxFrodo,
+        >::from_seed([0x39u8; 64], 1))
         .ok()?
         .with_cached_frodo_matrix_a();
         let frodo_sig_seed = SigningSeed::<CtaiSovereignMaxFrodo>::from_seed([0x32u8; 64], 1);
@@ -142,11 +184,7 @@ fn fixtures() -> Option<&'static PlanFixtures> {
         )
         .ok()?;
         let (_, rcpt_xw) = open_authenticated_object_expanded_with_receipt(
-            &xw_dk,
-            &xw_vk,
-            &ste_xw,
-            &ctx_valid,
-            &prod_v1,
+            &xw_dk, &xw_vk, &ste_xw, &ctx_valid, &prod_v1,
         )
         .ok()?;
         let rcpt_xw_bytes = rcpt_xw.to_bytes().ok()?;
@@ -161,11 +199,7 @@ fn fixtures() -> Option<&'static PlanFixtures> {
         )
         .ok()?;
         let (_, rcpt_frodo) = open_authenticated_object_expanded_with_receipt(
-            &frodo_dk,
-            &frodo_vk,
-            &ste_frodo,
-            &ctx_valid,
-            &prod_v1,
+            &frodo_dk, &frodo_vk, &ste_frodo, &ctx_valid, &prod_v1,
         )
         .ok()?;
         let rcpt_frodo_bytes = rcpt_frodo.to_bytes().ok()?;
@@ -278,6 +312,75 @@ fn fixtures() -> Option<&'static PlanFixtures> {
         let fr_c1 = frodo_sealer.seal_chunk(&mut rng, c1, false).ok()?;
         let fr_c2 = frodo_sealer.seal_chunk(&mut rng, c2, true).ok()?;
 
+        // M5: 0x08 SeekableArchive (2 chunks = 4608 B), PADMÉ, FlightDeck, and Sandwich BUFF
+        let archive_pt: Vec<u8> = (0..(MIN_ARCHIVE_CHUNK_BYTES + 512))
+            .map(|i| (i as u8).wrapping_mul(37))
+            .collect();
+        let archive_xw_signed = seal_seekable_archive_prepared(
+            &mut rng,
+            xw_dk.encapsulation_key(),
+            Some(&xw_sig_prep),
+            &archive_pt,
+            ENVELOPE_AAD,
+            MIN_ARCHIVE_CHUNK_BYTES,
+            &interop,
+        )
+        .ok()?;
+        let archive_xw_unsigned = seal_seekable_archive_prepared(
+            &mut rng,
+            xw_dk.encapsulation_key(),
+            None,
+            &archive_pt,
+            ENVELOPE_AAD,
+            MIN_ARCHIVE_CHUNK_BYTES,
+            &interop,
+        )
+        .ok()?;
+
+        let padme_raw = padme_pad(&pt_1k).ok()?.to_vec();
+        let padme_obj_xw = seal_padded_authenticated_object_prepared(
+            &mut rng,
+            xw_dk.encapsulation_key(),
+            &xw_sig_prep,
+            &pt_1k,
+            &ctx_valid,
+            &prod_v1,
+        )
+        .ok()?;
+        let padme_obj_frodo = seal_padded_authenticated_object_prepared(
+            &mut rng,
+            frodo_dk.encapsulation_key(),
+            &frodo_sig_prep,
+            &pt_1k,
+            &ctx_valid,
+            &prod_v1,
+        )
+        .ok()?;
+
+        let flightdeck_key = [0x6Bu8; 32];
+        let flightdeck_nonce = [0x2Du8; FLIGHTDECK_NONCE_BYTES];
+        let fd_sess = FlightDeckSession::new(&flightdeck_key);
+        let (flightdeck_ct, flightdeck_tag) = fd_sess
+            .seal_detached(&flightdeck_nonce, ENVELOPE_AAD, &pt_1k)
+            .ok()?;
+
+        let buff_sig_xw = buff_sign_prepared(
+            &xw_sig_prep,
+            SigDomain::RawDetached,
+            ENVELOPE_AAD,
+            &pt_1k,
+            &mut rng,
+        )
+        .ok()?;
+        let buff_sig_frodo = buff_sign_prepared(
+            &frodo_sig_prep,
+            SigDomain::RawDetached,
+            ENVELOPE_AAD,
+            &pt_1k,
+            &mut rng,
+        )
+        .ok()?;
+
         Some(PlanFixtures {
             xw_dk,
             xw_vk,
@@ -303,6 +406,18 @@ fn fixtures() -> Option<&'static PlanFixtures> {
             stream_xw_chunks: [xw_c0, xw_c1, xw_c2],
             stream_frodo_chunks: [fr_c0, fr_c1, fr_c2],
             stream_expected_pt,
+            archive_pt,
+            archive_xw_signed,
+            archive_xw_unsigned,
+            padme_raw,
+            padme_obj_xw,
+            padme_obj_frodo,
+            flightdeck_key,
+            flightdeck_nonce,
+            flightdeck_ct,
+            flightdeck_tag,
+            buff_sig_xw,
+            buff_sig_frodo,
         })
     })
     .as_ref()
@@ -479,17 +594,22 @@ fuzz_target!(|data: &[u8]| {
                 );
                 if changed {
                     assert!(res.is_err());
-                } else if let Ok(pt) = res {
-                    assert_eq!(pt.as_slice(), f.pt_1k.as_slice());
+                } else {
+                    assert!(res.is_ok());
+                    if let Ok(pt) = res {
+                        assert_eq!(pt.as_slice(), f.pt_1k.as_slice());
+                    }
                 }
             } else {
-                let res = open_authenticated_object_expanded(
-                    &f.xw_dk, &f.xw_vk, &mutated, ctx, &prod_v1,
-                );
+                let res =
+                    open_authenticated_object_expanded(&f.xw_dk, &f.xw_vk, &mutated, ctx, &prod_v1);
                 if changed {
                     assert!(res.is_err());
-                } else if let Ok(pt) = res {
-                    assert_eq!(pt.as_slice(), f.pt_1k.as_slice());
+                } else {
+                    assert!(res.is_ok());
+                    if let Ok(pt) = res {
+                        assert_eq!(pt.as_slice(), f.pt_1k.as_slice());
+                    }
                 }
             }
         }
@@ -598,7 +718,8 @@ fuzz_target!(|data: &[u8]| {
             };
             let [c0, c1, c2] = orig_chunks;
             let mut chunks = [c0.clone(), c1.clone(), c2.clone()];
-            let target_idx = usize::from(plan.use_alt_variant);
+            // Cover ALL three chunks (0, 1, and final chunk 2) across streaming mutation plans.
+            let target_idx = usize::from(plan.stream_chunk_selector % 3);
             let mf = if let Some(slot) = chunks.get_mut(target_idx) {
                 apply_byte_mutations(slot, &plan.ops, 8, Some(12))
             } else {
@@ -645,14 +766,17 @@ fuzz_target!(|data: &[u8]| {
                     let committed = opener.finish_and_commit();
                     if changed || failed {
                         assert!(committed.is_err());
-                    } else if let Ok((pt, audit)) = committed {
-                        assert_eq!(pt.as_slice(), f.stream_expected_pt.as_slice());
-                        assert_eq!(audit.total_bytes(), f.stream_expected_pt.len() as u64);
-                        let check_sink = BoundedMemorySink::new(64);
-                        assert_eq!(
-                            check_sink.commit(audit),
-                            Err(CtaiError::StreamStateViolation)
-                        );
+                    } else {
+                        assert!(committed.is_ok());
+                        if let Ok((pt, audit)) = committed {
+                            assert_eq!(pt.as_slice(), f.stream_expected_pt.as_slice());
+                            assert_eq!(audit.total_bytes(), f.stream_expected_pt.len() as u64);
+                            let check_sink = BoundedMemorySink::new(64);
+                            assert_eq!(
+                                check_sink.commit(audit),
+                                Err(CtaiError::StreamStateViolation)
+                            );
+                        }
                     }
                 }
             } else if let Ok(mut opener) =
@@ -672,14 +796,17 @@ fuzz_target!(|data: &[u8]| {
                 let committed = opener.finish_and_commit();
                 if changed || failed {
                     assert!(committed.is_err());
-                } else if let Ok((pt, audit)) = committed {
-                    assert_eq!(pt.as_slice(), f.stream_expected_pt.as_slice());
-                    assert_eq!(audit.total_bytes(), f.stream_expected_pt.len() as u64);
-                    let check_sink = BoundedMemorySink::new(64);
-                    assert_eq!(
-                        check_sink.commit(audit),
-                        Err(CtaiError::StreamStateViolation)
-                    );
+                } else {
+                    assert!(committed.is_ok());
+                    if let Ok((pt, audit)) = committed {
+                        assert_eq!(pt.as_slice(), f.stream_expected_pt.as_slice());
+                        assert_eq!(audit.total_bytes(), f.stream_expected_pt.len() as u64);
+                        let check_sink = BoundedMemorySink::new(64);
+                        assert_eq!(
+                            check_sink.commit(audit),
+                            Err(CtaiError::StreamStateViolation)
+                        );
+                    }
                 }
             }
         }
@@ -701,7 +828,9 @@ fuzz_target!(|data: &[u8]| {
 
             if mf.wrong_suite {
                 if plan.use_sovereign_frodo {
-                    assert!(SteNonRepudiationReceipt::<CtaiInteropXWing>::from_bytes(&mutated).is_err());
+                    assert!(
+                        SteNonRepudiationReceipt::<CtaiInteropXWing>::from_bytes(&mutated).is_err()
+                    );
                 } else {
                     assert!(
                         SteNonRepudiationReceipt::<CtaiSovereignMaxFrodo>::from_bytes(&mutated)
@@ -769,16 +898,22 @@ fuzz_target!(|data: &[u8]| {
             let mut mutated = orig.clone();
             let _ = apply_byte_mutations(&mut mutated, &plan.ops, 12, None);
 
-            if let Ok(parsed) = ExpectedContext::from_canonical_aad(&mutated) {
+            let parsed_res = ExpectedContext::from_canonical_aad(&mutated);
+            if mutated == *orig {
+                assert!(parsed_res.is_ok());
+            }
+            if let Ok(parsed) = parsed_res {
                 if let (Some(nb), Some(exp)) =
                     (parsed.not_before_unix_s(), parsed.expires_at_unix_s())
                 {
                     assert!(nb <= exp);
-                    let _ = parsed.check_time_bounds(nb, 0);
-                    let _ = parsed.check_time_bounds(exp, 0);
+                    assert!(parsed.check_time_bounds(nb, 0).is_ok());
+                    assert!(parsed.check_time_bounds(exp, 0).is_ok());
                 }
-                if let Ok(reencoded) = parsed.to_canonical_aad() {
-                    assert_eq!(reencoded.as_slice(), mutated.as_slice());
+                let reencoded = parsed.to_canonical_aad();
+                assert!(reencoded.is_ok());
+                if let Ok(bytes) = reencoded {
+                    assert_eq!(bytes.as_slice(), mutated.as_slice());
                 }
             }
         }
@@ -827,12 +962,16 @@ fuzz_target!(|data: &[u8]| {
             }
             if mutated != f0 {
                 assert!(server.open_frame(&mutated).is_err());
-            } else if let Ok(pt0) = server.open_frame(&mutated) {
-                assert_eq!(pt0.as_slice(), b"session-frame-0");
-                assert_eq!(
-                    server.open_frame(&mutated),
-                    Err(CtaiError::StreamStateViolation)
-                );
+            } else {
+                let opened0 = server.open_frame(&mutated);
+                assert!(opened0.is_ok());
+                if let Ok(pt0) = opened0 {
+                    assert_eq!(pt0.as_slice(), b"session-frame-0");
+                    assert_eq!(
+                        server.open_frame(&mutated),
+                        Err(CtaiError::StreamStateViolation)
+                    );
+                }
             }
 
             // Verify live channel remains healthy for PQ PCS rekey & post-mutation traffic.
@@ -856,6 +995,323 @@ fuzz_target!(|data: &[u8]| {
                     && let Ok(dec) = server.open_frame(&post)
                 {
                     assert_eq!(dec.as_slice(), b"post-rekey-ok");
+                }
+            }
+        }
+        ObjectFamily::SeekableArchive => {
+            let signed = !plan.use_alt_variant;
+            let orig_arch = if signed {
+                &f.archive_xw_signed
+            } else {
+                &f.archive_xw_unsigned
+            };
+            let mut manifest = orig_arch.manifest_wire.clone();
+            let mut c0 = orig_arch
+                .encrypted_chunks
+                .first()
+                .cloned()
+                .unwrap_or_default();
+            let mut c1 = orig_arch
+                .encrypted_chunks
+                .get(1)
+                .cloned()
+                .unwrap_or_default();
+
+            let mf = match plan.stream_chunk_selector % 3 {
+                0 => apply_byte_mutations(&mut manifest, &plan.ops, 8, Some(12)),
+                1 => apply_byte_mutations(&mut c0, &plan.ops, 0, None),
+                _ => apply_byte_mutations(&mut c1, &plan.ops, 0, None),
+            };
+            let _ = inspect_header_untrusted(&manifest);
+
+            let aad: &[u8] = if mf.ctx_swapped {
+                b"wrong-archive-aad"
+            } else {
+                ENVELOPE_AAD
+            };
+            let manifest_changed = manifest != orig_arch.manifest_wire || mf.ctx_swapped;
+            let c0_changed =
+                Some(c0.as_slice()) != orig_arch.encrypted_chunks.first().map(Vec::as_slice);
+            let c1_changed =
+                Some(c1.as_slice()) != orig_arch.encrypted_chunks.get(1).map(Vec::as_slice);
+            let any_changed = manifest_changed
+                || c0_changed
+                || c1_changed
+                || mf.chunk_reordered
+                || mf.wrong_suite;
+
+            if mf.wrong_suite {
+                // Production v1 policy MUST reject 0x08 SeekableArchive, and wrong suite MUST reject.
+                assert!(
+                    SeekableArchiveReader::<CtaiInteropXWing>::new(
+                        &manifest,
+                        &f.xw_dk,
+                        signed.then_some(&f.xw_vk),
+                        aad,
+                        &prod_v1,
+                    )
+                    .is_err()
+                );
+                assert!(
+                    SeekableArchiveReader::<CtaiSovereignMaxFrodo>::new(
+                        &manifest,
+                        &f.frodo_dk,
+                        signed.then_some(&f.frodo_vk),
+                        aad,
+                        &sov,
+                    )
+                    .is_err()
+                );
+            } else {
+                if let Ok(proof1) = orig_arch.outboard.extract_proof(1) {
+                    let check_chunk = if mf.chunk_reordered { &c0 } else { &c1 };
+                    let pub_res = if signed {
+                        verify_chunk_proof_public::<CtaiInteropXWing>(
+                            &manifest,
+                            &f.xw_vk,
+                            aad,
+                            1,
+                            check_chunk,
+                            &proof1,
+                            &interop,
+                        )
+                    } else {
+                        verify_chunk_proof_with_pinned_root::<CtaiInteropXWing>(
+                            &manifest,
+                            orig_arch.outboard.merkle_root(),
+                            aad,
+                            1,
+                            check_chunk,
+                            &proof1,
+                            &interop,
+                        )
+                    };
+                    if manifest_changed || c1_changed || mf.chunk_reordered {
+                        assert!(pub_res.is_err());
+                    } else {
+                        assert!(pub_res.is_ok());
+                    }
+                }
+
+                let reader_res = SeekableArchiveReader::<CtaiInteropXWing>::new(
+                    &manifest,
+                    &f.xw_dk,
+                    signed.then_some(&f.xw_vk),
+                    aad,
+                    &interop,
+                );
+                if manifest_changed {
+                    assert!(reader_res.is_err());
+                } else {
+                    assert!(reader_res.is_ok());
+                    if let Ok(reader) = reader_res {
+                        let start = (MIN_ARCHIVE_CHUNK_BYTES - 32) as u64;
+                        let len = 128usize;
+                        let range_res = reader.read_range(start, len, |idx| {
+                            let eff_idx = if mf.chunk_reordered { idx ^ 1 } else { idx };
+                            let chunk = if eff_idx == 0 { c0.clone() } else { c1.clone() };
+                            let proof = orig_arch.outboard.extract_proof(idx)?;
+                            Ok((chunk, proof))
+                        });
+                        if any_changed {
+                            assert!(range_res.is_err());
+                        } else {
+                            assert!(range_res.is_ok());
+                            if let Ok(pt) = range_res {
+                                let expected = f
+                                    .archive_pt
+                                    .get(
+                                        (MIN_ARCHIVE_CHUNK_BYTES - 32)
+                                            ..(MIN_ARCHIVE_CHUNK_BYTES - 32 + len),
+                                    )
+                                    .unwrap_or(&[]);
+                                assert_eq!(pt.as_slice(), expected);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ObjectFamily::Padme => {
+            if plan.use_alt_variant {
+                // Direct PADMÉ frame fuzzing: any accepted frame MUST satisfy canonical roundtrip.
+                let mut mutated = f.padme_raw.clone();
+                let _ = apply_byte_mutations(&mut mutated, &plan.ops, 12, None);
+                let res = padme_unpad(&mutated);
+                if mutated == f.padme_raw {
+                    assert!(res.is_ok());
+                    if let Ok(pt) = res {
+                        assert_eq!(pt.as_slice(), f.pt_1k.as_slice());
+                    }
+                } else if let Ok(unpadded) = res {
+                    let repadded = padme_pad(&unpadded);
+                    assert!(repadded.is_ok());
+                    if let Ok(re_frame) = repadded {
+                        assert_eq!(re_frame.as_slice(), mutated.as_slice());
+                    }
+                }
+            } else {
+                // Authenticated PADMÉ envelope fuzzing: any mutation MUST fail closed.
+                let orig = if plan.use_sovereign_frodo {
+                    &f.padme_obj_frodo
+                } else {
+                    &f.padme_obj_xw
+                };
+                let mut mutated = orig.clone();
+                let mf = apply_byte_mutations(&mut mutated, &plan.ops, 8, Some(12));
+                let ctx = if mf.ctx_swapped {
+                    &f.ctx_wrong_tenant
+                } else {
+                    &f.ctx_valid
+                };
+                let changed = mutated != *orig || mf.ctx_swapped || mf.wrong_suite;
+                if mf.wrong_suite {
+                    if plan.use_sovereign_frodo {
+                        assert!(
+                            open_padded_authenticated_object_expanded(
+                                &f.xw_dk, &f.xw_vk, &mutated, ctx, &prod_v1
+                            )
+                            .is_err()
+                        );
+                    } else {
+                        assert!(
+                            open_padded_authenticated_object_expanded(
+                                &f.frodo_dk,
+                                &f.frodo_vk,
+                                &mutated,
+                                ctx,
+                                &prod_v1
+                            )
+                            .is_err()
+                        );
+                    }
+                } else if plan.use_sovereign_frodo {
+                    let res = open_padded_authenticated_object_expanded(
+                        &f.frodo_dk,
+                        &f.frodo_vk,
+                        &mutated,
+                        ctx,
+                        &prod_v1,
+                    );
+                    if changed {
+                        assert!(res.is_err());
+                    } else {
+                        assert!(res.is_ok());
+                        if let Ok(pt) = res {
+                            assert_eq!(pt.as_slice(), f.pt_1k.as_slice());
+                        }
+                    }
+                } else {
+                    let res = open_padded_authenticated_object_expanded(
+                        &f.xw_dk, &f.xw_vk, &mutated, ctx, &prod_v1,
+                    );
+                    if changed {
+                        assert!(res.is_err());
+                    } else {
+                        assert!(res.is_ok());
+                        if let Ok(pt) = res {
+                            assert_eq!(pt.as_slice(), f.pt_1k.as_slice());
+                        }
+                    }
+                }
+            }
+        }
+        ObjectFamily::FlightDeck => {
+            let mut ct = f.flightdeck_ct.clone();
+            let mut tag_vec = f.flightdeck_tag.to_vec();
+            let mut nonce_vec = f.flightdeck_nonce.to_vec();
+            let mf = match plan.stream_chunk_selector % 3 {
+                0 => apply_byte_mutations(&mut ct, &plan.ops, 0, None),
+                1 => apply_byte_mutations(&mut tag_vec, &plan.ops, 0, None),
+                _ => apply_byte_mutations(&mut nonce_vec, &plan.ops, 0, None),
+            };
+            let aad: &[u8] = if mf.ctx_swapped {
+                b"wrong-flightdeck-aad"
+            } else {
+                ENVELOPE_AAD
+            };
+            let key = if mf.wrong_suite {
+                [0xEEu8; 32]
+            } else {
+                f.flightdeck_key
+            };
+            let sess = FlightDeckSession::new(&key);
+            let changed = ct != f.flightdeck_ct
+                || tag_vec.as_slice() != f.flightdeck_tag.as_slice()
+                || nonce_vec.as_slice() != f.flightdeck_nonce.as_slice()
+                || mf.ctx_swapped
+                || mf.wrong_suite;
+
+            if let (Ok(tag_arr), Ok(nonce_arr)) = (
+                <[u8; FLIGHTDECK_TAG_BYTES]>::try_from(tag_vec.as_slice()),
+                <[u8; FLIGHTDECK_NONCE_BYTES]>::try_from(nonce_vec.as_slice()),
+            ) {
+                let res = sess.open_detached(&nonce_arr, aad, &ct, &tag_arr);
+                let mut ip_buf = ct.clone();
+                let ip_res = sess.open_in_place_detached(&nonce_arr, aad, &mut ip_buf, &tag_arr);
+                if changed {
+                    assert!(res.is_err());
+                    assert!(ip_res.is_err());
+                    assert!(ip_buf.iter().all(|&b| b == 0));
+                } else {
+                    assert!(res.is_ok());
+                    assert!(ip_res.is_ok());
+                    if let Ok(pt) = res {
+                        assert_eq!(pt.as_slice(), f.pt_1k.as_slice());
+                    }
+                    assert_eq!(ip_buf.as_slice(), f.pt_1k.as_slice());
+                }
+            }
+        }
+        ObjectFamily::BuffSignature => {
+            let orig = if plan.use_sovereign_frodo {
+                &f.buff_sig_frodo
+            } else {
+                &f.buff_sig_xw
+            };
+            let mut mutated = orig.clone();
+            // BUFF wire epoch sits at bytes [13..17] (after 11B magic + 2B suite_id).
+            let mf = apply_byte_mutations(&mut mutated, &plan.ops, 13, None);
+            let ctx: &[u8] = if mf.ctx_swapped {
+                b"wrong-buff-ctx"
+            } else {
+                ENVELOPE_AAD
+            };
+            let msg: &[u8] = if mf.early_finish {
+                b"wrong-buff-msg"
+            } else {
+                &f.pt_1k
+            };
+            let domain = if mf.chunk_reordered {
+                SigDomain::SignedContainer
+            } else {
+                SigDomain::RawDetached
+            };
+            let changed = mutated != *orig
+                || mf.ctx_swapped
+                || mf.early_finish
+                || mf.chunk_reordered
+                || mf.wrong_suite;
+
+            if mf.wrong_suite {
+                if plan.use_sovereign_frodo {
+                    assert!(buff_verify(&f.xw_vk, domain, ctx, msg, &mutated).is_err());
+                } else {
+                    assert!(buff_verify(&f.frodo_vk, domain, ctx, msg, &mutated).is_err());
+                }
+            } else if plan.use_sovereign_frodo {
+                let res = buff_verify(&f.frodo_vk, domain, ctx, msg, &mutated);
+                if changed {
+                    assert!(res.is_err());
+                } else {
+                    assert!(res.is_ok());
+                }
+            } else {
+                let res = buff_verify(&f.xw_vk, domain, ctx, msg, &mutated);
+                if changed {
+                    assert!(res.is_err());
+                } else {
+                    assert!(res.is_ok());
                 }
             }
         }

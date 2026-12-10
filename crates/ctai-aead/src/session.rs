@@ -15,7 +15,7 @@ use aes_gcm_siv::{
 use chacha20poly1305::XChaCha20Poly1305;
 use ctai_primitives::hash::Kmac256KeyedState;
 use ctai_primitives::turbo_hash::{TURBOSHAKE_DEFAULT_DOMAIN, TurboShake256KeyedState};
-use ctai_primitives::{CtaiError, DitGuard, Suite, SuiteId};
+use ctai_primitives::{CtaiError, DitGuard, Suite, SuiteId, declassify_auth_verdict};
 use subtle::{Choice, ConstantTimeEq};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -387,9 +387,16 @@ impl<S: Suite> AeadSession<S> {
                     .try_into()
                     .map_err(|_| CtaiError::AuthenticationFailed)?;
                 with_contiguous_aad(aad_parts, |aad| {
-                    Ok(cipher
-                        .decrypt_inout_detached((&n12).into(), aad, buffer.into(), (&tag16).into())
-                        .is_ok())
+                    Ok(Choice::from(u8::from(
+                        cipher
+                            .decrypt_inout_detached(
+                                (&n12).into(),
+                                aad,
+                                buffer.into(),
+                                (&tag16).into(),
+                            )
+                            .is_ok(),
+                    )))
                 })?
             }
             SessionCipher::AesGcmSiv { cipher, rtc } => {
@@ -424,7 +431,7 @@ impl<S: Suite> AeadSession<S> {
                             .is_ok(),
                     )))
                 })?;
-                bool::from(p_ok & base_ok)
+                p_ok & base_ok
             }
             SessionCipher::XChaChaSiv { siv, rtc } => {
                 let n24: [u8; XCHACHA_SIV_NONCE_BYTES] =
@@ -446,7 +453,7 @@ impl<S: Suite> AeadSession<S> {
                 )?;
                 let p_ok = p_wire.ct_eq(p_expected);
                 let base_ok = siv.open_in_place_choice_parts(&n24, aad_parts, buffer, &t_base)?;
-                bool::from(p_ok & base_ok)
+                p_ok & base_ok
             }
             SessionCipher::XChaChaPoly1305 { cipher, rtc } => {
                 let n24: [u8; 24] = nonce.try_into().map_err(|_| CtaiError::InvalidKeyLength)?;
@@ -480,7 +487,7 @@ impl<S: Suite> AeadSession<S> {
                             .is_ok(),
                     )))
                 })?;
-                bool::from(p_ok & base_ok)
+                p_ok & base_ok
             }
             SessionCipher::TurboAesGcmSiv { cipher, rtc } => {
                 let n12: [u8; 12] = nonce.try_into().map_err(|_| CtaiError::InvalidKeyLength)?;
@@ -514,7 +521,7 @@ impl<S: Suite> AeadSession<S> {
                             .is_ok(),
                     )))
                 })?;
-                bool::from(p_ok & base_ok)
+                p_ok & base_ok
             }
             SessionCipher::TurboXChaChaSiv { siv, rtc } => {
                 let n24: [u8; TURBO_SIV_NONCE_BYTES] =
@@ -536,7 +543,7 @@ impl<S: Suite> AeadSession<S> {
                 )?;
                 let p_ok = p_wire.ct_eq(p_expected);
                 let base_ok = siv.open_in_place_choice_parts(&n24, aad_parts, buffer, &t_base)?;
-                bool::from(p_ok & base_ok)
+                p_ok & base_ok
             }
             SessionCipher::StreamAegis(aegis) => {
                 let n32: [u8; AEGIS256_NONCE_BYTES] =
@@ -549,7 +556,7 @@ impl<S: Suite> AeadSession<S> {
             }
         };
 
-        if ok {
+        if declassify_auth_verdict(ok) {
             Ok(())
         } else {
             Err(CtaiError::AuthenticationFailed)
@@ -753,16 +760,18 @@ impl<S: Suite> AeadSession<S> {
                     .map_err(|_| CtaiError::AuthenticationFailed)?;
                 let mut buf = Zeroizing::new(ciphertext.to_vec());
                 let ok = with_contiguous_aad(aad_parts, |aad| {
-                    Ok(cipher
-                        .decrypt_inout_detached(
-                            (&n12).into(),
-                            aad,
-                            buf.as_mut_slice().into(),
-                            (&tag16).into(),
-                        )
-                        .is_ok())
+                    Ok(Choice::from(u8::from(
+                        cipher
+                            .decrypt_inout_detached(
+                                (&n12).into(),
+                                aad,
+                                buf.as_mut_slice().into(),
+                                (&tag16).into(),
+                            )
+                            .is_ok(),
+                    )))
                 })?;
-                if !ok {
+                if !declassify_auth_verdict(ok) {
                     buf.zeroize();
                     return Err(CtaiError::AuthenticationFailed);
                 }
@@ -801,7 +810,7 @@ impl<S: Suite> AeadSession<S> {
                             .is_ok(),
                     )))
                 })?;
-                if bool::from(p_ok & base_ok) {
+                if declassify_auth_verdict(p_ok & base_ok) {
                     Ok(buf)
                 } else {
                     buf.zeroize();
@@ -831,7 +840,7 @@ impl<S: Suite> AeadSession<S> {
                 let (mut plaintext, base_ok) =
                     siv.open_detached_choice_parts(&n24, aad_parts, ciphertext, &t_base)?;
 
-                if bool::from(p_ok & base_ok) {
+                if declassify_auth_verdict(p_ok & base_ok) {
                     Ok(plaintext)
                 } else {
                     plaintext.zeroize();
@@ -871,7 +880,7 @@ impl<S: Suite> AeadSession<S> {
                             .is_ok(),
                     )))
                 })?;
-                if bool::from(p_ok & base_ok) {
+                if declassify_auth_verdict(p_ok & base_ok) {
                     Ok(buf)
                 } else {
                     buf.zeroize();
@@ -911,7 +920,7 @@ impl<S: Suite> AeadSession<S> {
                             .is_ok(),
                     )))
                 })?;
-                if bool::from(p_ok & base_ok) {
+                if declassify_auth_verdict(p_ok & base_ok) {
                     Ok(buf)
                 } else {
                     buf.zeroize();
@@ -940,7 +949,7 @@ impl<S: Suite> AeadSession<S> {
                 let (mut plaintext, base_ok) =
                     siv.open_detached_choice_parts(&n24, aad_parts, ciphertext, &t_base)?;
 
-                if bool::from(p_ok & base_ok) {
+                if declassify_auth_verdict(p_ok & base_ok) {
                     Ok(plaintext)
                 } else {
                     plaintext.zeroize();

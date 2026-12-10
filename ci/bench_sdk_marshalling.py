@@ -77,12 +77,20 @@ def b64e(data: bytes) -> str:
     return base64.b64encode(data).decode("ascii")
 
 
-def summarize_ns(samples_ns: list[int]) -> dict[str, Any]:
-    """Compute mean/p50/p95/p99/min/max in microseconds using ctai-verify's exact rank rule."""
+def summarize_ns(samples_ns: list[int], *, batch_size: int = 1) -> dict[str, Any]:
+    """Compute mean/p50/p95/p99/min/max in microseconds using ctai-verify's exact rank rule.
+
+    When ``batch_size > 1`` (used for sub-microsecond Workload 3 observations to avoid
+    Windows 100 ns QPC quantization distortion), each recorded sample is the elapsed
+    nanoseconds for ``batch_size`` consecutive calls and is divided by ``batch_size``.
+    """
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size}")
     n = len(samples_ns)
     if n == 0:
         return {
             "samples": 0,
+            "batch_size": batch_size,
             "mean_us": 0.0,
             "p50_us": 0.0,
             "p95_us": 0.0,
@@ -93,22 +101,24 @@ def summarize_ns(samples_ns: list[int]) -> dict[str, Any]:
         }
     ordered = sorted(samples_ns)
     max_idx = n - 1
+    divisor = 1000.0 * float(batch_size)
 
     def pct(p: int) -> float:
         idx = (max_idx * p + 99) // 100
         if idx > max_idx:
             idx = max_idx
-        return ordered[idx] / 1000.0
+        return ordered[idx] / divisor
 
-    mean_us = (sum(ordered) / n) / 1000.0
+    mean_us = (sum(ordered) / n) / divisor
     return {
         "samples": n,
+        "batch_size": batch_size,
         "mean_us": round(mean_us, 4),
         "p50_us": round(pct(50), 4),
         "p95_us": round(pct(95), 4),
         "p99_us": round(pct(99), 4),
-        "min_us": round(ordered[0] / 1000.0, 4),
-        "max_us": round(ordered[-1] / 1000.0, 4),
+        "min_us": round(ordered[0] / divisor, 4),
+        "max_us": round(ordered[-1] / divisor, 4),
         "ops_per_sec": round(1_000_000.0 / mean_us, 2) if mean_us > 0.0 else 0.0,
     }
 
@@ -327,6 +337,7 @@ def build_shared_fixture(cfg: dict[str, int]) -> tuple[dict[str, Any], bytes]:
         ctqc.verify_ste_receipt(
             ctqc.Suite.SOVEREIGN_MAX_FRODO,
             sender_0102.vk,
+            recip_0102.ek,
             payload_1k,
             canonical_aad,
             rcpt_0102,
@@ -365,6 +376,7 @@ def build_shared_fixture(cfg: dict[str, int]) -> tuple[dict[str, Any], bytes]:
         ctqc.verify_ste_receipt(
             ctqc.Suite.INTEROP_XWING,
             sender_0201.vk,
+            recip_0201.ek,
             payload_1k,
             canonical_aad,
             rcpt_0201,
@@ -409,7 +421,7 @@ def build_shared_fixture(cfg: dict[str, int]) -> tuple[dict[str, Any], bytes]:
     # Pack big-endian binary fixture for C99 & Java runners (zero JSON parser needed).
     parts: list[bytes] = [
         struct.pack(
-            ">10I",
+            ">11I",
             cfg["samples_heavy"],
             cfg["warmup_heavy"],
             cfg["samples_cold_0102"],
@@ -418,6 +430,7 @@ def build_shared_fixture(cfg: dict[str, int]) -> tuple[dict[str, Any], bytes]:
             cfg["warmup_compact"],
             cfg["samples_fast"],
             cfg["warmup_fast"],
+            cfg["w3_batch_size"],
             EPOCH_V1,
             EPOCH_SESS,
         )
@@ -476,18 +489,26 @@ def run_python_benchmarks(fixture: dict[str, Any]) -> dict[str, Any]:
     metrics: dict[str, Any] = {}
     wire_sizes: dict[str, int] = {}
 
-    def bench_op(name: str, warmup: int, samples: int, fn: Any) -> Any:
+    def bench_op(name: str, warmup: int, samples: int, fn: Any, *, batch_size: int = 1) -> Any:
         last_val = None
         for _ in range(warmup):
             last_val = fn()
         timings: list[int] = [0] * samples
         perf = time.perf_counter_ns
-        for idx in range(samples):
-            t0 = perf()
-            last_val = fn()
-            t1 = perf()
-            timings[idx] = t1 - t0
-        metrics[name] = summarize_ns(timings)
+        if batch_size == 1:
+            for idx in range(samples):
+                t0 = perf()
+                last_val = fn()
+                t1 = perf()
+                timings[idx] = t1 - t0
+        else:
+            for idx in range(samples):
+                t0 = perf()
+                for _ in range(batch_size):
+                    last_val = fn()
+                t1 = perf()
+                timings[idx] = t1 - t0
+        metrics[name] = summarize_ns(timings, batch_size=batch_size)
         return last_val
 
     def bench_handle_setup(name: str, warmup: int, samples: int, create_fn: Any) -> None:
@@ -499,8 +520,8 @@ def run_python_benchmarks(fixture: dict[str, Any]) -> dict[str, Any]:
         for idx in range(samples):
             t0 = perf()
             h = create_fn()
-            t1 = perf()
             h.close()
+            t1 = perf()
             timings[idx] = t1 - t0
         metrics[name] = summarize_ns(timings)
 
@@ -603,6 +624,79 @@ def run_python_benchmarks(fixture: dict[str, Any]) -> dict[str, Any]:
     )
     assert len(cold_0201_env) == len(f0201["auth_env"])
 
+    # Apples-to-apples prepared counterparts for Workload 1 (same open/seal API family & policy)
+    with ctqc.prepare_sig_key(ctqc.Suite.SOVEREIGN_MAX_FRODO, f0102["sender_seed"], epoch=epoch_v1) as prep_w1_0102, \
+         ctqc.expand_kem_key(ctqc.Suite.SOVEREIGN_MAX_FRODO, f0102["recip_seed"], epoch=epoch_v1, cache_matrix_a=False) as dk_w1_0102_unc, \
+         ctqc.expand_kem_key(ctqc.Suite.SOVEREIGN_MAX_FRODO, f0102["recip_seed"], epoch=epoch_v1, cache_matrix_a=True) as dk_w1_0102_ca:
+        prep_0102_pt = bench_op(
+            "w1_0102_prepared_open_ste",
+            cfg["warmup_heavy"],
+            cfg["samples_heavy"],
+            lambda: ctqc.open_expanded(
+                dk_w1_0102_unc,
+                f0102["auth_env"],
+                aad=canonical_aad,
+                policy=pol_0102_sig,
+                expected_sender_vk=f0102["sender_vk"],
+            ),
+        )
+        assert prep_0102_pt == pt_1k
+        prep_0102_ca_pt = bench_op(
+            "w1_0102_prepared_open_cached_a",
+            cfg["warmup_heavy"],
+            cfg["samples_heavy"],
+            lambda: ctqc.open_expanded(
+                dk_w1_0102_ca,
+                f0102["auth_env"],
+                aad=canonical_aad,
+                policy=pol_0102_sig,
+                expected_sender_vk=f0102["sender_vk"],
+            ),
+        )
+        assert prep_0102_ca_pt == pt_1k
+        prep_0102_env = bench_op(
+            "w1_0102_prepared_seal_ste",
+            cfg["warmup_heavy"],
+            cfg["samples_heavy"],
+            lambda: ctqc.seal_prepared(
+                prep_w1_0102,
+                f0102["recip_ek"],
+                pt_1k,
+                aad=canonical_aad,
+                policy=pol_0102_sig,
+            ),
+        )
+        assert len(prep_0102_env) == len(f0102["auth_env"])
+
+    with ctqc.prepare_sig_key(ctqc.Suite.INTEROP_XWING, f0201["sender_seed"], epoch=epoch_v1) as prep_w1_0201, \
+         ctqc.expand_kem_key(ctqc.Suite.INTEROP_XWING, f0201["recip_seed"], epoch=epoch_v1) as dk_w1_0201:
+        prep_0201_pt = bench_op(
+            "w1_0201_prepared_open_ste",
+            cfg["warmup_compact"],
+            cfg["samples_compact"],
+            lambda: ctqc.open_expanded(
+                dk_w1_0201,
+                f0201["auth_env"],
+                aad=canonical_aad,
+                policy=pol_0201_sig,
+                expected_sender_vk=f0201["sender_vk"],
+            ),
+        )
+        assert prep_0201_pt == pt_1k
+        prep_0201_env = bench_op(
+            "w1_0201_prepared_seal_ste",
+            cfg["warmup_compact"],
+            cfg["samples_compact"],
+            lambda: ctqc.seal_prepared(
+                prep_w1_0201,
+                f0201["recip_ek"],
+                pt_1k,
+                aad=canonical_aad,
+                policy=pol_0201_sig,
+            ),
+        )
+        assert len(prep_0201_env) == len(f0201["auth_env"])
+
     # --- Workload 2: Complete Authenticated Object (0x01 StE + CTAI-CTX-v1 + CTAI-RCPT-v1) ---
     with ctqc.prepare_sig_key(ctqc.Suite.SOVEREIGN_MAX_FRODO, f0102["sender_seed"], epoch=epoch_v1) as prep_0102, \
          ctqc.expand_kem_key(ctqc.Suite.SOVEREIGN_MAX_FRODO, f0102["recip_seed"], epoch=epoch_v1, cache_matrix_a=False) as dk_0102_unc, \
@@ -671,6 +765,7 @@ def run_python_benchmarks(fixture: dict[str, Any]) -> dict[str, Any]:
             lambda: ctqc.verify_ste_receipt(
                 ctqc.Suite.SOVEREIGN_MAX_FRODO,
                 f0102["sender_vk"],
+                f0102["recip_ek"],
                 pt_1k,
                 canonical_aad,
                 f0102["receipt"],
@@ -730,6 +825,7 @@ def run_python_benchmarks(fixture: dict[str, Any]) -> dict[str, Any]:
             lambda: ctqc.verify_ste_receipt(
                 ctqc.Suite.INTEROP_XWING,
                 f0201["sender_vk"],
+                f0201["recip_ek"],
                 pt_1k,
                 canonical_aad,
                 f0201["receipt"],
@@ -737,7 +833,8 @@ def run_python_benchmarks(fixture: dict[str, Any]) -> dict[str, Any]:
             ),
         )
 
-    # --- Workload 3: High-Frequency Marshalling Delta (Single Thread) ---
+    # --- Workload 3: High-Frequency Marshalling Delta (Single Thread, QPC-batched) ---
+    w3_batch = cfg["w3_batch_size"]
     encoded_aad = bench_op(
         "w3_ctx_encode_standard_object_v1",
         cfg["warmup_fast"],
@@ -747,6 +844,7 @@ def run_python_benchmarks(fixture: dict[str, Any]) -> dict[str, Any]:
             schema_kind=ctqc.CTX_SCHEMA_STANDARD_OBJECT_V1,
             schema_version=1,
         ),
+        batch_size=w3_batch,
     )
     assert encoded_aad == canonical_aad
     wire_sizes["canonical_ctx_aad_bytes"] = len(encoded_aad)
@@ -771,13 +869,13 @@ def run_python_benchmarks(fixture: dict[str, Any]) -> dict[str, Any]:
                 with resp_ch, pending.finish(sh) as init_ch:
                     wire_len = init_ch.frame_wire_len(len(pt_1k))
                     wire_sizes[f"0x{int(suite):04x}_session_1k_frame_bytes"] = wire_len
-                    frame_buf = bytearray(wire_len)
+                    frame_bufs = [bytearray(wire_len) for _ in range(w3_batch)]
                     out_pt = bytearray(len(pt_1k))
 
                     for _ in range(cfg["warmup_fast"]):
-                        w = init_ch.seal_frame_into(pt_1k, frame_buf)
+                        w = init_ch.seal_frame_into(pt_1k, frame_bufs[0])
                         assert w == wire_len
-                        o = resp_ch.open_frame_into(frame_buf, out_pt)
+                        o = resp_ch.open_frame_into(frame_bufs[0], out_pt)
                         assert o == len(pt_1k)
                     assert bytes(out_pt) == pt_1k
 
@@ -787,19 +885,24 @@ def run_python_benchmarks(fixture: dict[str, Any]) -> dict[str, Any]:
                     perf = time.perf_counter_ns
                     seal_fn = init_ch.seal_frame_into
                     open_fn = resp_ch.open_frame_into
+                    pt_len = len(pt_1k)
                     for idx in range(n):
                         t0 = perf()
-                        w = seal_fn(pt_1k, frame_buf)
+                        for b in range(w3_batch):
+                            w = seal_fn(pt_1k, frame_bufs[b])
+                            if w != wire_len:
+                                raise AssertionError(f"unexpected session seal len ({w})")
                         t1 = perf()
-                        o = open_fn(frame_buf, out_pt)
+                        for b in range(w3_batch):
+                            o = open_fn(frame_bufs[b], out_pt)
+                            if o != pt_len:
+                                raise AssertionError(f"unexpected session open len ({o})")
                         t2 = perf()
-                        if w != wire_len or o != len(pt_1k):
-                            raise AssertionError(f"unexpected session frame len ({w}, {o})")
                         seal_ns[idx] = t1 - t0
                         open_ns[idx] = t2 - t1
                     assert bytes(out_pt) == pt_1k
-                    metrics[f"w3_{tag}_session_seal_into_1k"] = summarize_ns(seal_ns)
-                    metrics[f"w3_{tag}_session_open_into_1k"] = summarize_ns(open_ns)
+                    metrics[f"w3_{tag}_session_seal_into_1k"] = summarize_ns(seal_ns, batch_size=w3_batch)
+                    metrics[f"w3_{tag}_session_open_into_1k"] = summarize_ns(open_ns, batch_size=w3_batch)
 
     bench_session_frames(
         tag="0114",
@@ -941,14 +1044,34 @@ static int cmp_u64(const void *a, const void *b) {
 }
 
 static int g_first_metric = 1;
+static volatile uint8_t g_bench_sink = 0;
 
-static void emit_metric_json(const char *name, uint64_t *samples, size_t n) {
+/* Materialize a caller-owned byte copy of a returned CtaiBuffer before freeing it,
+ * matching the output-copy work performed by Python/Java/JS managed bindings. */
+static void copy_ctai_buffer_to_caller(const CtaiBuffer *buf) {
+    if (!buf || !buf->ptr || buf->len == 0u) {
+        return;
+    }
+    uint8_t *owned = (uint8_t *)malloc(buf->len);
+    if (!owned) {
+        die("malloc failed copying CtaiBuffer to caller");
+    }
+    memcpy(owned, buf->ptr, buf->len);
+    g_bench_sink ^= owned[0] ^ owned[buf->len - 1u];
+    free(owned);
+}
+
+static void emit_metric_json(const char *name, uint64_t *samples, size_t n, size_t batch_size) {
+    if (batch_size == 0u) {
+        die("emit_metric_json batch_size must be >= 1");
+    }
     qsort(samples, n, sizeof(uint64_t), cmp_u64);
     double sum_ns = 0.0;
     for (size_t i = 0; i < n; ++i) {
         sum_ns += (double)samples[i];
     }
-    double mean_us = (n > 0) ? (sum_ns / (double)n) / 1000.0 : 0.0;
+    double divisor = 1000.0 * (double)batch_size;
+    double mean_us = (n > 0) ? (sum_ns / (double)n) / divisor : 0.0;
     size_t max_idx = (n > 0) ? (n - 1u) : 0u;
     size_t i50 = (max_idx * 50u + 99u) / 100u;
     size_t i95 = (max_idx * 95u + 99u) / 100u;
@@ -957,20 +1080,20 @@ static void emit_metric_json(const char *name, uint64_t *samples, size_t n) {
     if (i95 > max_idx) i95 = max_idx;
     if (i99 > max_idx) i99 = max_idx;
 
-    double p50_us = (n > 0) ? (double)samples[i50] / 1000.0 : 0.0;
-    double p95_us = (n > 0) ? (double)samples[i95] / 1000.0 : 0.0;
-    double p99_us = (n > 0) ? (double)samples[i99] / 1000.0 : 0.0;
-    double min_us = (n > 0) ? (double)samples[0] / 1000.0 : 0.0;
-    double max_us = (n > 0) ? (double)samples[max_idx] / 1000.0 : 0.0;
+    double p50_us = (n > 0) ? (double)samples[i50] / divisor : 0.0;
+    double p95_us = (n > 0) ? (double)samples[i95] / divisor : 0.0;
+    double p99_us = (n > 0) ? (double)samples[i99] / divisor : 0.0;
+    double min_us = (n > 0) ? (double)samples[0] / divisor : 0.0;
+    double max_us = (n > 0) ? (double)samples[max_idx] / divisor : 0.0;
     double ops_s = (mean_us > 0.0) ? (1000000.0 / mean_us) : 0.0;
 
     if (!g_first_metric) {
         printf(",");
     }
     g_first_metric = 0;
-    printf("\"%s\":{\"samples\":%zu,\"mean_us\":%.4f,\"p50_us\":%.4f,\"p95_us\":%.4f,"
+    printf("\"%s\":{\"samples\":%zu,\"batch_size\":%zu,\"mean_us\":%.4f,\"p50_us\":%.4f,\"p95_us\":%.4f,"
            "\"p99_us\":%.4f,\"min_us\":%.4f,\"max_us\":%.4f,\"ops_per_sec\":%.2f}",
-           name, n, mean_us, p50_us, p95_us, p99_us, min_us, max_us, ops_s);
+           name, n, batch_size, mean_us, p50_us, p95_us, p99_us, min_us, max_us, ops_s);
 }
 
 static void bench_session_suite(
@@ -982,6 +1105,7 @@ static void bench_session_suite(
     const Blob *pt_1k,
     size_t warmup,
     size_t samples,
+    size_t w3_batch_size,
     size_t *out_wire_len
 ) {
     CtaiPolicy pol = {policy_preset, epoch_sess, 0u, {0, 0, 0}};
@@ -992,6 +1116,13 @@ static void bench_session_suite(
     CtaiBuffer sh = {NULL, 0, 0};
     CtaiSessionChannel *init_ch = NULL;
     size_t wire_len = 0;
+
+    if (samples == 0u || samples > SIZE_MAX / sizeof(uint64_t)) {
+        die("session timings allocation overflow");
+    }
+    if (w3_batch_size == 0u) {
+        die("w3_batch_size must be >= 1");
+    }
 
     check_ok("session expand_cached_a",
              ctai_kem_key_expand_cached_matrix_a(suite_id, sf->resp_seed.ptr, epoch_sess, &resp_dk));
@@ -1009,13 +1140,16 @@ static void bench_session_suite(
 
     check_ok("session_frame_wire_len",
              ctai_session_frame_wire_len(init_ch, pt_1k->len, &wire_len));
+    if (wire_len == 0u || w3_batch_size > SIZE_MAX / wire_len) {
+        die("session frame batch allocation overflow");
+    }
     *out_wire_len = wire_len;
 
-    uint8_t *frame_buf = (uint8_t *)malloc(wire_len);
+    uint8_t *frame_bufs = (uint8_t *)malloc(w3_batch_size * wire_len);
     uint8_t *out_pt = (uint8_t *)malloc(pt_1k->len);
     uint64_t *seal_ns = (uint64_t *)malloc(samples * sizeof(uint64_t));
     uint64_t *open_ns = (uint64_t *)malloc(samples * sizeof(uint64_t));
-    if (!frame_buf || !out_pt || !seal_ns || !open_ns) {
+    if (!frame_bufs || !out_pt || !seal_ns || !open_ns) {
         die("malloc failed in bench_session_suite");
     }
 
@@ -1023,9 +1157,9 @@ static void bench_session_suite(
     size_t opened = 0;
     for (size_t i = 0; i < warmup; ++i) {
         check_ok("warmup seal_frame_into",
-                 ctai_session_seal_frame_into(init_ch, pt_1k->ptr, pt_1k->len, frame_buf, wire_len, &written));
+                 ctai_session_seal_frame_into(init_ch, pt_1k->ptr, pt_1k->len, frame_bufs, wire_len, &written));
         check_ok("warmup open_frame_into",
-                 ctai_session_open_frame_into(resp_ch, frame_buf, written, out_pt, pt_1k->len, &opened));
+                 ctai_session_open_frame_into(resp_ch, frame_bufs, written, out_pt, pt_1k->len, &opened));
         if (written != wire_len || opened != pt_1k->len) {
             die("warmup frame length mismatch");
         }
@@ -1036,15 +1170,25 @@ static void bench_session_suite(
 
     for (size_t i = 0; i < samples; ++i) {
         uint64_t t0 = now_ns();
-        int32_t rc1 = ctai_session_seal_frame_into(
-            init_ch, pt_1k->ptr, pt_1k->len, frame_buf, wire_len, &written);
-        uint64_t t1 = now_ns();
-        int32_t rc2 = ctai_session_open_frame_into(
-            resp_ch, frame_buf, written, out_pt, pt_1k->len, &opened);
-        uint64_t t2 = now_ns();
-        if (rc1 != CTAI_OK || rc2 != CTAI_OK || written != wire_len || opened != pt_1k->len) {
-            die("timed session frame error");
+        for (size_t b = 0; b < w3_batch_size; ++b) {
+            uint8_t *slot = frame_bufs + b * wire_len;
+            int32_t rc1 = ctai_session_seal_frame_into(
+                init_ch, pt_1k->ptr, pt_1k->len, slot, wire_len, &written);
+            if (rc1 != CTAI_OK || written != wire_len) {
+                die("timed session seal error");
+            }
         }
+        uint64_t t1 = now_ns();
+        for (size_t b = 0; b < w3_batch_size; ++b) {
+            uint8_t *slot = frame_bufs + b * wire_len;
+            int32_t rc2 = ctai_session_open_frame_into(
+                resp_ch, slot, wire_len, out_pt, pt_1k->len, &opened);
+            if (rc2 != CTAI_OK || opened != pt_1k->len) {
+                die("timed session open error");
+            }
+        }
+        uint64_t t2 = now_ns();
+        g_bench_sink ^= out_pt[0];
         seal_ns[i] = t1 - t0;
         open_ns[i] = t2 - t1;
     }
@@ -1054,14 +1198,14 @@ static void bench_session_suite(
 
     char name_buf[64];
     snprintf(name_buf, sizeof(name_buf), "w3_%s_session_seal_into_1k", tag);
-    emit_metric_json(name_buf, seal_ns, samples);
+    emit_metric_json(name_buf, seal_ns, samples, w3_batch_size);
     snprintf(name_buf, sizeof(name_buf), "w3_%s_session_open_into_1k", tag);
-    emit_metric_json(name_buf, open_ns, samples);
+    emit_metric_json(name_buf, open_ns, samples, w3_batch_size);
 
     free(open_ns);
     free(seal_ns);
     free(out_pt);
-    free(frame_buf);
+    free(frame_bufs);
     ctai_session_channel_free(init_ch);
     ctai_session_channel_free(resp_ch);
     ctai_kem_key_free(resp_dk);
@@ -1086,8 +1230,12 @@ int main(int argc, char **argv) {
     size_t warmup_compact = (size_t)read_u32_be(fp);
     size_t samples_fast = (size_t)read_u32_be(fp);
     size_t warmup_fast = (size_t)read_u32_be(fp);
+    size_t w3_batch_size = (size_t)read_u32_be(fp);
     uint32_t epoch_v1 = read_u32_be(fp);
     uint32_t epoch_sess = read_u32_be(fp);
+    if (w3_batch_size == 0u) {
+        die("w3_batch_size must be >= 1");
+    }
 
     Blob pt_1k = read_blob(fp);
     Blob canonical_aad = read_blob(fp);
@@ -1120,6 +1268,10 @@ int main(int argc, char **argv) {
     size_t max_samples = samples_fast;
     if (samples_compact > max_samples) max_samples = samples_compact;
     if (samples_heavy > max_samples) max_samples = samples_heavy;
+    if (samples_cold_0102 > max_samples) max_samples = samples_cold_0102;
+    if (max_samples == 0 || max_samples > SIZE_MAX / sizeof(uint64_t)) {
+        die("timings allocation overflow");
+    }
     uint64_t *timings = (uint64_t *)malloc(max_samples * sizeof(uint64_t));
     if (!timings) {
         die("malloc failed for timings");
@@ -1147,11 +1299,11 @@ int main(int argc, char **argv) {
         CtaiExpandedKemKey *k = NULL;
         uint64_t t0 = now_ns();
         check_ok("w1 0102 expand", ctai_kem_key_expand(CTAI_SUITE_SOVEREIGN_MAX_FRODO, f0102.recip_seed.ptr, epoch_v1, &k));
-        uint64_t t1 = now_ns();
         ctai_kem_key_free(k);
+        uint64_t t1 = now_ns();
         timings[i] = t1 - t0;
     }
-    emit_metric_json("w1_0102_expand_kem_uncached", timings, samples_heavy);
+    emit_metric_json("w1_0102_expand_kem_uncached", timings, samples_heavy, 1u);
 
     for (size_t i = 0; i < warmup_heavy; ++i) {
         CtaiExpandedKemKey *k = NULL;
@@ -1162,11 +1314,11 @@ int main(int argc, char **argv) {
         CtaiExpandedKemKey *k = NULL;
         uint64_t t0 = now_ns();
         check_ok("w1 0102 expand ca", ctai_kem_key_expand_cached_matrix_a(CTAI_SUITE_SOVEREIGN_MAX_FRODO, f0102.recip_seed.ptr, epoch_v1, &k));
-        uint64_t t1 = now_ns();
         ctai_kem_key_free(k);
+        uint64_t t1 = now_ns();
         timings[i] = t1 - t0;
     }
-    emit_metric_json("w1_0102_expand_kem_cached_a", timings, samples_heavy);
+    emit_metric_json("w1_0102_expand_kem_cached_a", timings, samples_heavy, 1u);
 
     for (size_t i = 0; i < warmup_heavy; ++i) {
         CtaiPreparedSigKey *k = NULL;
@@ -1177,11 +1329,11 @@ int main(int argc, char **argv) {
         CtaiPreparedSigKey *k = NULL;
         uint64_t t0 = now_ns();
         check_ok("w1 0102 prep sig", ctai_sig_key_prepare(CTAI_SUITE_SOVEREIGN_MAX_FRODO, f0102.sender_seed.ptr, epoch_v1, &k));
-        uint64_t t1 = now_ns();
         ctai_sig_key_free(k);
+        uint64_t t1 = now_ns();
         timings[i] = t1 - t0;
     }
-    emit_metric_json("w1_0102_prepare_sig_key", timings, samples_heavy);
+    emit_metric_json("w1_0102_prepare_sig_key", timings, samples_heavy, 1u);
 
     for (size_t i = 0; i < warmup_heavy; ++i) {
         CtaiBuffer out = {NULL, 0, 0};
@@ -1190,6 +1342,7 @@ int main(int argc, char **argv) {
                            f0102.sender_vk.ptr, f0102.sender_vk.len, f0102.auth_env.ptr, f0102.auth_env.len,
                            canonical_aad.ptr, canonical_aad.len, &out));
         if (out.len != pt_1k.len || memcmp(out.ptr, pt_1k.ptr, pt_1k.len) != 0) die("0102 cold open mismatch");
+        copy_ctai_buffer_to_caller(&out);
         ctai_buffer_free(&out);
     }
     for (size_t i = 0; i < samples_heavy; ++i) {
@@ -1199,11 +1352,12 @@ int main(int argc, char **argv) {
                  ctai_open(CTAI_SUITE_SOVEREIGN_MAX_FRODO, &pol_0102_sig, f0102.recip_seed.ptr, epoch_v1,
                            f0102.sender_vk.ptr, f0102.sender_vk.len, f0102.auth_env.ptr, f0102.auth_env.len,
                            canonical_aad.ptr, canonical_aad.len, &out));
+        copy_ctai_buffer_to_caller(&out);
         ctai_buffer_free(&out);
         uint64_t t1 = now_ns();
         timings[i] = t1 - t0;
     }
-    emit_metric_json("w1_0102_cold_open_ste", timings, samples_heavy);
+    emit_metric_json("w1_0102_cold_open_ste", timings, samples_heavy, 1u);
 
     for (size_t i = 0; i < warmup_cold_0102; ++i) {
         CtaiBuffer out = {NULL, 0, 0};
@@ -1211,6 +1365,7 @@ int main(int argc, char **argv) {
                  ctai_seal(CTAI_SUITE_SOVEREIGN_MAX_FRODO, &pol_0102_sig, f0102.recip_ek.ptr, f0102.recip_ek.len,
                            f0102.sender_seed.ptr, epoch_v1, pt_1k.ptr, pt_1k.len,
                            canonical_aad.ptr, canonical_aad.len, &out));
+        copy_ctai_buffer_to_caller(&out);
         ctai_buffer_free(&out);
     }
     for (size_t i = 0; i < samples_cold_0102; ++i) {
@@ -1220,11 +1375,12 @@ int main(int argc, char **argv) {
                  ctai_seal(CTAI_SUITE_SOVEREIGN_MAX_FRODO, &pol_0102_sig, f0102.recip_ek.ptr, f0102.recip_ek.len,
                            f0102.sender_seed.ptr, epoch_v1, pt_1k.ptr, pt_1k.len,
                            canonical_aad.ptr, canonical_aad.len, &out));
+        copy_ctai_buffer_to_caller(&out);
         ctai_buffer_free(&out);
         uint64_t t1 = now_ns();
         timings[i] = t1 - t0;
     }
-    emit_metric_json("w1_0102_cold_seal_ste", timings, samples_cold_0102);
+    emit_metric_json("w1_0102_cold_seal_ste", timings, samples_cold_0102, 1u);
 
     for (size_t i = 0; i < warmup_compact; ++i) {
         CtaiExpandedKemKey *k = NULL;
@@ -1235,11 +1391,11 @@ int main(int argc, char **argv) {
         CtaiExpandedKemKey *k = NULL;
         uint64_t t0 = now_ns();
         check_ok("w1 0201 expand", ctai_kem_key_expand(CTAI_SUITE_INTEROP_XWING, f0201.recip_seed.ptr, epoch_v1, &k));
-        uint64_t t1 = now_ns();
         ctai_kem_key_free(k);
+        uint64_t t1 = now_ns();
         timings[i] = t1 - t0;
     }
-    emit_metric_json("w1_0201_expand_kem", timings, samples_compact);
+    emit_metric_json("w1_0201_expand_kem", timings, samples_compact, 1u);
 
     for (size_t i = 0; i < warmup_compact; ++i) {
         CtaiPreparedSigKey *k = NULL;
@@ -1250,11 +1406,11 @@ int main(int argc, char **argv) {
         CtaiPreparedSigKey *k = NULL;
         uint64_t t0 = now_ns();
         check_ok("w1 0201 prep sig", ctai_sig_key_prepare(CTAI_SUITE_INTEROP_XWING, f0201.sender_seed.ptr, epoch_v1, &k));
-        uint64_t t1 = now_ns();
         ctai_sig_key_free(k);
+        uint64_t t1 = now_ns();
         timings[i] = t1 - t0;
     }
-    emit_metric_json("w1_0201_prepare_sig_key", timings, samples_compact);
+    emit_metric_json("w1_0201_prepare_sig_key", timings, samples_compact, 1u);
 
     for (size_t i = 0; i < warmup_compact; ++i) {
         CtaiBuffer out = {NULL, 0, 0};
@@ -1263,6 +1419,7 @@ int main(int argc, char **argv) {
                            f0201.sender_vk.ptr, f0201.sender_vk.len, f0201.auth_env.ptr, f0201.auth_env.len,
                            canonical_aad.ptr, canonical_aad.len, &out));
         if (out.len != pt_1k.len || memcmp(out.ptr, pt_1k.ptr, pt_1k.len) != 0) die("0201 cold open mismatch");
+        copy_ctai_buffer_to_caller(&out);
         ctai_buffer_free(&out);
     }
     for (size_t i = 0; i < samples_compact; ++i) {
@@ -1272,11 +1429,12 @@ int main(int argc, char **argv) {
                  ctai_open(CTAI_SUITE_INTEROP_XWING, &pol_0201_sig, f0201.recip_seed.ptr, epoch_v1,
                            f0201.sender_vk.ptr, f0201.sender_vk.len, f0201.auth_env.ptr, f0201.auth_env.len,
                            canonical_aad.ptr, canonical_aad.len, &out));
+        copy_ctai_buffer_to_caller(&out);
         ctai_buffer_free(&out);
         uint64_t t1 = now_ns();
         timings[i] = t1 - t0;
     }
-    emit_metric_json("w1_0201_cold_open_ste", timings, samples_compact);
+    emit_metric_json("w1_0201_cold_open_ste", timings, samples_compact, 1u);
 
     for (size_t i = 0; i < warmup_compact; ++i) {
         CtaiBuffer out = {NULL, 0, 0};
@@ -1284,6 +1442,7 @@ int main(int argc, char **argv) {
                  ctai_seal(CTAI_SUITE_INTEROP_XWING, &pol_0201_sig, f0201.recip_ek.ptr, f0201.recip_ek.len,
                            f0201.sender_seed.ptr, epoch_v1, pt_1k.ptr, pt_1k.len,
                            canonical_aad.ptr, canonical_aad.len, &out));
+        copy_ctai_buffer_to_caller(&out);
         ctai_buffer_free(&out);
     }
     for (size_t i = 0; i < samples_compact; ++i) {
@@ -1293,11 +1452,164 @@ int main(int argc, char **argv) {
                  ctai_seal(CTAI_SUITE_INTEROP_XWING, &pol_0201_sig, f0201.recip_ek.ptr, f0201.recip_ek.len,
                            f0201.sender_seed.ptr, epoch_v1, pt_1k.ptr, pt_1k.len,
                            canonical_aad.ptr, canonical_aad.len, &out));
+        copy_ctai_buffer_to_caller(&out);
         ctai_buffer_free(&out);
         uint64_t t1 = now_ns();
         timings[i] = t1 - t0;
     }
-    emit_metric_json("w1_0201_cold_seal_ste", timings, samples_compact);
+    emit_metric_json("w1_0201_cold_seal_ste", timings, samples_compact, 1u);
+
+    /* Apples-to-apples prepared counterparts for Workload 1 (same ctai_open/ctai_seal API family) */
+    {
+        CtaiPreparedSigKey *prep0102 = NULL;
+        CtaiExpandedKemKey *dk0102_unc = NULL;
+        CtaiExpandedKemKey *dk0102_ca = NULL;
+        check_ok("w1 prep 0102", ctai_sig_key_prepare(CTAI_SUITE_SOVEREIGN_MAX_FRODO, f0102.sender_seed.ptr, epoch_v1, &prep0102));
+        check_ok("w1 dk_unc 0102", ctai_kem_key_expand(CTAI_SUITE_SOVEREIGN_MAX_FRODO, f0102.recip_seed.ptr, epoch_v1, &dk0102_unc));
+        check_ok("w1 dk_ca 0102", ctai_kem_key_expand_cached_matrix_a(CTAI_SUITE_SOVEREIGN_MAX_FRODO, f0102.recip_seed.ptr, epoch_v1, &dk0102_ca));
+
+        for (size_t i = 0; i < warmup_heavy; ++i) {
+            CtaiBuffer out = {NULL, 0, 0};
+            check_ok("w1 0102 prep open",
+                     ctai_open_expanded(dk0102_unc, &pol_0102_sig,
+                                        f0102.sender_vk.ptr, f0102.sender_vk.len,
+                                        f0102.auth_env.ptr, f0102.auth_env.len,
+                                        canonical_aad.ptr, canonical_aad.len, &out));
+            if (out.len != pt_1k.len || memcmp(out.ptr, pt_1k.ptr, pt_1k.len) != 0) die("0102 prep open mismatch");
+            copy_ctai_buffer_to_caller(&out);
+            ctai_buffer_free(&out);
+        }
+        for (size_t i = 0; i < samples_heavy; ++i) {
+            CtaiBuffer out = {NULL, 0, 0};
+            uint64_t t0 = now_ns();
+            check_ok("w1 0102 prep open",
+                     ctai_open_expanded(dk0102_unc, &pol_0102_sig,
+                                        f0102.sender_vk.ptr, f0102.sender_vk.len,
+                                        f0102.auth_env.ptr, f0102.auth_env.len,
+                                        canonical_aad.ptr, canonical_aad.len, &out));
+            copy_ctai_buffer_to_caller(&out);
+            ctai_buffer_free(&out);
+            uint64_t t1 = now_ns();
+            timings[i] = t1 - t0;
+        }
+        emit_metric_json("w1_0102_prepared_open_ste", timings, samples_heavy, 1u);
+
+        for (size_t i = 0; i < warmup_heavy; ++i) {
+            CtaiBuffer out = {NULL, 0, 0};
+            check_ok("w1 0102 prep open ca",
+                     ctai_open_expanded(dk0102_ca, &pol_0102_sig,
+                                        f0102.sender_vk.ptr, f0102.sender_vk.len,
+                                        f0102.auth_env.ptr, f0102.auth_env.len,
+                                        canonical_aad.ptr, canonical_aad.len, &out));
+            if (out.len != pt_1k.len || memcmp(out.ptr, pt_1k.ptr, pt_1k.len) != 0) die("0102 prep open ca mismatch");
+            copy_ctai_buffer_to_caller(&out);
+            ctai_buffer_free(&out);
+        }
+        for (size_t i = 0; i < samples_heavy; ++i) {
+            CtaiBuffer out = {NULL, 0, 0};
+            uint64_t t0 = now_ns();
+            check_ok("w1 0102 prep open ca",
+                     ctai_open_expanded(dk0102_ca, &pol_0102_sig,
+                                        f0102.sender_vk.ptr, f0102.sender_vk.len,
+                                        f0102.auth_env.ptr, f0102.auth_env.len,
+                                        canonical_aad.ptr, canonical_aad.len, &out));
+            copy_ctai_buffer_to_caller(&out);
+            ctai_buffer_free(&out);
+            uint64_t t1 = now_ns();
+            timings[i] = t1 - t0;
+        }
+        emit_metric_json("w1_0102_prepared_open_cached_a", timings, samples_heavy, 1u);
+
+        for (size_t i = 0; i < warmup_heavy; ++i) {
+            CtaiBuffer out = {NULL, 0, 0};
+            check_ok("w1 0102 prep seal",
+                     ctai_seal_prepared(prep0102, &pol_0102_sig,
+                                        f0102.recip_ek.ptr, f0102.recip_ek.len,
+                                        pt_1k.ptr, pt_1k.len,
+                                        canonical_aad.ptr, canonical_aad.len, &out));
+            copy_ctai_buffer_to_caller(&out);
+            ctai_buffer_free(&out);
+        }
+        for (size_t i = 0; i < samples_heavy; ++i) {
+            CtaiBuffer out = {NULL, 0, 0};
+            uint64_t t0 = now_ns();
+            check_ok("w1 0102 prep seal",
+                     ctai_seal_prepared(prep0102, &pol_0102_sig,
+                                        f0102.recip_ek.ptr, f0102.recip_ek.len,
+                                        pt_1k.ptr, pt_1k.len,
+                                        canonical_aad.ptr, canonical_aad.len, &out));
+            copy_ctai_buffer_to_caller(&out);
+            ctai_buffer_free(&out);
+            uint64_t t1 = now_ns();
+            timings[i] = t1 - t0;
+        }
+        emit_metric_json("w1_0102_prepared_seal_ste", timings, samples_heavy, 1u);
+
+        ctai_kem_key_free(dk0102_ca);
+        ctai_kem_key_free(dk0102_unc);
+        ctai_sig_key_free(prep0102);
+    }
+
+    {
+        CtaiPreparedSigKey *prep0201 = NULL;
+        CtaiExpandedKemKey *dk0201 = NULL;
+        check_ok("w1 prep 0201", ctai_sig_key_prepare(CTAI_SUITE_INTEROP_XWING, f0201.sender_seed.ptr, epoch_v1, &prep0201));
+        check_ok("w1 dk 0201", ctai_kem_key_expand(CTAI_SUITE_INTEROP_XWING, f0201.recip_seed.ptr, epoch_v1, &dk0201));
+
+        for (size_t i = 0; i < warmup_compact; ++i) {
+            CtaiBuffer out = {NULL, 0, 0};
+            check_ok("w1 0201 prep open",
+                     ctai_open_expanded(dk0201, &pol_0201_sig,
+                                        f0201.sender_vk.ptr, f0201.sender_vk.len,
+                                        f0201.auth_env.ptr, f0201.auth_env.len,
+                                        canonical_aad.ptr, canonical_aad.len, &out));
+            if (out.len != pt_1k.len || memcmp(out.ptr, pt_1k.ptr, pt_1k.len) != 0) die("0201 prep open mismatch");
+            copy_ctai_buffer_to_caller(&out);
+            ctai_buffer_free(&out);
+        }
+        for (size_t i = 0; i < samples_compact; ++i) {
+            CtaiBuffer out = {NULL, 0, 0};
+            uint64_t t0 = now_ns();
+            check_ok("w1 0201 prep open",
+                     ctai_open_expanded(dk0201, &pol_0201_sig,
+                                        f0201.sender_vk.ptr, f0201.sender_vk.len,
+                                        f0201.auth_env.ptr, f0201.auth_env.len,
+                                        canonical_aad.ptr, canonical_aad.len, &out));
+            copy_ctai_buffer_to_caller(&out);
+            ctai_buffer_free(&out);
+            uint64_t t1 = now_ns();
+            timings[i] = t1 - t0;
+        }
+        emit_metric_json("w1_0201_prepared_open_ste", timings, samples_compact, 1u);
+
+        for (size_t i = 0; i < warmup_compact; ++i) {
+            CtaiBuffer out = {NULL, 0, 0};
+            check_ok("w1 0201 prep seal",
+                     ctai_seal_prepared(prep0201, &pol_0201_sig,
+                                        f0201.recip_ek.ptr, f0201.recip_ek.len,
+                                        pt_1k.ptr, pt_1k.len,
+                                        canonical_aad.ptr, canonical_aad.len, &out));
+            copy_ctai_buffer_to_caller(&out);
+            ctai_buffer_free(&out);
+        }
+        for (size_t i = 0; i < samples_compact; ++i) {
+            CtaiBuffer out = {NULL, 0, 0};
+            uint64_t t0 = now_ns();
+            check_ok("w1 0201 prep seal",
+                     ctai_seal_prepared(prep0201, &pol_0201_sig,
+                                        f0201.recip_ek.ptr, f0201.recip_ek.len,
+                                        pt_1k.ptr, pt_1k.len,
+                                        canonical_aad.ptr, canonical_aad.len, &out));
+            copy_ctai_buffer_to_caller(&out);
+            ctai_buffer_free(&out);
+            uint64_t t1 = now_ns();
+            timings[i] = t1 - t0;
+        }
+        emit_metric_json("w1_0201_prepared_seal_ste", timings, samples_compact, 1u);
+
+        ctai_kem_key_free(dk0201);
+        ctai_sig_key_free(prep0201);
+    }
 
     /* --- Workload 2: 0x0102 --- */
     {
@@ -1315,6 +1627,7 @@ int main(int argc, char **argv) {
                          f0102.recip_ek.ptr, f0102.recip_ek.len, prep, pt_1k.ptr, pt_1k.len,
                          canonical_aad.ptr, canonical_aad.len, &out));
             env_0102_len = out.len;
+            copy_ctai_buffer_to_caller(&out);
             ctai_buffer_free(&out);
         }
         for (size_t i = 0; i < samples_heavy; ++i) {
@@ -1324,11 +1637,12 @@ int main(int argc, char **argv) {
                      ctai_seal_authenticated_object_prepared(CTAI_SUITE_SOVEREIGN_MAX_FRODO, &pol_0102,
                          f0102.recip_ek.ptr, f0102.recip_ek.len, prep, pt_1k.ptr, pt_1k.len,
                          canonical_aad.ptr, canonical_aad.len, &out));
+            copy_ctai_buffer_to_caller(&out);
             ctai_buffer_free(&out);
             uint64_t t1 = now_ns();
             timings[i] = t1 - t0;
         }
-        emit_metric_json("w2_0102_auth_seal_prepared", timings, samples_heavy);
+        emit_metric_json("w2_0102_auth_seal_prepared", timings, samples_heavy, 1u);
 
         for (size_t i = 0; i < warmup_heavy; ++i) {
             CtaiBuffer out = {NULL, 0, 0};
@@ -1337,6 +1651,7 @@ int main(int argc, char **argv) {
                          f0102.sender_vk.ptr, f0102.sender_vk.len, f0102.auth_env.ptr, f0102.auth_env.len,
                          canonical_aad.ptr, canonical_aad.len, &out));
             if (out.len != pt_1k.len || memcmp(out.ptr, pt_1k.ptr, pt_1k.len) != 0) die("0102 open mismatch");
+            copy_ctai_buffer_to_caller(&out);
             ctai_buffer_free(&out);
         }
         for (size_t i = 0; i < samples_heavy; ++i) {
@@ -1346,11 +1661,12 @@ int main(int argc, char **argv) {
                      ctai_open_authenticated_object_expanded(CTAI_SUITE_SOVEREIGN_MAX_FRODO, &pol_0102, dk_unc,
                          f0102.sender_vk.ptr, f0102.sender_vk.len, f0102.auth_env.ptr, f0102.auth_env.len,
                          canonical_aad.ptr, canonical_aad.len, &out));
+            copy_ctai_buffer_to_caller(&out);
             ctai_buffer_free(&out);
             uint64_t t1 = now_ns();
             timings[i] = t1 - t0;
         }
-        emit_metric_json("w2_0102_auth_open_expanded", timings, samples_heavy);
+        emit_metric_json("w2_0102_auth_open_expanded", timings, samples_heavy, 1u);
 
         for (size_t i = 0; i < warmup_heavy; ++i) {
             CtaiBuffer out = {NULL, 0, 0};
@@ -1359,6 +1675,7 @@ int main(int argc, char **argv) {
                          f0102.sender_vk.ptr, f0102.sender_vk.len, f0102.auth_env.ptr, f0102.auth_env.len,
                          canonical_aad.ptr, canonical_aad.len, &out));
             if (out.len != pt_1k.len || memcmp(out.ptr, pt_1k.ptr, pt_1k.len) != 0) die("0102 open ca mismatch");
+            copy_ctai_buffer_to_caller(&out);
             ctai_buffer_free(&out);
         }
         for (size_t i = 0; i < samples_heavy; ++i) {
@@ -1368,11 +1685,12 @@ int main(int argc, char **argv) {
                      ctai_open_authenticated_object_expanded(CTAI_SUITE_SOVEREIGN_MAX_FRODO, &pol_0102, dk_ca,
                          f0102.sender_vk.ptr, f0102.sender_vk.len, f0102.auth_env.ptr, f0102.auth_env.len,
                          canonical_aad.ptr, canonical_aad.len, &out));
+            copy_ctai_buffer_to_caller(&out);
             ctai_buffer_free(&out);
             uint64_t t1 = now_ns();
             timings[i] = t1 - t0;
         }
-        emit_metric_json("w2_0102_auth_open_cached_a", timings, samples_heavy);
+        emit_metric_json("w2_0102_auth_open_cached_a", timings, samples_heavy, 1u);
 
         for (size_t i = 0; i < warmup_heavy; ++i) {
             CtaiBuffer out_pt = {NULL, 0, 0};
@@ -1382,6 +1700,8 @@ int main(int argc, char **argv) {
                          f0102.sender_vk.ptr, f0102.sender_vk.len, f0102.auth_env.ptr, f0102.auth_env.len,
                          canonical_aad.ptr, canonical_aad.len, &out_pt, &out_rcpt));
             rcpt_0102_len = out_rcpt.len;
+            copy_ctai_buffer_to_caller(&out_pt);
+            copy_ctai_buffer_to_caller(&out_rcpt);
             ctai_buffer_free(&out_pt);
             ctai_buffer_free(&out_rcpt);
         }
@@ -1393,29 +1713,35 @@ int main(int argc, char **argv) {
                      ctai_open_authenticated_object_expanded_with_receipt(CTAI_SUITE_SOVEREIGN_MAX_FRODO, &pol_0102, dk_unc,
                          f0102.sender_vk.ptr, f0102.sender_vk.len, f0102.auth_env.ptr, f0102.auth_env.len,
                          canonical_aad.ptr, canonical_aad.len, &out_pt, &out_rcpt));
+            copy_ctai_buffer_to_caller(&out_pt);
+            copy_ctai_buffer_to_caller(&out_rcpt);
             ctai_buffer_free(&out_pt);
             ctai_buffer_free(&out_rcpt);
             uint64_t t1 = now_ns();
             timings[i] = t1 - t0;
         }
-        emit_metric_json("w2_0102_auth_open_with_receipt", timings, samples_heavy);
+        emit_metric_json("w2_0102_auth_open_with_receipt", timings, samples_heavy, 1u);
 
         for (size_t i = 0; i < warmup_heavy; ++i) {
             check_ok("w2 0102 verify rcpt",
                      ctai_verify_ste_receipt(CTAI_SUITE_SOVEREIGN_MAX_FRODO, &pol_0102,
-                         f0102.sender_vk.ptr, f0102.sender_vk.len, pt_1k.ptr, pt_1k.len,
+                         f0102.sender_vk.ptr, f0102.sender_vk.len,
+                         f0102.recip_ek.ptr, f0102.recip_ek.len,
+                         pt_1k.ptr, pt_1k.len,
                          canonical_aad.ptr, canonical_aad.len, f0102.receipt.ptr, f0102.receipt.len));
         }
         for (size_t i = 0; i < samples_heavy; ++i) {
             uint64_t t0 = now_ns();
             check_ok("w2 0102 verify rcpt",
                      ctai_verify_ste_receipt(CTAI_SUITE_SOVEREIGN_MAX_FRODO, &pol_0102,
-                         f0102.sender_vk.ptr, f0102.sender_vk.len, pt_1k.ptr, pt_1k.len,
+                         f0102.sender_vk.ptr, f0102.sender_vk.len,
+                         f0102.recip_ek.ptr, f0102.recip_ek.len,
+                         pt_1k.ptr, pt_1k.len,
                          canonical_aad.ptr, canonical_aad.len, f0102.receipt.ptr, f0102.receipt.len));
             uint64_t t1 = now_ns();
             timings[i] = t1 - t0;
         }
-        emit_metric_json("w2_0102_verify_ste_receipt", timings, samples_heavy);
+        emit_metric_json("w2_0102_verify_ste_receipt", timings, samples_heavy, 1u);
 
         ctai_kem_key_free(dk_ca);
         ctai_kem_key_free(dk_unc);
@@ -1436,6 +1762,7 @@ int main(int argc, char **argv) {
                          f0201.recip_ek.ptr, f0201.recip_ek.len, prep, pt_1k.ptr, pt_1k.len,
                          canonical_aad.ptr, canonical_aad.len, &out));
             env_0201_len = out.len;
+            copy_ctai_buffer_to_caller(&out);
             ctai_buffer_free(&out);
         }
         for (size_t i = 0; i < samples_compact; ++i) {
@@ -1445,11 +1772,12 @@ int main(int argc, char **argv) {
                      ctai_seal_authenticated_object_prepared(CTAI_SUITE_INTEROP_XWING, &pol_0201,
                          f0201.recip_ek.ptr, f0201.recip_ek.len, prep, pt_1k.ptr, pt_1k.len,
                          canonical_aad.ptr, canonical_aad.len, &out));
+            copy_ctai_buffer_to_caller(&out);
             ctai_buffer_free(&out);
             uint64_t t1 = now_ns();
             timings[i] = t1 - t0;
         }
-        emit_metric_json("w2_0201_auth_seal_prepared", timings, samples_compact);
+        emit_metric_json("w2_0201_auth_seal_prepared", timings, samples_compact, 1u);
 
         for (size_t i = 0; i < warmup_compact; ++i) {
             CtaiBuffer out = {NULL, 0, 0};
@@ -1458,6 +1786,7 @@ int main(int argc, char **argv) {
                          f0201.sender_vk.ptr, f0201.sender_vk.len, f0201.auth_env.ptr, f0201.auth_env.len,
                          canonical_aad.ptr, canonical_aad.len, &out));
             if (out.len != pt_1k.len || memcmp(out.ptr, pt_1k.ptr, pt_1k.len) != 0) die("0201 open mismatch");
+            copy_ctai_buffer_to_caller(&out);
             ctai_buffer_free(&out);
         }
         for (size_t i = 0; i < samples_compact; ++i) {
@@ -1467,11 +1796,12 @@ int main(int argc, char **argv) {
                      ctai_open_authenticated_object_expanded(CTAI_SUITE_INTEROP_XWING, &pol_0201, dk,
                          f0201.sender_vk.ptr, f0201.sender_vk.len, f0201.auth_env.ptr, f0201.auth_env.len,
                          canonical_aad.ptr, canonical_aad.len, &out));
+            copy_ctai_buffer_to_caller(&out);
             ctai_buffer_free(&out);
             uint64_t t1 = now_ns();
             timings[i] = t1 - t0;
         }
-        emit_metric_json("w2_0201_auth_open_expanded", timings, samples_compact);
+        emit_metric_json("w2_0201_auth_open_expanded", timings, samples_compact, 1u);
 
         for (size_t i = 0; i < warmup_compact; ++i) {
             CtaiBuffer out_pt = {NULL, 0, 0};
@@ -1481,6 +1811,8 @@ int main(int argc, char **argv) {
                          f0201.sender_vk.ptr, f0201.sender_vk.len, f0201.auth_env.ptr, f0201.auth_env.len,
                          canonical_aad.ptr, canonical_aad.len, &out_pt, &out_rcpt));
             rcpt_0201_len = out_rcpt.len;
+            copy_ctai_buffer_to_caller(&out_pt);
+            copy_ctai_buffer_to_caller(&out_rcpt);
             ctai_buffer_free(&out_pt);
             ctai_buffer_free(&out_rcpt);
         }
@@ -1492,35 +1824,41 @@ int main(int argc, char **argv) {
                      ctai_open_authenticated_object_expanded_with_receipt(CTAI_SUITE_INTEROP_XWING, &pol_0201, dk,
                          f0201.sender_vk.ptr, f0201.sender_vk.len, f0201.auth_env.ptr, f0201.auth_env.len,
                          canonical_aad.ptr, canonical_aad.len, &out_pt, &out_rcpt));
+            copy_ctai_buffer_to_caller(&out_pt);
+            copy_ctai_buffer_to_caller(&out_rcpt);
             ctai_buffer_free(&out_pt);
             ctai_buffer_free(&out_rcpt);
             uint64_t t1 = now_ns();
             timings[i] = t1 - t0;
         }
-        emit_metric_json("w2_0201_auth_open_with_receipt", timings, samples_compact);
+        emit_metric_json("w2_0201_auth_open_with_receipt", timings, samples_compact, 1u);
 
         for (size_t i = 0; i < warmup_compact; ++i) {
             check_ok("w2 0201 verify rcpt",
                      ctai_verify_ste_receipt(CTAI_SUITE_INTEROP_XWING, &pol_0201,
-                         f0201.sender_vk.ptr, f0201.sender_vk.len, pt_1k.ptr, pt_1k.len,
+                         f0201.sender_vk.ptr, f0201.sender_vk.len,
+                         f0201.recip_ek.ptr, f0201.recip_ek.len,
+                         pt_1k.ptr, pt_1k.len,
                          canonical_aad.ptr, canonical_aad.len, f0201.receipt.ptr, f0201.receipt.len));
         }
         for (size_t i = 0; i < samples_compact; ++i) {
             uint64_t t0 = now_ns();
             check_ok("w2 0201 verify rcpt",
                      ctai_verify_ste_receipt(CTAI_SUITE_INTEROP_XWING, &pol_0201,
-                         f0201.sender_vk.ptr, f0201.sender_vk.len, pt_1k.ptr, pt_1k.len,
+                         f0201.sender_vk.ptr, f0201.sender_vk.len,
+                         f0201.recip_ek.ptr, f0201.recip_ek.len,
+                         pt_1k.ptr, pt_1k.len,
                          canonical_aad.ptr, canonical_aad.len, f0201.receipt.ptr, f0201.receipt.len));
             uint64_t t1 = now_ns();
             timings[i] = t1 - t0;
         }
-        emit_metric_json("w2_0201_verify_ste_receipt", timings, samples_compact);
+        emit_metric_json("w2_0201_verify_ste_receipt", timings, samples_compact, 1u);
 
         ctai_kem_key_free(dk);
         ctai_sig_key_free(prep);
     }
 
-    /* --- Workload 3: High-Frequency Marshalling Delta --- */
+    /* --- Workload 3: High-Frequency Marshalling Delta (QPC-batched + symmetric copy) --- */
     for (size_t i = 0; i < warmup_fast; ++i) {
         CtaiBuffer out = {NULL, 0, 0};
         check_ok("w3 ctx encode",
@@ -1529,23 +1867,27 @@ int main(int argc, char **argv) {
             die("C99 canonical AAD mismatch");
         }
         ctx_aad_len = out.len;
+        copy_ctai_buffer_to_caller(&out);
         ctai_buffer_free(&out);
     }
     for (size_t i = 0; i < samples_fast; ++i) {
-        CtaiBuffer out = {NULL, 0, 0};
         uint64_t t0 = now_ns();
-        check_ok("w3 ctx encode",
-                 ctai_context_encode_canonical(CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1, 1u, ctx_entries, 6u, &out));
-        ctai_buffer_free(&out);
+        for (size_t b = 0; b < w3_batch_size; ++b) {
+            CtaiBuffer out = {NULL, 0, 0};
+            check_ok("w3 ctx encode",
+                     ctai_context_encode_canonical(CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1, 1u, ctx_entries, 6u, &out));
+            copy_ctai_buffer_to_caller(&out);
+            ctai_buffer_free(&out);
+        }
         uint64_t t1 = now_ns();
         timings[i] = t1 - t0;
     }
-    emit_metric_json("w3_ctx_encode_standard_object_v1", timings, samples_fast);
+    emit_metric_json("w3_ctx_encode_standard_object_v1", timings, samples_fast, w3_batch_size);
 
     bench_session_suite("0114", CTAI_SUITE_SOVEREIGN_STREAM_AEGIS, CTAI_POLICY_SOVEREIGN_STREAM_HFT,
-                        epoch_sess, &f0114, &pt_1k, warmup_fast, samples_fast, &wire_0114_len);
+                        epoch_sess, &f0114, &pt_1k, warmup_fast, samples_fast, w3_batch_size, &wire_0114_len);
     bench_session_suite("0112", CTAI_SUITE_SOVEREIGN_TURBO_MRAE, CTAI_POLICY_SOVEREIGN_MAX,
-                        epoch_sess, &f0112, &pt_1k, warmup_fast, samples_fast, &wire_0112_len);
+                        epoch_sess, &f0112, &pt_1k, warmup_fast, samples_fast, w3_batch_size, &wire_0112_len);
 
     printf("},\"wire_sizes\":{"
            "\"0x0102_auth_envelope_bytes\":%zu,"
@@ -1782,22 +2124,30 @@ public final class SdkMarshallingBench {
     private static boolean firstMetric = true;
 
     private static void emitMetric(String name, long[] samplesNs) {
+        emitMetric(name, samplesNs, 1);
+    }
+
+    private static void emitMetric(String name, long[] samplesNs, int batchSize) {
+        if (batchSize < 1) {
+            throw new IllegalArgumentException("batchSize must be >= 1");
+        }
         int n = samplesNs.length;
         Arrays.sort(samplesNs);
         double sum = 0.0;
         for (long v : samplesNs) {
             sum += (double) v;
         }
-        double meanUs = n > 0 ? (sum / (double) n) / 1000.0 : 0.0;
+        double divisor = 1000.0 * (double) batchSize;
+        double meanUs = n > 0 ? (sum / (double) n) / divisor : 0.0;
         int maxIdx = Math.max(0, n - 1);
         int i50 = Math.min(maxIdx, (maxIdx * 50 + 99) / 100);
         int i95 = Math.min(maxIdx, (maxIdx * 95 + 99) / 100);
         int i99 = Math.min(maxIdx, (maxIdx * 99 + 99) / 100);
-        double p50Us = n > 0 ? (double) samplesNs[i50] / 1000.0 : 0.0;
-        double p95Us = n > 0 ? (double) samplesNs[i95] / 1000.0 : 0.0;
-        double p99Us = n > 0 ? (double) samplesNs[i99] / 1000.0 : 0.0;
-        double minUs = n > 0 ? (double) samplesNs[0] / 1000.0 : 0.0;
-        double maxUs = n > 0 ? (double) samplesNs[maxIdx] / 1000.0 : 0.0;
+        double p50Us = n > 0 ? (double) samplesNs[i50] / divisor : 0.0;
+        double p95Us = n > 0 ? (double) samplesNs[i95] / divisor : 0.0;
+        double p99Us = n > 0 ? (double) samplesNs[i99] / divisor : 0.0;
+        double minUs = n > 0 ? (double) samplesNs[0] / divisor : 0.0;
+        double maxUs = n > 0 ? (double) samplesNs[maxIdx] / divisor : 0.0;
         double opsS = meanUs > 0.0 ? 1_000_000.0 / meanUs : 0.0;
 
         if (!firstMetric) {
@@ -1806,24 +2156,39 @@ public final class SdkMarshallingBench {
         firstMetric = false;
         System.out.printf(
                 Locale.ROOT,
-                "\"%s\":{\"samples\":%d,\"mean_us\":%.4f,\"p50_us\":%.4f,\"p95_us\":%.4f,"
+                "\"%s\":{\"samples\":%d,\"batch_size\":%d,\"mean_us\":%.4f,\"p50_us\":%.4f,\"p95_us\":%.4f,"
                         + "\"p99_us\":%.4f,\"min_us\":%.4f,\"max_us\":%.4f,\"ops_per_sec\":%.2f}",
-                name, n, meanUs, p50Us, p95Us, p99Us, minUs, maxUs, opsS);
+                name, n, batchSize, meanUs, p50Us, p95Us, p99Us, minUs, maxUs, opsS);
     }
 
     private static <T> T benchOp(String name, int warmup, int samples, Supplier<T> fn) {
+        return benchOp(name, warmup, samples, 1, fn);
+    }
+
+    private static <T> T benchOp(String name, int warmup, int samples, int batchSize, Supplier<T> fn) {
         T last = null;
         for (int i = 0; i < warmup; i++) {
             last = fn.get();
         }
         long[] timings = new long[samples];
-        for (int i = 0; i < samples; i++) {
-            long t0 = System.nanoTime();
-            last = fn.get();
-            long t1 = System.nanoTime();
-            timings[i] = t1 - t0;
+        if (batchSize == 1) {
+            for (int i = 0; i < samples; i++) {
+                long t0 = System.nanoTime();
+                last = fn.get();
+                long t1 = System.nanoTime();
+                timings[i] = t1 - t0;
+            }
+        } else {
+            for (int i = 0; i < samples; i++) {
+                long t0 = System.nanoTime();
+                for (int b = 0; b < batchSize; b++) {
+                    last = fn.get();
+                }
+                long t1 = System.nanoTime();
+                timings[i] = t1 - t0;
+            }
         }
-        emitMetric(name, timings);
+        emitMetric(name, timings, batchSize);
         return last;
     }
 
@@ -1838,7 +2203,7 @@ public final class SdkMarshallingBench {
             long t1 = System.nanoTime();
             timings[i] = t1 - t0;
         }
-        emitMetric(name, timings);
+        emitMetric(name, timings, 1);
     }
 
     private static <T extends AutoCloseable> void benchHandleSetup(
@@ -1851,11 +2216,11 @@ public final class SdkMarshallingBench {
         for (int i = 0; i < samples; i++) {
             long t0 = System.nanoTime();
             T h = createFn.get();
-            long t1 = System.nanoTime();
             h.close();
+            long t1 = System.nanoTime();
             timings[i] = t1 - t0;
         }
-        emitMetric(name, timings);
+        emitMetric(name, timings, 1);
     }
 
     private static int benchSessionSuite(
@@ -1867,7 +2232,8 @@ public final class SdkMarshallingBench {
             SessionFixture sf,
             byte[] pt1k,
             int warmup,
-            int samples) {
+            int samples,
+            int w3BatchSize) {
         try (ExpandedKemKey respDk = ctai.expandKemKeyCachedMatrixA(suite, sf.respSeed, epochSess)) {
             SessionInitiateResult initiated = ctai.sessionInitiate(suite, policy, sf.respEk, sf.sessionAad);
             try (SessionPending pending = initiated.pending()) {
@@ -1876,12 +2242,12 @@ public final class SdkMarshallingBench {
                 try (SessionChannel respCh = accepted.channel();
                      SessionChannel initCh = pending.finish(accepted.serverHello())) {
                     int wireLen = initCh.frameWireLen(pt1k.length);
-                    byte[] frameBuf = new byte[wireLen];
+                    byte[][] frameBufs = new byte[w3BatchSize][wireLen];
                     byte[] outPt = new byte[pt1k.length];
 
                     for (int i = 0; i < warmup; i++) {
-                        int w = initCh.sealFrameInto(pt1k, frameBuf);
-                        int o = respCh.openFrameInto(frameBuf, outPt);
+                        int w = initCh.sealFrameInto(pt1k, frameBufs[0]);
+                        int o = respCh.openFrameInto(frameBufs[0], outPt);
                         if (w != wireLen || o != pt1k.length) {
                             throw new AssertionError("warmup session frame length mismatch");
                         }
@@ -1894,21 +2260,28 @@ public final class SdkMarshallingBench {
                     long[] openNs = new long[samples];
                     for (int i = 0; i < samples; i++) {
                         long t0 = System.nanoTime();
-                        int w = initCh.sealFrameInto(pt1k, frameBuf);
-                        long t1 = System.nanoTime();
-                        int o = respCh.openFrameInto(frameBuf, outPt);
-                        long t2 = System.nanoTime();
-                        if (w != wireLen || o != pt1k.length) {
-                            throw new AssertionError("timed session frame length mismatch");
+                        for (int b = 0; b < w3BatchSize; b++) {
+                            int w = initCh.sealFrameInto(pt1k, frameBufs[b]);
+                            if (w != wireLen) {
+                                throw new AssertionError("timed session seal length mismatch");
+                            }
                         }
+                        long t1 = System.nanoTime();
+                        for (int b = 0; b < w3BatchSize; b++) {
+                            int o = respCh.openFrameInto(frameBufs[b], outPt);
+                            if (o != pt1k.length) {
+                                throw new AssertionError("timed session open length mismatch");
+                            }
+                        }
+                        long t2 = System.nanoTime();
                         sealNs[i] = t1 - t0;
                         openNs[i] = t2 - t1;
                     }
                     if (!Arrays.equals(outPt, pt1k)) {
                         throw new AssertionError("timed session plaintext mismatch");
                     }
-                    emitMetric("w3_" + tag + "_session_seal_into_1k", sealNs);
-                    emitMetric("w3_" + tag + "_session_open_into_1k", openNs);
+                    emitMetric("w3_" + tag + "_session_seal_into_1k", sealNs, w3BatchSize);
+                    emitMetric("w3_" + tag + "_session_open_into_1k", openNs, w3BatchSize);
                     return wireLen;
                 }
             }
@@ -1927,6 +2300,7 @@ public final class SdkMarshallingBench {
         int warmupCompact;
         int samplesFast;
         int warmupFast;
+        int w3BatchSize;
         int epochV1;
         int epochSess;
         byte[] pt1k;
@@ -1946,6 +2320,7 @@ public final class SdkMarshallingBench {
             warmupCompact = in.readInt();
             samplesFast = in.readInt();
             warmupFast = in.readInt();
+            w3BatchSize = in.readInt();
             epochV1 = in.readInt();
             epochSess = in.readInt();
             pt1k = readBlob(in);
@@ -2004,6 +2379,35 @@ public final class SdkMarshallingBench {
                 () -> ctai.seal(Suite.INTEROP_XWING, pol0201Sig, f0201.recipEk,
                         f0201.senderSeed, epochV1, pt1k, canonicalAad));
 
+        // Apples-to-apples prepared counterparts for Workload 1
+        try (PreparedSigKey prepW1 = ctai.prepareSigKey(Suite.SOVEREIGN_MAX_FRODO, f0102.senderSeed, epochV1);
+             ExpandedKemKey dkW1Unc = ctai.expandKemKey(Suite.SOVEREIGN_MAX_FRODO, f0102.recipSeed, epochV1);
+             ExpandedKemKey dkW1Ca = ctai.expandKemKeyCachedMatrixA(Suite.SOVEREIGN_MAX_FRODO, f0102.recipSeed, epochV1)) {
+            byte[] pUnc = benchOp("w1_0102_prepared_open_ste", warmupHeavy, samplesHeavy,
+                    () -> ctai.openExpanded(dkW1Unc, pol0102Sig, f0102.senderVk, f0102.authEnv, canonicalAad));
+            if (!Arrays.equals(pUnc, pt1k)) {
+                throw new AssertionError("0102 prepared open mismatch");
+            }
+            byte[] pCa = benchOp("w1_0102_prepared_open_cached_a", warmupHeavy, samplesHeavy,
+                    () -> ctai.openExpanded(dkW1Ca, pol0102Sig, f0102.senderVk, f0102.authEnv, canonicalAad));
+            if (!Arrays.equals(pCa, pt1k)) {
+                throw new AssertionError("0102 prepared open cached-A mismatch");
+            }
+            benchOp("w1_0102_prepared_seal_ste", warmupHeavy, samplesHeavy,
+                    () -> ctai.sealPrepared(prepW1, pol0102Sig, f0102.recipEk, pt1k, canonicalAad));
+        }
+
+        try (PreparedSigKey prepW1 = ctai.prepareSigKey(Suite.INTEROP_XWING, f0201.senderSeed, epochV1);
+             ExpandedKemKey dkW1 = ctai.expandKemKey(Suite.INTEROP_XWING, f0201.recipSeed, epochV1)) {
+            byte[] p201 = benchOp("w1_0201_prepared_open_ste", warmupCompact, samplesCompact,
+                    () -> ctai.openExpanded(dkW1, pol0201Sig, f0201.senderVk, f0201.authEnv, canonicalAad));
+            if (!Arrays.equals(p201, pt1k)) {
+                throw new AssertionError("0201 prepared open mismatch");
+            }
+            benchOp("w1_0201_prepared_seal_ste", warmupCompact, samplesCompact,
+                    () -> ctai.sealPrepared(prepW1, pol0201Sig, f0201.recipEk, pt1k, canonicalAad));
+        }
+
         // --- Workload 2 ---
         int env0102Len;
         int rcpt0102Len;
@@ -2037,7 +2441,7 @@ public final class SdkMarshallingBench {
 
             benchVoid("w2_0102_verify_ste_receipt", warmupHeavy, samplesHeavy,
                     () -> ctai.verifySteReceipt(
-                            Suite.SOVEREIGN_MAX_FRODO, pol0102, f0102.senderVk, pt1k, canonicalAad, f0102.receipt));
+                            Suite.SOVEREIGN_MAX_FRODO, pol0102, f0102.senderVk, f0102.recipEk, pt1k, canonicalAad, f0102.receipt));
         }
 
         int env0201Len;
@@ -2065,19 +2469,19 @@ public final class SdkMarshallingBench {
 
             benchVoid("w2_0201_verify_ste_receipt", warmupCompact, samplesCompact,
                     () -> ctai.verifySteReceipt(
-                            Suite.INTEROP_XWING, pol0201, f0201.senderVk, pt1k, canonicalAad, f0201.receipt));
+                            Suite.INTEROP_XWING, pol0201, f0201.senderVk, f0201.recipEk, pt1k, canonicalAad, f0201.receipt));
         }
 
-        // --- Workload 3 ---
-        byte[] encodedAad = benchOp("w3_ctx_encode_standard_object_v1", warmupFast, samplesFast,
+        // --- Workload 3 (QPC-batched) ---
+        byte[] encodedAad = benchOp("w3_ctx_encode_standard_object_v1", warmupFast, samplesFast, w3BatchSize,
                 () -> ctai.encodeCanonicalContext(Ctqc.CTX_SCHEMA_STANDARD_OBJECT_V1, 1, ctxMap));
         if (!Arrays.equals(encodedAad, canonicalAad)) {
             throw new AssertionError("Java canonical AAD mismatch");
         }
         int wire0114Len = benchSessionSuite(
-                ctai, "0114", Suite.SOVEREIGN_STREAM_AEGIS, pol0114, epochSess, f0114, pt1k, warmupFast, samplesFast);
+                ctai, "0114", Suite.SOVEREIGN_STREAM_AEGIS, pol0114, epochSess, f0114, pt1k, warmupFast, samplesFast, w3BatchSize);
         int wire0112Len = benchSessionSuite(
-                ctai, "0112", Suite.SOVEREIGN_TURBO_MRAE, pol0112, epochSess, f0112, pt1k, warmupFast, samplesFast);
+                ctai, "0112", Suite.SOVEREIGN_TURBO_MRAE, pol0112, epochSess, f0112, pt1k, warmupFast, samplesFast, w3BatchSize);
 
         System.out.printf(
                 Locale.ROOT,
@@ -2209,27 +2613,30 @@ function bytesEq(a, b) {
   return true;
 }
 
-function summarizeNs(samplesNs) {
+function summarizeNs(samplesNs, batchSize = 1) {
+  if (batchSize < 1) throw new Error('batchSize must be >= 1');
   const n = samplesNs.length;
   const sorted = samplesNs.slice().sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   let sum = 0.0;
   for (let i = 0; i < n; i += 1) {
     sum += Number(sorted[i]);
   }
-  const meanUs = n > 0 ? (sum / n) / 1000.0 : 0.0;
+  const divisor = 1000.0 * batchSize;
+  const meanUs = n > 0 ? (sum / n) / divisor : 0.0;
   const maxIdx = Math.max(0, n - 1);
   const pct = (p) => {
     const idx = Math.min(maxIdx, Math.floor((maxIdx * p + 99) / 100));
-    return Number(sorted[idx]) / 1000.0;
+    return Number(sorted[idx]) / divisor;
   };
   return {
     samples: n,
+    batch_size: batchSize,
     mean_us: Number(meanUs.toFixed(4)),
     p50_us: Number(pct(50).toFixed(4)),
     p95_us: Number(pct(95).toFixed(4)),
     p99_us: Number(pct(99).toFixed(4)),
-    min_us: Number((Number(sorted[0]) / 1000.0).toFixed(4)),
-    max_us: Number((Number(sorted[maxIdx]) / 1000.0).toFixed(4)),
+    min_us: Number((Number(sorted[0]) / divisor).toFixed(4)),
+    max_us: Number((Number(sorted[maxIdx]) / divisor).toFixed(4)),
     ops_per_sec: meanUs > 0.0 ? Number((1_000_000.0 / meanUs).toFixed(2)) : 0.0,
   };
 }
@@ -2242,6 +2649,7 @@ const samplesCompact = readU32();
 const warmupCompact = readU32();
 const samplesFast = readU32();
 const warmupFast = readU32();
+const w3BatchSize = readU32();
 const epochV1 = readU32();
 const epochSess = readU32();
 
@@ -2264,20 +2672,31 @@ const ctai = await initCtai('__WASM_URI__');
 const metrics = {};
 const wireSizes = {};
 
-function benchOp(name, warmup, samples, fn) {
+function benchOp(name, warmup, samples, fn, batchSize = 1) {
   let last = null;
   for (let i = 0; i < warmup; i += 1) {
     last = fn();
   }
   const timings = new Array(samples);
   const hr = process.hrtime.bigint;
-  for (let i = 0; i < samples; i += 1) {
-    const t0 = hr();
-    last = fn();
-    const t1 = hr();
-    timings[i] = t1 - t0;
+  if (batchSize === 1) {
+    for (let i = 0; i < samples; i += 1) {
+      const t0 = hr();
+      last = fn();
+      const t1 = hr();
+      timings[i] = t1 - t0;
+    }
+  } else {
+    for (let i = 0; i < samples; i += 1) {
+      const t0 = hr();
+      for (let b = 0; b < batchSize; b += 1) {
+        last = fn();
+      }
+      const t1 = hr();
+      timings[i] = t1 - t0;
+    }
   }
-  metrics[name] = summarizeNs(timings);
+  metrics[name] = summarizeNs(timings, batchSize);
   return last;
 }
 
@@ -2291,11 +2710,11 @@ function benchHandleSetup(name, warmup, samples, createFn) {
   for (let i = 0; i < samples; i += 1) {
     const t0 = hr();
     const h = createFn();
-    const t1 = hr();
     h.close();
+    const t1 = hr();
     timings[i] = t1 - t0;
   }
-  metrics[name] = summarizeNs(timings);
+  metrics[name] = summarizeNs(timings, 1);
 }
 
 // --- Workload 1 ---
@@ -2372,6 +2791,87 @@ benchOp('w1_0201_cold_seal_ste', warmupCompact, samplesCompact, () =>
   }),
 );
 
+// Apples-to-apples prepared counterparts for Workload 1
+{
+  const prep = ctai.prepareSigKey({ seed: f0102.senderSeed, suite: Suite.SOVEREIGN_MAX_FRODO, epoch: epochV1 });
+  const dkUnc = ctai.expandKemKey({ seed: f0102.recipSeed, suite: Suite.SOVEREIGN_MAX_FRODO, epoch: epochV1, cacheMatrixA: false });
+  const dkCa = ctai.expandKemKey({ seed: f0102.recipSeed, suite: Suite.SOVEREIGN_MAX_FRODO, epoch: epochV1, cacheMatrixA: true });
+  try {
+    const pUnc = benchOp('w1_0102_prepared_open_ste', warmupHeavy, samplesHeavy, () =>
+      ctai.openExpanded({
+        recipientKey: dkUnc,
+        policy: Policy.PRODUCTION_V1_SOVEREIGN,
+        minEpoch: epochV1,
+        envelope: f0102.authEnv,
+        aad: canonicalAad,
+        expectedSenderVk: f0102.senderVk,
+        requireSenderSignature: true,
+      }),
+    );
+    if (!bytesEq(pUnc, pt1k)) throw new Error('Node 0102 prepared open mismatch');
+    const pCa = benchOp('w1_0102_prepared_open_cached_a', warmupHeavy, samplesHeavy, () =>
+      ctai.openExpanded({
+        recipientKey: dkCa,
+        policy: Policy.PRODUCTION_V1_SOVEREIGN,
+        minEpoch: epochV1,
+        envelope: f0102.authEnv,
+        aad: canonicalAad,
+        expectedSenderVk: f0102.senderVk,
+        requireSenderSignature: true,
+      }),
+    );
+    if (!bytesEq(pCa, pt1k)) throw new Error('Node 0102 prepared open cached-A mismatch');
+    benchOp('w1_0102_prepared_seal_ste', warmupHeavy, samplesHeavy, () =>
+      ctai.sealPrepared({
+        senderKey: prep,
+        policy: Policy.PRODUCTION_V1_SOVEREIGN,
+        minEpoch: epochV1,
+        recipientEk: f0102.recipEk,
+        plaintext: pt1k,
+        aad: canonicalAad,
+        requireSenderSignature: true,
+      }),
+    );
+  } finally {
+    dkCa.close();
+    dkUnc.close();
+    prep.close();
+  }
+}
+
+{
+  const prep = ctai.prepareSigKey({ seed: f0201.senderSeed, suite: Suite.INTEROP_XWING, epoch: epochV1 });
+  const dk = ctai.expandKemKey({ seed: f0201.recipSeed, suite: Suite.INTEROP_XWING, epoch: epochV1 });
+  try {
+    const p201 = benchOp('w1_0201_prepared_open_ste', warmupCompact, samplesCompact, () =>
+      ctai.openExpanded({
+        recipientKey: dk,
+        policy: Policy.PRODUCTION_V1_COMPACT,
+        minEpoch: epochV1,
+        envelope: f0201.authEnv,
+        aad: canonicalAad,
+        expectedSenderVk: f0201.senderVk,
+        requireSenderSignature: true,
+      }),
+    );
+    if (!bytesEq(p201, pt1k)) throw new Error('Node 0201 prepared open mismatch');
+    benchOp('w1_0201_prepared_seal_ste', warmupCompact, samplesCompact, () =>
+      ctai.sealPrepared({
+        senderKey: prep,
+        policy: Policy.PRODUCTION_V1_COMPACT,
+        minEpoch: epochV1,
+        recipientEk: f0201.recipEk,
+        plaintext: pt1k,
+        aad: canonicalAad,
+        requireSenderSignature: true,
+      }),
+    );
+  } finally {
+    dk.close();
+    prep.close();
+  }
+}
+
 // --- Workload 2: 0x0102 ---
 {
   const prep = ctai.prepareSigKey({ seed: f0102.senderSeed, suite: Suite.SOVEREIGN_MAX_FRODO, epoch: epochV1 });
@@ -2410,7 +2910,7 @@ benchOp('w1_0201_cold_seal_ste', warmupCompact, samplesCompact, () =>
 
     benchOp('w2_0102_verify_ste_receipt', warmupHeavy, samplesHeavy, () =>
       ctai.verifySteReceipt(
-        Suite.SOVEREIGN_MAX_FRODO, f0102.senderVk, pt1k, canonicalAad, f0102.receipt, polArg,
+        Suite.SOVEREIGN_MAX_FRODO, f0102.senderVk, f0102.recipEk, pt1k, canonicalAad, f0102.receipt, polArg,
       ),
     );
   } finally {
@@ -2450,7 +2950,7 @@ benchOp('w1_0201_cold_seal_ste', warmupCompact, samplesCompact, () =>
 
     benchOp('w2_0201_verify_ste_receipt', warmupCompact, samplesCompact, () =>
       ctai.verifySteReceipt(
-        Suite.INTEROP_XWING, f0201.senderVk, pt1k, canonicalAad, f0201.receipt, polArg,
+        Suite.INTEROP_XWING, f0201.senderVk, f0201.recipEk, pt1k, canonicalAad, f0201.receipt, polArg,
       ),
     );
   } finally {
@@ -2459,10 +2959,11 @@ benchOp('w1_0201_cold_seal_ste', warmupCompact, samplesCompact, () =>
   }
 }
 
-// --- Workload 3 ---
+// --- Workload 3 (QPC-batched) ---
 const ctxOpts = { schemaKind: CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1, schemaVersion: 1 };
 const encodedAad = benchOp('w3_ctx_encode_standard_object_v1', warmupFast, samplesFast, () =>
   ctai.encodeCanonicalContext(ctxPairs, ctxOpts),
+  w3BatchSize,
 );
 if (!bytesEq(encodedAad, canonicalAad)) throw new Error('Node canonical AAD mismatch');
 wireSizes['canonical_ctx_aad_bytes'] = encodedAad.byteLength;
@@ -2494,12 +2995,12 @@ function benchSession(tag, suite, policy, sf) {
 
     const wireLen = initCh.frameWireLen(pt1k.byteLength);
     wireSizes[`0x${suite.toString(16).padStart(4, '0')}_session_1k_frame_bytes`] = wireLen;
-    const frameBuf = new Uint8Array(wireLen);
+    const frameBufs = Array.from({ length: w3BatchSize }, () => new Uint8Array(wireLen));
     const outPt = new Uint8Array(pt1k.byteLength);
 
     for (let i = 0; i < warmupFast; i += 1) {
-      const w = initCh.sealFrameInto(pt1k, frameBuf);
-      const o = respCh.openFrameInto(frameBuf, outPt);
+      const w = initCh.sealFrameInto(pt1k, frameBufs[0]);
+      const o = respCh.openFrameInto(frameBufs[0], outPt);
       if (w !== wireLen || o !== pt1k.byteLength) {
         throw new Error('Node warmup session frame len mismatch');
       }
@@ -2511,19 +3012,26 @@ function benchSession(tag, suite, policy, sf) {
     const hr = process.hrtime.bigint;
     for (let i = 0; i < samplesFast; i += 1) {
       const t0 = hr();
-      const w = initCh.sealFrameInto(pt1k, frameBuf);
-      const t1 = hr();
-      const o = respCh.openFrameInto(frameBuf, outPt);
-      const t2 = hr();
-      if (w !== wireLen || o !== pt1k.byteLength) {
-        throw new Error('Node timed session frame len mismatch');
+      for (let b = 0; b < w3BatchSize; b += 1) {
+        const w = initCh.sealFrameInto(pt1k, frameBufs[b]);
+        if (w !== wireLen) {
+          throw new Error('Node timed session seal len mismatch');
+        }
       }
+      const t1 = hr();
+      for (let b = 0; b < w3BatchSize; b += 1) {
+        const o = respCh.openFrameInto(frameBufs[b], outPt);
+        if (o !== pt1k.byteLength) {
+          throw new Error('Node timed session open len mismatch');
+        }
+      }
+      const t2 = hr();
       sealNs[i] = t1 - t0;
       openNs[i] = t2 - t1;
     }
     if (!bytesEq(outPt, pt1k)) throw new Error('Node timed session plaintext mismatch');
-    metrics[`w3_${tag}_session_seal_into_1k`] = summarizeNs(sealNs);
-    metrics[`w3_${tag}_session_open_into_1k`] = summarizeNs(openNs);
+    metrics[`w3_${tag}_session_seal_into_1k`] = summarizeNs(sealNs, w3BatchSize);
+    metrics[`w3_${tag}_session_open_into_1k`] = summarizeNs(openNs, w3BatchSize);
   } finally {
     if (initCh !== null) initCh.close();
     if (respCh !== null) respCh.close();
@@ -2618,35 +3126,80 @@ def compute_amortization_summary(results: dict[str, dict[str, Any]]) -> dict[str
     for rt_key, rt_data in results.items():
         m = rt_data["metrics"]
 
+        def resolve_prep_key(primary_key: str, fallback_key: str) -> str:
+            return primary_key if primary_key in m else fallback_key
+
         def breakeven(setup_key: str, cold_key: str, prep_key: str) -> dict[str, Any]:
-            setup = m[setup_key]["mean_us"]
-            cold = m[cold_key]["mean_us"]
-            prep = m[prep_key]["mean_us"]
+            setup = float(m[setup_key]["mean_us"])
+            cold = float(m[cold_key]["mean_us"])
+            prep = float(m[prep_key]["mean_us"])
             saving = cold - prep
-            calls = round(setup / saving, 2) if saving > 0 else None
+
+            setup_p50 = float(m[setup_key].get("p50_us", setup))
+            cold_p50 = float(m[cold_key].get("p50_us", cold))
+            prep_p50 = float(m[prep_key].get("p50_us", prep))
+            saving_p50 = cold_p50 - prep_p50
+
+            if saving <= 0.0:
+                raw_ratio = None
+                calls = None
+                sub_one_guarded = False
+                status = "no_measured_saving"
+            else:
+                raw_ratio = round(setup / saving, 2)
+                if raw_ratio < 1.0:
+                    calls = 1.0
+                    sub_one_guarded = True
+                    status = "clamped_min_1_call"
+                else:
+                    calls = raw_ratio
+                    sub_one_guarded = False
+                    status = "ok"
+
+            if saving_p50 <= 0.0:
+                calls_p50 = None
+            else:
+                calls_p50 = max(1.0, round(setup_p50 / saving_p50, 2))
+
             return {
+                "cold_metric": cold_key,
+                "prepared_metric": prep_key,
                 "setup_us": round(setup, 2),
                 "cold_us": round(cold, 2),
                 "prepared_us": round(prep, 2),
                 "saving_per_call_us": round(saving, 2),
+                "raw_breakeven_ratio": raw_ratio,
                 "breakeven_calls": calls,
+                "p50_breakeven_calls": calls_p50,
+                "sub_one_artifact_guarded": sub_one_guarded,
+                "amortization_status": status,
             }
 
         summary[rt_key] = {
             "0x0102_open_uncached": breakeven(
-                "w1_0102_expand_kem_uncached", "w1_0102_cold_open_ste", "w2_0102_auth_open_expanded"
+                "w1_0102_expand_kem_uncached",
+                "w1_0102_cold_open_ste",
+                resolve_prep_key("w1_0102_prepared_open_ste", "w2_0102_auth_open_expanded"),
             ),
             "0x0102_open_cached_a": breakeven(
-                "w1_0102_expand_kem_cached_a", "w1_0102_cold_open_ste", "w2_0102_auth_open_cached_a"
+                "w1_0102_expand_kem_cached_a",
+                "w1_0102_cold_open_ste",
+                resolve_prep_key("w1_0102_prepared_open_cached_a", "w2_0102_auth_open_cached_a"),
             ),
             "0x0102_seal_prepared": breakeven(
-                "w1_0102_prepare_sig_key", "w1_0102_cold_seal_ste", "w2_0102_auth_seal_prepared"
+                "w1_0102_prepare_sig_key",
+                "w1_0102_cold_seal_ste",
+                resolve_prep_key("w1_0102_prepared_seal_ste", "w2_0102_auth_seal_prepared"),
             ),
             "0x0201_open_expanded": breakeven(
-                "w1_0201_expand_kem", "w1_0201_cold_open_ste", "w2_0201_auth_open_expanded"
+                "w1_0201_expand_kem",
+                "w1_0201_cold_open_ste",
+                resolve_prep_key("w1_0201_prepared_open_ste", "w2_0201_auth_open_expanded"),
             ),
             "0x0201_seal_prepared": breakeven(
-                "w1_0201_prepare_sig_key", "w1_0201_cold_seal_ste", "w2_0201_auth_seal_prepared"
+                "w1_0201_prepare_sig_key",
+                "w1_0201_cold_seal_ste",
+                resolve_prep_key("w1_0201_prepared_seal_ste", "w2_0201_auth_seal_prepared"),
             ),
         }
     return summary
@@ -2798,8 +3351,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--warmup-heavy",
         type=int,
-        default=4,
-        help="Warmup iterations for 0x0102 heavy operations (default: 4).",
+        default=16,
+        help="Warmup iterations for 0x0102 heavy operations (default: 16).",
+    )
+    parser.add_argument(
+        "--warmup-cold-0102",
+        type=int,
+        default=None,
+        help="Warmup iterations for cold raw-seed 0x0102 StE seal (default: min(warmup-heavy, 8)).",
     )
     parser.add_argument(
         "--warmup-compact",
@@ -2814,15 +3373,78 @@ def parse_args() -> argparse.Namespace:
         help="Warmup iterations for Workload 3 JIT/cache steady state (default: 5000).",
     )
     parser.add_argument(
+        "--w3-batch-size",
+        type=int,
+        default=64,
+        help="Batched calls per timed Workload 3 observation to prevent 100 ns QPC quantization (default: 64, min: 32).",
+    )
+    parser.add_argument(
         "--skip-c",
         action="store_true",
         help="Skip compiling and running the native C99 FFI baseline.",
     )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run offline static/unit self-tests for harness safety, batching, and amortization guards.",
+    )
     return parser.parse_args()
+
+
+def run_self_test() -> int:
+    """Validate C99 buffer/overflow safety, recipient-EK receipt args, batching, and break-even guards."""
+    assert "if (samples_cold_0102 > max_samples) max_samples = samples_cold_0102;" in C99_BENCH_SOURCE
+    assert "max_samples == 0 || max_samples > SIZE_MAX / sizeof(uint64_t)" in C99_BENCH_SOURCE
+    assert "samples == 0u || samples > SIZE_MAX / sizeof(uint64_t)" in C99_BENCH_SOURCE
+    assert "copy_ctai_buffer_to_caller" in C99_BENCH_SOURCE
+    assert "volatile uint8_t" in C99_BENCH_SOURCE
+
+    # Verify all 4 runtimes pass expected_recipient_ek to verify_ste_receipt
+    assert "f0102.recip_ek.ptr, f0102.recip_ek.len" in C99_BENCH_SOURCE
+    assert "f0201.recip_ek.ptr, f0201.recip_ek.len" in C99_BENCH_SOURCE
+    assert "f0102.senderVk, f0102.recipEk" in JAVA_BENCH_SOURCE
+    assert "f0201.senderVk, f0201.recipEk" in JAVA_BENCH_SOURCE
+    assert "f0102.senderVk, f0102.recipEk" in NODE_BENCH_TEMPLATE
+    assert "f0201.senderVk, f0201.recipEk" in NODE_BENCH_TEMPLATE
+
+    # Verify batching division precision
+    s = summarize_ns([6400, 6400, 6400], batch_size=64)
+    assert s["batch_size"] == 64
+    assert abs(s["mean_us"] - 0.1) < 1e-6
+    assert abs(s["p50_us"] - 0.1) < 1e-6
+
+    # Verify amortization guards sub-1.0 and negative artifacts
+    sample_metrics = {
+        "w1_0102_expand_kem_uncached": {"mean_us": 1000.0, "p50_us": 1000.0},
+        "w1_0102_expand_kem_cached_a": {"mean_us": 3800.0, "p50_us": 3800.0},
+        "w1_0102_prepare_sig_key": {"mean_us": 8500.0, "p50_us": 8500.0},
+        "w1_0102_cold_open_ste": {"mean_us": 6500.0, "p50_us": 6500.0},
+        "w1_0102_prepared_open_ste": {"mean_us": 5200.0, "p50_us": 5200.0},
+        "w1_0102_prepared_open_cached_a": {"mean_us": 2900.0, "p50_us": 2900.0},
+        "w1_0102_cold_seal_ste": {"mean_us": 21000.0, "p50_us": 21000.0},
+        "w1_0102_prepared_seal_ste": {"mean_us": 12700.0, "p50_us": 12700.0},
+        "w1_0201_expand_kem": {"mean_us": 55.0, "p50_us": 55.0},
+        "w1_0201_prepare_sig_key": {"mean_us": 135.0, "p50_us": 135.0},
+        "w1_0201_cold_open_ste": {"mean_us": 250.0, "p50_us": 250.0},
+        "w1_0201_prepared_open_ste": {"mean_us": 265.0, "p50_us": 265.0},
+        "w1_0201_cold_seal_ste": {"mean_us": 700.0, "p50_us": 700.0},
+        "w1_0201_prepared_seal_ste": {"mean_us": 540.0, "p50_us": 540.0},
+    }
+    amort = compute_amortization_summary({"self_test": {"metrics": sample_metrics}})["self_test"]
+    assert amort["0x0102_open_uncached"]["breakeven_calls"] == 1.0
+    assert amort["0x0102_open_uncached"]["sub_one_artifact_guarded"] is True
+    assert amort["0x0102_open_cached_a"]["breakeven_calls"] == 1.06
+    assert amort["0x0201_open_expanded"]["breakeven_calls"] is None
+    assert amort["0x0201_open_expanded"]["amortization_status"] == "no_measured_saving"
+    print("[bench_sdk_marshalling] SELF-TEST PASS (C99 bounds/overflow, recipient-EK, QPC batching, amortization guards).")
+    return 0
 
 
 def main() -> int:
     args = parse_args()
+    if args.self_test:
+        return run_self_test()
+
     for name in (
         "samples_heavy",
         "samples_compact",
@@ -2833,6 +3455,8 @@ def main() -> int:
     ):
         if getattr(args, name) < 1:
             raise ValueError(f"--{name.replace('_', '-')} must be >= 1")
+    if args.w3_batch_size < 32:
+        raise ValueError("--w3-batch-size must be >= 32 to avoid 100 ns QPC quantization artifacts")
 
     samples_cold_0102 = (
         args.samples_cold_0102
@@ -2841,6 +3465,14 @@ def main() -> int:
     )
     if samples_cold_0102 < 1:
         raise ValueError("--samples-cold-0102 must be >= 1")
+
+    warmup_cold_0102 = (
+        args.warmup_cold_0102
+        if args.warmup_cold_0102 is not None
+        else min(args.warmup_heavy, 8)
+    )
+    if warmup_cold_0102 < 1:
+        raise ValueError("--warmup-cold-0102 must be >= 1")
 
     for tool in ("node", "java", "javac"):
         if shutil.which(tool) is None:
@@ -2854,11 +3486,12 @@ def main() -> int:
         "samples_heavy": args.samples_heavy,
         "warmup_heavy": args.warmup_heavy,
         "samples_cold_0102": samples_cold_0102,
-        "warmup_cold_0102": min(args.warmup_heavy, 2),
+        "warmup_cold_0102": warmup_cold_0102,
         "samples_compact": args.samples_compact,
         "warmup_compact": args.warmup_compact,
         "samples_fast": args.samples_fast,
         "warmup_fast": args.warmup_fast,
+        "w3_batch_size": args.w3_batch_size,
     }
 
     print(
@@ -2869,7 +3502,7 @@ def main() -> int:
         f"  Config      : heavy={cfg['samples_heavy']} (warmup {cfg['warmup_heavy']}), "
         f"cold_0102={cfg['samples_cold_0102']} (warmup {cfg['warmup_cold_0102']}), "
         f"compact={cfg['samples_compact']} (warmup {cfg['warmup_compact']}), "
-        f"fast={cfg['samples_fast']} (warmup {cfg['warmup_fast']})",
+        f"fast={cfg['samples_fast']} (warmup {cfg['warmup_fast']}, batch {cfg['w3_batch_size']}x)",
         flush=True,
     )
 

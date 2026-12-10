@@ -31,6 +31,7 @@ Please include:
 ## Known Pre-v1.0 Audit Boundaries
 
 Before reporting a known tracked limitation, please review [docs/tier2-audit-checklist.md](docs/tier2-audit-checklist.md):
-- Tier-1 F*-verified primitives: `libcrux-ml-kem`, `libcrux-ml-dsa`, `libcrux-sha3` (runtime safety only for `libcrux-kmac`).
-- Tier-2 unaudited crates requiring external audit prior to `v1.0`: `FrodoKEM-1344-SHAKE`, `slh-dsa`, `x448`, `XChaCha20-SIV`, `aes-gcm-siv`, and pre-FIPS-207 `hqc-kem 0.1.0-rc.0` (which has known upstream non-constant-time decapsulation sampler behavior documented in `SPEC.md` and `docs/tier2-audit-checklist.md`, and is excluded from the interim `0x0102` default).
+- Tier-1 F*-verified primitives: `libcrux-ml-kem`, `libcrux-sha3`.
+- Tier-1.5 primitives: `libcrux-ml-dsa` (`hax` extraction / F* runtime-safety verification, distinct from full functional-correctness proof; NEON parity tracked upstream), `libcrux-kmac` (F* runtime safety only), and `aes-gcm-siv` (underlying `aes`/`polyval` audited; composition crate unaudited upstream).
+- Tier-2 unaudited crates requiring external audit prior to `v1.0`: `FrodoKEM-1344-SHAKE`, owned `slh_dsa_fast.rs` (`slh-dsa` dev-only oracle), `x448`, `XChaCha20-SIV`, owned combiners/envelopes/M5 frontier modules, and pre-FIPS-207 `hqc-kem 0.1.0-rc.0` (which has known upstream non-constant-time decapsulation sampler behavior documented in `SPEC.md` and `docs/tier2-audit-checklist.md`, and is excluded from `ctqc.prod.v1` and the interim `0x0102` default).
 - Upstream `libcrux-sha3 0.0.12` incremental XOF/cSHAKE structs (`Shake256Xof`, `CShake256`) do not yet implement `Zeroize`.

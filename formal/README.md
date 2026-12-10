@@ -6,9 +6,9 @@ This directory contains the ProVerif 2.05 symbolic protocol models for **`CTAI-K
 
 | Model File | Scope | Lines | SHA-256 | Queries | Runtime (ProVerif 2.05) |
 | :--- | :--- | ---: | :--- | :--- | :--- |
-| [`ctai_envelope_v1.pv`](ctai_envelope_v1.pv) | `0x01 SingleRecip`, `0x02 MultiRecip`, `0x04 StreamChunk` security proofs | `882` | `79463cdce082c7f98bebddb33c730ef92854f510cf20612cd85a1cc342cb541c` | `16/16 is true` | `45m13s` |
-| [`ctai_envelope_v1_sanity.pv`](ctai_envelope_v1_sanity.pv) | Non-vacuity reachability witness for `ctai_envelope_v1.pv` | `829` | `0c3eb8b66bf9279d8eee513e32ed41d9100528d8f65312576158ca72f3f7dc84` | `7/7 is false` (reachable) | `1m24s` |
-| [`ctai_session_v1.pv`](ctai_session_v1.pv) | `0x05 SessionChannel` 1-RTT handshake, key-phase ratchet FS, & async PQ PCS rekey | `1038` | `8fa09b523da336c871798d72c41238a881e671f736a675804d3c88977514af4b` | `20/20 is true` (+ `9/9 is false` non-vacuity) | `17s` (+ `5s` witness) |
+| [`ctai_envelope_v1.pv`](ctai_envelope_v1.pv) | `0x01 SingleRecip`, `0x02 MultiRecip`, `0x04 StreamChunk` security proofs | `882` | `0a279d4d36186cdb814149ac10a503573065b2e336f15ef9aef66434e4c7aaae` | `16/16 is true` | `45m13s` |
+| [`ctai_envelope_v1_sanity.pv`](ctai_envelope_v1_sanity.pv) | Non-vacuity reachability witness for `ctai_envelope_v1.pv` | `829` | `810f4c5c1c55d51c0403e912639625f23f85c7a3471b7c35e338cc2476002f14` | `7/7 is false` (reachable) | `1m24s` |
+| [`ctai_session_v1.pv`](ctai_session_v1.pv) | `0x05 SessionChannel` 1-RTT handshake, key-phase ratchet FS, & async PQ PCS rekey | `1038` | `12c1e2dbcbababc1a127a40918cc2dd977b14045101af76a97a69fecf202d4b0` | `20/20 is true` (+ `9/9 is false` non-vacuity) | `17s` (+ `5s` witness) |
 
 ---
 
@@ -133,7 +133,7 @@ ProVerif is a **symbolic Dolev–Yao** verifier. It proves algebraic/protocol in
 
 ### A. `ctai_envelope_v1.pv` — Security Verification (`16/16 is true`)
 
-- **File:** [`ctai_envelope_v1.pv`](ctai_envelope_v1.pv) (`SHA-256: 79463cdce082c7f98bebddb33c730ef92854f510cf20612cd85a1cc342cb541c`)
+- **File:** [`ctai_envelope_v1.pv`](ctai_envelope_v1.pv) (`SHA-256: 0a279d4d36186cdb814149ac10a503573065b2e336f15ef9aef66434e4c7aaae`, LF-normalized; comment-only hygiene cleanup, zero protocol or query changes)
 - **Observed Verification Summary (2026-12-08 UTC, runtime `45m13s`, `0` warnings, `0` errors):**
 
 ```text
@@ -177,7 +177,7 @@ Query inj-event(StreamFinished(q_sid,secret_stream_m0[],m1_2)) ==> inj-event(Str
 
 ### B. `ctai_envelope_v1_sanity.pv` — Non-Vacuity Reachability (`7/7 is false`)
 
-- **File:** [`ctai_envelope_v1_sanity.pv`](ctai_envelope_v1_sanity.pv) (`SHA-256: 0c3eb8b66bf9279d8eee513e32ed41d9100528d8f65312576158ca72f3f7dc84`)
+- **File:** [`ctai_envelope_v1_sanity.pv`](ctai_envelope_v1_sanity.pv) (`SHA-256: 810f4c5c1c55d51c0403e912639625f23f85c7a3471b7c35e338cc2476002f14`, LF-normalized; comment-only hygiene cleanup, zero protocol or query changes)
 - **Observed Verification Summary (2026-12-09 UTC, runtime `1m24s` (`84s`), `0` warnings, `0` errors):**
 
 ```text
@@ -203,7 +203,7 @@ Query not event(RecipientAcceptedSignedSingle(SUITE_0102,EPOCH_ACTIVE,svk,rpkb,s
 
 ### C. `ctai_session_v1.pv` — `0x05 SessionChannel` Verification (`20/20 is true` + `9/9` Non-Vacuity)
 
-- **File:** [`ctai_session_v1.pv`](ctai_session_v1.pv) (`SHA-256: 8fa09b523da336c871798d72c41238a881e671f736a675804d3c88977514af4b`)
+- **File:** [`ctai_session_v1.pv`](ctai_session_v1.pv) (`SHA-256: 12c1e2dbcbababc1a127a40918cc2dd977b14045101af76a97a69fecf202d4b0`, LF-normalized; comment-only hygiene cleanup, zero protocol or query changes)
 - **Observed Verification Summary (2026-12-09 UTC, runtime `17s`, `0` warnings, `0` errors):**
 
 ```text

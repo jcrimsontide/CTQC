@@ -1,6 +1,6 @@
 {
   "assessment-results": {
-    "uuid": "a554c7e3-4734-5149-ae3c-317dac71a362",
+    "uuid": "81d4c725-852e-5f4c-9d86-222537851180",
     "metadata": {
       "title": "CTQC (ctqc.prod.v1) Automated Assurance & Pre-v1.0 Assessment Results",
       "last-modified": "2026-12-10T00:00:00Z",
@@ -18,7 +18,7 @@
       ],
       "parties": [
         {
-          "uuid": "6df767d8-70cb-5048-aecb-a86a6ab91a61",
+          "uuid": "db3f7d92-45cf-5a3d-b336-2aa1c1b30de1",
           "type": "organization",
           "name": "CrimsontideAI Limited"
         }
@@ -34,7 +34,7 @@
         },
         {
           "name": "claims-graph-lf-sha256",
-          "value": "fe9e4f753d03a1ed23af2e60cd0f2b2ddeb51dd8882de8d5897b2099e3991e8c"
+          "value": "250bcb99034802ea6b1b02b9d1a8e3d01c7f9582f24c9631f9b9a6296d14fe6c"
         },
         {
           "name": "external-audit-status",
@@ -43,14 +43,14 @@
       ]
     },
     "import-ap": {
-      "href": "../../assurance/claims-v1.yaml",
-      "remarks": "GSN v3 machine-verifiable claim-to-evidence graph defining ctqc.prod.v1 assurance objectives."
+      "href": "#ctqc-v1-assessment-plan",
+      "remarks": "References the internal back-matter resource describing the CTQC v1.0 GSN v3 assurance plan (assurance/claims-v1.yaml)."
     },
     "results": [
       {
-        "uuid": "8ecdc1c0-c7a9-5e8a-975f-2f361e4010ba",
+        "uuid": "7fcc73b9-a63a-5fb8-bf7b-948d9b380b52",
         "title": "ctqc.prod.v1 v0.2.0-alpha.1 Claim-to-Evidence Assessment",
-        "description": "ctqc.prod.v1 (0x01-0x04 over 0x0102 and 0x0201) enforces authenticated, context-bound, downgrade-resistant, key-committing post-quantum object protection consistently across Rust, C99, Python, JS/WASM, and Java 22-25 FFM, with documented scope and pending external audit.",
+        "description": "ctqc.prod.v1 (0x01-0x04 over 0x0102 and 0x0201) enforces authenticated, context-bound, downgrade-resistant, key-committing post-quantum object protection consistently across Rust, C99, Python, JS/WASM, and Java 17 JNI / Java 22-25 FFM (JEP 238 MR-JAR), distinguishing per-PR CI gates from manually invoked local/Docker harnesses and pending external audit.",
         "start": "2026-12-10T00:00:00Z",
         "end": "2026-12-10T00:00:00Z",
         "reviewed-controls": {
@@ -97,18 +97,17 @@
         },
         "observations": [
           {
-            "uuid": "8872caf8-ee20-5f7f-9acd-fbfc06f66e8d",
-            "title": "G1.1 — Gate 6 / Cross-Language Conformance",
-            "description": "Verifies positive wire parity and identical PolicyViolation rejections of non-v1 suites and 0x05/0x07 across Python, Node.js WASM, and Java 22-25 FFM.",
+            "uuid": "72f20d3b-3268-5984-8382-056d4c9cead6",
+            "title": "G1.1 — Gate 6 / Per-PR CI Cross-Language & JEP 238 MR-JAR / JNI Conformance",
+            "description": "Per-PR CI verifies positive wire parity and identical PolicyViolation rejections of non-v1 suites and 0x05/0x07 across Python, Node.js WASM, and Java 22-25 FFM, builds and gates the JEP 238 Multi-Release JAR via jar --validate, and runs Linux JNI tests (ctai_jni.c) under java -Xcheck:jni.",
             "methods": [
-              "TEST",
-              "EXAMINE"
+              "TEST"
             ],
             "collected": "2026-12-10T00:00:00Z",
             "relevant-evidence": [
               {
                 "href": "../../ci/test_cross_lang_m2_conformance.py",
-                "description": "Gate 6 / Cross-Language Conformance (verified_in_ci)"
+                "description": "Gate 6 / Per-PR CI Cross-Language & JEP 238 MR-JAR / JNI Conformance (verified_in_ci)"
               }
             ],
             "props": [
@@ -118,7 +117,7 @@
               },
               {
                 "name": "gate",
-                "value": "Gate 6 / Cross-Language Conformance"
+                "value": "Gate 6 / Per-PR CI Cross-Language & JEP 238 MR-JAR / JNI Conformance"
               },
               {
                 "name": "verification-status",
@@ -131,18 +130,17 @@
             ]
           },
           {
-            "uuid": "e951adbc-1bdd-5c51-98d2-5478731aef8b",
-            "title": "G1.1 — Gate 6 / Negative Abuse Suite",
-            "description": "Exercises suite downgrade, key-epoch expiration, and allowlist enforcement in Rust CI.",
+            "uuid": "12888db3-44bf-5a3d-b0da-be86709dfc02",
+            "title": "G1.1 — Gate 6 / Per-PR CI Negative Abuse Suite",
+            "description": "Exercises suite downgrade, key-epoch expiration, and allowlist enforcement in per-PR Rust CI.",
             "methods": [
-              "TEST",
-              "EXAMINE"
+              "TEST"
             ],
             "collected": "2026-12-10T00:00:00Z",
             "relevant-evidence": [
               {
                 "href": "../../crates/ctai-verify/tests/negative_abuse_suite.rs",
-                "description": "Gate 6 / Negative Abuse Suite (verified_in_ci)"
+                "description": "Gate 6 / Per-PR CI Negative Abuse Suite (verified_in_ci)"
               }
             ],
             "props": [
@@ -152,7 +150,7 @@
               },
               {
                 "name": "gate",
-                "value": "Gate 6 / Negative Abuse Suite"
+                "value": "Gate 6 / Per-PR CI Negative Abuse Suite"
               },
               {
                 "name": "verification-status",
@@ -165,18 +163,17 @@
             ]
           },
           {
-            "uuid": "5fabbbd7-cce1-55db-9ac8-a6d02f73b953",
-            "title": "G1.1 — Gate 2 / Kani Bounded Proof",
-            "description": "proof_production_v1_policy_exact_allowlist exhaustively checks u16 suite IDs, epoch bounds, and 0x05/0x07 rejection; live Linux cargo kani execution pending.",
+            "uuid": "4d0b3b61-7724-5760-badd-aa35eddd3b74",
+            "title": "G1.1 — Gate 2 / Kani Bounded Proof (Manual / Pending Linux CI)",
+            "description": "proof_production_v1_policy_exact_allowlist exhaustively checks u16 suite IDs, epoch bounds, and 0x05/0x07 rejection; not run in per-PR CI (live Linux cargo kani execution pending).",
             "methods": [
-              "TEST",
               "EXAMINE"
             ],
             "collected": "2026-12-10T00:00:00Z",
             "relevant-evidence": [
               {
                 "href": "../../crates/ctai-envelope/src/kani_proofs.rs",
-                "description": "Gate 2 / Kani Bounded Proof (harness_ready_linux_ci_pending)"
+                "description": "Gate 2 / Kani Bounded Proof (Manual / Pending Linux CI) (harness_ready_linux_ci_pending)"
               }
             ],
             "props": [
@@ -186,7 +183,7 @@
               },
               {
                 "name": "gate",
-                "value": "Gate 2 / Kani Bounded Proof"
+                "value": "Gate 2 / Kani Bounded Proof (Manual / Pending Linux CI)"
               },
               {
                 "name": "verification-status",
@@ -196,10 +193,11 @@
                 "name": "artifact-or-test",
                 "value": "crates/ctai-envelope/src/kani_proofs.rs"
               }
-            ]
+            ],
+            "remarks": "Verification harness implemented and syntax/dry-run checked, but full execution in Linux CI is pending (unexecuted)."
           },
           {
-            "uuid": "c5f36bb1-b791-553a-ab1c-9238aef9b608",
+            "uuid": "bee17762-97db-5325-928d-9260f1ef48a5",
             "title": "G1.1 — External Audit",
             "description": "Independent third-party review of policy boundary and capability token ergonomics pending.",
             "methods": [
@@ -229,21 +227,21 @@
                 "name": "artifact-or-test",
                 "value": "docs/v1-production-profile.md"
               }
-            ]
+            ],
+            "remarks": "Independent third-party external audit has not yet been executed (pending_independent_external_audit)."
           },
           {
-            "uuid": "cd3d7b19-1195-5d81-b043-47b5ada7ae0c",
-            "title": "G1.2 — Gate 6 / M2 Misuse-Resistance Suite",
-            "description": "Verifies unsigned-downgrade rejection, wrong-sender rejection, third-party CTAI-RCPT-v1 receipt verification without recipient secret key, and tampered-receipt rejection.",
+            "uuid": "623c9ea9-5911-5041-a7bc-d0fac07816ec",
+            "title": "G1.2 — Gate 6 / Per-PR CI M2 Misuse-Resistance Suite",
+            "description": "Per-PR CI verifies unsigned-downgrade rejection, wrong-sender rejection, third-party CTAI-RCPT-v1 receipt verification bound to expected_recipient_pk without recipient secret key, wrong-recipient rejection, and tampered-receipt rejection.",
             "methods": [
-              "TEST",
-              "EXAMINE"
+              "TEST"
             ],
             "collected": "2026-12-10T00:00:00Z",
             "relevant-evidence": [
               {
                 "href": "../../crates/ctai-envelope/tests/m2_misuse_resistance_suite.rs",
-                "description": "Gate 6 / M2 Misuse-Resistance Suite (verified_in_ci)"
+                "description": "Gate 6 / Per-PR CI M2 Misuse-Resistance Suite (verified_in_ci)"
               }
             ],
             "props": [
@@ -253,7 +251,7 @@
               },
               {
                 "name": "gate",
-                "value": "Gate 6 / M2 Misuse-Resistance Suite"
+                "value": "Gate 6 / Per-PR CI M2 Misuse-Resistance Suite"
               },
               {
                 "name": "verification-status",
@@ -266,18 +264,17 @@
             ]
           },
           {
-            "uuid": "4fc35cc7-9fb4-58e6-a69c-389364e8549d",
-            "title": "G1.2 — Gate 6 / Cross-Language Conformance",
-            "description": "Cross-verifies authenticated object seal/open and CTAI-RCPT-v1 receipts across Python, Node.js WASM, and Java 22-25 FFM for 0x0102 and 0x0201.",
+            "uuid": "09283481-6166-5854-9c8a-4777943c7cb0",
+            "title": "G1.2 — Gate 6 / Per-PR CI Cross-Language & Java JNI Conformance",
+            "description": "Per-PR CI cross-verifies authenticated object seal/open and recipient-bound CTAI-RCPT-v1 verify_ste_receipt across Python, Node.js WASM, Java 22-25 FFM, and Linux Java 17 JNI under java -Xcheck:jni for 0x0102 and 0x0201.",
             "methods": [
-              "TEST",
-              "EXAMINE"
+              "TEST"
             ],
             "collected": "2026-12-10T00:00:00Z",
             "relevant-evidence": [
               {
                 "href": "../../ci/test_cross_lang_m2_conformance.py",
-                "description": "Gate 6 / Cross-Language Conformance (verified_in_ci)"
+                "description": "Gate 6 / Per-PR CI Cross-Language & Java JNI Conformance (verified_in_ci)"
               }
             ],
             "props": [
@@ -287,7 +284,7 @@
               },
               {
                 "name": "gate",
-                "value": "Gate 6 / Cross-Language Conformance"
+                "value": "Gate 6 / Per-PR CI Cross-Language & Java JNI Conformance"
               },
               {
                 "name": "verification-status",
@@ -300,18 +297,17 @@
             ]
           },
           {
-            "uuid": "629274a6-c910-5bb0-834f-a67f1c4eeb0a",
-            "title": "G1.2 — Gate 2 / Kani Bounded Proof",
-            "description": "proof_validate_attached_sig_policy_no_silent_downgrade and proof_ste_receipt_from_bytes_never_panics_and_bounds_sig; live Linux cargo kani execution pending.",
+            "uuid": "55678b0b-1088-503f-988e-4bf302219ad6",
+            "title": "G1.2 — Gate 2 / Kani Bounded Proof (Manual / Pending Linux CI)",
+            "description": "proof_validate_attached_sig_policy_no_silent_downgrade and proof_ste_receipt_from_bytes_never_panics_and_bounds_sig; not run in per-PR CI (live Linux cargo kani execution pending).",
             "methods": [
-              "TEST",
               "EXAMINE"
             ],
             "collected": "2026-12-10T00:00:00Z",
             "relevant-evidence": [
               {
                 "href": "../../crates/ctai-envelope/src/kani_proofs.rs",
-                "description": "Gate 2 / Kani Bounded Proof (harness_ready_linux_ci_pending)"
+                "description": "Gate 2 / Kani Bounded Proof (Manual / Pending Linux CI) (harness_ready_linux_ci_pending)"
               }
             ],
             "props": [
@@ -321,7 +317,7 @@
               },
               {
                 "name": "gate",
-                "value": "Gate 2 / Kani Bounded Proof"
+                "value": "Gate 2 / Kani Bounded Proof (Manual / Pending Linux CI)"
               },
               {
                 "name": "verification-status",
@@ -331,10 +327,11 @@
                 "name": "artifact-or-test",
                 "value": "crates/ctai-envelope/src/kani_proofs.rs"
               }
-            ]
+            ],
+            "remarks": "Verification harness implemented and syntax/dry-run checked, but full execution in Linux CI is pending (unexecuted)."
           },
           {
-            "uuid": "fca291f1-cb0b-540c-8b4b-4c1eb80908c2",
+            "uuid": "77fc7368-85c5-5e90-8c0b-ab300b483cd9",
             "title": "G1.2 — External Audit",
             "description": "Independent third-party security review of object_api.rs and CTAI-RCPT-v1 receipt parsing pending.",
             "methods": [
@@ -364,15 +361,15 @@
                 "name": "artifact-or-test",
                 "value": "docs/tier2-audit-checklist.md"
               }
-            ]
+            ],
+            "remarks": "Independent third-party external audit has not yet been executed (pending_independent_external_audit)."
           },
           {
-            "uuid": "ced454f2-2aa0-5850-b4ac-d1d1e76da871",
+            "uuid": "7179420a-024c-5bac-838c-cb45c72523fd",
             "title": "G1.3 — Gate 6 / M2 Misuse-Resistance & FFI Suites",
             "description": "Verifies order-independent canonical encoding, duplicate/empty-key rejection, inverted time-bound rejection, and cross-tenant swap failure.",
             "methods": [
-              "TEST",
-              "EXAMINE"
+              "TEST"
             ],
             "collected": "2026-12-10T00:00:00Z",
             "relevant-evidence": [
@@ -401,12 +398,11 @@
             ]
           },
           {
-            "uuid": "5c30a9cb-2953-55ea-a772-5779a676e233",
+            "uuid": "31697fce-0716-51a8-b0a0-532be99f6ef7",
             "title": "G1.3 — Gate 6 / Cross-Language Conformance",
             "description": "Confirms byte-for-byte identical CTAI-CTX-v1 AAD outputs and cross-context rejection across Python, Node.js WASM, and Java 22-25 FFM.",
             "methods": [
-              "TEST",
-              "EXAMINE"
+              "TEST"
             ],
             "collected": "2026-12-10T00:00:00Z",
             "relevant-evidence": [
@@ -435,11 +431,10 @@
             ]
           },
           {
-            "uuid": "8d696d42-b7c8-5a45-bf7e-a12423c90b1f",
+            "uuid": "be111fe2-c35a-5c8d-ab82-6b6cb0b4ec30",
             "title": "G1.3 — Gate 2 / Kani Bounded Proof",
             "description": "proof_expected_context_from_canonical_aad_strict_canonical proves panic-freedom, canonical roundtrip, and not_before > expires_at rejection; live Linux cargo kani pending.",
             "methods": [
-              "TEST",
               "EXAMINE"
             ],
             "collected": "2026-12-10T00:00:00Z",
@@ -466,10 +461,11 @@
                 "name": "artifact-or-test",
                 "value": "crates/ctai-envelope/src/kani_proofs.rs"
               }
-            ]
+            ],
+            "remarks": "Verification harness implemented and syntax/dry-run checked, but full execution in Linux CI is pending (unexecuted)."
           },
           {
-            "uuid": "a4c6846e-da83-54a6-9b28-25bdec02b980",
+            "uuid": "e17d17c3-663e-5f50-817a-02511094ef55",
             "title": "G1.3 — External Audit",
             "description": "External review of context schema validation and TLV canonicalization pending.",
             "methods": [
@@ -499,15 +495,15 @@
                 "name": "artifact-or-test",
                 "value": "docs/tier2-audit-checklist.md"
               }
-            ]
+            ],
+            "remarks": "Independent third-party external audit has not yet been executed (pending_independent_external_audit)."
           },
           {
-            "uuid": "1f72626a-33fd-5a48-b6bc-b4002154557e",
+            "uuid": "c30afd19-6aaa-556f-9be3-473c5a248349",
             "title": "G1.4 — Gate 6 / M2 Misuse-Resistance Suite",
             "description": "Verifies truncated streams fail finish_and_commit, drop aborts/unlinks AtomicFileSink temp files, and BoundedMemorySink enforces max_bytes strictly.",
             "methods": [
-              "TEST",
-              "EXAMINE"
+              "TEST"
             ],
             "collected": "2026-12-10T00:00:00Z",
             "relevant-evidence": [
@@ -536,12 +532,11 @@
             ]
           },
           {
-            "uuid": "e6934eba-87fa-541a-a499-400352c168b0",
+            "uuid": "eeaa8d76-a6b1-5697-af94-84c02eba302a",
             "title": "G1.4 — Gate 6 / Cross-Language Conformance",
             "description": "Cross-verifies AtomicStreamOpener commit, truncation rejection, and cap enforcement across Python, Node.js WASM, and Java 22-25 FFM.",
             "methods": [
-              "TEST",
-              "EXAMINE"
+              "TEST"
             ],
             "collected": "2026-12-10T00:00:00Z",
             "relevant-evidence": [
@@ -570,11 +565,10 @@
             ]
           },
           {
-            "uuid": "ac66b8f1-2149-5c54-8ac4-7043e8b52a35",
+            "uuid": "a43f050c-bc52-5557-af36-ea0329ad020d",
             "title": "G1.4 — Formal Symbolic Proof (ProVerif 2.05)",
             "description": "Q7 proves StreamFinished injective correspondence (monotonic order, anti-splicing, and truncation detection) in ProVerif 2.05.",
             "methods": [
-              "TEST",
               "EXAMINE"
             ],
             "collected": "2026-12-10T00:00:00Z",
@@ -603,16 +597,16 @@
               },
               {
                 "name": "formal-model-sha256",
-                "value": "79463cdce082c7f98bebddb33c730ef92854f510cf20612cd85a1cc342cb541c"
+                "value": "0a279d4d36186cdb814149ac10a503573065b2e336f15ef9aef66434e4c7aaae"
               }
-            ]
+            ],
+            "remarks": "Verified via manually invoked local/Docker verification campaign; not executed automatically on per-PR GitHub Actions CI."
           },
           {
-            "uuid": "c42e1729-465a-5977-9b8e-7157d5a47380",
+            "uuid": "416e64bd-fda5-5608-881e-a89159259379",
             "title": "G1.4 — Gate 2 / Kani Bounded Proof",
             "description": "proof_bounded_memory_sink_never_exceeds_cap proves overflow-free capacity bounds; live Linux cargo kani pending.",
             "methods": [
-              "TEST",
               "EXAMINE"
             ],
             "collected": "2026-12-10T00:00:00Z",
@@ -639,10 +633,11 @@
                 "name": "artifact-or-test",
                 "value": "crates/ctai-envelope/src/kani_proofs.rs"
               }
-            ]
+            ],
+            "remarks": "Verification harness implemented and syntax/dry-run checked, but full execution in Linux CI is pending (unexecuted)."
           },
           {
-            "uuid": "649c4a96-583b-5a4b-8226-3b81e87e8b6c",
+            "uuid": "9006ff12-575e-5566-aa2e-5e7804508a09",
             "title": "G1.4 — External Audit",
             "description": "Independent review of AtomicFileSink crash-safety and stream state transitions pending.",
             "methods": [
@@ -672,15 +667,15 @@
                 "name": "artifact-or-test",
                 "value": "docs/tier2-audit-checklist.md"
               }
-            ]
+            ],
+            "remarks": "Independent third-party external audit has not yet been executed (pending_independent_external_audit)."
           },
           {
-            "uuid": "b9606437-e54c-56ad-b482-b47e2d66fd5b",
+            "uuid": "cb609dbd-47c5-581e-833c-a913df3a9df3",
             "title": "G1.5 — Gate 1 / Offline Independent Vectors Suite",
             "description": "10/10 offline tests pass on default and portable-scalar covering FIPS 203 modulus traps, FIPS 204/205 NUL-byte and 255/256B context bounds, Wycheproof curve traps, FrodoKEM ISO 18033-2 COUNT=0, X-Wing Draft-11 Appendix C, and RFC 10073 fixtures.",
             "methods": [
-              "TEST",
-              "EXAMINE"
+              "TEST"
             ],
             "collected": "2026-12-10T00:00:00Z",
             "relevant-evidence": [
@@ -709,18 +704,17 @@
             ]
           },
           {
-            "uuid": "ed261d12-f09e-5909-ae84-430e0f9ac845",
-            "title": "G1.5 — Gate 1 / 4-Lineage Docker Independent Oracles",
-            "description": "11/11 live bidirectional cross-lineage checks pass across CTQC <-> OpenSSL 3.5.10 <-> Botan 3.12.0 (including FrodoKEM-1344-SHAKE) <-> RustCrypto slh-dsa 0.2.0.",
+            "uuid": "c4560e3b-e865-5ef0-8872-f870c86c6732",
+            "title": "G1.5 — Gate 1 / 4-Lineage Docker Independent Oracles (Manual / Local Docker)",
+            "description": "Manually invoked local/Docker oracle campaign (not run in per-PR CI): 11/11 live bidirectional cross-lineage checks pass across CTQC <-> OpenSSL 3.5.10 <-> Botan 3.12.0 (including FrodoKEM-1344-SHAKE) <-> RustCrypto slh-dsa 0.2.0.",
             "methods": [
-              "TEST",
               "EXAMINE"
             ],
             "collected": "2026-12-10T00:00:00Z",
             "relevant-evidence": [
               {
                 "href": "../../ci/run_independent_oracles_docker.sh",
-                "description": "Gate 1 / 4-Lineage Docker Independent Oracles (verified_locally_docker)"
+                "description": "Gate 1 / 4-Lineage Docker Independent Oracles (Manual / Local Docker) (verified_locally_docker)"
               }
             ],
             "props": [
@@ -730,7 +724,7 @@
               },
               {
                 "name": "gate",
-                "value": "Gate 1 / 4-Lineage Docker Independent Oracles"
+                "value": "Gate 1 / 4-Lineage Docker Independent Oracles (Manual / Local Docker)"
               },
               {
                 "name": "verification-status",
@@ -740,15 +734,15 @@
                 "name": "artifact-or-test",
                 "value": "ci/run_independent_oracles_docker.sh"
               }
-            ]
+            ],
+            "remarks": "Verified via manually invoked local/Docker verification campaign; not executed automatically on per-PR GitHub Actions CI."
           },
           {
-            "uuid": "c1f72d9b-35ce-563b-a772-d92242fb8313",
+            "uuid": "f74c29d4-e224-5267-8747-d24b3b94fc53",
             "title": "G1.5 — Gate 1 / Primitive & Combiner KAT Suites",
             "description": "Deterministic KATs validate CTAI-KEM-COMB-v1, X-Wing, CTAI-SIG-COMB-v1, and RFC 10073 across default and portable-scalar.",
             "methods": [
-              "TEST",
-              "EXAMINE"
+              "TEST"
             ],
             "collected": "2026-12-10T00:00:00Z",
             "relevant-evidence": [
@@ -777,7 +771,7 @@
             ]
           },
           {
-            "uuid": "c485362d-9973-5dd6-af1f-870eeee1476c",
+            "uuid": "e6eea730-2cc9-5792-9983-cff87fae92db",
             "title": "G1.5 — External Audit",
             "description": "Owned FrodoKEM-1344-SHAKE, owned slh_dsa_fast.rs, x448 0.14.0-pre.12, and owned combiners remain Tier-2 unaudited pending external review.",
             "methods": [
@@ -807,15 +801,15 @@
                 "name": "artifact-or-test",
                 "value": "docs/tier2-audit-checklist.md"
               }
-            ]
+            ],
+            "remarks": "Independent third-party external audit has not yet been executed (pending_independent_external_audit)."
           },
           {
-            "uuid": "fd57be59-edb4-5857-8a73-7066a06a94d7",
+            "uuid": "e1925d4f-6b98-525c-85a9-0471cf02a33f",
             "title": "G1.6 — Gate 1 / AEAD KAT & Independent Wycheproof Traps",
             "description": "Validates XChaCha20-SIV, AES-256-GCM-SIV, RtC-384 CMT-4 commitment, multi-key forgery rejection, and branchless unwrap_dek_ct.",
             "methods": [
-              "TEST",
-              "EXAMINE"
+              "TEST"
             ],
             "collected": "2026-12-10T00:00:00Z",
             "relevant-evidence": [
@@ -844,18 +838,17 @@
             ]
           },
           {
-            "uuid": "c38c509d-3a41-5dfb-b8ba-8001eae76f6f",
-            "title": "G1.6 — Gate 4 / Empirical Statistical CT (SILENT/RTLF + Welch)",
-            "description": "Passes Welch and SILENT/RTLF on RtC-384 unconditional verification and anonymous MultiRecip open; closed prior upstream aes-gcm-siv MAC-failure timing difference via blind_tag_on_p_mismatch.",
+            "uuid": "db405d74-7362-517f-b809-226a84daceec",
+            "title": "G1.6 — Gate 4 / Empirical Statistical CT (Manual / Local — skipped in per-PR CI via --skip dudect_)",
+            "description": "Manually invoked local benchmark/harness (excluded from per-PR CI via --skip dudect_): passes Welch and SILENT/RTLF on RtC-384 unconditional verification and anonymous MultiRecip open; closed prior upstream aes-gcm-siv MAC-failure timing difference via blind_tag_on_p_mismatch.",
             "methods": [
-              "TEST",
               "EXAMINE"
             ],
             "collected": "2026-12-10T00:00:00Z",
             "relevant-evidence": [
               {
                 "href": "../../crates/ctai-verify/tests/dudect_suite.rs",
-                "description": "Gate 4 / Empirical Statistical CT (SILENT/RTLF + Welch) (verified_locally_docker)"
+                "description": "Gate 4 / Empirical Statistical CT (Manual / Local — skipped in per-PR CI via --skip dudect_) (verified_locally_docker)"
               }
             ],
             "props": [
@@ -865,7 +858,7 @@
               },
               {
                 "name": "gate",
-                "value": "Gate 4 / Empirical Statistical CT (SILENT/RTLF + Welch)"
+                "value": "Gate 4 / Empirical Statistical CT (Manual / Local — skipped in per-PR CI via --skip dudect_)"
               },
               {
                 "name": "verification-status",
@@ -875,21 +868,21 @@
                 "name": "artifact-or-test",
                 "value": "crates/ctai-verify/tests/dudect_suite.rs"
               }
-            ]
+            ],
+            "remarks": "Verified via manually invoked local/Docker verification campaign; not executed automatically on per-PR GitHub Actions CI."
           },
           {
-            "uuid": "3b8578f3-b3a7-5b34-b662-a3da6eb7d1e5",
-            "title": "G1.6 — Gate 5 / Docker Valgrind TIMECOP",
-            "description": "Passes Stage 1 and Stage 2 + taint-all on both default and portable-scalar builds with zero CTQC secret-dependent branches in AeadSession or XChaCha20-SIV.",
+            "uuid": "893a9d19-29d5-514e-9296-67257b18a8d6",
+            "title": "G1.6 — Gate 5 / Dynamic Valgrind TIMECOP (Manual / Local Docker)",
+            "description": "Manually invoked Linux Docker TIMECOP campaign (not run in per-PR CI): passes Stage 1 and Stage 2 + taint-all on both default and portable-scalar builds with zero CTQC secret-dependent branches in AeadSession or XChaCha20-SIV.",
             "methods": [
-              "TEST",
               "EXAMINE"
             ],
             "collected": "2026-12-10T00:00:00Z",
             "relevant-evidence": [
               {
                 "href": "../../ci/run_timecop_docker.sh",
-                "description": "Gate 5 / Docker Valgrind TIMECOP (verified_locally_docker)"
+                "description": "Gate 5 / Dynamic Valgrind TIMECOP (Manual / Local Docker) (verified_locally_docker)"
               }
             ],
             "props": [
@@ -899,7 +892,7 @@
               },
               {
                 "name": "gate",
-                "value": "Gate 5 / Docker Valgrind TIMECOP"
+                "value": "Gate 5 / Dynamic Valgrind TIMECOP (Manual / Local Docker)"
               },
               {
                 "name": "verification-status",
@@ -909,10 +902,11 @@
                 "name": "artifact-or-test",
                 "value": "ci/run_timecop_docker.sh"
               }
-            ]
+            ],
+            "remarks": "Verified via manually invoked local/Docker verification campaign; not executed automatically on per-PR GitHub Actions CI."
           },
           {
-            "uuid": "1f56df46-b0d7-5fee-bb62-6348b97c91b4",
+            "uuid": "f2a20418-f545-5191-a9de-f152eaa29e6d",
             "title": "G1.6 — External Audit",
             "description": "Bespoke XChaCha20-SIV composition, AeadSession dispatch, and upstream aes-gcm-siv 0.12.1 composition require external cryptographic audit.",
             "methods": [
@@ -942,15 +936,15 @@
                 "name": "artifact-or-test",
                 "value": "docs/tier2-audit-checklist.md"
               }
-            ]
+            ],
+            "remarks": "Independent third-party external audit has not yet been executed (pending_independent_external_audit)."
           },
           {
-            "uuid": "ab76473f-2c5a-5141-af8e-2382589da7b3",
+            "uuid": "168028c5-98d0-5cef-9da7-f566a400fedd",
             "title": "G1.7 — Gate 1 / DRBG KAT & Fail-Closed Tests",
             "description": "Validates dual-PRNG independence, 1 MiB automatic reseed, backtracking forget(), fork-epoch reseeding, and EntropyFailure fail-closed behavior.",
             "methods": [
-              "TEST",
-              "EXAMINE"
+              "TEST"
             ],
             "collected": "2026-12-10T00:00:00Z",
             "relevant-evidence": [
@@ -979,12 +973,11 @@
             ]
           },
           {
-            "uuid": "7e559047-ed1b-5ae6-8fa2-85e17e76a332",
+            "uuid": "eab3b478-d024-52d5-aa1f-c68ab4c7eecb",
             "title": "G1.7 — Release Inventory Code-Binding Audit",
             "description": "ci/generate_release_inventory.py --verify --check-code-bindings enforces CtaiDrbg routing on all v1.0 Rust/FFI/WASM paths and isolates CtaiFastDrbg to v0.3-track.",
             "methods": [
-              "TEST",
-              "EXAMINE"
+              "TEST"
             ],
             "collected": "2026-12-10T00:00:00Z",
             "relevant-evidence": [
@@ -1013,7 +1006,7 @@
             ]
           },
           {
-            "uuid": "45eadd7e-bedb-5797-89fa-d0b9c8f59ac4",
+            "uuid": "feeaa8d9-b1d2-5dd9-95af-6b6179eb8a8f",
             "title": "G1.7 — External Audit",
             "description": "Independent review of CTAI-DRBG-v1 construction and fork-detection hooks pending.",
             "methods": [
@@ -1043,15 +1036,15 @@
                 "name": "artifact-or-test",
                 "value": "docs/tier2-audit-checklist.md"
               }
-            ]
+            ],
+            "remarks": "Independent third-party external audit has not yet been executed (pending_independent_external_audit)."
           },
           {
-            "uuid": "c423b871-12b4-5fff-8beb-2803cb8144ed",
+            "uuid": "02b0d562-4101-5f66-a2e6-57de7ac5ef79",
             "title": "G1.8 — Gate 6 / Fault Injection Suite",
             "description": "Tests verify_after_sign fault detection, ML-DSA dual-exec divergence, PreparedSigningKey DRAM bit-flip detection, verify_twice_hardened pass disagreement, and FaultCircuitBreaker latching.",
             "methods": [
-              "TEST",
-              "EXAMINE"
+              "TEST"
             ],
             "collected": "2026-12-10T00:00:00Z",
             "relevant-evidence": [
@@ -1080,12 +1073,11 @@
             ]
           },
           {
-            "uuid": "41d12ad2-bba1-5135-af71-ff60ab102e12",
+            "uuid": "0a7ceaee-7961-5860-b9dc-3f14dabd418f",
             "title": "G1.8 — Gate 6 / M2 Misuse-Resistance & Cross-Language Conformance",
             "description": "Verifies wire-identical zero-MPC split-custody KEM/Sig interop in Rust and 5-language verifySignedFaultHardened parity.",
             "methods": [
-              "TEST",
-              "EXAMINE"
+              "TEST"
             ],
             "collected": "2026-12-10T00:00:00Z",
             "relevant-evidence": [
@@ -1114,18 +1106,17 @@
             ]
           },
           {
-            "uuid": "41210bb1-2ad6-5ba2-9236-d723f6a8334f",
-            "title": "G1.8 — Gate 4 / Empirical Statistical CT (Split Custody)",
-            "description": "Includes decapsulate_split_custody timing classes for 0x0102 and 0x0201 passing both Welch and SILENT/RTLF.",
+            "uuid": "c5ede0c0-a5f1-585d-923e-ecf9dc247d6f",
+            "title": "G1.8 — Gate 4 / Empirical Statistical CT (Manual / Local — skipped in per-PR CI via --skip dudect_)",
+            "description": "Manually invoked local campaign (skipped in per-PR CI): includes decapsulate_split_custody timing classes for 0x0102 and 0x0201 passing both Welch and SILENT/RTLF.",
             "methods": [
-              "TEST",
               "EXAMINE"
             ],
             "collected": "2026-12-10T00:00:00Z",
             "relevant-evidence": [
               {
                 "href": "../../crates/ctai-verify/tests/dudect_suite.rs",
-                "description": "Gate 4 / Empirical Statistical CT (Split Custody) (verified_locally_docker)"
+                "description": "Gate 4 / Empirical Statistical CT (Manual / Local — skipped in per-PR CI via --skip dudect_) (verified_locally_docker)"
               }
             ],
             "props": [
@@ -1135,7 +1126,7 @@
               },
               {
                 "name": "gate",
-                "value": "Gate 4 / Empirical Statistical CT (Split Custody)"
+                "value": "Gate 4 / Empirical Statistical CT (Manual / Local — skipped in per-PR CI via --skip dudect_)"
               },
               {
                 "name": "verification-status",
@@ -1145,10 +1136,11 @@
                 "name": "artifact-or-test",
                 "value": "crates/ctai-verify/tests/dudect_suite.rs"
               }
-            ]
+            ],
+            "remarks": "Verified via manually invoked local/Docker verification campaign; not executed automatically on per-PR GitHub Actions CI."
           },
           {
-            "uuid": "7bdf7844-6292-5508-a3ea-66a82525dbd7",
+            "uuid": "1507eb22-b6e3-59e6-b13c-a3b7f40a41f2",
             "title": "G1.8 — External Audit",
             "description": "Independent fault-model and assembly review of fault_guard.rs, ml_dsa.rs, and split_custody.rs pending.",
             "methods": [
@@ -1178,21 +1170,21 @@
                 "name": "artifact-or-test",
                 "value": "docs/tier2-audit-checklist.md"
               }
-            ]
+            ],
+            "remarks": "Independent third-party external audit has not yet been executed (pending_independent_external_audit)."
           },
           {
-            "uuid": "62fcbae1-2ade-5d41-8ac1-db1c1d44fce3",
-            "title": "G1.9 — Gate 3 / Static Disassembly & Pure-Scalar SIMD Scan",
-            "description": "Enforced in CI on ctai-verify-harness (default & portable-scalar --forbid-hw-simd) and libctai_ffi.so: 0 owned divisions, 0 unaudited dependency divisions, 0 forbidden hw-simd.",
+            "uuid": "73b8d100-6375-52a4-9239-9736acc9aa10",
+            "title": "G1.9 — Gate 3 / Per-PR CI Static Disassembly & Pure-Scalar SIMD Scan",
+            "description": "Enforced in per-PR Linux CI on ctai-verify-harness (default & portable-scalar --forbid-hw-simd, linking M2 + M5 across 1,164 in-scope crypto symbols) and libctai_ffi.so: 0 owned divisions, 0 unaudited dependency divisions, 0 forbidden hw-simd.",
             "methods": [
-              "TEST",
-              "EXAMINE"
+              "TEST"
             ],
             "collected": "2026-12-10T00:00:00Z",
             "relevant-evidence": [
               {
                 "href": "../../ci/check_no_secret_div.py",
-                "description": "Gate 3 / Static Disassembly & Pure-Scalar SIMD Scan (verified_in_ci)"
+                "description": "Gate 3 / Per-PR CI Static Disassembly & Pure-Scalar SIMD Scan (verified_in_ci)"
               }
             ],
             "props": [
@@ -1202,7 +1194,7 @@
               },
               {
                 "name": "gate",
-                "value": "Gate 3 / Static Disassembly & Pure-Scalar SIMD Scan"
+                "value": "Gate 3 / Per-PR CI Static Disassembly & Pure-Scalar SIMD Scan"
               },
               {
                 "name": "verification-status",
@@ -1215,18 +1207,17 @@
             ]
           },
           {
-            "uuid": "19f71713-c411-55d9-a27c-2d55d9279b4b",
-            "title": "G1.9 — Gate 4 / Empirical Statistical CT (SILENT/RTLF + Welch)",
-            "description": "21/21 timing classes pass both Welch (max |t| = 2.437 < 4.5) and 9-decile SILENT/RTLF (max z_excess = 0.9746 <= 4.241) plus synthetic/tail-leak self-tests on tested x86_64 release host.",
+            "uuid": "0c295a75-591d-56d2-97d5-7b92f9f0c817",
+            "title": "G1.9 — Gate 4 / Empirical Statistical CT (Manual / Local — skipped in per-PR CI via --skip dudect_)",
+            "description": "Manually invoked local campaign (skipped in per-PR CI): 21/21 timing classes run under paired/batched Welch and hardened 10-quantile (incl. q=0.95) SILENT/RTLF with exact Bonferroni Student-t, capped Delta, explicit equivalence_established vs silent_pass reporting, and fail-closed zero-variance/NaN/tail-leak self-tests on tested x86_64 release host.",
             "methods": [
-              "TEST",
               "EXAMINE"
             ],
             "collected": "2026-12-10T00:00:00Z",
             "relevant-evidence": [
               {
                 "href": "../../crates/ctai-verify/tests/dudect_suite.rs",
-                "description": "Gate 4 / Empirical Statistical CT (SILENT/RTLF + Welch) (verified_locally_docker)"
+                "description": "Gate 4 / Empirical Statistical CT (Manual / Local — skipped in per-PR CI via --skip dudect_) (verified_locally_docker)"
               }
             ],
             "props": [
@@ -1236,7 +1227,7 @@
               },
               {
                 "name": "gate",
-                "value": "Gate 4 / Empirical Statistical CT (SILENT/RTLF + Welch)"
+                "value": "Gate 4 / Empirical Statistical CT (Manual / Local — skipped in per-PR CI via --skip dudect_)"
               },
               {
                 "name": "verification-status",
@@ -1246,21 +1237,21 @@
                 "name": "artifact-or-test",
                 "value": "crates/ctai-verify/tests/dudect_suite.rs"
               }
-            ]
+            ],
+            "remarks": "Verified via manually invoked local/Docker verification campaign; not executed automatically on per-PR GitHub Actions CI."
           },
           {
-            "uuid": "ec489495-ba53-5a46-81af-c7cb6003ec20",
-            "title": "G1.9 — Gate 5 / Dynamic Valgrind TIMECOP (Linux Docker)",
-            "description": "Stage 1 (0 errors from 0 contexts) and Stage 2 + taint-all pass on both default (807/807) and portable-scalar (762/762) with 0 unclassified findings and 0 CTQC secret-dependent branches.",
+            "uuid": "6443e7c3-46ab-5fd2-9f0b-2e1d3ca792f4",
+            "title": "G1.9 — Gate 5 / Dynamic Valgrind TIMECOP (Manual / Local Docker)",
+            "description": "Manually invoked Linux Docker campaign (not run in per-PR CI): Stage 1 (0 errors from 0 contexts) and Stage 2 + taint-all pass on both default (807/807) and portable-scalar (762/762) with 0 unclassified findings and 0 CTQC secret-dependent branches (auth-verdict declassification narrowed to ctai_primitives::declassify_auth_verdict).",
             "methods": [
-              "TEST",
               "EXAMINE"
             ],
             "collected": "2026-12-10T00:00:00Z",
             "relevant-evidence": [
               {
                 "href": "../../ci/run_timecop_docker.sh",
-                "description": "Gate 5 / Dynamic Valgrind TIMECOP (Linux Docker) (verified_locally_docker)"
+                "description": "Gate 5 / Dynamic Valgrind TIMECOP (Manual / Local Docker) (verified_locally_docker)"
               }
             ],
             "props": [
@@ -1270,7 +1261,7 @@
               },
               {
                 "name": "gate",
-                "value": "Gate 5 / Dynamic Valgrind TIMECOP (Linux Docker)"
+                "value": "Gate 5 / Dynamic Valgrind TIMECOP (Manual / Local Docker)"
               },
               {
                 "name": "verification-status",
@@ -1280,21 +1271,21 @@
                 "name": "artifact-or-test",
                 "value": "ci/run_timecop_docker.sh"
               }
-            ]
+            ],
+            "remarks": "Verified via manually invoked local/Docker verification campaign; not executed automatically on per-PR GitHub Actions CI."
           },
           {
-            "uuid": "e6d4f48e-8455-5476-be15-83e3612512e4",
-            "title": "G1.9 — Gate 5 / Symbolic Binary CT (BINSEC + cargo-checkct)",
-            "description": "Docker runner verified via --syntax-check and --dry-run; live BINSEC/Rel, BINSEC/Haunted, and cargo-checkct container campaign pending Linux CI.",
+            "uuid": "3a4b33cd-6875-55a4-b3e1-8eda60d8317a",
+            "title": "G1.9 — Gate 5 / Symbolic Binary CT (BINSEC + cargo-checkct, Pending Linux CI)",
+            "description": "Docker runner verified via --syntax-check and --dry-run; live BINSEC/Rel, BINSEC/Haunted, and cargo-checkct container campaign not yet executed in Linux CI.",
             "methods": [
-              "TEST",
               "EXAMINE"
             ],
             "collected": "2026-12-10T00:00:00Z",
             "relevant-evidence": [
               {
                 "href": "../../ci/run_checkct_binsec_docker.sh",
-                "description": "Gate 5 / Symbolic Binary CT (BINSEC + cargo-checkct) (harness_ready_linux_ci_pending)"
+                "description": "Gate 5 / Symbolic Binary CT (BINSEC + cargo-checkct, Pending Linux CI) (harness_ready_linux_ci_pending)"
               }
             ],
             "props": [
@@ -1304,7 +1295,7 @@
               },
               {
                 "name": "gate",
-                "value": "Gate 5 / Symbolic Binary CT (BINSEC + cargo-checkct)"
+                "value": "Gate 5 / Symbolic Binary CT (BINSEC + cargo-checkct, Pending Linux CI)"
               },
               {
                 "name": "verification-status",
@@ -1314,10 +1305,11 @@
                 "name": "artifact-or-test",
                 "value": "ci/run_checkct_binsec_docker.sh"
               }
-            ]
+            ],
+            "remarks": "Verification harness implemented and syntax/dry-run checked, but full execution in Linux CI is pending (unexecuted)."
           },
           {
-            "uuid": "71a580d1-a49d-5c23-a89a-a584db2a1590",
+            "uuid": "80468e26-2074-589a-9182-602ba16df5dd",
             "title": "G1.9 — External Audit & Upstream libcrux-sha3 Zeroization",
             "description": "Line-by-line unsafe review of hw_guard.rs and simd_accel.rs plus upstream libcrux-sha3 0.0.12 sponge/SIMD stack zeroization remediation remain open pre-v1.0.",
             "methods": [
@@ -1347,21 +1339,21 @@
                 "name": "artifact-or-test",
                 "value": "docs/tier2-audit-checklist.md"
               }
-            ]
+            ],
+            "remarks": "Independent third-party external audit has not yet been executed (pending_independent_external_audit)."
           },
           {
-            "uuid": "c294b459-dc5c-545a-bc77-6e01aabe9410",
-            "title": "G1.10 — Formal Symbolic Proof (ProVerif 2.05 Security)",
-            "description": "16/16 security queries true (0 warnings, 0 errors, runtime 45m13s) in Docker ProVerif 2.05 covering 0x01, 0x02, and 0x04.",
+            "uuid": "2403e12a-41a8-5bb8-a323-a8a9c95d7433",
+            "title": "G1.10 — Formal Symbolic Proof (ProVerif 2.05 Security, Manual / Local Docker)",
+            "description": "Manually invoked Docker ProVerif 2.05 campaign (not run in per-PR CI): 16/16 security queries true (0 warnings, 0 errors, runtime 45m13s) covering 0x01, 0x02, and 0x04.",
             "methods": [
-              "TEST",
               "EXAMINE"
             ],
             "collected": "2026-12-10T00:00:00Z",
             "relevant-evidence": [
               {
                 "href": "../../formal/ctai_envelope_v1.pv",
-                "description": "Formal Symbolic Proof (ProVerif 2.05 Security) (verified_locally_docker)"
+                "description": "Formal Symbolic Proof (ProVerif 2.05 Security, Manual / Local Docker) (verified_locally_docker)"
               }
             ],
             "props": [
@@ -1371,7 +1363,7 @@
               },
               {
                 "name": "gate",
-                "value": "Formal Symbolic Proof (ProVerif 2.05 Security)"
+                "value": "Formal Symbolic Proof (ProVerif 2.05 Security, Manual / Local Docker)"
               },
               {
                 "name": "verification-status",
@@ -1383,23 +1375,23 @@
               },
               {
                 "name": "formal-model-sha256",
-                "value": "79463cdce082c7f98bebddb33c730ef92854f510cf20612cd85a1cc342cb541c"
+                "value": "0a279d4d36186cdb814149ac10a503573065b2e336f15ef9aef66434e4c7aaae"
               }
-            ]
+            ],
+            "remarks": "Verified via manually invoked local/Docker verification campaign; not executed automatically on per-PR GitHub Actions CI."
           },
           {
-            "uuid": "1e1873a2-1c73-594c-a81a-84eb48b88384",
-            "title": "G1.10 — Formal Symbolic Proof (ProVerif 2.05 Non-Vacuity)",
-            "description": "7/7 reachability witnesses confirmed reachable (is false, 0 warnings, 0 errors, runtime 84s) proving non-vacuity.",
+            "uuid": "dd3f8d50-fc66-53d0-9439-9401b2983de1",
+            "title": "G1.10 — Formal Symbolic Proof (ProVerif 2.05 Non-Vacuity, Manual / Local Docker)",
+            "description": "Manually invoked Docker ProVerif 2.05 campaign (not run in per-PR CI): 7/7 reachability witnesses confirmed reachable (is false, 0 warnings, 0 errors, runtime 84s) proving non-vacuity.",
             "methods": [
-              "TEST",
               "EXAMINE"
             ],
             "collected": "2026-12-10T00:00:00Z",
             "relevant-evidence": [
               {
                 "href": "../../formal/ctai_envelope_v1_sanity.pv",
-                "description": "Formal Symbolic Proof (ProVerif 2.05 Non-Vacuity) (verified_locally_docker)"
+                "description": "Formal Symbolic Proof (ProVerif 2.05 Non-Vacuity, Manual / Local Docker) (verified_locally_docker)"
               }
             ],
             "props": [
@@ -1409,7 +1401,7 @@
               },
               {
                 "name": "gate",
-                "value": "Formal Symbolic Proof (ProVerif 2.05 Non-Vacuity)"
+                "value": "Formal Symbolic Proof (ProVerif 2.05 Non-Vacuity, Manual / Local Docker)"
               },
               {
                 "name": "verification-status",
@@ -1421,23 +1413,23 @@
               },
               {
                 "name": "formal-model-sha256",
-                "value": "0c3eb8b66bf9279d8eee513e32ed41d9100528d8f65312576158ca72f3f7dc84"
+                "value": "810f4c5c1c55d51c0403e912639625f23f85c7a3471b7c35e338cc2476002f14"
               }
-            ]
+            ],
+            "remarks": "Verified via manually invoked local/Docker verification campaign; not executed automatically on per-PR GitHub Actions CI."
           },
           {
-            "uuid": "cc1a5665-91d0-590b-8978-f6cf701af3fd",
-            "title": "G1.10 — Gate 2 / Differential Backend Equivalence",
-            "description": "21 locked SHA3-512 golden digests match bit-for-bit across default SIMD/multi-core and portable-scalar + RustCrypto soft in CI.",
+            "uuid": "c07bdc17-6d6f-5485-9219-b63b73478028",
+            "title": "G1.10 — Gate 2 / Per-PR CI Differential Backend Equivalence",
+            "description": "Per-PR CI verifies 21 locked SHA3-512 golden digests match bit-for-bit across default SIMD/multi-core and portable-scalar + RustCrypto soft.",
             "methods": [
-              "TEST",
-              "EXAMINE"
+              "TEST"
             ],
             "collected": "2026-12-10T00:00:00Z",
             "relevant-evidence": [
               {
                 "href": "../../crates/ctai-verify/tests/differential_backend_suite.rs",
-                "description": "Gate 2 / Differential Backend Equivalence (verified_in_ci)"
+                "description": "Gate 2 / Per-PR CI Differential Backend Equivalence (verified_in_ci)"
               }
             ],
             "props": [
@@ -1447,7 +1439,7 @@
               },
               {
                 "name": "gate",
-                "value": "Gate 2 / Differential Backend Equivalence"
+                "value": "Gate 2 / Per-PR CI Differential Backend Equivalence"
               },
               {
                 "name": "verification-status",
@@ -1460,18 +1452,17 @@
             ]
           },
           {
-            "uuid": "13cb2b25-34e6-56e5-bfba-bbbac9b41c37",
-            "title": "G1.10 — Gate 2 / Deterministic Plan-and-Mutate Fuzz Regression",
-            "description": "Exercises seeded Plan-and-Mutate mutations over real 79,001 B signed 0x0102 envelopes, CTAI-CTX-v1, CTAI-RCPT-v1, and AtomicStreamOpener in CI.",
+            "uuid": "2c94a5f4-01ee-5390-b799-de7be70832e4",
+            "title": "G1.10 — Gate 2 / Per-PR CI Deterministic Plan-and-Mutate Fuzz Regression",
+            "description": "Per-PR CI exercises seeded Plan-and-Mutate mutations over real 79,001 B signed 0x0102 envelopes, CTAI-CTX-v1, CTAI-RCPT-v1, and AtomicStreamOpener, while cargo check on fuzz/Cargo.toml prevents standalone fuzz harness bit-rot.",
             "methods": [
-              "TEST",
-              "EXAMINE"
+              "TEST"
             ],
             "collected": "2026-12-10T00:00:00Z",
             "relevant-evidence": [
               {
                 "href": "../../crates/ctai-verify/tests/fuzz_regression_suite.rs",
-                "description": "Gate 2 / Deterministic Plan-and-Mutate Fuzz Regression (verified_in_ci)"
+                "description": "Gate 2 / Per-PR CI Deterministic Plan-and-Mutate Fuzz Regression (verified_in_ci)"
               }
             ],
             "props": [
@@ -1481,7 +1472,7 @@
               },
               {
                 "name": "gate",
-                "value": "Gate 2 / Deterministic Plan-and-Mutate Fuzz Regression"
+                "value": "Gate 2 / Per-PR CI Deterministic Plan-and-Mutate Fuzz Regression"
               },
               {
                 "name": "verification-status",
@@ -1494,18 +1485,17 @@
             ]
           },
           {
-            "uuid": "79b0f7a0-c86f-5976-aa53-f6a15a14ed98",
-            "title": "G1.10 — Gate 2 / Standalone cargo-fuzz (256 KiB) & Kani Bounded Model Checking",
-            "description": "5 standalone fuzz/ targets (63 generated seeds, -max_len=262144) and 7 #[kani::proof] harnesses implemented; extended Linux nightly libFuzzer, Miri, and cargo kani runs pending CI.",
+            "uuid": "f4908cb0-8864-51f8-b0af-cefe61d4c77f",
+            "title": "G1.10 — Gate 2 / Standalone cargo-fuzz (256 KiB) & Kani Bounded Model Checking (Pending Linux CI)",
+            "description": "5 standalone fuzz/ targets (63 generated seeds, -max_len=262144) compile-checked in per-PR CI and 7 #[kani::proof] harnesses implemented; extended Linux nightly libFuzzer, Miri, and cargo kani runs remain pending.",
             "methods": [
-              "TEST",
               "EXAMINE"
             ],
             "collected": "2026-12-10T00:00:00Z",
             "relevant-evidence": [
               {
                 "href": "../../crates/ctai-envelope/src/kani_proofs.rs",
-                "description": "Gate 2 / Standalone cargo-fuzz (256 KiB) & Kani Bounded Model Checking (harness_ready_linux_ci_pending)"
+                "description": "Gate 2 / Standalone cargo-fuzz (256 KiB) & Kani Bounded Model Checking (Pending Linux CI) (harness_ready_linux_ci_pending)"
               }
             ],
             "props": [
@@ -1515,7 +1505,7 @@
               },
               {
                 "name": "gate",
-                "value": "Gate 2 / Standalone cargo-fuzz (256 KiB) & Kani Bounded Model Checking"
+                "value": "Gate 2 / Standalone cargo-fuzz (256 KiB) & Kani Bounded Model Checking (Pending Linux CI)"
               },
               {
                 "name": "verification-status",
@@ -1525,10 +1515,11 @@
                 "name": "artifact-or-test",
                 "value": "crates/ctai-envelope/src/kani_proofs.rs"
               }
-            ]
+            ],
+            "remarks": "Verification harness implemented and syntax/dry-run checked, but full execution in Linux CI is pending (unexecuted)."
           },
           {
-            "uuid": "0ee96ce1-c860-5831-a9d6-4f790d2b5679",
+            "uuid": "4ce5b65b-e4bb-5de4-8c2c-9547fea169bc",
             "title": "G1.10 — External Audit",
             "description": "Formal model-to-code refinement audit (and future hax extraction seam in docs/hax-extraction-roadmap.md) pending.",
             "methods": [
@@ -1558,10 +1549,11 @@
                 "name": "artifact-or-test",
                 "value": "docs/v1-production-profile.md"
               }
-            ]
+            ],
+            "remarks": "Independent third-party external audit has not yet been executed (pending_independent_external_audit)."
           },
           {
-            "uuid": "28368aba-eb35-5a30-9c9d-1c5424408172",
+            "uuid": "85f9b3e6-fa4d-5cc1-b1b2-2554806ac5dc",
             "title": "OPEN-1 — Independent third-party cryptographic and Rust/FFI implementation audit",
             "description": "Full external audit of the bounded ctqc.prod.v1 surface (0x01-0x04 over 0x0102 and 0x0201 across core crates and 5-language bindings) with Critical and High findings remediated.",
             "methods": [
@@ -1590,7 +1582,7 @@
             ]
           },
           {
-            "uuid": "4fe167d0-f519-525d-bf74-cafbfb84c027",
+            "uuid": "5bcdb272-5e51-5fdc-90f8-0bab737ba8e3",
             "title": "OPEN-2 — Upstream libcrux-sha3 0.0.12 sponge and AVX2/NEON stack buffer zeroization",
             "description": "libcrux-sha3 0.0.12 Shake256Xof and CShake256 keep internal sponge state private without ZeroizeOnDrop and leave transient AVX2 x4 / NEON x2 stack buffers unzeroized on return.",
             "methods": [
@@ -1619,7 +1611,7 @@
             ]
           },
           {
-            "uuid": "f9affa31-1bef-5595-83e1-7d85b949e135",
+            "uuid": "630765d1-0530-55c7-937f-8436bfea4bf3",
             "title": "OPEN-3 — Linux CI execution of Gate 2 (Miri + cargo kani) and Gate 5 symbolic BINSEC/Rel + BINSEC/Haunted + cargo-checkct",
             "description": "7 Kani proof harnesses (crates/ctai-envelope/src/kani_proofs.rs) and Docker symbolic BINSEC/cargo-checkct runner (ci/run_checkct_binsec_docker.sh) are implemented and syntax/dry-run verified; full Linux CI campaign execution remains pending.",
             "methods": [
@@ -1648,7 +1640,7 @@
             ]
           },
           {
-            "uuid": "4a97c193-220a-5697-a959-e35df5a212da",
+            "uuid": "c91e68e4-8f3c-5f2e-ae3f-7ef3ab9cad71",
             "title": "OPEN-4 — Sustained nightly coverage-guided libFuzzer campaigns over standalone fuzz/ targets",
             "description": "Deterministic Plan-and-Mutate fuzz_regression_suite runs in CI and standalone fuzz/ targets compile with 63 seeds up to 256 KiB; extended multi-hour nightly libFuzzer campaigns remain pending before v1.0.0.",
             "methods": [
@@ -1679,9 +1671,9 @@
         ],
         "findings": [
           {
-            "uuid": "02488423-2ad7-5b76-bcc3-e1465d88aa7f",
-            "title": "G1.1 Automated Verification Gates (Code-Enforced ctqc.prod.v1 Suite and Operation Allowlist Across All 5 SDKs)",
-            "description": "Evaluates automated internal verification evidence for G1.1. Core CI/Docker gates passed, while Linux CI harness execution (Kani/BINSEC/libFuzzer) remains pending.",
+            "uuid": "b8a5f342-5260-55bc-8b78-6e61d4672811",
+            "title": "G1.1 Automated Per-PR CI Verification Gates (Code-Enforced ctqc.prod.v1 Suite and Operation Allowlist Across All 5 SDKs)",
+            "description": "Evaluates automated per-PR CI verification evidence for G1.1. Per-PR CI gates passed, while Linux CI harness execution (Kani/BINSEC/libFuzzer) remains pending (unexecuted).",
             "target": {
               "type": "objective-id",
               "target-id": "g1-1-automated",
@@ -1692,13 +1684,13 @@
             },
             "related-observations": [
               {
-                "observation-uuid": "8872caf8-ee20-5f7f-9acd-fbfc06f66e8d"
+                "observation-uuid": "72f20d3b-3268-5984-8382-056d4c9cead6"
               },
               {
-                "observation-uuid": "e951adbc-1bdd-5c51-98d2-5478731aef8b"
+                "observation-uuid": "12888db3-44bf-5a3d-b0da-be86709dfc02"
               },
               {
-                "observation-uuid": "5fabbbd7-cce1-55db-9ac8-a6d02f73b953"
+                "observation-uuid": "4d0b3b61-7724-5760-badd-aa35eddd3b74"
               }
             ],
             "props": [
@@ -1708,12 +1700,12 @@
               },
               {
                 "name": "scope",
-                "value": "automated-internal-gates"
+                "value": "automated-per-pr-ci-gates"
               }
             ]
           },
           {
-            "uuid": "d793a665-a6d0-5500-86cc-153763e7980b",
+            "uuid": "dab44c0b-6952-59ab-89ae-0e9bb094a810",
             "title": "G1.1 Full v1.0 Production Readiness (External Audit Gate)",
             "description": "Full v1.0 production certification for G1.1 remains not-satisfied until independent third-party external audit (pending_independent_external_audit) and any pending Linux CI formal/symbolic gates complete.",
             "target": {
@@ -1726,16 +1718,16 @@
             },
             "related-observations": [
               {
-                "observation-uuid": "8872caf8-ee20-5f7f-9acd-fbfc06f66e8d"
+                "observation-uuid": "72f20d3b-3268-5984-8382-056d4c9cead6"
               },
               {
-                "observation-uuid": "e951adbc-1bdd-5c51-98d2-5478731aef8b"
+                "observation-uuid": "12888db3-44bf-5a3d-b0da-be86709dfc02"
               },
               {
-                "observation-uuid": "5fabbbd7-cce1-55db-9ac8-a6d02f73b953"
+                "observation-uuid": "4d0b3b61-7724-5760-badd-aa35eddd3b74"
               },
               {
-                "observation-uuid": "c5f36bb1-b791-553a-ab1c-9238aef9b608"
+                "observation-uuid": "bee17762-97db-5325-928d-9260f1ef48a5"
               }
             ],
             "props": [
@@ -1750,9 +1742,9 @@
             ]
           },
           {
-            "uuid": "bb53a05b-f0a8-5845-a4ea-99cf4f419a7d",
-            "title": "G1.2 Automated Verification Gates (Mandatory Sender Identity and Malone-Lee Third-Party StE Non-Repudiation)",
-            "description": "Evaluates automated internal verification evidence for G1.2. Core CI/Docker gates passed, while Linux CI harness execution (Kani/BINSEC/libFuzzer) remains pending.",
+            "uuid": "b70b9854-3749-585e-bcd8-3de645743594",
+            "title": "G1.2 Automated Per-PR CI Verification Gates (Mandatory Sender Identity and Malone-Lee Third-Party StE Non-Repudiation)",
+            "description": "Evaluates automated per-PR CI verification evidence for G1.2. Per-PR CI gates passed, while Linux CI harness execution (Kani/BINSEC/libFuzzer) remains pending (unexecuted).",
             "target": {
               "type": "objective-id",
               "target-id": "g1-2-automated",
@@ -1763,13 +1755,13 @@
             },
             "related-observations": [
               {
-                "observation-uuid": "cd3d7b19-1195-5d81-b043-47b5ada7ae0c"
+                "observation-uuid": "623c9ea9-5911-5041-a7bc-d0fac07816ec"
               },
               {
-                "observation-uuid": "4fc35cc7-9fb4-58e6-a69c-389364e8549d"
+                "observation-uuid": "09283481-6166-5854-9c8a-4777943c7cb0"
               },
               {
-                "observation-uuid": "629274a6-c910-5bb0-834f-a67f1c4eeb0a"
+                "observation-uuid": "55678b0b-1088-503f-988e-4bf302219ad6"
               }
             ],
             "props": [
@@ -1779,12 +1771,12 @@
               },
               {
                 "name": "scope",
-                "value": "automated-internal-gates"
+                "value": "automated-per-pr-ci-gates"
               }
             ]
           },
           {
-            "uuid": "55d9915e-ac07-5090-a19a-6363f3ccad58",
+            "uuid": "15280a43-fdd1-570d-9a3e-49fbf15cd209",
             "title": "G1.2 Full v1.0 Production Readiness (External Audit Gate)",
             "description": "Full v1.0 production certification for G1.2 remains not-satisfied until independent third-party external audit (pending_independent_external_audit) and any pending Linux CI formal/symbolic gates complete.",
             "target": {
@@ -1797,16 +1789,16 @@
             },
             "related-observations": [
               {
-                "observation-uuid": "cd3d7b19-1195-5d81-b043-47b5ada7ae0c"
+                "observation-uuid": "623c9ea9-5911-5041-a7bc-d0fac07816ec"
               },
               {
-                "observation-uuid": "4fc35cc7-9fb4-58e6-a69c-389364e8549d"
+                "observation-uuid": "09283481-6166-5854-9c8a-4777943c7cb0"
               },
               {
-                "observation-uuid": "629274a6-c910-5bb0-834f-a67f1c4eeb0a"
+                "observation-uuid": "55678b0b-1088-503f-988e-4bf302219ad6"
               },
               {
-                "observation-uuid": "fca291f1-cb0b-540c-8b4b-4c1eb80908c2"
+                "observation-uuid": "77fc7368-85c5-5e90-8c0b-ab300b483cd9"
               }
             ],
             "props": [
@@ -1821,9 +1813,9 @@
             ]
           },
           {
-            "uuid": "870c909a-53c6-5290-b9ee-46e3ae202945",
-            "title": "G1.3 Automated Verification Gates (Canonical Context Binding and Cross-Tenant Swap Immunity (CTAI-CTX-v1))",
-            "description": "Evaluates automated internal verification evidence for G1.3. Core CI/Docker gates passed, while Linux CI harness execution (Kani/BINSEC/libFuzzer) remains pending.",
+            "uuid": "5715b30b-0b2e-5392-8e41-c95ec3610174",
+            "title": "G1.3 Automated Per-PR CI Verification Gates (Canonical Context Binding and Cross-Tenant Swap Immunity (CTAI-CTX-v1))",
+            "description": "Evaluates automated per-PR CI verification evidence for G1.3. Per-PR CI gates passed, while Linux CI harness execution (Kani/BINSEC/libFuzzer) remains pending (unexecuted).",
             "target": {
               "type": "objective-id",
               "target-id": "g1-3-automated",
@@ -1834,13 +1826,13 @@
             },
             "related-observations": [
               {
-                "observation-uuid": "ced454f2-2aa0-5850-b4ac-d1d1e76da871"
+                "observation-uuid": "7179420a-024c-5bac-838c-cb45c72523fd"
               },
               {
-                "observation-uuid": "5c30a9cb-2953-55ea-a772-5779a676e233"
+                "observation-uuid": "31697fce-0716-51a8-b0a0-532be99f6ef7"
               },
               {
-                "observation-uuid": "8d696d42-b7c8-5a45-bf7e-a12423c90b1f"
+                "observation-uuid": "be111fe2-c35a-5c8d-ab82-6b6cb0b4ec30"
               }
             ],
             "props": [
@@ -1850,12 +1842,12 @@
               },
               {
                 "name": "scope",
-                "value": "automated-internal-gates"
+                "value": "automated-per-pr-ci-gates"
               }
             ]
           },
           {
-            "uuid": "13282516-0405-575b-84c0-05e03e1d0657",
+            "uuid": "0476bdea-18d8-561f-bc66-a0c059c06d0d",
             "title": "G1.3 Full v1.0 Production Readiness (External Audit Gate)",
             "description": "Full v1.0 production certification for G1.3 remains not-satisfied until independent third-party external audit (pending_independent_external_audit) and any pending Linux CI formal/symbolic gates complete.",
             "target": {
@@ -1868,16 +1860,16 @@
             },
             "related-observations": [
               {
-                "observation-uuid": "ced454f2-2aa0-5850-b4ac-d1d1e76da871"
+                "observation-uuid": "7179420a-024c-5bac-838c-cb45c72523fd"
               },
               {
-                "observation-uuid": "5c30a9cb-2953-55ea-a772-5779a676e233"
+                "observation-uuid": "31697fce-0716-51a8-b0a0-532be99f6ef7"
               },
               {
-                "observation-uuid": "8d696d42-b7c8-5a45-bf7e-a12423c90b1f"
+                "observation-uuid": "be111fe2-c35a-5c8d-ab82-6b6cb0b4ec30"
               },
               {
-                "observation-uuid": "a4c6846e-da83-54a6-9b28-25bdec02b980"
+                "observation-uuid": "e17d17c3-663e-5f50-817a-02511094ef55"
               }
             ],
             "props": [
@@ -1892,29 +1884,29 @@
             ]
           },
           {
-            "uuid": "d0eb6bfd-1dad-5d43-a3c1-896ff0206594",
-            "title": "G1.4 Automated Verification Gates (Complete-Stream Truncation Immunity via Linear Receipts and Atomic Sinks)",
-            "description": "Evaluates automated internal verification evidence for G1.4. Core CI/Docker gates passed, while Linux CI harness execution (Kani/BINSEC/libFuzzer) remains pending.",
+            "uuid": "6e5a875c-d6d6-5c4a-b3c0-045014156eea",
+            "title": "G1.4 Automated Per-PR CI Verification Gates (Complete-Stream Truncation Immunity via Linear Receipts and Atomic Sinks)",
+            "description": "Evaluates automated per-PR CI verification evidence for G1.4. Per-PR CI gates passed, while local/Docker campaigns are manual (not per-PR CI) and Linux CI harness execution (Kani/BINSEC/libFuzzer) remains pending.",
             "target": {
               "type": "objective-id",
               "target-id": "g1-4-automated",
               "status": {
                 "state": "not-satisfied",
-                "reason": "harness-ready-linux-ci-pending"
+                "reason": "manual-local-docker-and-pending-linux-ci-gates"
               }
             },
             "related-observations": [
               {
-                "observation-uuid": "1f72626a-33fd-5a48-b6bc-b4002154557e"
+                "observation-uuid": "c30afd19-6aaa-556f-9be3-473c5a248349"
               },
               {
-                "observation-uuid": "e6934eba-87fa-541a-a499-400352c168b0"
+                "observation-uuid": "eeaa8d76-a6b1-5697-af94-84c02eba302a"
               },
               {
-                "observation-uuid": "ac66b8f1-2149-5c54-8ac4-7043e8b52a35"
+                "observation-uuid": "a43f050c-bc52-5557-af36-ea0329ad020d"
               },
               {
-                "observation-uuid": "c42e1729-465a-5977-9b8e-7157d5a47380"
+                "observation-uuid": "416e64bd-fda5-5608-881e-a89159259379"
               }
             ],
             "props": [
@@ -1924,12 +1916,12 @@
               },
               {
                 "name": "scope",
-                "value": "automated-internal-gates"
+                "value": "automated-per-pr-ci-gates"
               }
             ]
           },
           {
-            "uuid": "a15040cd-3edb-575f-b783-74e80e9becfd",
+            "uuid": "032ddbd2-5a7e-5af9-8985-fb5e7682105b",
             "title": "G1.4 Full v1.0 Production Readiness (External Audit Gate)",
             "description": "Full v1.0 production certification for G1.4 remains not-satisfied until independent third-party external audit (pending_independent_external_audit) and any pending Linux CI formal/symbolic gates complete.",
             "target": {
@@ -1942,19 +1934,19 @@
             },
             "related-observations": [
               {
-                "observation-uuid": "1f72626a-33fd-5a48-b6bc-b4002154557e"
+                "observation-uuid": "c30afd19-6aaa-556f-9be3-473c5a248349"
               },
               {
-                "observation-uuid": "e6934eba-87fa-541a-a499-400352c168b0"
+                "observation-uuid": "eeaa8d76-a6b1-5697-af94-84c02eba302a"
               },
               {
-                "observation-uuid": "ac66b8f1-2149-5c54-8ac4-7043e8b52a35"
+                "observation-uuid": "a43f050c-bc52-5557-af36-ea0329ad020d"
               },
               {
-                "observation-uuid": "c42e1729-465a-5977-9b8e-7157d5a47380"
+                "observation-uuid": "416e64bd-fda5-5608-881e-a89159259379"
               },
               {
-                "observation-uuid": "649c4a96-583b-5a4b-8226-3b81e87e8b6c"
+                "observation-uuid": "9006ff12-575e-5566-aa2e-5e7804508a09"
               }
             ],
             "props": [
@@ -1969,26 +1961,26 @@
             ]
           },
           {
-            "uuid": "35db3ec2-ced4-50d8-a80d-3c01b221002b",
-            "title": "G1.5 Automated Verification Gates (Hybrid KEM Combiner, Composite Signature, and 4-Lineage Primitive Correctness)",
-            "description": "Evaluates automated internal verification evidence for G1.5. All automated CI/Docker verification gates passed.",
+            "uuid": "bcfc6062-2eda-5fab-b87f-1d217b1aa912",
+            "title": "G1.5 Automated Per-PR CI Verification Gates (Hybrid KEM Combiner, Composite Signature, and 4-Lineage Primitive Correctness)",
+            "description": "Evaluates automated per-PR CI verification evidence for G1.5. Per-PR CI gates passed, while additional assurance evidence relies on manually invoked local/Docker verification campaigns rather than per-PR CI.",
             "target": {
               "type": "objective-id",
               "target-id": "g1-5-automated",
               "status": {
-                "state": "satisfied",
-                "reason": "all-automated-gates-verified"
+                "state": "not-satisfied",
+                "reason": "manual-local-docker-not-in-per-pr-ci"
               }
             },
             "related-observations": [
               {
-                "observation-uuid": "b9606437-e54c-56ad-b482-b47e2d66fd5b"
+                "observation-uuid": "cb609dbd-47c5-581e-833c-a913df3a9df3"
               },
               {
-                "observation-uuid": "ed261d12-f09e-5909-ae84-430e0f9ac845"
+                "observation-uuid": "c4560e3b-e865-5ef0-8872-f870c86c6732"
               },
               {
-                "observation-uuid": "c1f72d9b-35ce-563b-a772-d92242fb8313"
+                "observation-uuid": "f74c29d4-e224-5267-8747-d24b3b94fc53"
               }
             ],
             "props": [
@@ -1998,12 +1990,12 @@
               },
               {
                 "name": "scope",
-                "value": "automated-internal-gates"
+                "value": "automated-per-pr-ci-gates"
               }
             ]
           },
           {
-            "uuid": "3787a4dc-e6f2-5a46-9fd1-ab0186ca0639",
+            "uuid": "9a1d1a5d-69a1-5718-a278-c24c61b5d492",
             "title": "G1.5 Full v1.0 Production Readiness (External Audit Gate)",
             "description": "Full v1.0 production certification for G1.5 remains not-satisfied until independent third-party external audit (pending_independent_external_audit) and any pending Linux CI formal/symbolic gates complete.",
             "target": {
@@ -2016,16 +2008,16 @@
             },
             "related-observations": [
               {
-                "observation-uuid": "b9606437-e54c-56ad-b482-b47e2d66fd5b"
+                "observation-uuid": "cb609dbd-47c5-581e-833c-a913df3a9df3"
               },
               {
-                "observation-uuid": "ed261d12-f09e-5909-ae84-430e0f9ac845"
+                "observation-uuid": "c4560e3b-e865-5ef0-8872-f870c86c6732"
               },
               {
-                "observation-uuid": "c1f72d9b-35ce-563b-a772-d92242fb8313"
+                "observation-uuid": "f74c29d4-e224-5267-8747-d24b3b94fc53"
               },
               {
-                "observation-uuid": "c485362d-9973-5dd6-af1f-870eeee1476c"
+                "observation-uuid": "e6eea730-2cc9-5792-9983-cff87fae92db"
               }
             ],
             "props": [
@@ -2040,26 +2032,26 @@
             ]
           },
           {
-            "uuid": "9f37d22b-10fc-50cf-bfe9-d73bc0493b3b",
-            "title": "G1.6 Automated Verification Gates (Nonce-Misuse-Resistant and Key-Committing AEAD (RtC-384 CMT-4 and AeadSession))",
-            "description": "Evaluates automated internal verification evidence for G1.6. All automated CI/Docker verification gates passed.",
+            "uuid": "85567fa0-a6ff-58bf-8d10-80166c3fd722",
+            "title": "G1.6 Automated Per-PR CI Verification Gates (Nonce-Misuse-Resistant and Key-Committing AEAD (RtC-384 CMT-4 and AeadSession))",
+            "description": "Evaluates automated per-PR CI verification evidence for G1.6. Per-PR CI gates passed, while additional assurance evidence relies on manually invoked local/Docker verification campaigns rather than per-PR CI.",
             "target": {
               "type": "objective-id",
               "target-id": "g1-6-automated",
               "status": {
-                "state": "satisfied",
-                "reason": "all-automated-gates-verified"
+                "state": "not-satisfied",
+                "reason": "manual-local-docker-not-in-per-pr-ci"
               }
             },
             "related-observations": [
               {
-                "observation-uuid": "fd57be59-edb4-5857-8a73-7066a06a94d7"
+                "observation-uuid": "e1925d4f-6b98-525c-85a9-0471cf02a33f"
               },
               {
-                "observation-uuid": "c38c509d-3a41-5dfb-b8ba-8001eae76f6f"
+                "observation-uuid": "db405d74-7362-517f-b809-226a84daceec"
               },
               {
-                "observation-uuid": "3b8578f3-b3a7-5b34-b662-a3da6eb7d1e5"
+                "observation-uuid": "893a9d19-29d5-514e-9296-67257b18a8d6"
               }
             ],
             "props": [
@@ -2069,12 +2061,12 @@
               },
               {
                 "name": "scope",
-                "value": "automated-internal-gates"
+                "value": "automated-per-pr-ci-gates"
               }
             ]
           },
           {
-            "uuid": "fbcccafa-bb6b-51ab-84a5-b4b68a1301b0",
+            "uuid": "260e0259-1b9a-5896-b98b-aecb3b8d4308",
             "title": "G1.6 Full v1.0 Production Readiness (External Audit Gate)",
             "description": "Full v1.0 production certification for G1.6 remains not-satisfied until independent third-party external audit (pending_independent_external_audit) and any pending Linux CI formal/symbolic gates complete.",
             "target": {
@@ -2087,16 +2079,16 @@
             },
             "related-observations": [
               {
-                "observation-uuid": "fd57be59-edb4-5857-8a73-7066a06a94d7"
+                "observation-uuid": "e1925d4f-6b98-525c-85a9-0471cf02a33f"
               },
               {
-                "observation-uuid": "c38c509d-3a41-5dfb-b8ba-8001eae76f6f"
+                "observation-uuid": "db405d74-7362-517f-b809-226a84daceec"
               },
               {
-                "observation-uuid": "3b8578f3-b3a7-5b34-b662-a3da6eb7d1e5"
+                "observation-uuid": "893a9d19-29d5-514e-9296-67257b18a8d6"
               },
               {
-                "observation-uuid": "1f56df46-b0d7-5fee-bb62-6348b97c91b4"
+                "observation-uuid": "f2a20418-f545-5191-a9de-f152eaa29e6d"
               }
             ],
             "props": [
@@ -2111,23 +2103,23 @@
             ]
           },
           {
-            "uuid": "b6ab7277-735c-5487-ab41-2b908180c121",
-            "title": "G1.7 Automated Verification Gates (Per-Draw Fork-Safe Entropy Isolation on All ctqc.prod.v1 Paths)",
-            "description": "Evaluates automated internal verification evidence for G1.7. All automated CI/Docker verification gates passed.",
+            "uuid": "a20d6c20-6925-57e6-9f76-850c5d6f2ff0",
+            "title": "G1.7 Automated Per-PR CI Verification Gates (Per-Draw Fork-Safe Entropy Isolation on All ctqc.prod.v1 Paths)",
+            "description": "Evaluates automated per-PR CI verification evidence for G1.7. All automated per-PR CI verification gates for this claim passed.",
             "target": {
               "type": "objective-id",
               "target-id": "g1-7-automated",
               "status": {
                 "state": "satisfied",
-                "reason": "all-automated-gates-verified"
+                "reason": "all-per-pr-ci-gates-verified"
               }
             },
             "related-observations": [
               {
-                "observation-uuid": "ab76473f-2c5a-5141-af8e-2382589da7b3"
+                "observation-uuid": "168028c5-98d0-5cef-9da7-f566a400fedd"
               },
               {
-                "observation-uuid": "7e559047-ed1b-5ae6-8fa2-85e17e76a332"
+                "observation-uuid": "eab3b478-d024-52d5-aa1f-c68ab4c7eecb"
               }
             ],
             "props": [
@@ -2137,12 +2129,12 @@
               },
               {
                 "name": "scope",
-                "value": "automated-internal-gates"
+                "value": "automated-per-pr-ci-gates"
               }
             ]
           },
           {
-            "uuid": "0220fb66-c637-5587-ad7d-ccc5caf72566",
+            "uuid": "817ee3bd-0c6e-5c5f-b2c4-414f62475b6c",
             "title": "G1.7 Full v1.0 Production Readiness (External Audit Gate)",
             "description": "Full v1.0 production certification for G1.7 remains not-satisfied until independent third-party external audit (pending_independent_external_audit) and any pending Linux CI formal/symbolic gates complete.",
             "target": {
@@ -2155,13 +2147,13 @@
             },
             "related-observations": [
               {
-                "observation-uuid": "ab76473f-2c5a-5141-af8e-2382589da7b3"
+                "observation-uuid": "168028c5-98d0-5cef-9da7-f566a400fedd"
               },
               {
-                "observation-uuid": "7e559047-ed1b-5ae6-8fa2-85e17e76a332"
+                "observation-uuid": "eab3b478-d024-52d5-aa1f-c68ab4c7eecb"
               },
               {
-                "observation-uuid": "45eadd7e-bedb-5797-89fa-d0b9c8f59ac4"
+                "observation-uuid": "feeaa8d9-b1d2-5dd9-95af-6b6179eb8a8f"
               }
             ],
             "props": [
@@ -2176,26 +2168,26 @@
             ]
           },
           {
-            "uuid": "ddf6cac2-22c7-5ee7-9d27-a29cb8d6b783",
-            "title": "G1.8 Automated Verification Gates (Signature Fault Defenses and Zero-MPC Split Custody)",
-            "description": "Evaluates automated internal verification evidence for G1.8. All automated CI/Docker verification gates passed.",
+            "uuid": "022621fc-8212-5ba9-8422-9eb2fdabf192",
+            "title": "G1.8 Automated Per-PR CI Verification Gates (Signature Fault Defenses and Zero-MPC Split Custody)",
+            "description": "Evaluates automated per-PR CI verification evidence for G1.8. Per-PR CI gates passed, while additional assurance evidence relies on manually invoked local/Docker verification campaigns rather than per-PR CI.",
             "target": {
               "type": "objective-id",
               "target-id": "g1-8-automated",
               "status": {
-                "state": "satisfied",
-                "reason": "all-automated-gates-verified"
+                "state": "not-satisfied",
+                "reason": "manual-local-docker-not-in-per-pr-ci"
               }
             },
             "related-observations": [
               {
-                "observation-uuid": "c423b871-12b4-5fff-8beb-2803cb8144ed"
+                "observation-uuid": "02b0d562-4101-5f66-a2e6-57de7ac5ef79"
               },
               {
-                "observation-uuid": "41d12ad2-bba1-5135-af71-ff60ab102e12"
+                "observation-uuid": "0a7ceaee-7961-5860-b9dc-3f14dabd418f"
               },
               {
-                "observation-uuid": "41210bb1-2ad6-5ba2-9236-d723f6a8334f"
+                "observation-uuid": "c5ede0c0-a5f1-585d-923e-ecf9dc247d6f"
               }
             ],
             "props": [
@@ -2205,12 +2197,12 @@
               },
               {
                 "name": "scope",
-                "value": "automated-internal-gates"
+                "value": "automated-per-pr-ci-gates"
               }
             ]
           },
           {
-            "uuid": "8f68b4ad-1d17-51c8-afe2-2eff0fada34a",
+            "uuid": "1f8c3311-41b0-53ed-9073-96f38931b983",
             "title": "G1.8 Full v1.0 Production Readiness (External Audit Gate)",
             "description": "Full v1.0 production certification for G1.8 remains not-satisfied until independent third-party external audit (pending_independent_external_audit) and any pending Linux CI formal/symbolic gates complete.",
             "target": {
@@ -2223,16 +2215,16 @@
             },
             "related-observations": [
               {
-                "observation-uuid": "c423b871-12b4-5fff-8beb-2803cb8144ed"
+                "observation-uuid": "02b0d562-4101-5f66-a2e6-57de7ac5ef79"
               },
               {
-                "observation-uuid": "41d12ad2-bba1-5135-af71-ff60ab102e12"
+                "observation-uuid": "0a7ceaee-7961-5860-b9dc-3f14dabd418f"
               },
               {
-                "observation-uuid": "41210bb1-2ad6-5ba2-9236-d723f6a8334f"
+                "observation-uuid": "c5ede0c0-a5f1-585d-923e-ecf9dc247d6f"
               },
               {
-                "observation-uuid": "7bdf7844-6292-5508-a3ea-66a82525dbd7"
+                "observation-uuid": "1507eb22-b6e3-59e6-b13c-a3b7f40a41f2"
               }
             ],
             "props": [
@@ -2247,29 +2239,29 @@
             ]
           },
           {
-            "uuid": "4e4ba419-d21a-546a-aa14-ff73e685b470",
-            "title": "G1.9 Automated Verification Gates (Controlled Secret-Dependent Execution and Guarded Memory Custody)",
-            "description": "Evaluates automated internal verification evidence for G1.9. Core CI/Docker gates passed, while Linux CI harness execution (Kani/BINSEC/libFuzzer) remains pending.",
+            "uuid": "fa12c3fe-e520-5564-abc7-5bb7bff0b584",
+            "title": "G1.9 Automated Per-PR CI Verification Gates (Controlled Secret-Dependent Execution and Opt-In Guarded Memory Custody)",
+            "description": "Evaluates automated per-PR CI verification evidence for G1.9. Per-PR CI gates passed, while local/Docker campaigns are manual (not per-PR CI) and Linux CI harness execution (Kani/BINSEC/libFuzzer) remains pending.",
             "target": {
               "type": "objective-id",
               "target-id": "g1-9-automated",
               "status": {
                 "state": "not-satisfied",
-                "reason": "harness-ready-linux-ci-pending"
+                "reason": "manual-local-docker-and-pending-linux-ci-gates"
               }
             },
             "related-observations": [
               {
-                "observation-uuid": "62fcbae1-2ade-5d41-8ac1-db1c1d44fce3"
+                "observation-uuid": "73b8d100-6375-52a4-9239-9736acc9aa10"
               },
               {
-                "observation-uuid": "19f71713-c411-55d9-a27c-2d55d9279b4b"
+                "observation-uuid": "0c295a75-591d-56d2-97d5-7b92f9f0c817"
               },
               {
-                "observation-uuid": "ec489495-ba53-5a46-81af-c7cb6003ec20"
+                "observation-uuid": "6443e7c3-46ab-5fd2-9f0b-2e1d3ca792f4"
               },
               {
-                "observation-uuid": "e6d4f48e-8455-5476-be15-83e3612512e4"
+                "observation-uuid": "3a4b33cd-6875-55a4-b3e1-8eda60d8317a"
               }
             ],
             "props": [
@@ -2279,12 +2271,12 @@
               },
               {
                 "name": "scope",
-                "value": "automated-internal-gates"
+                "value": "automated-per-pr-ci-gates"
               }
             ]
           },
           {
-            "uuid": "66a4c9d0-c75e-568d-948c-1bf3874e06a8",
+            "uuid": "2ec41422-0f65-5288-9732-6de86a8396a0",
             "title": "G1.9 Full v1.0 Production Readiness (External Audit Gate)",
             "description": "Full v1.0 production certification for G1.9 remains not-satisfied until independent third-party external audit (pending_independent_external_audit) and any pending Linux CI formal/symbolic gates complete.",
             "target": {
@@ -2297,19 +2289,19 @@
             },
             "related-observations": [
               {
-                "observation-uuid": "62fcbae1-2ade-5d41-8ac1-db1c1d44fce3"
+                "observation-uuid": "73b8d100-6375-52a4-9239-9736acc9aa10"
               },
               {
-                "observation-uuid": "19f71713-c411-55d9-a27c-2d55d9279b4b"
+                "observation-uuid": "0c295a75-591d-56d2-97d5-7b92f9f0c817"
               },
               {
-                "observation-uuid": "ec489495-ba53-5a46-81af-c7cb6003ec20"
+                "observation-uuid": "6443e7c3-46ab-5fd2-9f0b-2e1d3ca792f4"
               },
               {
-                "observation-uuid": "e6d4f48e-8455-5476-be15-83e3612512e4"
+                "observation-uuid": "3a4b33cd-6875-55a4-b3e1-8eda60d8317a"
               },
               {
-                "observation-uuid": "71a580d1-a49d-5c23-a89a-a584db2a1590"
+                "observation-uuid": "80468e26-2074-589a-9182-602ba16df5dd"
               }
             ],
             "props": [
@@ -2324,32 +2316,32 @@
             ]
           },
           {
-            "uuid": "3c6f8594-f19f-5327-b2b8-6800fb546822",
-            "title": "G1.10 Automated Verification Gates (Symbolic Protocol Verification, Differential Equivalence, Fuzzing, and Bounded Model Checking)",
-            "description": "Evaluates automated internal verification evidence for G1.10. Core CI/Docker gates passed, while Linux CI harness execution (Kani/BINSEC/libFuzzer) remains pending.",
+            "uuid": "14972214-2d51-5a56-a1ec-bf0899fd25be",
+            "title": "G1.10 Automated Per-PR CI Verification Gates (Symbolic Protocol Verification, Differential Equivalence, Fuzzing, and Bounded Model Checking)",
+            "description": "Evaluates automated per-PR CI verification evidence for G1.10. Per-PR CI gates passed, while local/Docker campaigns are manual (not per-PR CI) and Linux CI harness execution (Kani/BINSEC/libFuzzer) remains pending.",
             "target": {
               "type": "objective-id",
               "target-id": "g1-10-automated",
               "status": {
                 "state": "not-satisfied",
-                "reason": "harness-ready-linux-ci-pending"
+                "reason": "manual-local-docker-and-pending-linux-ci-gates"
               }
             },
             "related-observations": [
               {
-                "observation-uuid": "c294b459-dc5c-545a-bc77-6e01aabe9410"
+                "observation-uuid": "2403e12a-41a8-5bb8-a323-a8a9c95d7433"
               },
               {
-                "observation-uuid": "1e1873a2-1c73-594c-a81a-84eb48b88384"
+                "observation-uuid": "dd3f8d50-fc66-53d0-9439-9401b2983de1"
               },
               {
-                "observation-uuid": "cc1a5665-91d0-590b-8978-f6cf701af3fd"
+                "observation-uuid": "c07bdc17-6d6f-5485-9219-b63b73478028"
               },
               {
-                "observation-uuid": "13cb2b25-34e6-56e5-bfba-bbbac9b41c37"
+                "observation-uuid": "2c94a5f4-01ee-5390-b799-de7be70832e4"
               },
               {
-                "observation-uuid": "79b0f7a0-c86f-5976-aa53-f6a15a14ed98"
+                "observation-uuid": "f4908cb0-8864-51f8-b0af-cefe61d4c77f"
               }
             ],
             "props": [
@@ -2359,12 +2351,12 @@
               },
               {
                 "name": "scope",
-                "value": "automated-internal-gates"
+                "value": "automated-per-pr-ci-gates"
               }
             ]
           },
           {
-            "uuid": "b5929f63-1a6e-540c-a279-c41073f0b92a",
+            "uuid": "d61bb8e4-96b6-533e-abb7-3985451b6e98",
             "title": "G1.10 Full v1.0 Production Readiness (External Audit Gate)",
             "description": "Full v1.0 production certification for G1.10 remains not-satisfied until independent third-party external audit (pending_independent_external_audit) and any pending Linux CI formal/symbolic gates complete.",
             "target": {
@@ -2377,22 +2369,22 @@
             },
             "related-observations": [
               {
-                "observation-uuid": "c294b459-dc5c-545a-bc77-6e01aabe9410"
+                "observation-uuid": "2403e12a-41a8-5bb8-a323-a8a9c95d7433"
               },
               {
-                "observation-uuid": "1e1873a2-1c73-594c-a81a-84eb48b88384"
+                "observation-uuid": "dd3f8d50-fc66-53d0-9439-9401b2983de1"
               },
               {
-                "observation-uuid": "cc1a5665-91d0-590b-8978-f6cf701af3fd"
+                "observation-uuid": "c07bdc17-6d6f-5485-9219-b63b73478028"
               },
               {
-                "observation-uuid": "13cb2b25-34e6-56e5-bfba-bbbac9b41c37"
+                "observation-uuid": "2c94a5f4-01ee-5390-b799-de7be70832e4"
               },
               {
-                "observation-uuid": "79b0f7a0-c86f-5976-aa53-f6a15a14ed98"
+                "observation-uuid": "f4908cb0-8864-51f8-b0af-cefe61d4c77f"
               },
               {
-                "observation-uuid": "0ee96ce1-c860-5831-a9d6-4f790d2b5679"
+                "observation-uuid": "4ce5b65b-e4bb-5de4-8c2c-9547fea169bc"
               }
             ],
             "props": [
@@ -2407,7 +2399,7 @@
             ]
           },
           {
-            "uuid": "8b75c9bc-4b10-511d-baa1-d46a6dcee22d",
+            "uuid": "9cd8db50-5e8c-508b-8ee6-27841e83c96e",
             "title": "EXT-AUDIT-V1 Independent Third-Party Audit and Pre-v1.0 Exit Criteria",
             "description": "Top-level release gate tracking independent third-party cryptographic and implementation audit (pending_independent_external_audit), upstream libcrux-sha3 sponge/SIMD stack zeroization, Linux CI Miri/Kani/BINSEC execution, and sustained libFuzzer campaigns.",
             "target": {
@@ -2420,16 +2412,16 @@
             },
             "related-observations": [
               {
-                "observation-uuid": "28368aba-eb35-5a30-9c9d-1c5424408172"
+                "observation-uuid": "85f9b3e6-fa4d-5cc1-b1b2-2554806ac5dc"
               },
               {
-                "observation-uuid": "4fe167d0-f519-525d-bf74-cafbfb84c027"
+                "observation-uuid": "5bcdb272-5e51-5fdc-90f8-0bab737ba8e3"
               },
               {
-                "observation-uuid": "f9affa31-1bef-5595-83e1-7d85b949e135"
+                "observation-uuid": "630765d1-0530-55c7-937f-8436bfea4bf3"
               },
               {
-                "observation-uuid": "4a97c193-220a-5697-a959-e35df5a212da"
+                "observation-uuid": "c91e68e4-8f3c-5f2e-ae3f-7ef3ab9cad71"
               }
             ],
             "props": [
@@ -2445,6 +2437,41 @@
           }
         ]
       }
-    ]
+    ],
+    "back-matter": {
+      "resources": [
+        {
+          "uuid": "e099d757-ee7a-5fa1-85d1-16ba7e38f1e8",
+          "title": "CTQC v1.0 Production Profile Assurance Plan (GSN v3 Claim Graph)",
+          "description": "Canonical machine-verifiable claim-to-evidence graph (assurance/claims-v1.yaml) defining ctqc.prod.v1 assurance objectives G1.1-G1.10 and pre-v1.0 exit criteria.",
+          "props": [
+            {
+              "name": "id",
+              "value": "ctqc-v1-assessment-plan"
+            },
+            {
+              "name": "profile-id",
+              "value": "ctqc.prod.v1"
+            },
+            {
+              "name": "source-path",
+              "value": "assurance/claims-v1.yaml"
+            }
+          ],
+          "rlinks": [
+            {
+              "href": "assurance/claims-v1.yaml",
+              "media-type": "application/yaml",
+              "hashes": [
+                {
+                  "algorithm": "SHA-256",
+                  "value": "250bcb99034802ea6b1b02b9d1a8e3d01c7f9582f24c9631f9b9a6296d14fe6c"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
   }
 }

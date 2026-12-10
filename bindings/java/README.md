@@ -2,8 +2,8 @@
 
 Zero-dependency **JEP 238 Multi-Release JAR** bindings for **CTQC** (`CTAI-PQ-ENV v1`):
 
-- **Java 22–25+ (Primary Fast Path):** Pure Foreign Function & Memory (`java.lang.foreign`, JEP 454) SDK with **zero JNI C compilation**, **zero third-party runtime dependencies**, and surgical `Linker.Option.critical(false)` downcall optimization on 9 guaranteed sub-50 µs off-heap-only hot paths.
-- **Java 17 LTS / Java 21 LTS (Compatibility Layer):** JEP 238 Multi-Release JAR base layer (`src-java17/`) exposing `CtqcRuntimeInfo` and `CtqcJniBridge`, backed by a thin, zero-cryptography-duplication C99 JNI wrapper (`bindings/java/jni/ctai_jni.c`) over `bindings/c/ctai.h`.
+- **Java 22–25+ (Primary Fast Path):** Pure Foreign Function & Memory (`java.lang.foreign`, JEP 454) SDK with **zero JNI C compilation**, **zero third-party runtime dependencies**, and safepoint-safe downcalls (`Linker.Option.critical(false)` restricted strictly to the 2 $O(1)$ zero-allocation static metadata helpers `ctai_version` and `ctai_status_message`).
+- **Java 17 LTS / Java 21 LTS (Compatibility Layer):** JEP 238 Multi-Release JAR base layer (`src-java17/`, passing `jar --validate`) exposing the full `Ctqc` API, `CtqcRuntimeInfo`, and `CtqcJniBridge`, backed by a thin, zero-cryptography-duplication C99 JNI wrapper (`bindings/java/jni/ctai_jni.c`) over `bindings/c/ctai.h` verified in Linux CI under `java -Xcheck:jni`.
 
 - Maven descriptor: [`pom.xml`](./pom.xml) (`ai.crimsontide:ctqc:0.2.0-alpha.1`, `Multi-Release: true`)
 - Multi-Release JAR builder & verifier: [`build_mrjar.py`](./build_mrjar.py)
@@ -23,10 +23,10 @@ Inspect the active runtime backend at any time via `CtqcRuntimeInfo.backend()` (
 
 | JDK Version | Support Tier | MR-JAR Entry | `CtqcRuntimeInfo.backend()` | Native Transport | Capabilities & Notes |
 | --- | --- | --- | --- | --- | --- |
-| **Java 25 LTS** | **Primary (Recommended)** | `META-INF/versions/22/` | `"panama-ffm-22"` | Panama FFM (`java.lang.foreign`) | Full SDK (`0x01`–`0x05`, `0x07`, M2 objects/receipts/atomic streams/fault-hardened verify), surgical `Linker.Option.critical(false)` fast path, zero JNI C compilation |
-| **Java 22–24** | **Primary** | `META-INF/versions/22/` | `"panama-ffm-22"` | Panama FFM (`java.lang.foreign`) | Identical `--release 22` Panama FFM bytecode & surgical critical downcall fast path; pass `--enable-native-access=ALL-UNNAMED` |
-| **Java 21 LTS** | **LTS Compatibility** | JAR root (`--release 17`) | `"jni-lts17"` | Thin C99 JNI (`jni/ctai_jni.c`) | Maintained `CtqcJniBridge` covering `ctqc.prod.v1` keygen, `CTAI-CTX-v1`, authenticated objects, `StE` receipts, atomic streams, and fault-hardened verify |
-| **Java 17 LTS** | **LTS Compatibility** | JAR root (`--release 17`) | `"jni-lts17"` | Thin C99 JNI (`jni/ctai_jni.c`) | Maintained `CtqcJniBridge` + `CtqcRuntimeInfo` targeting `--release 17`; zero third-party dependencies |
+| **Java 25 LTS** | **Primary (Recommended)** | `META-INF/versions/22/` | `"panama-ffm-22"` | Panama FFM (`java.lang.foreign`) | Full SDK (`0x01`–`0x05`, `0x07`, `0x08` header inspection, M2 objects/recipient-bound receipts/atomic streams `<= 256 MiB`/fault-hardened verify), zero JNI C compilation (`critical(false)` restricted strictly to `ctai_version` & `ctai_status_message`) |
+| **Java 22–24** | **Primary** | `META-INF/versions/22/` | `"panama-ffm-22"` | Panama FFM (`java.lang.foreign`) | Identical `--release 22` Panama FFM bytecode (`13` version-overridden overlay classes); pass `--enable-native-access=ALL-UNNAMED` |
+| **Java 21 LTS** | **LTS Compatibility** | JAR root (`--release 17`) | `"jni-lts17"` | Thin C99 JNI (`jni/ctai_jni.c`) | Maintained `Ctqc` + `CtqcJniBridge` covering `ctqc.prod.v1` keygen, `CTAI-CTX-v1`, authenticated objects, recipient-bound `StE` receipts, atomic streams (`<= 256 MiB`), and fault-hardened verify (verified under `java -Xcheck:jni`) |
+| **Java 17 LTS** | **LTS Compatibility** | JAR root (`--release 17`) | `"jni-lts17"` | Thin C99 JNI (`jni/ctai_jni.c`) | Maintained `Ctqc` + `CtqcJniBridge` + `CtqcRuntimeInfo` targeting `--release 17` (`17` shared base classes + JNI layer); zero third-party dependencies |
 | **Java < 17** | **Unsupported** | — | — | — | Not supported (EOL runtimes lack `record` value types and modern `Cleaner` guarantees) |
 
 ---
@@ -78,9 +78,9 @@ java --enable-native-access=ALL-UNNAMED -cp target/java-classes CtaiTest
 java --enable-native-access=ALL-UNNAMED -cp target/java-classes Quickstart
 ```
 
-### JEP 238 Multi-Release JAR Build & Verification (`build_mrjar.py` or Maven)
+### JEP 238 Multi-Release JAR Build & Validation (`build_mrjar.py` or Maven)
 
-Zero-dependency Python build and live JVM verification script (compiles both `--release 17 -Xlint:all -Werror` base and `--release 22 -Xlint:all -Werror` overlay, packages `target/ctqc-mrjar.jar`, inspects bytecode versions `61`/`66` and `META-INF/MANIFEST.MF`, and executes a live smoke test):
+Zero-dependency Python build and live JVM verification script (compiles the `17` shared Java 17-compatible classes + Java 17 JNI base classes with `javac --release 17 -Xlint:all -Werror` [major `61`] and ONLY the `13` Panama FFM overlay classes with `javac --release 22 -Xlint:all -Werror` [major `66`], packages `target/ctqc-mrjar.jar`, enforces **`jar --validate --file target/ctqc-mrjar.jar`** with zero duplicate shared classes under `META-INF/versions/22/`, and executes a live JVM smoke test confirming `EnvelopeType.SEEKABLE_ARCHIVE` (`0x08`) and FFM crypto roundtrip):
 
 ```sh
 python bindings/java/build_mrjar.py
@@ -129,6 +129,19 @@ cl /nologo /O2 /LD /W4 /WX `
   /Fe:target\java-jni\ctai_jni.dll
 ```
 
+#### Running the Java 17 JNI Test Suite Under `-Xcheck:jni` (CI-Exact on Linux)
+
+```sh
+javac --release 17 -Xlint:all -Werror -d target/java17-classes \
+  bindings/java/src/ai/crimsontide/ctai/{BatchOpenResult,CtaiCleaners,CtaiException,EnvelopeType,ExpectedContext,HeaderInfo,KemKeypair,OpenedAuthenticatedObject,Policy,RecipientMode,SessionAcceptResult,SessionInfo,SessionInitiateResult,SessionRekeyResult,SigKeypair,Status,Suite}.java \
+  bindings/java/src-java17/ai/crimsontide/ctai/*.java \
+  bindings/java/tests/CtqcJniTest.java
+
+java -Xcheck:jni --enable-native-access=ALL-UNNAMED \
+  -Dctai.jni.lib="$PWD/target/java-jni/libctai_jni.so" \
+  -cp target/java17-classes CtqcJniTest
+```
+
 ---
 
 ## 4. Native Library Discovery Order & JAR Bundling
@@ -162,22 +175,15 @@ You can also pass an explicit `java.nio.file.Path` via `Ctqc.load(Path.of(...))`
 
 ---
 
-## 5. Surgical `Linker.Option.critical(false)` Fast-Path Policy (Java 22–25+)
+## 5. Strictly Bounded `Linker.Option.critical(false)` Policy (Java 22–25+)
 
-In JEP 454, `Linker.Option.critical(false)` elides the JVM thread-state transition on downcalls (~3–12 ns overhead) **without** allowing heap-array pinning (`allowHeapAccess = false`). `NativeBindings` enforces a strict safepoint-safety contract:
+In JEP 454, `Linker.Option.critical(false)` elides the JVM thread-state transition on downcalls **without** allowing Java heap-array pinning (`allowHeapAccess = false`). `NativeBindings` enforces a strict safepoint-safety contract:
 
-- **Strictly limited to 9 guaranteed sub-50 µs, non-blocking, off-heap-only functions:**
-  1. `ctai_version` (O(1) static string pointer)
-  2. `ctai_status_message` (O(1) static string pointer)
-  3. `ctai_inspect_header` (O(1) cleartext header prefix parse)
-  4. `ctai_session_frame_wire_len` (O(1) arithmetic)
-  5. `ctai_session_info` (O(1) struct read)
-  6. `ctai_session_seal_frame_into` (0.7–4 µs symmetric frame seal over off-heap `ScratchArena`, capped at `<= 64 KiB`; larger frames automatically dispatch to the standard safepoint-polling downcall)
-  7. `ctai_session_open_frame_into` (0.9–6 µs symmetric frame open over off-heap `ScratchArena`, capped at `<= 64 KiB`; larger frames automatically dispatch to the standard safepoint-polling downcall)
-  8. `ctai_merkle_batch_leaf_count` (O(1) field read)
-  9. `ctai_merkle_verify_item_proof` (3–6 µs SHAKE256 proof verification over off-heap `ScratchArena`, capped at `<= 64 KiB`; larger leaves automatically dispatch to the standard safepoint-polling downcall)
-- **Explicitly forbidden from `Linker.Option.critical(...)`:** Heavy or allocating PQC functions (`keygen`, ML-DSA, SLH-DSA, FrodoKEM, `seal`/`open`, `multi_*`, `sign`/`verify`, `session_initiate`/`accept`/`rekey`, `merkle_sign_batch`, `merkle_verify_header`, `batch_*`, and all `*_free` destructors) ALWAYS use standard safepoint-polling downcalls so JVM GC safepoints are never delayed.
-- **Off-heap-only pointer invariant:** All 9 critical downcalls receive exclusively off-heap native `MemorySegment`s (`ScratchArena`, native opaque pointers, or `MemorySegment.NULL`) — never `MemorySegment.ofArray(...)`.
+- **Strictly restricted to the 2 guaranteed $O(1)$, zero-allocation, static-table metadata helpers:**
+  1. `ctai_version` ($O(1)$ static string pointer)
+  2. `ctai_status_message` ($O(1)$ static string pointer)
+- **Explicitly forbidden from `Linker.Option.critical(...)`:** Every cryptographic, parsing, session, streaming, and Merkle function — including `ctai_inspect_header`, `ctai_session_seal_frame_into`, `ctai_session_open_frame_into`, `ctai_merkle_verify_item_proof`, `keygen`, ML-DSA, SLH-DSA, FrodoKEM, `seal`/`open`, `multi_*`, `sign`/`verify`, `session_initiate`/`accept`/`rekey`, `merkle_sign_batch`, `merkle_verify_header`, `batch_*`, and all `*_free` destructors — ALWAYS uses standard safepoint-polling downcalls so unbounded inputs, ratchet loops, or native allocations can NEVER stall JVM GC safepoints.
+- **Off-heap-only pointer invariant:** Critical downcalls never touch Java heap arrays (`MemorySegment.ofArray(...)`).
 
 ---
 
@@ -257,17 +263,22 @@ try (CtqcJniBridge.Keypair bob = jni.kemKeygen(CtqcJniBridge.SUITE_SOVEREIGN_MAX
             env,
             canonicalAad);
 
+    // Third-party receipt verification mandatorily binds BOTH senderVk AND expectedRecipientEk
+    // (no recipient private key required):
     jni.verifySteReceipt(
             CtqcJniBridge.SUITE_SOVEREIGN_MAX_FRODO,
             CtqcJniBridge.POLICY_PRODUCTION_V1_SOVEREIGN,
             1,
             true,
             alice.publicKey(),
+            bob.publicKey(),
             opened.plaintext(),
             canonicalAad,
             opened.receipt());
 }
 ```
+
+> **Panama FFM `verifySteReceipt`, Atomic Stream Cap & `0x08` Header Type:** On Java 22–25, `ctai.verifySteReceipt(suite, policy, senderVk, expectedRecipientEk, plaintext, ctx, receipt)` enforces the identical recipient-key binding. `atomicStreamOpenerNewExpanded(..., maxOutputBytes)` defaults `0` to `64 MiB` and rejects `maxOutputBytes > 256 MiB` (`268,435,456`) fail-closed with `ERR_INVALID_ARGUMENT` (`-10`). `EnvelopeType.SEEKABLE_ARCHIVE` (`0x08`) is recognized by `inspectHeader` and rejected under `Policy.PRODUCTION_V1_*`.
 
 ### Multi-Recipient Broadcast (`0x02 MultiRecip`)
 

@@ -66,14 +66,36 @@ pub fn ct_eq(lhs: &[u8], rhs: &[u8]) -> bool {
     bool::from(lhs.ct_eq(rhs))
 }
 
+/// Sole audited public-boundary declassification symbol for constant-time authentication verdicts.
+///
+/// Converts a constant-time [`subtle::Choice`] representing a final authentication outcome
+/// (`Ok` vs `AuthenticationFailed`) into a public `bool` at a dedicated `#[inline(never)]`
+/// boundary. Keeping the control-flow branch localized inside this single symbol lets dynamic
+/// taint-tracking verifiers (e.g., Valgrind TIMECOP) scope auth-verdict declassification to this
+/// exact function rather than suppressing entire caller functions.
+#[inline(never)]
+pub fn declassify_auth_verdict(ok: subtle::Choice) -> bool {
+    if bool::from(core::hint::black_box(ok)) {
+        core::hint::black_box(true)
+    } else {
+        core::hint::black_box(false)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::ct_eq;
+    use super::{ct_eq, declassify_auth_verdict};
 
     #[test]
     fn constant_time_eq_handles_matching_differing_and_mismatched_lengths() {
         assert!(ct_eq(b"ctqc-tag", b"ctqc-tag"));
         assert!(!ct_eq(b"ctqc-tag", b"ctqc-tah"));
         assert!(!ct_eq(b"short", b"longer"));
+    }
+
+    #[test]
+    fn declassify_auth_verdict_preserves_boolean_choice() {
+        assert!(declassify_auth_verdict(subtle::Choice::from(1u8)));
+        assert!(!declassify_auth_verdict(subtle::Choice::from(0u8)));
     }
 }
