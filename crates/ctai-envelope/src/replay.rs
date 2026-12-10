@@ -250,7 +250,9 @@ pub fn compute_replay_id(
             anchor.extend_from_slice(aead_nonce);
             anchor.extend_from_slice(wire_tag);
         }
-        EnvelopeType::SessionChannel | EnvelopeType::MerkleBatchSigned => {
+        EnvelopeType::SessionChannel
+        | EnvelopeType::MerkleBatchSigned
+        | EnvelopeType::SeekableArchive => {
             return Err(CtaiError::MalformedHeader);
         }
     }

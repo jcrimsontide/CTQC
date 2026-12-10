@@ -125,7 +125,7 @@ jobs:
       - name: Run workspace tests (legacy-mceliece-hybrid-only)
         run: cargo test --workspace --features legacy-mceliece-hybrid-only --locked -- --skip dudect_
 
-      - name: Build and run all 7 release Rust examples
+      - name: Build and run all 8 release Rust examples
         run: |
           for example in \
             01_single_recipient \
@@ -134,7 +134,8 @@ jobs:
             04_streaming_encryption \
             05_interop_and_cnsa2 \
             06_drbg_policy_and_fault_hardening \
-            07_high_frequency_session_and_merkle
+            07_high_frequency_session_and_merkle \
+            08_seekable_archive_and_padme
           do
             echo "::group::Running example ${example}"
             cargo run --release -p ctai-envelope --example "${example}" --locked

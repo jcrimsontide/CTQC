@@ -9,6 +9,7 @@ extern crate alloc;
 
 pub mod aegis256;
 pub mod cnsa_gcm;
+pub mod flightdeck;
 pub mod rtc_cmt4;
 pub mod session;
 pub mod turbo_siv;
@@ -23,6 +24,10 @@ pub use aegis256::{raw_aegis256_decrypt_in_place_256, raw_aegis256_encrypt_in_pl
 pub use cnsa_gcm::{
     AES_GCM_NONCE_BYTES, AES_GCM_TAG_BYTES, CNSA_MAX_STREAM_CHUNKS, derive_cnsa_stream_nonce,
     open_aes256_gcm_detached, seal_aes256_gcm_detached,
+};
+pub use flightdeck::{
+    FLIGHTDECK_KEY_BYTES, FLIGHTDECK_MAX_MESSAGE_BYTES, FLIGHTDECK_NONCE_BYTES,
+    FLIGHTDECK_TAG_BYTES, FlightDeckSession, flightdeck_open_detached, flightdeck_seal_detached,
 };
 pub use rtc_cmt4::{
     aes_gcm_siv_open_detached, aes_gcm_siv_seal_detached, derive_wrap_nonce, open_detached,

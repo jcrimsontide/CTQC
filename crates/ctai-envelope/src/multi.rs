@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use ctai_aead::{AeadSession, unwrap_dek_ct, wrap_dek};
 use ctai_combiners::{
     ExpandedDecapsulationKey, PreparedSigningKey, SigDomain, decapsulate_expanded,
-    derive_multirecip_kek, encapsulate, sign_message_prepared, verify_message,
+    derive_multirecip_kek, encapsulate, keygen_from_seed, sign_message_prepared, verify_message,
 };
 use ctai_primitives::drbg::CtaiRng;
 use ctai_primitives::hash::{Kmac256Hasher, sha3_512};
@@ -556,4 +556,176 @@ fn open_multi_parsed<S: EnvelopeSuite>(
     ));
     verify_message(spk, SigDomain::EnvelopeAttached, &[], &*digest, sig_bundle)?;
     Ok(Zeroizing::new(msg_slice.to_vec()))
+}
+
+/// Fixed power-of-two recipient slot buckets (`4, 8, 16, 32, 64`) for decoy-padded anonymous
+/// `0x02 = MultiRecip` envelopes.
+///
+/// Padding real recipients up to a fixed bucket with ephemeral decoy slots hides the true
+/// recipient count from traffic observers while emitting a wire-identical `0x02` envelope openable
+/// by standard [`open_multi_recipient`] and [`open_multi_recipient_expanded`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum DecoyRecipientBucket {
+    /// Pad anonymous `0x02` recipient slots up to `4`.
+    Slots4 = 4,
+    /// Pad anonymous `0x02` recipient slots up to `8`.
+    Slots8 = 8,
+    /// Pad anonymous `0x02` recipient slots up to `16`.
+    Slots16 = 16,
+    /// Pad anonymous `0x02` recipient slots up to `32`.
+    Slots32 = 32,
+    /// Pad anonymous `0x02` recipient slots up to `64` ([`MAX_RECIPIENTS`]).
+    Slots64 = 64,
+}
+
+impl DecoyRecipientBucket {
+    /// Returns the total number of wire recipient slots emitted for this bucket.
+    #[inline]
+    pub const fn slot_count(self) -> usize {
+        self as usize
+    }
+
+    /// Selects the smallest [`DecoyRecipientBucket`] able to hold `n` real recipients (`1..=64`).
+    ///
+    /// Rejects `n == 0` or `n > MAX_RECIPIENTS` with [`CtaiError::MalformedHeader`].
+    #[inline]
+    pub const fn for_count(n: usize) -> Result<Self, CtaiError> {
+        match n {
+            1..=4 => Ok(Self::Slots4),
+            5..=8 => Ok(Self::Slots8),
+            9..=16 => Ok(Self::Slots16),
+            17..=32 => Ok(Self::Slots32),
+            33..=64 => Ok(Self::Slots64),
+            _ => Err(CtaiError::MalformedHeader),
+        }
+    }
+}
+
+/// Seals an anonymous `0x02 = MultiRecip` envelope padded with ephemeral decoy recipient slots up
+/// to `bucket` (`4, 8, 16, 32, 64`), hiding the true recipient count behind wire-identical
+/// constant-time anonymous slots.
+///
+/// Strictly requires `mode == RecipientMode::Anonymous` (rejecting [`RecipientMode::RoutingHint`]
+/// with [`CtaiError::PolicyViolation`]) and `1 <= recipients.len() <= bucket.slot_count()`.
+/// Ephemeral decoy seeds are zeroized immediately after encapsulation key generation.
+#[allow(clippy::too_many_arguments)]
+pub fn seal_multi_recipient_with_decoys<S: EnvelopeSuite, R: CtaiRng>(
+    rng: &mut R,
+    recipients: &[&EncapsulationKey<S>],
+    bucket: DecoyRecipientBucket,
+    mode: RecipientMode,
+    sender_sk: Option<&SigningSeed<S>>,
+    plaintext: &[u8],
+    aad: &[u8],
+    policy: &MinimumPolicy,
+) -> Result<Vec<u8>, CtaiError> {
+    if mode != RecipientMode::Anonymous {
+        return Err(CtaiError::PolicyViolation);
+    }
+    if recipients.is_empty() || recipients.len() > bucket.slot_count() {
+        return Err(CtaiError::MalformedHeader);
+    }
+    if !S::ALLOWS_MULTI_RECIPIENT {
+        return Err(CtaiError::PolicyViolation);
+    }
+    if policy.require_sender_signature && sender_sk.is_none() {
+        return Err(CtaiError::PolicyViolation);
+    }
+    if let Some(sk) = sender_sk
+        && sk.key_epoch() < policy.min_key_epoch
+    {
+        return Err(CtaiError::KeyEpochExpired);
+    }
+    for ek in recipients {
+        policy.check_suite::<S>(ek.key_epoch(), true)?;
+    }
+    let prepared = match sender_sk {
+        Some(sk) => Some(PreparedSigningKey::from_seed(sk)?),
+        None => None,
+    };
+    seal_multi_recipient_prepared_with_decoys(
+        rng,
+        recipients,
+        bucket,
+        mode,
+        prepared.as_ref(),
+        plaintext,
+        aad,
+        policy,
+    )
+}
+
+/// Seals a decoy-padded anonymous `0x02 = MultiRecip` envelope using an optional pre-expanded
+/// [`PreparedSigningKey<S>`].
+///
+/// Strictly requires `mode == RecipientMode::Anonymous`, generates
+/// `bucket.slot_count() - recipients.len()` ephemeral decoy encapsulation keys at the real
+/// recipients' minimum key epoch (immediately zeroizing decoy seeds), and seals all `bucket`
+/// slots via [`seal_multi_recipient_prepared`] with unbiased Fisher–Yates shuffling and `0x00^16`
+/// anonymous tags.
+#[allow(clippy::too_many_arguments)]
+pub fn seal_multi_recipient_prepared_with_decoys<S: EnvelopeSuite, R: CtaiRng>(
+    rng: &mut R,
+    recipients: &[&EncapsulationKey<S>],
+    bucket: DecoyRecipientBucket,
+    mode: RecipientMode,
+    sender_sk: Option<&PreparedSigningKey<S>>,
+    plaintext: &[u8],
+    aad: &[u8],
+    policy: &MinimumPolicy,
+) -> Result<Vec<u8>, CtaiError> {
+    if mode != RecipientMode::Anonymous {
+        return Err(CtaiError::PolicyViolation);
+    }
+    let target_slots = bucket.slot_count();
+    if recipients.is_empty() || recipients.len() > target_slots || target_slots > MAX_RECIPIENTS {
+        return Err(CtaiError::MalformedHeader);
+    }
+    if !S::ALLOWS_MULTI_RECIPIENT {
+        return Err(CtaiError::PolicyViolation);
+    }
+    if policy.require_sender_signature && sender_sk.is_none() {
+        return Err(CtaiError::PolicyViolation);
+    }
+    if let Some(sk) = sender_sk
+        && sk.key_epoch() < policy.min_key_epoch
+    {
+        return Err(CtaiError::KeyEpochExpired);
+    }
+
+    let mut min_epoch = u32::MAX;
+    for ek in recipients {
+        policy.check_suite::<S>(ek.key_epoch(), true)?;
+        if ek.key_epoch() < min_epoch {
+            min_epoch = ek.key_epoch();
+        }
+    }
+
+    let decoy_count = target_slots.saturating_sub(recipients.len());
+    let mut decoy_keys: Vec<EncapsulationKey<S>> = Vec::with_capacity(decoy_count);
+    for _ in 0..decoy_count {
+        let mut seed_bytes = Zeroizing::new([0u8; 64]);
+        rng.fill_bytes(&mut *seed_bytes)?;
+        let decoy_seed = DecapsulationSeed::<S>::from_seed(*seed_bytes, min_epoch);
+        // `decoy_seed` is ZeroizeOnDrop and wiped immediately at the end of this iteration
+        let decoy_ek = keygen_from_seed(&decoy_seed)?;
+        decoy_keys.push(decoy_ek);
+    }
+
+    let mut combined: Vec<&EncapsulationKey<S>> = Vec::with_capacity(target_slots);
+    combined.extend_from_slice(recipients);
+    for decoy_ek in &decoy_keys {
+        combined.push(decoy_ek);
+    }
+
+    seal_multi_recipient_prepared(
+        rng,
+        &combined,
+        RecipientMode::Anonymous,
+        sender_sk,
+        plaintext,
+        aad,
+        policy,
+    )
 }

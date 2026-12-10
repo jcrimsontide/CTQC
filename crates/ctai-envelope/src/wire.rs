@@ -40,6 +40,10 @@ pub const FLAG_SESSION_REKEY: u16 = 0x0004;
 /// `0x05 = SessionChannel` flag bit 3 (`0x0008`): responder 1-RTT handshake confirmation flight.
 pub const FLAG_SESSION_HANDSHAKE_ACK: u16 = 0x0008;
 
+/// `0x08 = SeekableArchive` flag bit 0 (`0x0001`): attached Dual-PQC signature over the archive
+/// manifest and RFC 9162 Merkle root.
+pub const FLAG_ARCHIVE_SIGNED: u16 = 0x0001;
+
 /// Critical TLV tag threshold: unknown tags `>= 0x8000` MUST be rejected (`SPEC.md` §2.6).
 pub const CRITICAL_TLV_THRESHOLD: u16 = 0x8000;
 
@@ -59,6 +63,8 @@ pub enum EnvelopeType {
     SessionChannel = 0x05,
     /// Blinded RFC 9162 Merkle-batched Dual-PQC signature envelope (`0x07`).
     MerkleBatchSigned = 0x07,
+    /// Random-access committing seekable post-quantum archive (`0x08`, `CTAI-RAAE-MERKLE-v1`).
+    SeekableArchive = 0x08,
 }
 
 impl EnvelopeType {
@@ -71,6 +77,7 @@ impl EnvelopeType {
             0x04 => Ok(Self::StreamChunk),
             0x05 => Ok(Self::SessionChannel),
             0x07 => Ok(Self::MerkleBatchSigned),
+            0x08 => Ok(Self::SeekableArchive),
             _ => Err(CtaiError::MalformedHeader),
         }
     }
@@ -87,6 +94,7 @@ impl EnvelopeType {
                     | FLAG_SESSION_REKEY
                     | FLAG_SESSION_HANDSHAKE_ACK
             }
+            Self::SeekableArchive => FLAG_ARCHIVE_SIGNED,
         }
     }
 }
