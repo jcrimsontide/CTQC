@@ -5,9 +5,11 @@ package ai.crimsontide.ctai;
  *
  * <p>This Java 22+ version (packaged under {@code META-INF/versions/22/}) is selected
  * automatically on Java 22–25+ JVMs and reports the Panama Foreign Function &amp; Memory
- * ({@code java.lang.foreign}) fast-path backend with surgical {@code Linker.Option.critical(false)}
- * downcall support. On Java 17 and Java 21 LTS runtimes, the JAR resolves the base release-17
- * class reporting the thin JNI bridge backend ({@code "jni-lts17"}).
+ * ({@code java.lang.foreign}) backend, using {@code Linker.Option.critical(false)} strictly for
+ * {@code O(1)} zero-allocation static-table metadata lookups ({@code ctai_version},
+ * {@code ctai_status_message}) and safepoint-safe downcalls for all cryptographic and parsing
+ * operations. On Java 17 and Java 21 LTS runtimes, the JAR resolves the base release-17 class
+ * reporting the thin JNI bridge backend ({@code "jni-lts17"}).
  */
 public final class CtqcRuntimeInfo {
 
@@ -30,8 +32,10 @@ public final class CtqcRuntimeInfo {
     }
 
     /**
-     * Returns {@code true} on Java 22+ where surgical {@code Linker.Option.critical(false)}
-     * downcalls are enabled for guaranteed sub-50 us off-heap-only functions.
+     * Returns {@code true} on Java 22+ where {@code Linker.Option.critical(false)} downcalls are
+     * enabled strictly for {@code O(1)} zero-allocation static-table metadata lookups
+     * ({@code ctai_version} and {@code ctai_status_message}). All cryptographic, session, parsing,
+     * and Merkle verification operations use ordinary safepoint-safe downcalls.
      */
     public static boolean supportsCriticalDowncalls() {
         return true;

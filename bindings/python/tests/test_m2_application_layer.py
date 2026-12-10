@@ -106,6 +106,8 @@ class TestM2MetadataAndAbi(unittest.TestCase):
         self.assertEqual(CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1, 1)
         self.assertEqual(CTAI_CTX_SCHEMA_STANDARD_RPC_V1, 2)
         self.assertEqual(CTAI_DEFAULT_ATOMIC_STREAM_MAX_BYTES, 64 * 1024 * 1024)
+        self.assertEqual(EnvelopeType.SEEKABLE_ARCHIVE, 0x08)
+        self.assertIs(EnvelopeType(0x08), EnvelopeType.SEEKABLE_ARCHIVE)
 
         self.assertEqual(
             STANDARD_OBJECT_V1_KEYS,
@@ -162,7 +164,7 @@ class TestM2MetadataAndAbi(unittest.TestCase):
             "ctai_seal_authenticated_object_prepared": (10, ctypes.c_int32),
             "ctai_open_authenticated_object_expanded": (10, ctypes.c_int32),
             "ctai_open_authenticated_object_expanded_with_receipt": (11, ctypes.c_int32),
-            "ctai_verify_ste_receipt": (10, ctypes.c_int32),
+            "ctai_verify_ste_receipt": (12, ctypes.c_int32),
             "ctai_atomic_stream_opener_new_expanded": (7, ctypes.c_int32),
             "ctai_atomic_stream_push_chunk": (4, ctypes.c_int32),
             "ctai_atomic_stream_finish_and_commit": (2, ctypes.c_int32),
@@ -254,9 +256,10 @@ class TestExpectedContextAndCanonicalAad(unittest.TestCase):
         self.assertEqual(custom_ctx.schema_kind, CTX_SCHEMA_CUSTOM)
         self.assertEqual(custom_ctx.schema_version, 3)
 
-        # Custom schema_version == 0 rejected
-        with self.assertRaises(InvalidArgumentError):
+        # Custom schema_version == 0 rejected with PolicyViolationError
+        with self.assertRaises(PolicyViolationError) as ver_err:
             ExpectedContext.custom({"domain": "x"}, schema_version=0)
+        self.assertEqual(ver_err.exception.status_code, StatusCode.POLICY_VIOLATION)
 
         # Missing required context key in standard_object_v1 -> PolicyViolationError
         for missing_key in STANDARD_OBJECT_V1_KEYS:
@@ -283,23 +286,24 @@ class TestExpectedContextAndCanonicalAad(unittest.TestCase):
         with self.assertRaises(PolicyViolationError):
             ExpectedContext.custom({"key": b""})
 
-        # Duplicate keys rejected with InvalidArgumentError
+        # Duplicate keys rejected with PolicyViolationError
         dup_pairs = list(_object_entries().items()) + [("tenant", "other-tenant")]
-        with self.assertRaises(InvalidArgumentError) as dup_err:
+        with self.assertRaises(PolicyViolationError) as dup_err:
             encode_canonical_context(dup_pairs, schema_kind=CTX_SCHEMA_STANDARD_OBJECT_V1)
-        self.assertEqual(dup_err.exception.status_code, StatusCode.INVALID_ARGUMENT)
+        self.assertEqual(dup_err.exception.status_code, StatusCode.POLICY_VIOLATION)
 
-        with self.assertRaises(InvalidArgumentError):
+        with self.assertRaises(PolicyViolationError):
             ExpectedContext.custom([("k", "v1"), ("k", "v2")])  # type: ignore[arg-type]
 
         # Duplicate via mixed bytes and str keys decoding to the same UTF-8 key
-        with self.assertRaises(InvalidArgumentError):
+        with self.assertRaises(PolicyViolationError):
             ExpectedContext.custom({b"k": b"v1", "k": "v2"})  # type: ignore[arg-type]
 
-        # Empty entries -> InvalidArgumentError
-        with self.assertRaises(InvalidArgumentError):
+        # Empty entries -> PolicyViolationError
+        with self.assertRaises(PolicyViolationError) as empty_err:
             ExpectedContext.custom({})
-        with self.assertRaises(InvalidArgumentError):
+        self.assertEqual(empty_err.exception.status_code, StatusCode.POLICY_VIOLATION)
+        with self.assertRaises(PolicyViolationError):
             encode_canonical_context([], schema_kind=CTX_SCHEMA_CUSTOM)
 
         # Unknown schema_kind / wrong standard schema_version / non-UTF-8 key / lone surrogate
@@ -353,6 +357,7 @@ class TestAuthenticatedObjectsAndReceipts(unittest.TestCase):
                 self.assertFalse(pol.require_sender_signature)
 
                 with kem_keygen(suite=suite, key_epoch=2) as recip, \
+                     kem_keygen(suite=suite, key_epoch=2) as other_recip, \
                      expand_kem_key(suite, recip.sk_seed, epoch=2) as recip_dk, \
                      sig_keygen(suite=suite, key_epoch=2) as alice, \
                      sig_keygen(suite=suite, key_epoch=2) as eve, \
@@ -418,17 +423,29 @@ class TestAuthenticatedObjectsAndReceipts(unittest.TestCase):
                     self.assertIsInstance(receipt, bytes)
                     self.assertGreater(len(receipt), 0)
 
-                    # Auditor verifies with ONLY sender_vk (no recipient private key)
-                    verify_ste_receipt(suite, alice.vk, opened_pt, ctx_tenant_a, receipt, policy=pol)
-                    verify_ste_receipt(suite, alice.vk, opened_pt, raw_canonical_aad, receipt, policy=pol)
+                    # Auditor verifies with ONLY public sender_vk and expected_recipient_ek (no recipient private key)
+                    verify_ste_receipt(suite, alice.vk, recip.ek, opened_pt, ctx_tenant_a, receipt, policy=pol)
+                    verify_ste_receipt(suite, alice.vk, recip.ek, opened_pt, raw_canonical_aad, receipt, policy=pol)
 
-                    # 4. Tampered receipt / wrong payload / tenant swap / wrong sender_vk rejected
+                    # 4. Wrong recipient EK / tampered receipt / wrong payload / tenant swap / wrong sender_vk rejected
+                    with self.assertRaises(AuthenticationFailedError):
+                        verify_ste_receipt(
+                            suite,
+                            alice.vk,
+                            other_recip.ek,
+                            opened_pt,
+                            ctx_tenant_a,
+                            receipt,
+                            policy=pol,
+                        )
+
                     tampered_receipt = bytearray(receipt)
                     tampered_receipt[-1] ^= 0x01
                     with self.assertRaises(AuthenticationFailedError):
                         verify_ste_receipt(
                             suite,
                             alice.vk,
+                            recip.ek,
                             opened_pt,
                             ctx_tenant_a,
                             tampered_receipt,
@@ -439,6 +456,7 @@ class TestAuthenticatedObjectsAndReceipts(unittest.TestCase):
                         verify_ste_receipt(
                             suite,
                             alice.vk,
+                            recip.ek,
                             b"different-plaintext",
                             ctx_tenant_a,
                             receipt,
@@ -449,6 +467,7 @@ class TestAuthenticatedObjectsAndReceipts(unittest.TestCase):
                         verify_ste_receipt(
                             suite,
                             alice.vk,
+                            recip.ek,
                             opened_pt,
                             ctx_tenant_b,
                             receipt,
@@ -459,6 +478,7 @@ class TestAuthenticatedObjectsAndReceipts(unittest.TestCase):
                         verify_ste_receipt(
                             suite,
                             eve.vk,
+                            recip.ek,
                             opened_pt,
                             ctx_tenant_a,
                             receipt,
@@ -466,7 +486,7 @@ class TestAuthenticatedObjectsAndReceipts(unittest.TestCase):
                         )
 
                     with self.assertRaises(MalformedHeaderError):
-                        verify_ste_receipt(suite, alice.vk, opened_pt, ctx_tenant_a, b"", policy=pol)
+                        verify_ste_receipt(suite, alice.vk, recip.ek, opened_pt, ctx_tenant_a, b"", policy=pol)
 
                     # 5. Tenant swap rejected on open & open_with_receipt
                     with self.assertRaises(AuthenticationFailedError):
@@ -561,6 +581,7 @@ class TestAuthenticatedObjectsAndReceipts(unittest.TestCase):
                             verify_ste_receipt(
                                 suite,
                                 alice.vk,
+                                recip.ek,
                                 opened_pt,
                                 bad_aad,
                                 receipt,
@@ -851,9 +872,18 @@ class TestAtomicStreamOpener(unittest.TestCase):
                         policy=Policy.production_v1_sovereign(),
                     )
 
-                # Negative max_output_bytes -> InvalidArgumentError; bool -> TypeError
+                # Negative or > 256 MiB max_output_bytes -> InvalidArgumentError; bool -> TypeError
                 with self.assertRaises(InvalidArgumentError):
                     AtomicStreamOpener.open_expanded(suite, dk2, ctx, policy=pol, max_output_bytes=-1)
+                with self.assertRaises(InvalidArgumentError) as cap_err:
+                    AtomicStreamOpener.open_expanded(
+                        suite,
+                        dk2,
+                        ctx,
+                        policy=pol,
+                        max_output_bytes=256 * 1024 * 1024 + 1,
+                    )
+                self.assertEqual(cap_err.exception.status_code, StatusCode.INVALID_ARGUMENT)
                 with self.assertRaises(TypeError):
                     AtomicStreamOpener.open_expanded(
                         suite,

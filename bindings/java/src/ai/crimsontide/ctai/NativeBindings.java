@@ -35,23 +35,16 @@ import java.util.Objects;
  * across DarwinPCS, AAPCS64, SysV AMD64, and Win64. Arbitrary unsigned 16-bit arguments
  * ({@code schema_kind}, {@code schema_version}) use {@link ValueLayout#JAVA_CHAR} so the entire
  * {@code 0..65535} range is zero-extended across all platforms.
- * <p><strong>Surgical {@link Linker.Option#critical(boolean)} ({@code false}) safety invariant:</strong>
+ * <p><strong>Strictly bounded {@link Linker.Option#critical(boolean)} ({@code false}) safety invariant:</strong>
  * {@code Linker.Option.critical(false)} elides the JVM thread-state transition without allowing
  * Java heap pinning ({@code allowHeapAccess = false}). It is applied <strong>strictly and only</strong>
- * to 9 guaranteed sub-50 µs, non-blocking, off-heap-only C ABI functions:
- * {@code ctai_version}, {@code ctai_status_message}, {@code ctai_inspect_header},
- * {@code ctai_session_frame_wire_len}, {@code ctai_session_info},
+ * to the 2 guaranteed {@code O(1)}, zero-allocation, static-table metadata lookup functions:
+ * {@code ctai_version} and {@code ctai_status_message}. Every cryptographic, parsing, session,
+ * streaming, and Merkle verification function (including {@code ctai_inspect_header},
  * {@code ctai_session_seal_frame_into}, {@code ctai_session_open_frame_into},
- * {@code ctai_merkle_batch_leaf_count}, and {@code ctai_merkle_verify_item_proof} (with the three
- * payload-proportional calls capped at {@link #CRITICAL_FAST_PATH_MAX_BYTES} = 64 KiB and falling
- * back to standard safepoint-polling downcalls for larger inputs). Heavy or allocating PQC
- * functions ({@code keygen}, ML-DSA, SLH-DSA, FrodoKEM, {@code seal}/{@code open}, {@code multi_*},
- * {@code sign}/{@code verify}, {@code session_initiate}/{@code accept}/{@code rekey},
- * {@code merkle_sign_batch}, {@code merkle_verify_header}, {@code batch_*}, and {@code *_free})
- * NEVER use {@code Linker.Option.critical(...)}, ensuring JVM GC safepoints are never delayed.
- * Every pointer passed to a critical downcall is guaranteed to be an off-heap native
- * {@link MemorySegment} (from {@link ScratchArena}, native opaque handles, or
- * {@link MemorySegment#NULL}) — never {@link MemorySegment#ofArray}.
+ * {@code ctai_merkle_verify_item_proof}, and all PQC/KEM/signature/batch/free calls) uses ordinary
+ * safepoint-safe downcalls so unbounded inputs, ratchet loops, or heap allocations can NEVER stall
+ * JVM GC safepoints.
  */
 @SuppressWarnings("restricted")
 final class NativeBindings {
@@ -62,7 +55,6 @@ final class NativeBindings {
     static final int MAX_MERKLE_AGGREGATE_BYTES = Ctqc.MAX_MERKLE_AGGREGATE_BYTES;
 
     private static final int SCRATCH_BYTES = 64 * 1024;
-    static final int CRITICAL_FAST_PATH_MAX_BYTES = SCRATCH_BYTES;
     private static final int OPEN_FRAME_SCRATCH_FAST_LIMIT = 32 * 1024;
     private static final ThreadLocal<ScratchSlot> THREAD_SCRATCH = ThreadLocal.withInitial(ScratchSlot::new);
 
@@ -165,9 +157,7 @@ final class NativeBindings {
     private final MethodHandle ctaiSessionSetKeyPhaseLimit;
     private final MethodHandle ctaiSessionFrameWireLen;
     private final MethodHandle ctaiSessionSealFrameInto;
-    private final MethodHandle ctaiSessionSealFrameIntoCritical;
     private final MethodHandle ctaiSessionOpenFrameInto;
-    private final MethodHandle ctaiSessionOpenFrameIntoCritical;
     private final MethodHandle ctaiSessionInitiatePqRekey;
     private final MethodHandle ctaiSessionApplyPqRekeyExpanded;
     private final MethodHandle ctaiSessionActivatePqRekey;
@@ -182,7 +172,6 @@ final class NativeBindings {
     private final MethodHandle ctaiMerkleBatchExtractProof;
     private final MethodHandle ctaiMerkleVerifyHeader;
     private final MethodHandle ctaiMerkleVerifyItemProof;
-    private final MethodHandle ctaiMerkleVerifyItemProofCritical;
     private final MethodHandle ctaiMerkleBatchFree;
     private final MethodHandle ctaiMerkleVerifiedRootFree;
     private final MethodHandle ctaiContextEncodeCanonical;
@@ -345,7 +334,7 @@ final class NativeBindings {
         this.ctaiStreamOpenerFree = downcall(lookup, "ctai_stream_opener_free",
                 FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
 
-        this.ctaiInspectHeader = downcallCritical(lookup, "ctai_inspect_header", FunctionDescriptor.of(
+        this.ctaiInspectHeader = downcall(lookup, "ctai_inspect_header", FunctionDescriptor.of(
                 ValueLayout.JAVA_INT,
                 ValueLayout.ADDRESS,
                 SIZE_T_LAYOUT,
@@ -527,7 +516,7 @@ final class NativeBindings {
                 ValueLayout.ADDRESS,
                 ValueLayout.JAVA_LONG));
 
-        this.ctaiSessionFrameWireLen = downcallCritical(lookup, "ctai_session_frame_wire_len", FunctionDescriptor.of(
+        this.ctaiSessionFrameWireLen = downcall(lookup, "ctai_session_frame_wire_len", FunctionDescriptor.of(
                 ValueLayout.JAVA_INT,
                 ValueLayout.ADDRESS,
                 SIZE_T_LAYOUT,
@@ -543,12 +532,7 @@ final class NativeBindings {
                 ValueLayout.ADDRESS);
 
         this.ctaiSessionSealFrameInto = downcall(lookup, "ctai_session_seal_frame_into", sessionFrameIntoDescriptor);
-        this.ctaiSessionSealFrameIntoCritical = downcallCritical(
-                lookup, "ctai_session_seal_frame_into", sessionFrameIntoDescriptor);
-
         this.ctaiSessionOpenFrameInto = downcall(lookup, "ctai_session_open_frame_into", sessionFrameIntoDescriptor);
-        this.ctaiSessionOpenFrameIntoCritical = downcallCritical(
-                lookup, "ctai_session_open_frame_into", sessionFrameIntoDescriptor);
 
         this.ctaiSessionInitiatePqRekey = downcall(lookup, "ctai_session_initiate_pq_rekey", FunctionDescriptor.of(
                 ValueLayout.JAVA_INT,
@@ -576,7 +560,7 @@ final class NativeBindings {
         this.ctaiSessionCancelPendingPqRekey = downcall(lookup, "ctai_session_cancel_pending_pq_rekey",
                 FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.ADDRESS));
 
-        this.ctaiSessionInfo = downcallCritical(lookup, "ctai_session_info", FunctionDescriptor.of(
+        this.ctaiSessionInfo = downcall(lookup, "ctai_session_info", FunctionDescriptor.of(
                 ValueLayout.JAVA_INT,
                 ValueLayout.ADDRESS,
                 ValueLayout.ADDRESS,
@@ -609,7 +593,7 @@ final class NativeBindings {
                 ValueLayout.ADDRESS,
                 ValueLayout.ADDRESS));
 
-        this.ctaiMerkleBatchLeafCount = downcallCritical(lookup, "ctai_merkle_batch_leaf_count", FunctionDescriptor.of(
+        this.ctaiMerkleBatchLeafCount = downcall(lookup, "ctai_merkle_batch_leaf_count", FunctionDescriptor.of(
                 ValueLayout.JAVA_INT,
                 ValueLayout.ADDRESS,
                 ValueLayout.ADDRESS));
@@ -641,8 +625,6 @@ final class NativeBindings {
                 SIZE_T_LAYOUT);
 
         this.ctaiMerkleVerifyItemProof = downcall(lookup, "ctai_merkle_verify_item_proof", merkleVerifyItemDescriptor);
-        this.ctaiMerkleVerifyItemProofCritical = downcallCritical(
-                lookup, "ctai_merkle_verify_item_proof", merkleVerifyItemDescriptor);
 
         this.ctaiMerkleBatchFree = downcall(lookup, "ctai_merkle_batch_free",
                 FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
@@ -711,6 +693,8 @@ final class NativeBindings {
                 ValueLayout.JAVA_INT,
                 ValueLayout.JAVA_SHORT,
                 ValueLayout.ADDRESS,
+                ValueLayout.ADDRESS,
+                SIZE_T_LAYOUT,
                 ValueLayout.ADDRESS,
                 SIZE_T_LAYOUT,
                 ValueLayout.ADDRESS,
@@ -2030,10 +2014,7 @@ final class NativeBindings {
             try {
                 ptArg = slice(scratch, plaintext);
                 outSeg = outLen == 0 ? MemorySegment.NULL : scratch.allocate(outLen, 1L);
-                MethodHandle sealHandle = plaintext.length <= CRITICAL_FAST_PATH_MAX_BYTES
-                        ? ctaiSessionSealFrameIntoCritical
-                        : ctaiSessionSealFrameInto;
-                int status = (int) sealHandle.invokeExact(
+                int status = (int) ctaiSessionSealFrameInto.invokeExact(
                         channelHandle,
                         ptArg.ptr(),
                         ptArg.len(),
@@ -2072,10 +2053,7 @@ final class NativeBindings {
             try {
                 frameArg = slice(scratch, frame);
                 outSeg = outLen == 0 ? MemorySegment.NULL : scratch.allocate(outLen, 1L);
-                MethodHandle openHandle = frame.length <= CRITICAL_FAST_PATH_MAX_BYTES
-                        ? ctaiSessionOpenFrameIntoCritical
-                        : ctaiSessionOpenFrameInto;
-                int status = (int) openHandle.invokeExact(
+                int status = (int) ctaiSessionOpenFrameInto.invokeExact(
                         channelHandle,
                         frameArg.ptr(),
                         frameArg.len(),
@@ -2107,7 +2085,7 @@ final class NativeBindings {
                 frameArg = slice(scratch, frame);
                 if (frame.length <= OPEN_FRAME_SCRATCH_FAST_LIMIT) {
                     outSeg = frame.length == 0 ? MemorySegment.NULL : scratch.allocate(frame.length, 1L);
-                    int status = (int) ctaiSessionOpenFrameIntoCritical.invokeExact(
+                    int status = (int) ctaiSessionOpenFrameInto.invokeExact(
                             channelHandle,
                             frameArg.ptr(),
                             frameArg.len(),
@@ -2126,8 +2104,7 @@ final class NativeBindings {
 
                 // For large frames (> 32 KiB), probe exact plaintext length before allocating off-heap output
                 // so malformed or oversized frames fail cleanly without a large temporary allocation.
-                // Header-only probe with out_cap == 0 is O(1) and safe on the critical downcall path.
-                int probeStatus = (int) ctaiSessionOpenFrameIntoCritical.invokeExact(
+                int probeStatus = (int) ctaiSessionOpenFrameInto.invokeExact(
                         channelHandle,
                         frameArg.ptr(),
                         frameArg.len(),
@@ -2144,10 +2121,7 @@ final class NativeBindings {
                 int requiredInt = Math.toIntExact(required);
                 outSeg = requiredInt == 0 ? MemorySegment.NULL : scratch.allocate(requiredInt, 1L);
                 writeSizeT(outWrittenSeg, 0L, 0L);
-                MethodHandle largeOpenHandle = frame.length <= CRITICAL_FAST_PATH_MAX_BYTES
-                        ? ctaiSessionOpenFrameIntoCritical
-                        : ctaiSessionOpenFrameInto;
-                int status = (int) largeOpenHandle.invokeExact(
+                int status = (int) ctaiSessionOpenFrameInto.invokeExact(
                         channelHandle,
                         frameArg.ptr(),
                         frameArg.len(),
@@ -2477,11 +2451,7 @@ final class NativeBindings {
             SliceArg msgArg = slice(scratch, message);
             SliceArg proofArg = slice(scratch, proofWire);
             try {
-                MethodHandle verifyHandle = (message.length <= CRITICAL_FAST_PATH_MAX_BYTES
-                        && proofWire.length <= CRITICAL_FAST_PATH_MAX_BYTES)
-                        ? ctaiMerkleVerifyItemProofCritical
-                        : ctaiMerkleVerifyItemProof;
-                int status = (int) verifyHandle.invokeExact(
+                int status = (int) ctaiMerkleVerifyItemProof.invokeExact(
                         verifiedRootHandle,
                         msgArg.ptr(),
                         msgArg.len(),
@@ -2721,12 +2691,14 @@ final class NativeBindings {
             Suite suite,
             Policy policy,
             byte[] senderVk,
+            byte[] expectedRecipientEk,
             byte[] plaintext,
             byte[] canonicalCtxAad,
             byte[] receipt) {
         Objects.requireNonNull(suite, "suite");
         Objects.requireNonNull(policy, "policy");
         Objects.requireNonNull(senderVk, "senderVk");
+        Objects.requireNonNull(expectedRecipientEk, "expectedRecipientEk");
         Objects.requireNonNull(plaintext, "plaintext");
         Objects.requireNonNull(canonicalCtxAad, "canonicalCtxAad");
         Objects.requireNonNull(receipt, "receipt");
@@ -2734,6 +2706,7 @@ final class NativeBindings {
         try (ScratchArena scratch = ScratchArena.acquire()) {
             MemorySegment policySeg = writePolicy(scratch, policy);
             SliceArg vkArg = requiredSlice(scratch, senderVk);
+            SliceArg recipEkArg = requiredSlice(scratch, expectedRecipientEk);
             SliceArg aadArg = requiredSlice(scratch, canonicalCtxAad);
             SliceArg rcptArg = requiredSlice(scratch, receipt);
             SliceArg ptArg = null;
@@ -2744,6 +2717,8 @@ final class NativeBindings {
                         policySeg,
                         vkArg.ptr(),
                         vkArg.len(),
+                        recipEkArg.ptr(),
+                        recipEkArg.len(),
                         ptArg.ptr(),
                         ptArg.len(),
                         aadArg.ptr(),
@@ -3126,15 +3101,14 @@ final class NativeBindings {
     }
 
     /**
-     * Binds a guaranteed sub-50 µs, non-blocking, off-heap-only C ABI symbol with
+     * Binds a strictly {@code O(1)}, zero-allocation, static-table C ABI metadata lookup with
      * {@link Linker.Option#critical(boolean)} ({@code allowHeapAccess = false}).
      *
-     * <p><strong>STRICT SAFETY INVARIANT:</strong> NEVER call this helper for heavy or allocating
-     * PQC operations ({@code keygen}, ML-DSA, SLH-DSA, FrodoKEM, {@code seal}/{@code open},
-     * {@code multi_*}, {@code sign}/{@code verify}, {@code session_initiate}/{@code accept}/
-     * {@code rekey}, {@code merkle_sign_batch}, {@code merkle_verify_header}, {@code batch_*},
-     * or {@code *_free}). Only the 9 audited sub-50 µs off-heap functions may use critical
-     * downcalls, and callers MUST pass strictly off-heap {@link MemorySegment} arguments.
+     * <p><strong>STRICT SAFETY INVARIANT:</strong> Only {@code ctai_version} and
+     * {@code ctai_status_message} may use critical downcalls. Every cryptographic, parsing,
+     * session, streaming, Merkle, and lifecycle function MUST use ordinary safepoint-safe
+     * {@link #downcall(SymbolLookup, String, FunctionDescriptor)} bindings so JVM GC safepoints
+     * are never stalled.
      */
     private static MethodHandle downcallCritical(
             SymbolLookup lookup,

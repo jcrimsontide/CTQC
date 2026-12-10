@@ -3114,6 +3114,7 @@ describe('CTQC WebAssembly SDK', async () => {
     assert.equal(CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1, 1);
     assert.equal(CTAI_CTX_SCHEMA_STANDARD_RPC_V1, 2);
     assert.equal(CTAI_DEFAULT_ATOMIC_STREAM_MAX_BYTES, 64 * 1024 * 1024);
+    assert.equal(EnvelopeType.SEEKABLE_ARCHIVE, 0x08);
     assert.deepEqual(STANDARD_OBJECT_V1_KEYS, [
       'tenant',
       'application',
@@ -3313,6 +3314,7 @@ describe('CTQC WebAssembly SDK', async () => {
 
     for (const { suite, policy, name } of matrix) {
       const recip = ctai.kemKeygen({ suite, epoch: 2 });
+      const otherRecip = ctai.kemKeygen({ suite, epoch: 2 });
       const sender = ctai.sigKeygen({ suite, epoch: 2 });
       const otherSender = ctai.sigKeygen({ suite, epoch: 2 });
       const recipExpanded = ctai.expandKemKey({ seed: recip.seed, suite, epoch: 2 });
@@ -3373,8 +3375,8 @@ describe('CTQC WebAssembly SDK', async () => {
         assert.deepEqual(plaintext, pt);
         assert.ok(receipt.byteLength > 0);
 
-        // Third-party receipt verification with ZERO recipient private key
-        ctai.verifySteReceipt(suite, sender.vk, plaintext, ctxAlpha, receipt, {
+        // Third-party receipt verification with ZERO recipient private key (bound to expectedRecipientEk)
+        ctai.verifySteReceipt(suite, sender.vk, recip.ek, plaintext, ctxAlpha, receipt, {
           policy,
           minEpoch: 2,
         });
@@ -3383,10 +3385,37 @@ describe('CTQC WebAssembly SDK', async () => {
           policy,
           minEpoch: 2,
           senderVk: sender.vk,
+          expectedRecipientEk: recip.ek,
           plaintext,
           expectedContext: ctxAlphaAad,
           receipt,
         });
+
+        // Wrong expectedRecipientEk rejected with AUTHENTICATION_FAILED (positional & options)
+        assertCtaiStatus(
+          () =>
+            ctai.verifySteReceipt(suite, sender.vk, otherRecip.ek, plaintext, ctxAlpha, receipt, {
+              policy,
+              minEpoch: 2,
+            }),
+          Status.AUTHENTICATION_FAILED,
+          `${name} verifySteReceipt positional rejects wrong recipient EK`,
+        );
+        assertCtaiStatus(
+          () =>
+            ctai.verifySteReceipt({
+              suite,
+              policy,
+              minEpoch: 2,
+              senderVk: sender.vk,
+              expectedRecipientEk: otherRecip.ek,
+              plaintext,
+              expectedContext: ctxAlpha,
+              receipt,
+            }),
+          Status.AUTHENTICATION_FAILED,
+          `${name} verifySteReceipt options rejects wrong recipient EK`,
+        );
 
         // Raw non-canonical AAD rejected on seal, open, openWithReceipt, and verifySteReceipt
         assertCtaiStatus(
@@ -3417,10 +3446,18 @@ describe('CTQC WebAssembly SDK', async () => {
         );
         assertCtaiStatus(
           () =>
-            ctai.verifySteReceipt(suite, sender.vk, plaintext, rawNonCanonical, receipt, {
-              policy,
-              minEpoch: 2,
-            }),
+            ctai.verifySteReceipt(
+              suite,
+              sender.vk,
+              recip.ek,
+              plaintext,
+              rawNonCanonical,
+              receipt,
+              {
+                policy,
+                minEpoch: 2,
+              },
+            ),
           Status.MALFORMED_HEADER,
           `${name} verifySteReceipt rejects raw non-canonical AAD`,
         );
@@ -3474,7 +3511,7 @@ describe('CTQC WebAssembly SDK', async () => {
         );
         assertCtaiStatus(
           () =>
-            ctai.verifySteReceipt(suite, sender.vk, plaintext, ctxBeta, receipt, {
+            ctai.verifySteReceipt(suite, sender.vk, recip.ek, plaintext, ctxBeta, receipt, {
               policy,
               minEpoch: 2,
             }),
@@ -3487,28 +3524,52 @@ describe('CTQC WebAssembly SDK', async () => {
         tamperedReceipt[tamperedReceipt.length - 1] ^= 0x01;
         assertCtaiStatus(
           () =>
-            ctai.verifySteReceipt(suite, sender.vk, plaintext, ctxAlpha, tamperedReceipt, {
-              policy,
-              minEpoch: 2,
-            }),
+            ctai.verifySteReceipt(
+              suite,
+              sender.vk,
+              recip.ek,
+              plaintext,
+              ctxAlpha,
+              tamperedReceipt,
+              {
+                policy,
+                minEpoch: 2,
+              },
+            ),
           Status.AUTHENTICATION_FAILED,
           `${name} verifySteReceipt rejects tampered receipt`,
         );
         assertCtaiStatus(
           () =>
-            ctai.verifySteReceipt(suite, sender.vk, 'tampered-pt', ctxAlpha, receipt, {
-              policy,
-              minEpoch: 2,
-            }),
+            ctai.verifySteReceipt(
+              suite,
+              sender.vk,
+              recip.ek,
+              'tampered-pt',
+              ctxAlpha,
+              receipt,
+              {
+                policy,
+                minEpoch: 2,
+              },
+            ),
           Status.AUTHENTICATION_FAILED,
           `${name} verifySteReceipt rejects tampered plaintext`,
         );
         assertCtaiStatus(
           () =>
-            ctai.verifySteReceipt(suite, otherSender.vk, plaintext, ctxAlpha, receipt, {
-              policy,
-              minEpoch: 2,
-            }),
+            ctai.verifySteReceipt(
+              suite,
+              otherSender.vk,
+              recip.ek,
+              plaintext,
+              ctxAlpha,
+              receipt,
+              {
+                policy,
+                minEpoch: 2,
+              },
+            ),
           Status.AUTHENTICATION_FAILED,
           `${name} verifySteReceipt rejects wrong sender VK`,
         );
@@ -3516,6 +3577,7 @@ describe('CTQC WebAssembly SDK', async () => {
         recipExpanded.close();
         senderPrepared.close();
         recip.zeroize();
+        otherRecip.zeroize();
         sender.zeroize();
         otherSender.zeroize();
       }
@@ -3638,6 +3700,19 @@ describe('CTQC WebAssembly SDK', async () => {
             () => ctai.openAtomicStreamExpanded(suite, dk2, ctx, policy, 256 * 1024 * 1024 + 1),
             Status.INVALID_ARGUMENT,
             `${name} atomic stream maxOutputBytes > 256 MiB rejected`,
+          );
+          assertCtaiStatus(
+            () =>
+              ctai.openAtomicStreamExpanded({
+                suite,
+                policy,
+                minEpoch: 1,
+                recipientKey: dk2,
+                expectedContext: ctx,
+                maxOutputBytes: 256 * 1024 * 1024 + 1,
+              }),
+            Status.INVALID_ARGUMENT,
+            `${name} atomic stream options maxOutputBytes > 256 MiB rejected`,
           );
           assertCtaiStatus(
             () => ctai.openAtomicStreamExpanded(suite, dk2, encoder.encode('raw-aad'), policy),
@@ -3774,6 +3849,208 @@ describe('CTQC WebAssembly SDK', async () => {
       } finally {
         signer.zeroize();
       }
+    }
+  });
+
+  it('frees native WASM handles without leaking when FinalizationRegistry.register throws', async () => {
+    const freshCtai = await initCtai();
+    const suite = Suite.INTEROP_XWING;
+    const pol = Policy.INTEROP_XWING;
+    const kemKp = freshCtai.kemKeygen({ suite, epoch: 1 });
+    const sigKp = freshCtai.sigKeygen({ suite, epoch: 1 });
+    const ctx = ExpectedContext.standardObjectV1({
+      tenant: 'leak-guard',
+      application: 'wasm-sdk',
+      purpose: 'handle-test',
+      record_type: 'obj',
+      object_id: 'obj-1',
+      policy_version: 'v1',
+    });
+
+    const origRegister = FinalizationRegistry.prototype.register;
+    const assertFreesHandleOnRegisterThrow = (label, createAndReturnDisposable) => {
+      let thrownHandle = 0;
+      let reusedHandle = 0;
+      let shouldThrow = true;
+      FinalizationRegistry.prototype.register = function patchedRegister(target, heldValue, token) {
+        if (shouldThrow) {
+          shouldThrow = false;
+          thrownHandle = heldValue;
+          throw new Error(`simulated-register-failure:${label}`);
+        }
+        reusedHandle = heldValue;
+        return origRegister.call(this, target, heldValue, token);
+      };
+      let obj = null;
+      try {
+        assert.throws(
+          () => createAndReturnDisposable(),
+          new RegExp(`simulated-register-failure:${label}`),
+          `${label} should propagate FinalizationRegistry error`,
+        );
+        obj = createAndReturnDisposable();
+        assert.notEqual(thrownHandle, 0, `${label} should capture leaked candidate handle`);
+        assert.notEqual(reusedHandle, 0, `${label} should capture subsequent handle`);
+        assert.equal(
+          reusedHandle & 0x3fff,
+          thrownHandle & 0x3fff,
+          `${label} must free handle on constructor failure so the same slab slot is reused`,
+        );
+        assert.equal(
+          reusedHandle >>> 14,
+          (thrownHandle >>> 14) + 1,
+          `${label} reused slab slot must carry incremented generation`,
+        );
+      } finally {
+        FinalizationRegistry.prototype.register = origRegister;
+        if (obj && typeof obj.close === 'function') {
+          obj.close();
+        }
+      }
+    };
+
+    const liveKem = freshCtai.expandKemKey({ seed: kemKp.seed, suite, epoch: 1 });
+    const liveSig = freshCtai.prepareSigKey({ seed: sigKp.seed, suite, epoch: 1 });
+    const liveBatch = freshCtai.merkleSignBatchPrepared({
+      suite,
+      policy: pol,
+      minEpoch: 1,
+      signerKey: liveSig,
+      messages: ['m0', 'm1'],
+    });
+    const merkleHdr = liveBatch.headerWire();
+
+    try {
+      assertFreesHandleOnRegisterThrow('expandKemKey', () =>
+        freshCtai.expandKemKey({ seed: kemKp.seed, suite, epoch: 1 }),
+      );
+      assertFreesHandleOnRegisterThrow('prepareSigKey', () =>
+        freshCtai.prepareSigKey({ seed: sigKp.seed, suite, epoch: 1 }),
+      );
+      assertFreesHandleOnRegisterThrow('createStreamSealer', () =>
+        freshCtai.createStreamSealer({ suite, policy: pol, minEpoch: 1, recipientEk: kemKp.ek }),
+      );
+      assertFreesHandleOnRegisterThrow('createStreamOpener', () =>
+        freshCtai.createStreamOpener({
+          suite,
+          policy: pol,
+          minEpoch: 1,
+          recipientSeed: kemKp.seed,
+          recipientEpoch: 1,
+        }),
+      );
+      assertFreesHandleOnRegisterThrow('streamOpenerNewExpanded', () =>
+        freshCtai.streamOpenerNewExpanded({ recipientKey: liveKem, policy: pol, minEpoch: 1 }),
+      );
+      assertFreesHandleOnRegisterThrow('openAtomicStreamExpanded', () =>
+        freshCtai.openAtomicStreamExpanded(suite, liveKem, ctx, { policy: pol, minEpoch: 1 }),
+      );
+      assertFreesHandleOnRegisterThrow('sessionInitiate', () => {
+        const res = freshCtai.sessionInitiate({
+          suite,
+          policy: pol,
+          minEpoch: 1,
+          responderEk: kemKp.ek,
+        });
+        return res.pending;
+      });
+      const initForAccept = freshCtai.sessionInitiate({
+        suite,
+        policy: pol,
+        minEpoch: 1,
+        responderEk: kemKp.ek,
+      });
+      try {
+        assertFreesHandleOnRegisterThrow('sessionAcceptExpanded', () => {
+          const res = freshCtai.sessionAcceptExpanded({
+            suite,
+            policy: pol,
+            minEpoch: 1,
+            responderKey: liveKem,
+            clientHello: initForAccept.clientHello,
+          });
+          return res.channel;
+        });
+      } finally {
+        initForAccept.pending.close();
+      }
+      assertFreesHandleOnRegisterThrow('merkleSignBatchPrepared', () =>
+        freshCtai.merkleSignBatchPrepared({
+          suite,
+          policy: pol,
+          minEpoch: 1,
+          signerKey: liveSig,
+          messages: ['leaf-a'],
+        }),
+      );
+      assertFreesHandleOnRegisterThrow('merkleVerifyHeader', () =>
+        freshCtai.merkleVerifyHeader({
+          suite,
+          policy: pol,
+          minEpoch: 1,
+          senderVk: sigKp.vk,
+          headerWire: merkleHdr,
+        }),
+      );
+
+      // SessionPending.finish and SessionChannel.initiatePqRekey handle-wrap leak checks
+      const hs1 = freshCtai.sessionInitiate({ suite, policy: pol, minEpoch: 1, responderEk: kemKp.ek });
+      const acc1 = freshCtai.sessionAcceptExpanded({
+        suite,
+        policy: pol,
+        minEpoch: 1,
+        responderKey: liveKem,
+        clientHello: hs1.clientHello,
+      });
+      const hs2 = freshCtai.sessionInitiate({ suite, policy: pol, minEpoch: 1, responderEk: kemKp.ek });
+      const acc2 = freshCtai.sessionAcceptExpanded({
+        suite,
+        policy: pol,
+        minEpoch: 1,
+        responderKey: liveKem,
+        clientHello: hs2.clientHello,
+      });
+      let firstFinish = true;
+      try {
+        assertFreesHandleOnRegisterThrow('sessionFinishInitiator', () => {
+          if (firstFinish) {
+            firstFinish = false;
+            return hs1.pending.finish(acc1.serverHello);
+          }
+          return hs2.pending.finish(acc2.serverHello);
+        });
+      } finally {
+        hs1.pending.close();
+        acc1.channel.close();
+        hs2.pending.close();
+        acc2.channel.close();
+      }
+
+      const rkInit = freshCtai.sessionInitiate({ suite, policy: pol, minEpoch: 1, responderEk: kemKp.ek });
+      const rkAcc = freshCtai.sessionAcceptExpanded({
+        suite,
+        policy: pol,
+        minEpoch: 1,
+        responderKey: liveKem,
+        clientHello: rkInit.clientHello,
+      });
+      const rkChan = rkInit.pending.finish(rkAcc.serverHello);
+      try {
+        assertFreesHandleOnRegisterThrow('sessionInitiatePqRekey', () => {
+          const res = rkChan.initiatePqRekey({ policy: pol, minEpoch: 1, peerEk: kemKp.ek });
+          return res.pendingRekey;
+        });
+      } finally {
+        rkChan.close();
+        rkAcc.channel.close();
+        rkInit.pending.close();
+      }
+    } finally {
+      liveBatch.close();
+      liveKem.close();
+      liveSig.close();
+      kemKp.zeroize();
+      sigKp.zeroize();
     }
   });
 });

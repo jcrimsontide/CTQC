@@ -255,6 +255,41 @@ jobs:
           java --enable-native-access=ALL-UNNAMED -cp target/java-classes Quickstart
           python3 bindings/java/build_mrjar.py
 
+      - name: Compile ctai_jni C99 bridge and run Java 17 JNI tests under -Xcheck:jni
+        run: |
+          gcc -std=c99 -Wall -Wextra -Werror -fPIC -shared \
+            -I"$JAVA_HOME/include" \
+            -I"$JAVA_HOME/include/linux" \
+            -Ibindings/c \
+            bindings/java/jni/ctai_jni.c \
+            -Ltarget/release -lctai_ffi -Wl,-rpath,'$ORIGIN' \
+            -o target/release/libctai_jni.so
+          rm -rf target/java17-classes
+          mkdir -p target/java17-classes
+          javac --release 17 -Xlint:all -Werror -d target/java17-classes \
+            bindings/java/src/ai/crimsontide/ctai/BatchOpenResult.java \
+            bindings/java/src/ai/crimsontide/ctai/CtaiCleaners.java \
+            bindings/java/src/ai/crimsontide/ctai/CtaiException.java \
+            bindings/java/src/ai/crimsontide/ctai/EnvelopeType.java \
+            bindings/java/src/ai/crimsontide/ctai/ExpectedContext.java \
+            bindings/java/src/ai/crimsontide/ctai/HeaderInfo.java \
+            bindings/java/src/ai/crimsontide/ctai/KemKeypair.java \
+            bindings/java/src/ai/crimsontide/ctai/OpenedAuthenticatedObject.java \
+            bindings/java/src/ai/crimsontide/ctai/Policy.java \
+            bindings/java/src/ai/crimsontide/ctai/RecipientMode.java \
+            bindings/java/src/ai/crimsontide/ctai/SessionAcceptResult.java \
+            bindings/java/src/ai/crimsontide/ctai/SessionInfo.java \
+            bindings/java/src/ai/crimsontide/ctai/SessionInitiateResult.java \
+            bindings/java/src/ai/crimsontide/ctai/SessionRekeyResult.java \
+            bindings/java/src/ai/crimsontide/ctai/SigKeypair.java \
+            bindings/java/src/ai/crimsontide/ctai/Status.java \
+            bindings/java/src/ai/crimsontide/ctai/Suite.java \
+            bindings/java/src-java17/ai/crimsontide/ctai/*.java \
+            bindings/java/tests/CtqcJniTest.java
+          java -Xcheck:jni --enable-native-access=ALL-UNNAMED \
+            -Dctai.jni.lib="$PWD/target/release/libctai_jni.so" \
+            -cp target/java17-classes CtqcJniTest
+
       - name: Test offline Dual-PQC release bundle verifier (ctqc_verify_release --self-test)
         env:
           PYTHONPATH: ${{ github.workspace }}/bindings/python

@@ -100,6 +100,7 @@ extern "C" {
 #define CTAI_ENV_STREAM_CHUNK       ((uint8_t)0x04u)
 #define CTAI_ENV_SESSION_CHANNEL    ((uint8_t)0x05u)
 #define CTAI_ENV_MERKLE_BATCH_SIGNED ((uint8_t)0x07u)
+#define CTAI_ENV_SEEKABLE_ARCHIVE    ((uint8_t)0x08u)
 
 #define CTAI_FLAG_ATTACHED_SIG      ((uint16_t)0x0004u)
 #define CTAI_FLAG_DETACHED_SIG      ((uint16_t)0x0001u)
@@ -1008,14 +1009,17 @@ int32_t ctai_open_authenticated_object_expanded_with_receipt(
 
 /**
  * Verifies a serialized `CTAI-RCPT-v1` Sign-then-Encrypt non-repudiation
- * receipt over `(plaintext, canonical_ctx_aad)` using ONLY the sender's public
- * `VerifyingKey` (no recipient private key required).
+ * receipt over `(plaintext, canonical_ctx_aad)` bound to BOTH the sender's
+ * public `VerifyingKey` and the expected recipient's public `EncapsulationKey`
+ * (no recipient private key required).
  */
 int32_t ctai_verify_ste_receipt(
     uint16_t suite_id,
     const CtaiPolicy *policy,
     const uint8_t *sender_vk,
     size_t sender_vk_len,
+    const uint8_t *expected_recipient_ek,
+    size_t expected_recipient_ek_len,
     const uint8_t *plaintext,
     size_t plaintext_len,
     const uint8_t *canonical_ctx_aad,
@@ -1030,9 +1034,10 @@ int32_t ctai_verify_ste_receipt(
  * `CTAI-CTX-v1` AAD, and a bounded in-memory staging sink.
  *
  * If `max_output_bytes == 0`, defaults to `CTAI_DEFAULT_ATOMIC_STREAM_MAX_BYTES`
- * (64 MiB); larger values are capped at 256 MiB. Retains an internal reference
- * so `recipient_dk` may safely be freed before the stream finishes. Callers MUST
- * free `*out_opener` via `ctai_atomic_stream_opener_free`.
+ * (64 MiB); values exceeding 256 MiB are rejected fail-closed with
+ * `CTAI_ERR_INVALID_ARGUMENT`. Retains an internal reference so `recipient_dk`
+ * may safely be freed before the stream finishes. Callers MUST free
+ * `*out_opener` via `ctai_atomic_stream_opener_free`.
  */
 int32_t ctai_atomic_stream_opener_new_expanded(
     uint16_t suite_id,

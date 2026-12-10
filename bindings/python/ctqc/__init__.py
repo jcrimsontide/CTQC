@@ -28,6 +28,7 @@ from ._ffi import (
     CTAI_DEFAULT_ATOMIC_STREAM_MAX_BYTES,
     CTAI_ENV_MERKLE_BATCH_SIGNED,
     CTAI_ENV_MULTI_RECIP,
+    CTAI_ENV_SEEKABLE_ARCHIVE,
     CTAI_ENV_SESSION_CHANNEL,
     CTAI_ENV_SIGNED,
     CTAI_ENV_SINGLE_RECIP,
@@ -177,7 +178,7 @@ class RecipientMode(IntEnum):
 
 
 class EnvelopeType(IntEnum):
-    """Wire envelope type identifiers (``0x01..0x05``, ``0x07``)."""
+    """Wire envelope type identifiers (``0x01..0x05``, ``0x07..0x08``)."""
 
     SINGLE_RECIP = CTAI_ENV_SINGLE_RECIP
     MULTI_RECIP = CTAI_ENV_MULTI_RECIP
@@ -185,6 +186,7 @@ class EnvelopeType(IntEnum):
     STREAM_CHUNK = CTAI_ENV_STREAM_CHUNK
     SESSION_CHANNEL = CTAI_ENV_SESSION_CHANNEL
     MERKLE_BATCH_SIGNED = CTAI_ENV_MERKLE_BATCH_SIGNED
+    SEEKABLE_ARCHIVE = CTAI_ENV_SEEKABLE_ARCHIVE
 
 
 class StatusCode(IntEnum):
@@ -2935,8 +2937,8 @@ def _collect_context_pairs(entries: _ContextEntryInput) -> list[tuple[Any, Any]]
         pairs: list[tuple[Any, Any]] = []
         for k, v in entries.items():
             if len(pairs) >= _MAX_CTX_ENTRIES:
-                raise InvalidArgumentError(
-                    CTAI_ERR_INVALID_ARGUMENT,
+                raise PolicyViolationError(
+                    CTAI_ERR_POLICY_VIOLATION,
                     f"entries count exceeds maximum ({_MAX_CTX_ENTRIES})",
                 )
             pairs.append((k, v))
@@ -2950,8 +2952,8 @@ def _collect_context_pairs(entries: _ContextEntryInput) -> list[tuple[Any, Any]]
     pairs = []
     for idx, item in enumerate(entries):
         if len(pairs) >= _MAX_CTX_ENTRIES:
-            raise InvalidArgumentError(
-                CTAI_ERR_INVALID_ARGUMENT,
+            raise PolicyViolationError(
+                CTAI_ERR_POLICY_VIOLATION,
                 f"entries count exceeds maximum ({_MAX_CTX_ENTRIES})",
             )
         if isinstance(item, (str, bytes, bytearray, memoryview)) or not isinstance(
@@ -3288,12 +3290,13 @@ def open_authenticated_object_expanded_with_receipt(
 def verify_ste_receipt(
     suite_id: int,
     sender_vk: BufferLike,
+    expected_recipient_ek: BufferLike,
     plaintext: BufferLike,
     expected_ctx: Union[ExpectedContext, BufferLike],
     receipt: BufferLike,
     policy: Optional[Policy] = None,
 ) -> None:
-    """Verify a ``CTAI-RCPT-v1`` non-repudiation receipt using only ``sender_vk``."""
+    """Verify a ``CTAI-RCPT-v1`` non-repudiation receipt bound to ``sender_vk`` and ``expected_recipient_ek``."""
     lib = get_lib()
     suite_u16 = _validate_uint(suite_id, bits=16, name="suite_id")
     c_policy = _to_c_policy(policy)
@@ -3306,6 +3309,12 @@ def verify_ste_receipt(
             empty_as_non_null=True,
         )
         scope.track(vk_ka)
+        recip_ek_ptr, recip_ek_len, recip_ek_ka = to_c_bytes(
+            expected_recipient_ek,
+            name="expected_recipient_ek",
+            empty_as_non_null=True,
+        )
+        scope.track(recip_ek_ka)
         pt_ptr, pt_len, pt_ka = to_c_bytes(plaintext, name="plaintext")
         scope.track(pt_ka)
         ctx_ptr, ctx_len, ctx_ka = to_c_bytes(
@@ -3326,6 +3335,8 @@ def verify_ste_receipt(
             ctypes.byref(c_policy),
             vk_ptr,
             vk_len,
+            recip_ek_ptr,
+            recip_ek_len,
             pt_ptr,
             pt_len,
             ctx_ptr,

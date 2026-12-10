@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.lang.ref.Cleaner;
+import java.lang.ref.Reference;
 import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -16,6 +17,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.StampedLock;
 
 /**
@@ -23,12 +25,11 @@ import java.util.concurrent.locks.StampedLock;
  * {@code bindings/java/jni/ctai_jni.c}.
  *
  * <p>On Java 22–25+ JVMs, prefer the primary Panama Foreign Function &amp; Memory
- * ({@code java.lang.foreign}) SDK ({@code Ctqc}), which requires no JNI C compilation and enables
- * surgical {@code Linker.Option.critical(false)} fast paths. On Java 17 and Java 21 LTS services,
- * this bridge provides a maintained, zero-cryptography-duplication native interface covering
- * {@code ctqc.prod.v1} key generation, canonical {@code CTAI-CTX-v1} context encoding,
- * authenticated objects, Malone-Lee {@code StE} non-repudiation receipts, atomic complete-stream
- * decryption, and fault-hardened signature verification.
+ * ({@code java.lang.foreign}) SDK ({@code Ctqc}), which requires no JNI C compilation. On Java 17
+ * and Java 21 LTS services, this bridge provides a maintained, zero-cryptography-duplication native
+ * interface covering {@code ctqc.prod.v1} key generation, canonical {@code CTAI-CTX-v1} context
+ * encoding, authenticated objects, Malone-Lee {@code StE} non-repudiation receipts, atomic
+ * complete-stream decryption, and fault-hardened signature verification.
  *
  * <p><strong>Native library discovery order ({@link #load()}):</strong>
  * <ol>
@@ -207,7 +208,18 @@ public final class CtqcJniBridge {
         Objects.requireNonNull(skSeed, "skSeed");
         requireNonNegative(keyEpoch, "keyEpoch");
         long ptr = nativeKemKeyExpand(suiteId, skSeed, keyEpoch);
-        return new ExpandedKemKeyHandle(suiteId, keyEpoch, ptr);
+        try {
+            return new ExpandedKemKeyHandle(suiteId, keyEpoch, ptr);
+        } catch (Throwable t) {
+            if (ptr != 0L) {
+                try {
+                    nativeKemKeyFree(ptr);
+                } catch (Throwable freeErr) {
+                    t.addSuppressed(freeErr);
+                }
+            }
+            throw t;
+        }
     }
 
     /** Expands a {@link Keypair} into a reusable native handle, atomically copying and wiping its seed. */
@@ -226,7 +238,18 @@ public final class CtqcJniBridge {
         Objects.requireNonNull(skSeed, "skSeed");
         requireNonNegative(keyEpoch, "keyEpoch");
         long ptr = nativeSigKeyPrepare(suiteId, skSeed, keyEpoch);
-        return new PreparedSigKeyHandle(suiteId, keyEpoch, ptr);
+        try {
+            return new PreparedSigKeyHandle(suiteId, keyEpoch, ptr);
+        } catch (Throwable t) {
+            if (ptr != 0L) {
+                try {
+                    nativeSigKeyFree(ptr);
+                } catch (Throwable freeErr) {
+                    t.addSuppressed(freeErr);
+                }
+            }
+            throw t;
+        }
     }
 
     /** Prepares a {@link Keypair} into a reusable native handle, atomically copying and wiping its seed. */
@@ -354,8 +377,9 @@ public final class CtqcJniBridge {
     }
 
     /**
-     * Verifies a serialized {@code CTAI-RCPT-v1} Sign-then-Encrypt non-repudiation receipt using
-     * only the sender's public verifying key ({@code ctai_verify_ste_receipt}).
+     * Verifies a serialized {@code CTAI-RCPT-v1} Sign-then-Encrypt non-repudiation receipt bound to
+     * both the sender's public verifying key and the expected recipient's public encapsulation key
+     * ({@code ctai_verify_ste_receipt}).
      */
     public void verifySteReceipt(
             int suiteId,
@@ -363,11 +387,13 @@ public final class CtqcJniBridge {
             int minKeyEpoch,
             boolean requireSenderSignature,
             byte[] senderVk,
+            byte[] expectedRecipientEk,
             byte[] plaintext,
             byte[] canonicalCtxAad,
             byte[] receiptWire) {
         requireNonNegative(minKeyEpoch, "minKeyEpoch");
         Objects.requireNonNull(senderVk, "senderVk");
+        Objects.requireNonNull(expectedRecipientEk, "expectedRecipientEk");
         Objects.requireNonNull(plaintext, "plaintext");
         Objects.requireNonNull(canonicalCtxAad, "canonicalCtxAad");
         Objects.requireNonNull(receiptWire, "receiptWire");
@@ -377,6 +403,7 @@ public final class CtqcJniBridge {
                 minKeyEpoch,
                 requireSenderSignature,
                 senderVk,
+                expectedRecipientEk,
                 plaintext,
                 canonicalCtxAad,
                 receiptWire);
@@ -394,7 +421,18 @@ public final class CtqcJniBridge {
         Objects.requireNonNull(recipientEk, "recipientEk");
         long ptr = nativeStreamSealerNew(
                 suiteId, policyPreset, minKeyEpoch, requireSenderSignature, recipientEk, aad);
-        return new StreamSealerHandle(ptr);
+        try {
+            return new StreamSealerHandle(ptr);
+        } catch (Throwable t) {
+            if (ptr != 0L) {
+                try {
+                    nativeStreamSealerFree(ptr);
+                } catch (Throwable freeErr) {
+                    t.addSuppressed(freeErr);
+                }
+            }
+            throw t;
+        }
     }
 
     /**
@@ -424,7 +462,18 @@ public final class CtqcJniBridge {
                 handle,
                 canonicalCtxAad,
                 maxOutputBytes));
-        return new AtomicStreamOpenerHandle(ptr);
+        try {
+            return new AtomicStreamOpenerHandle(ptr);
+        } catch (Throwable t) {
+            if (ptr != 0L) {
+                try {
+                    nativeAtomicStreamOpenerFree(ptr);
+                } catch (Throwable freeErr) {
+                    t.addSuppressed(freeErr);
+                }
+            }
+            throw t;
+        }
     }
 
     /** Creates an attached or detached {@code 0x03 Signed} envelope ({@code ctai_sign}). */
@@ -682,6 +731,7 @@ public final class CtqcJniBridge {
             int minKeyEpoch,
             boolean requireSenderSignature,
             byte[] senderVk,
+            byte[] expectedRecipientEk,
             byte[] plaintext,
             byte[] canonicalCtxAad,
             byte[] receiptWire);
@@ -827,21 +877,30 @@ public final class CtqcJniBridge {
             return epoch;
         }
 
+        /** Returns a defensive copy of the 64-byte private seed; callers should wipe it after use. */
         public byte[] seed() {
             synchronized (lock) {
-                if (closed) {
-                    throw new IllegalStateException("Keypair is closed and its private seed has been zeroized");
+                try {
+                    if (closed) {
+                        throw new IllegalStateException("Keypair is closed and its private seed has been zeroized");
+                    }
+                    return seed.clone();
+                } finally {
+                    Reference.reachabilityFence(this);
                 }
-                return seed;
             }
         }
 
         byte[] copySeedIfOpen() {
             synchronized (lock) {
-                if (closed) {
-                    throw new IllegalStateException("Keypair is closed and its private seed has been zeroized");
+                try {
+                    if (closed) {
+                        throw new IllegalStateException("Keypair is closed and its private seed has been zeroized");
+                    }
+                    return seed.clone();
+                } finally {
+                    Reference.reachabilityFence(this);
                 }
-                return seed.clone();
             }
         }
 
@@ -851,16 +910,24 @@ public final class CtqcJniBridge {
 
         public boolean isClosed() {
             synchronized (lock) {
-                return closed;
+                try {
+                    return closed;
+                } finally {
+                    Reference.reachabilityFence(this);
+                }
             }
         }
 
         @Override
         public void close() {
             synchronized (lock) {
-                if (!closed) {
-                    closed = true;
-                    cleanable.clean();
+                try {
+                    if (!closed) {
+                        closed = true;
+                        cleanable.clean();
+                    }
+                } finally {
+                    Reference.reachabilityFence(this);
                 }
             }
         }
@@ -913,8 +980,9 @@ public final class CtqcJniBridge {
         public boolean isClosed() {
             long stamp = lock.readLock();
             try {
-                return state.handle == 0L;
+                return state.get() == 0L;
             } finally {
+                Reference.reachabilityFence(this);
                 lock.unlockRead(stamp);
             }
         }
@@ -922,12 +990,13 @@ public final class CtqcJniBridge {
         <R> R withHandle(HandleFunction<R> fn) {
             long stamp = lock.readLock();
             try {
-                long h = state.handle;
+                long h = state.get();
                 if (h == 0L) {
                     throw new IllegalStateException("ExpandedKemKeyHandle has been closed");
                 }
                 return fn.apply(h);
             } finally {
+                Reference.reachabilityFence(this);
                 lock.unlockRead(stamp);
             }
         }
@@ -936,10 +1005,11 @@ public final class CtqcJniBridge {
         public void close() {
             long stamp = lock.writeLock();
             try {
-                if (state.handle != 0L) {
+                if (state.get() != 0L) {
                     cleanable.clean();
                 }
             } finally {
+                Reference.reachabilityFence(this);
                 lock.unlockWrite(stamp);
             }
         }
@@ -974,8 +1044,9 @@ public final class CtqcJniBridge {
         public boolean isClosed() {
             long stamp = lock.readLock();
             try {
-                return state.handle == 0L;
+                return state.get() == 0L;
             } finally {
+                Reference.reachabilityFence(this);
                 lock.unlockRead(stamp);
             }
         }
@@ -983,12 +1054,13 @@ public final class CtqcJniBridge {
         <R> R withHandle(HandleFunction<R> fn) {
             long stamp = lock.readLock();
             try {
-                long h = state.handle;
+                long h = state.get();
                 if (h == 0L) {
                     throw new IllegalStateException("PreparedSigKeyHandle has been closed");
                 }
                 return fn.apply(h);
             } finally {
+                Reference.reachabilityFence(this);
                 lock.unlockRead(stamp);
             }
         }
@@ -997,10 +1069,11 @@ public final class CtqcJniBridge {
         public void close() {
             long stamp = lock.writeLock();
             try {
-                if (state.handle != 0L) {
+                if (state.get() != 0L) {
                     cleanable.clean();
                 }
             } finally {
+                Reference.reachabilityFence(this);
                 lock.unlockWrite(stamp);
             }
         }
@@ -1023,28 +1096,40 @@ public final class CtqcJniBridge {
         public byte[] sealChunk(byte[] plaintext, boolean isFinal) {
             Objects.requireNonNull(plaintext, "plaintext");
             synchronized (lock) {
-                long h = state.handle;
-                if (h == 0L) {
-                    throw new StatusException(
-                            StatusException.ERR_STREAM_STATE_VIOLATION,
-                            "StreamSealerHandle has been closed",
-                            "ctai_stream_sealer_seal_chunk");
+                try {
+                    long h = state.get();
+                    if (h == 0L) {
+                        throw new StatusException(
+                                StatusException.ERR_STREAM_STATE_VIOLATION,
+                                "StreamSealerHandle has been closed",
+                                "ctai_stream_sealer_seal_chunk");
+                    }
+                    return nativeStreamSealerSealChunk(h, plaintext, isFinal);
+                } finally {
+                    Reference.reachabilityFence(this);
                 }
-                return nativeStreamSealerSealChunk(h, plaintext, isFinal);
             }
         }
 
         public boolean isClosed() {
             synchronized (lock) {
-                return state.handle == 0L;
+                try {
+                    return state.get() == 0L;
+                } finally {
+                    Reference.reachabilityFence(this);
+                }
             }
         }
 
         @Override
         public void close() {
             synchronized (lock) {
-                if (state.handle != 0L) {
-                    cleanable.clean();
+                try {
+                    if (state.get() != 0L) {
+                        cleanable.clean();
+                    }
+                } finally {
+                    Reference.reachabilityFence(this);
                 }
             }
         }
@@ -1068,41 +1153,57 @@ public final class CtqcJniBridge {
         public boolean pushChunk(byte[] chunk) {
             Objects.requireNonNull(chunk, "chunk");
             synchronized (lock) {
-                long h = state.handle;
-                if (h == 0L) {
-                    throw new StatusException(
-                            StatusException.ERR_STREAM_STATE_VIOLATION,
-                            "AtomicStreamOpenerHandle has been closed",
-                            "ctai_atomic_stream_push_chunk");
+                try {
+                    long h = state.get();
+                    if (h == 0L) {
+                        throw new StatusException(
+                                StatusException.ERR_STREAM_STATE_VIOLATION,
+                                "AtomicStreamOpenerHandle has been closed",
+                                "ctai_atomic_stream_push_chunk");
+                    }
+                    return nativeAtomicStreamPushChunk(h, chunk);
+                } finally {
+                    Reference.reachabilityFence(this);
                 }
-                return nativeAtomicStreamPushChunk(h, chunk);
             }
         }
 
         public byte[] finishAndCommit() {
             synchronized (lock) {
-                long h = state.handle;
-                if (h == 0L) {
-                    throw new StatusException(
-                            StatusException.ERR_STREAM_STATE_VIOLATION,
-                            "AtomicStreamOpenerHandle has been closed",
-                            "ctai_atomic_stream_finish_and_commit");
+                try {
+                    long h = state.get();
+                    if (h == 0L) {
+                        throw new StatusException(
+                                StatusException.ERR_STREAM_STATE_VIOLATION,
+                                "AtomicStreamOpenerHandle has been closed",
+                                "ctai_atomic_stream_finish_and_commit");
+                    }
+                    return nativeAtomicStreamFinishAndCommit(h);
+                } finally {
+                    Reference.reachabilityFence(this);
                 }
-                return nativeAtomicStreamFinishAndCommit(h);
             }
         }
 
         public boolean isClosed() {
             synchronized (lock) {
-                return state.handle == 0L;
+                try {
+                    return state.get() == 0L;
+                } finally {
+                    Reference.reachabilityFence(this);
+                }
             }
         }
 
         @Override
         public void close() {
             synchronized (lock) {
-                if (state.handle != 0L) {
-                    cleanable.clean();
+                try {
+                    if (state.get() != 0L) {
+                        cleanable.clean();
+                    }
+                } finally {
+                    Reference.reachabilityFence(this);
                 }
             }
         }
@@ -1114,19 +1215,22 @@ public final class CtqcJniBridge {
     }
 
     private static final class NativeFreeState implements Runnable {
-        private volatile long handle;
+        private final AtomicLong handle;
         private final NativeFreeAction freeAction;
 
         private NativeFreeState(long handle, NativeFreeAction freeAction) {
-            this.handle = handle;
+            this.handle = new AtomicLong(handle);
             this.freeAction = freeAction;
+        }
+
+        long get() {
+            return handle.get();
         }
 
         @Override
         public void run() {
-            long h = handle;
+            long h = handle.getAndSet(0L);
             if (h != 0L) {
-                handle = 0L;
                 freeAction.free(h);
             }
         }

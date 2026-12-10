@@ -45,7 +45,7 @@ use ctai_envelope::{
     seal_envelope, seal_envelope_prepared, seal_multi_recipient, seal_multi_recipient_prepared,
     sign_envelope, sign_envelope_prepared, sign_merkle_batch_prepared, verify_merkle_batch_header,
     verify_merkle_item_proof, verify_signed_envelope, verify_signed_envelope_fault_hardened,
-    verify_ste_receipt_for_recipient_digest,
+    verify_ste_receipt,
 };
 use ctai_primitives::drbg::{CtaiDrbg, CtaiFastDrbg, CtaiRng, EntropySource};
 use ctai_primitives::{
@@ -463,8 +463,67 @@ fn clear_opt_seed_64(ptr: *mut u8) {
     }
 }
 
+fn opt_out_range<T>(ptr: *mut T, count: usize) -> (usize, usize) {
+    if ptr.is_null() {
+        (0, 0)
+    } else {
+        (
+            ptr as usize,
+            count.saturating_mul(core::mem::size_of::<T>()),
+        )
+    }
+}
+
+fn check_distinct_out_ranges(ranges: &[(usize, usize)]) -> Result<(), i32> {
+    for (i, &(a_start, a_len)) in ranges.iter().enumerate() {
+        if a_start == 0 || a_len == 0 {
+            continue;
+        }
+        if a_start.checked_add(a_len).is_none() {
+            return Err(CTAI_ERR_INVALID_ARGUMENT);
+        }
+        if let Some(rest) = ranges.get(i.saturating_add(1)..) {
+            for &(b_start, b_len) in rest {
+                if b_start == 0 || b_len == 0 {
+                    continue;
+                }
+                if b_start.checked_add(b_len).is_none()
+                    || ranges_overlap(a_start, a_len, b_start, b_len)
+                {
+                    return Err(CTAI_ERR_INVALID_ARGUMENT);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn require_out_slots(out_ptr_slot: *mut usize, out_len_slot: *mut usize) -> Result<(), i32> {
     if out_ptr_slot.is_null() || out_len_slot.is_null() {
+        return Err(CTAI_ERR_NULL_POINTER);
+    }
+    check_distinct_out_ranges(&[
+        opt_out_range(out_ptr_slot, 1),
+        opt_out_range(out_len_slot, 1),
+    ])
+}
+
+fn prepare_out_slots(out_ptr_slot: *mut usize, out_len_slot: *mut usize) -> Result<(), i32> {
+    check_distinct_out_ranges(&[
+        opt_out_range(out_ptr_slot, 1),
+        opt_out_range(out_len_slot, 1),
+    ])?;
+    clear_out_slots(out_ptr_slot, out_len_slot);
+    require_out_slots(out_ptr_slot, out_len_slot)
+}
+
+fn prepare_opt_out_slots(out_ptr_slot: *mut usize, out_len_slot: *mut usize) -> Result<(), i32> {
+    check_distinct_out_ranges(&[
+        opt_out_range(out_ptr_slot, 1),
+        opt_out_range(out_len_slot, 1),
+    ])?;
+    clear_out_slots(out_ptr_slot, out_len_slot);
+    if out_ptr_slot.is_null() != out_len_slot.is_null() {
         return Err(CTAI_ERR_NULL_POINTER);
     }
     Ok(())
@@ -3336,6 +3395,11 @@ pub unsafe extern "C" fn ctai_wasm_kem_keygen(
     out_ek_len_slot: *mut usize,
 ) -> i32 {
     run_ffi(|| {
+        check_distinct_out_ranges(&[
+            opt_out_range(out_seed_ptr, SEED_BYTES),
+            opt_out_range(out_ek_ptr_slot, 1),
+            opt_out_range(out_ek_len_slot, 1),
+        ])?;
         clear_opt_seed_64(out_seed_ptr);
         clear_out_slots(out_ek_ptr_slot, out_ek_len_slot);
         if out_seed_ptr.is_null() {
@@ -3369,6 +3433,11 @@ pub unsafe extern "C" fn ctai_wasm_sig_keygen(
     out_vk_len_slot: *mut usize,
 ) -> i32 {
     run_ffi(|| {
+        check_distinct_out_ranges(&[
+            opt_out_range(out_seed_ptr, SEED_BYTES),
+            opt_out_range(out_vk_ptr_slot, 1),
+            opt_out_range(out_vk_len_slot, 1),
+        ])?;
         clear_opt_seed_64(out_seed_ptr);
         clear_out_slots(out_vk_ptr_slot, out_vk_len_slot);
         if out_seed_ptr.is_null() {
@@ -3410,8 +3479,7 @@ pub unsafe extern "C" fn ctai_wasm_seal(
     out_len_slot: *mut usize,
 ) -> i32 {
     run_ffi(|| {
-        clear_out_slots(out_ptr_slot, out_len_slot);
-        require_out_slots(out_ptr_slot, out_len_slot)?;
+        prepare_out_slots(out_ptr_slot, out_len_slot)?;
         let policy = build_policy(policy_preset, min_epoch, req_sig)?;
         if recip_ek_ptr.is_null() {
             return Err(CTAI_ERR_NULL_POINTER);
@@ -3459,8 +3527,7 @@ pub unsafe extern "C" fn ctai_wasm_open(
     out_len_slot: *mut usize,
 ) -> i32 {
     run_ffi(|| {
-        clear_out_slots(out_ptr_slot, out_len_slot);
-        require_out_slots(out_ptr_slot, out_len_slot)?;
+        prepare_out_slots(out_ptr_slot, out_len_slot)?;
         let policy = build_policy(policy_preset, min_epoch, req_sig)?;
         let recip_seed = read_seed_64(recip_seed_ptr)?;
         let exp_vk = read_opt_slice(exp_vk_ptr, exp_vk_len)?;
@@ -3507,8 +3574,7 @@ pub unsafe extern "C" fn ctai_wasm_multi_seal(
     out_len_slot: *mut usize,
 ) -> i32 {
     run_ffi(|| {
-        clear_out_slots(out_ptr_slot, out_len_slot);
-        require_out_slots(out_ptr_slot, out_len_slot)?;
+        prepare_out_slots(out_ptr_slot, out_len_slot)?;
         let policy = build_policy(policy_preset, min_epoch, req_sig)?;
         let recip_mode = parse_recipient_mode(mode)?;
         if recip_eks_packed_ptr.is_null() {
@@ -3558,8 +3624,7 @@ pub unsafe extern "C" fn ctai_wasm_multi_open(
     out_len_slot: *mut usize,
 ) -> i32 {
     run_ffi(|| {
-        clear_out_slots(out_ptr_slot, out_len_slot);
-        require_out_slots(out_ptr_slot, out_len_slot)?;
+        prepare_out_slots(out_ptr_slot, out_len_slot)?;
         let policy = build_policy(policy_preset, min_epoch, req_sig)?;
         let recip_seed = read_seed_64(recip_seed_ptr)?;
         let exp_vk = read_opt_slice(exp_vk_ptr, exp_vk_len)?;
@@ -3602,8 +3667,7 @@ pub unsafe extern "C" fn ctai_wasm_sign(
     out_len_slot: *mut usize,
 ) -> i32 {
     run_ffi(|| {
-        clear_out_slots(out_ptr_slot, out_len_slot);
-        require_out_slots(out_ptr_slot, out_len_slot)?;
+        prepare_out_slots(out_ptr_slot, out_len_slot)?;
         let policy = build_policy(policy_preset, min_epoch, 0)?;
         let sender_seed = read_seed_64(sender_seed_ptr)?;
         let msg = read_slice(msg_ptr, msg_len)?;
@@ -3647,10 +3711,7 @@ pub unsafe extern "C" fn ctai_wasm_verify(
     out_len_slot: *mut usize,
 ) -> i32 {
     run_ffi(|| {
-        clear_out_slots(out_ptr_slot, out_len_slot);
-        if out_ptr_slot.is_null() != out_len_slot.is_null() {
-            return Err(CTAI_ERR_NULL_POINTER);
-        }
+        prepare_opt_out_slots(out_ptr_slot, out_len_slot)?;
         let policy = build_policy(policy_preset, min_epoch, 0)?;
         if sender_vk_ptr.is_null() {
             return Err(CTAI_ERR_NULL_POINTER);
@@ -3740,8 +3801,7 @@ pub unsafe extern "C" fn ctai_wasm_stream_sealer_seal_chunk(
     out_len_slot: *mut usize,
 ) -> i32 {
     run_ffi(|| {
-        clear_out_slots(out_ptr_slot, out_len_slot);
-        require_out_slots(out_ptr_slot, out_len_slot)?;
+        prepare_out_slots(out_ptr_slot, out_len_slot)?;
         let pt = read_slice(pt_ptr, pt_len)?;
         let chunk = with_sealer_mut(handle, |sealer| {
             sealer.seal_chunk(pt, is_final != 0).map_err(error_to_code)
@@ -3859,8 +3919,7 @@ pub unsafe extern "C" fn ctai_wasm_stream_opener_open_chunk(
     out_len_slot: *mut usize,
 ) -> i32 {
     run_ffi(|| {
-        clear_out_slots(out_ptr_slot, out_len_slot);
-        require_out_slots(out_ptr_slot, out_len_slot)?;
+        prepare_out_slots(out_ptr_slot, out_len_slot)?;
         let chunk = read_slice(chunk_ptr, chunk_len)?;
         let pt = with_opener_mut(handle, |opener| {
             opener.open_chunk(chunk).map_err(error_to_code)
@@ -4029,8 +4088,7 @@ pub unsafe extern "C" fn ctai_wasm_open_expanded(
     out_len_slot: *mut usize,
 ) -> i32 {
     run_ffi(|| {
-        clear_out_slots(out_ptr_slot, out_len_slot);
-        require_out_slots(out_ptr_slot, out_len_slot)?;
+        prepare_out_slots(out_ptr_slot, out_len_slot)?;
         let policy = build_policy(policy_preset, min_epoch, req_sig)?;
         let key = get_kem_key(key_handle)?;
         let exp_vk = read_opt_slice(exp_vk_ptr, exp_vk_len)?;
@@ -4063,8 +4121,7 @@ pub unsafe extern "C" fn ctai_wasm_multi_open_expanded(
     out_len_slot: *mut usize,
 ) -> i32 {
     run_ffi(|| {
-        clear_out_slots(out_ptr_slot, out_len_slot);
-        require_out_slots(out_ptr_slot, out_len_slot)?;
+        prepare_out_slots(out_ptr_slot, out_len_slot)?;
         let policy = build_policy(policy_preset, min_epoch, req_sig)?;
         let key = get_kem_key(key_handle)?;
         let exp_vk = read_opt_slice(exp_vk_ptr, exp_vk_len)?;
@@ -4133,8 +4190,7 @@ pub unsafe extern "C" fn ctai_wasm_seal_prepared(
     out_len_slot: *mut usize,
 ) -> i32 {
     run_ffi(|| {
-        clear_out_slots(out_ptr_slot, out_len_slot);
-        require_out_slots(out_ptr_slot, out_len_slot)?;
+        prepare_out_slots(out_ptr_slot, out_len_slot)?;
         let policy = build_policy(policy_preset, min_epoch, req_sig)?;
         if recip_ek_ptr.is_null() {
             return Err(CTAI_ERR_NULL_POINTER);
@@ -4173,8 +4229,7 @@ pub unsafe extern "C" fn ctai_wasm_multi_seal_prepared(
     out_len_slot: *mut usize,
 ) -> i32 {
     run_ffi(|| {
-        clear_out_slots(out_ptr_slot, out_len_slot);
-        require_out_slots(out_ptr_slot, out_len_slot)?;
+        prepare_out_slots(out_ptr_slot, out_len_slot)?;
         let policy = build_policy(policy_preset, min_epoch, req_sig)?;
         let recip_mode = parse_recipient_mode(mode)?;
         if recip_eks_packed_ptr.is_null() {
@@ -4212,8 +4267,7 @@ pub unsafe extern "C" fn ctai_wasm_sign_prepared(
     out_len_slot: *mut usize,
 ) -> i32 {
     run_ffi(|| {
-        clear_out_slots(out_ptr_slot, out_len_slot);
-        require_out_slots(out_ptr_slot, out_len_slot)?;
+        prepare_out_slots(out_ptr_slot, out_len_slot)?;
         let policy = build_policy(policy_preset, min_epoch, req_sig)?;
         let msg = read_slice(msg_ptr, msg_len)?;
         let aad = read_slice(aad_ptr, aad_len)?;
@@ -4240,6 +4294,12 @@ pub unsafe extern "C" fn ctai_wasm_inspect_header(
     out_epoch_u32: *mut u32,
 ) -> i32 {
     run_ffi(|| {
+        check_distinct_out_ranges(&[
+            opt_out_range(out_suite_u16, 1),
+            opt_out_range(out_type_u8, 1),
+            opt_out_range(out_flags_u16, 1),
+            opt_out_range(out_epoch_u32, 1),
+        ])?;
         clear_opt_slot(out_suite_u16);
         clear_opt_slot(out_type_u8);
         clear_opt_slot(out_flags_u16);
@@ -4289,6 +4349,11 @@ pub unsafe extern "C" fn ctai_wasm_session_initiate(
     out_hello_len_ptr: *mut usize,
 ) -> i32 {
     run_ffi(|| {
+        check_distinct_out_ranges(&[
+            opt_out_range(out_pending_handle_ptr, 1),
+            opt_out_range(out_hello_ptr_ptr, 1),
+            opt_out_range(out_hello_len_ptr, 1),
+        ])?;
         clear_opt_slot(out_pending_handle_ptr);
         clear_out_slots(out_hello_ptr_ptr, out_hello_len_ptr);
         if out_pending_handle_ptr.is_null() {
@@ -4347,6 +4412,11 @@ pub unsafe extern "C" fn ctai_wasm_session_accept_expanded(
     out_hello_len_ptr: *mut usize,
 ) -> i32 {
     run_ffi(|| {
+        check_distinct_out_ranges(&[
+            opt_out_range(out_channel_handle_ptr, 1),
+            opt_out_range(out_hello_ptr_ptr, 1),
+            opt_out_range(out_hello_len_ptr, 1),
+        ])?;
         clear_opt_slot(out_channel_handle_ptr);
         clear_out_slots(out_hello_ptr_ptr, out_hello_len_ptr);
         if out_channel_handle_ptr.is_null() {
@@ -4538,6 +4608,11 @@ pub unsafe extern "C" fn ctai_wasm_session_initiate_pq_rekey(
     out_wire_len_ptr: *mut usize,
 ) -> i32 {
     run_ffi(|| {
+        check_distinct_out_ranges(&[
+            opt_out_range(out_pending_rekey_handle_ptr, 1),
+            opt_out_range(out_wire_ptr_ptr, 1),
+            opt_out_range(out_wire_len_ptr, 1),
+        ])?;
         clear_opt_slot(out_pending_rekey_handle_ptr);
         clear_out_slots(out_wire_ptr_ptr, out_wire_len_ptr);
         if out_pending_rekey_handle_ptr.is_null() {
@@ -4660,6 +4735,12 @@ pub unsafe extern "C" fn ctai_wasm_session_info(
     out_rx_gen_ptr: *mut u64,
 ) -> i32 {
     run_ffi(|| {
+        check_distinct_out_ranges(&[
+            opt_out_range(out_suite_ptr, 1),
+            opt_out_range(out_rekey_epoch_ptr, 1),
+            opt_out_range(out_tx_gen_ptr, 1),
+            opt_out_range(out_rx_gen_ptr, 1),
+        ])?;
         clear_opt_slot(out_suite_ptr);
         clear_opt_slot(out_rekey_epoch_ptr);
         clear_opt_slot(out_tx_gen_ptr);
@@ -4771,8 +4852,7 @@ pub unsafe extern "C" fn ctai_wasm_merkle_batch_header(
     out_len_ptr: *mut usize,
 ) -> i32 {
     run_ffi(|| {
-        clear_out_slots(out_ptr_ptr, out_len_ptr);
-        require_out_slots(out_ptr_ptr, out_len_ptr)?;
+        prepare_out_slots(out_ptr_ptr, out_len_ptr)?;
         let batch = get_merkle_batch(batch_handle)?;
         write_out_vec(batch.header_wire().to_vec(), out_ptr_ptr, out_len_ptr)
     })
@@ -4811,8 +4891,7 @@ pub unsafe extern "C" fn ctai_wasm_merkle_batch_extract_proof(
     out_len_ptr: *mut usize,
 ) -> i32 {
     run_ffi(|| {
-        clear_out_slots(out_ptr_ptr, out_len_ptr);
-        require_out_slots(out_ptr_ptr, out_len_ptr)?;
+        prepare_out_slots(out_ptr_ptr, out_len_ptr)?;
         let batch = get_merkle_batch(batch_handle)?;
         let proof_wire = batch.extract_proof_wire(leaf_index as usize)?;
         write_out_zeroizing(proof_wire, out_ptr_ptr, out_len_ptr)
@@ -5275,17 +5354,19 @@ fn open_authenticated_object_expanded_with_receipt_state(
 fn verify_ste_receipt_impl<S: EnvelopeSuite>(
     policy: &MinimumPolicy,
     sender_vk_bytes: &[u8],
+    expected_recipient_ek_bytes: &[u8],
     pt: &[u8],
     expected_ctx: &ExpectedContext,
     rcpt_wire: &[u8],
 ) -> Result<(), i32> {
     let sender_vk = parse_verifying_key::<S>(sender_vk_bytes).map_err(error_to_code)?;
+    let expected_recipient_ek =
+        parse_encapsulation_key::<S>(expected_recipient_ek_bytes).map_err(error_to_code)?;
     let receipt = SteNonRepudiationReceipt::<S>::from_bytes(rcpt_wire).map_err(error_to_code)?;
-    // Compatibility bridge until the WASM ABI adds an explicit `expected_recipient_pk` parameter.
-    verify_ste_receipt_for_recipient_digest(
+    verify_ste_receipt(
         &receipt,
         &sender_vk,
-        receipt.recipient_pk_digest(),
+        &expected_recipient_ek,
         pt,
         expected_ctx,
         policy,
@@ -5577,8 +5658,7 @@ pub unsafe extern "C" fn ctai_wasm_context_encode_canonical(
     out_len_ptr: *mut usize,
 ) -> i32 {
     run_ffi(|| {
-        clear_out_slots(out_ptr_ptr, out_len_ptr);
-        require_out_slots(out_ptr_ptr, out_len_ptr)?;
+        prepare_out_slots(out_ptr_ptr, out_len_ptr)?;
         if entries_blob_ptr.is_null() {
             return Err(CTAI_ERR_NULL_POINTER);
         }
@@ -5613,8 +5693,7 @@ pub unsafe extern "C" fn ctai_wasm_seal_authenticated_object_prepared(
     out_len_ptr: *mut usize,
 ) -> i32 {
     run_ffi(|| {
-        clear_out_slots(out_ptr_ptr, out_len_ptr);
-        require_out_slots(out_ptr_ptr, out_len_ptr)?;
+        prepare_out_slots(out_ptr_ptr, out_len_ptr)?;
         let policy = build_policy(policy_preset, min_epoch, 1)?;
         if recip_ek_ptr.is_null() || ctx_aad_ptr.is_null() {
             return Err(CTAI_ERR_NULL_POINTER);
@@ -5662,8 +5741,7 @@ pub unsafe extern "C" fn ctai_wasm_open_authenticated_object_expanded(
     out_len_ptr: *mut usize,
 ) -> i32 {
     run_ffi(|| {
-        clear_out_slots(out_ptr_ptr, out_len_ptr);
-        require_out_slots(out_ptr_ptr, out_len_ptr)?;
+        prepare_out_slots(out_ptr_ptr, out_len_ptr)?;
         let policy = build_policy(policy_preset, min_epoch, 1)?;
         let key = get_kem_key(recip_dk_handle)?;
         if expected_sender_vk_ptr.is_null() || ctx_aad_ptr.is_null() {
@@ -5712,6 +5790,12 @@ pub unsafe extern "C" fn ctai_wasm_open_authenticated_object_expanded_with_recei
     out_rcpt_len_ptr: *mut usize,
 ) -> i32 {
     run_ffi(|| {
+        check_distinct_out_ranges(&[
+            opt_out_range(out_pt_ptr_ptr, 1),
+            opt_out_range(out_pt_len_ptr, 1),
+            opt_out_range(out_rcpt_ptr_ptr, 1),
+            opt_out_range(out_rcpt_len_ptr, 1),
+        ])?;
         clear_out_slots(out_pt_ptr_ptr, out_pt_len_ptr);
         clear_out_slots(out_rcpt_ptr_ptr, out_rcpt_len_ptr);
         check_distinct_out_slots(&[
@@ -5748,8 +5832,9 @@ pub unsafe extern "C" fn ctai_wasm_open_authenticated_object_expanded_with_recei
     })
 }
 
-/// Verifies a serialized `SteNonRepudiationReceipt` over `(plaintext, ctx_aad)` using ONLY the
-/// sender's public verifying key (`sender_vk`), requiring zero recipient private key material.
+/// Verifies a serialized `SteNonRepudiationReceipt` over `(plaintext, ctx_aad)` bound to BOTH the
+/// sender's public verifying key (`sender_vk`) and the expected recipient's public encapsulation
+/// key (`expected_recipient_ek`), requiring zero recipient private key material.
 ///
 /// # Safety
 /// Non-null input pointers must be readable for their declared byte lengths.
@@ -5761,6 +5846,8 @@ pub unsafe extern "C" fn ctai_wasm_verify_ste_receipt(
     min_epoch: u32,
     sender_vk_ptr: *const u8,
     sender_vk_len: usize,
+    expected_recipient_ek_ptr: *const u8,
+    expected_recipient_ek_len: usize,
     pt_ptr: *const u8,
     pt_len: usize,
     ctx_aad_ptr: *const u8,
@@ -5770,10 +5857,16 @@ pub unsafe extern "C" fn ctai_wasm_verify_ste_receipt(
 ) -> i32 {
     run_ffi(|| {
         let policy = build_policy(policy_preset, min_epoch, 0)?;
-        if sender_vk_ptr.is_null() || ctx_aad_ptr.is_null() || rcpt_ptr.is_null() {
+        if sender_vk_ptr.is_null()
+            || expected_recipient_ek_ptr.is_null()
+            || ctx_aad_ptr.is_null()
+            || rcpt_ptr.is_null()
+        {
             return Err(CTAI_ERR_NULL_POINTER);
         }
         let sender_vk = read_slice(sender_vk_ptr, sender_vk_len)?;
+        let expected_recipient_ek =
+            read_slice(expected_recipient_ek_ptr, expected_recipient_ek_len)?;
         let pt = read_slice(pt_ptr, pt_len)?;
         let ctx_aad = read_slice(ctx_aad_ptr, ctx_aad_len)?;
         let rcpt_wire = read_slice(rcpt_ptr, rcpt_len)?;
@@ -5783,6 +5876,7 @@ pub unsafe extern "C" fn ctai_wasm_verify_ste_receipt(
             verify_ste_receipt_impl,
             &policy,
             sender_vk,
+            expected_recipient_ek,
             pt,
             &expected_ctx,
             rcpt_wire
@@ -5886,8 +5980,7 @@ pub unsafe extern "C" fn ctai_wasm_atomic_stream_finish_and_commit(
     out_len_ptr: *mut usize,
 ) -> i32 {
     run_ffi(|| {
-        clear_out_slots(out_ptr_ptr, out_len_ptr);
-        require_out_slots(out_ptr_ptr, out_len_ptr)?;
+        prepare_out_slots(out_ptr_ptr, out_len_ptr)?;
         let pt = with_atomic_opener_mut(handle, |opener| {
             opener.finish_and_commit().map_err(error_to_code)
         })??;
@@ -5933,10 +6026,7 @@ pub unsafe extern "C" fn ctai_wasm_verify_fault_hardened(
     out_len_ptr: *mut usize,
 ) -> i32 {
     run_ffi(|| {
-        clear_out_slots(out_ptr_ptr, out_len_ptr);
-        if out_ptr_ptr.is_null() != out_len_ptr.is_null() {
-            return Err(CTAI_ERR_NULL_POINTER);
-        }
+        prepare_opt_out_slots(out_ptr_ptr, out_len_ptr)?;
         let policy = build_policy(policy_preset, min_epoch, 0)?;
         if sender_vk_ptr.is_null() {
             return Err(CTAI_ERR_NULL_POINTER);
@@ -11185,6 +11275,25 @@ mod tests {
             // SAFETY: Buffer allocated by `ctai_wasm_kem_keygen`.
             let recip_ek = unsafe { take_buf(ek_ptr, ek_len) };
 
+            let mut other_recip_seed = [0u8; SEED_BYTES];
+            let mut other_ek_ptr = 0usize;
+            let mut other_ek_len = 0usize;
+            // SAFETY: Valid seed buffer and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_kem_keygen(
+                        suite_id,
+                        2,
+                        other_recip_seed.as_mut_ptr(),
+                        &mut other_ek_ptr,
+                        &mut other_ek_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_kem_keygen`.
+            let other_recip_ek = unsafe { take_buf(other_ek_ptr, other_ek_len) };
+
             let mut sender_seed = [0u8; SEED_BYTES];
             let mut vk_ptr = 0usize;
             let mut vk_len = 0usize;
@@ -11441,7 +11550,7 @@ mod tests {
             assert_eq!(opened_pt.as_slice(), pt.as_slice());
             assert!(!rcpt.is_empty());
 
-            // Third-party verify succeeds with ONLY public sender_vk
+            // Third-party verify succeeds with ONLY public sender_vk and expected recipient_ek
             // SAFETY: Valid slices.
             assert_eq!(
                 unsafe {
@@ -11451,6 +11560,8 @@ mod tests {
                         2,
                         sender_vk.as_ptr(),
                         sender_vk.len(),
+                        recip_ek.as_ptr(),
+                        recip_ek.len(),
                         pt.as_ptr(),
                         pt.len(),
                         ctx_alpha.as_ptr(),
@@ -11462,7 +11573,50 @@ mod tests {
                 CTAI_OK
             );
 
-            // Receipt verification rejects wrong sender VK, tenant swap, tampered plaintext, tampered receipt
+            // Receipt verification rejects wrong recipient EK, null recipient EK, wrong sender VK,
+            // tenant swap, tampered plaintext, and tampered receipt
+            // SAFETY: Valid slices.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_verify_ste_receipt(
+                        suite_id,
+                        policy_preset,
+                        2,
+                        sender_vk.as_ptr(),
+                        sender_vk.len(),
+                        other_recip_ek.as_ptr(),
+                        other_recip_ek.len(),
+                        pt.as_ptr(),
+                        pt.len(),
+                        ctx_alpha.as_ptr(),
+                        ctx_alpha.len(),
+                        rcpt.as_ptr(),
+                        rcpt.len(),
+                    )
+                },
+                CTAI_ERR_AUTHENTICATION_FAILED
+            );
+            // SAFETY: Valid slices with intentionally null expected_recipient_ek_ptr.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_verify_ste_receipt(
+                        suite_id,
+                        policy_preset,
+                        2,
+                        sender_vk.as_ptr(),
+                        sender_vk.len(),
+                        core::ptr::null(),
+                        0,
+                        pt.as_ptr(),
+                        pt.len(),
+                        ctx_alpha.as_ptr(),
+                        ctx_alpha.len(),
+                        rcpt.as_ptr(),
+                        rcpt.len(),
+                    )
+                },
+                CTAI_ERR_NULL_POINTER
+            );
             // SAFETY: Valid slices.
             assert_eq!(
                 unsafe {
@@ -11472,6 +11626,8 @@ mod tests {
                         2,
                         other_vk.as_ptr(),
                         other_vk.len(),
+                        recip_ek.as_ptr(),
+                        recip_ek.len(),
                         pt.as_ptr(),
                         pt.len(),
                         ctx_alpha.as_ptr(),
@@ -11491,6 +11647,8 @@ mod tests {
                         2,
                         sender_vk.as_ptr(),
                         sender_vk.len(),
+                        recip_ek.as_ptr(),
+                        recip_ek.len(),
                         pt.as_ptr(),
                         pt.len(),
                         ctx_beta.as_ptr(),
@@ -11514,6 +11672,8 @@ mod tests {
                         2,
                         sender_vk.as_ptr(),
                         sender_vk.len(),
+                        recip_ek.as_ptr(),
+                        recip_ek.len(),
                         pt.as_ptr(),
                         pt.len(),
                         ctx_alpha.as_ptr(),
@@ -12115,5 +12275,194 @@ mod tests {
         assert!(v1_thread.join().is_ok());
 
         ctai_wasm_sig_key_free(sk_h);
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn overlapping_output_slots_rejected_without_clobbering() {
+        let slot_sz = core::mem::size_of::<usize>();
+
+        // 1. Partially overlapping (1-byte offset) out_ptr_slot / out_len_slot in ctai_wasm_seal
+        let mut raw = [0xA5u8; 32];
+        let base = raw.as_mut_ptr();
+        // SAFETY: Both pointers stay well within the 32-byte `raw` buffer; overlap must be caught before any write.
+        let rc = unsafe {
+            ctai_wasm_seal(
+                0x0201,
+                7,
+                1,
+                0,
+                b"ek".as_ptr(),
+                2,
+                core::ptr::null(),
+                1,
+                b"pt".as_ptr(),
+                2,
+                core::ptr::null(),
+                0,
+                base.cast::<usize>(),
+                base.add(1).cast::<usize>(),
+            )
+        };
+        assert_eq!(rc, CTAI_ERR_INVALID_ARGUMENT);
+        assert_eq!(raw, [0xA5u8; 32]);
+
+        // 2. Partially overlapping out slots in ctai_wasm_open_authenticated_object_expanded_with_receipt
+        let mut four = [0x5Au8; 64];
+        let fbase = four.as_mut_ptr();
+        // SAFETY: All 4 pointers lie inside `four`; slots 2 and 3 overlap by `slot_sz - 1` bytes.
+        let rc = unsafe {
+            ctai_wasm_open_authenticated_object_expanded_with_receipt(
+                0x0201,
+                7,
+                1,
+                0,
+                b"vk".as_ptr(),
+                2,
+                b"env".as_ptr(),
+                3,
+                b"aad".as_ptr(),
+                3,
+                fbase.cast::<usize>(),
+                fbase.add(slot_sz).cast::<usize>(),
+                fbase.add(2 * slot_sz).cast::<usize>(),
+                fbase.add(2 * slot_sz + 1).cast::<usize>(),
+            )
+        };
+        assert_eq!(rc, CTAI_ERR_INVALID_ARGUMENT);
+        assert_eq!(four, [0x5Au8; 64]);
+
+        // 3. Identically aliased out slots in ctai_wasm_context_encode_canonical
+        let mut ctx_raw = [0x3Cu8; 32];
+        let cbase = ctx_raw.as_mut_ptr();
+        let blob = pack_ctx_entries(&[(b"k", b"v")]);
+        // SAFETY: Both pointers alias the start of `ctx_raw`; overlap must fail before clearing.
+        let rc = unsafe {
+            ctai_wasm_context_encode_canonical(
+                CTAI_CTX_SCHEMA_CUSTOM,
+                1,
+                blob.as_ptr(),
+                blob.len(),
+                cbase.cast::<usize>(),
+                cbase.cast::<usize>(),
+            )
+        };
+        assert_eq!(rc, CTAI_ERR_INVALID_ARGUMENT);
+        assert_eq!(ctx_raw, [0x3Cu8; 32]);
+
+        // 4. Overlapping seed & ek output slot in ctai_wasm_kem_keygen
+        let mut kg_raw = [0x7Eu8; 96];
+        let kbase = kg_raw.as_mut_ptr();
+        // SAFETY: `out_ek_ptr_slot` starts at byte 60, overlapping the 64-byte seed buffer.
+        let rc = unsafe {
+            ctai_wasm_kem_keygen(
+                0x0201,
+                1,
+                kbase,
+                kbase.add(60).cast::<usize>(),
+                kbase.add(64 + slot_sz).cast::<usize>(),
+            )
+        };
+        assert_eq!(rc, CTAI_ERR_INVALID_ARGUMENT);
+        assert_eq!(kg_raw, [0x7Eu8; 96]);
+
+        // 5. Overlapping output slots in ctai_wasm_verify & ctai_wasm_verify_fault_hardened
+        let mut ver_raw = [0x91u8; 32];
+        let vbase = ver_raw.as_mut_ptr();
+        // SAFETY: Both pointers lie inside `ver_raw` and overlap by `slot_sz - 2` bytes.
+        let rc = unsafe {
+            ctai_wasm_verify(
+                0x0201,
+                7,
+                1,
+                b"vk".as_ptr(),
+                2,
+                b"env".as_ptr(),
+                3,
+                core::ptr::null(),
+                0,
+                0,
+                core::ptr::null(),
+                0,
+                vbase.cast::<usize>(),
+                vbase.add(2).cast::<usize>(),
+            )
+        };
+        assert_eq!(rc, CTAI_ERR_INVALID_ARGUMENT);
+        assert_eq!(ver_raw, [0x91u8; 32]);
+
+        // SAFETY: Both pointers lie inside `ver_raw` and overlap by `slot_sz - 1` bytes.
+        let rc = unsafe {
+            ctai_wasm_verify_fault_hardened(
+                0x0201,
+                7,
+                1,
+                b"vk".as_ptr(),
+                2,
+                b"env".as_ptr(),
+                3,
+                core::ptr::null(),
+                0,
+                core::ptr::null(),
+                0,
+                vbase.cast::<usize>(),
+                vbase.add(1).cast::<usize>(),
+            )
+        };
+        assert_eq!(rc, CTAI_ERR_INVALID_ARGUMENT);
+        assert_eq!(ver_raw, [0x91u8; 32]);
+
+        // 6. Overlapping outputs in ctai_wasm_inspect_header, ctai_wasm_session_initiate, ctai_wasm_session_info
+        let mut hdr_raw = [0x44u8; 16];
+        let hbase = hdr_raw.as_mut_ptr();
+        // SAFETY: `out_type_u8` at byte 1 overlaps `out_suite_u16` at bytes 0..2.
+        let rc = unsafe {
+            ctai_wasm_inspect_header(
+                b"env".as_ptr(),
+                3,
+                hbase.cast::<u16>(),
+                hbase.add(1),
+                hbase.add(4).cast::<u16>(),
+                hbase.add(8).cast::<u32>(),
+            )
+        };
+        assert_eq!(rc, CTAI_ERR_INVALID_ARGUMENT);
+        assert_eq!(hdr_raw, [0x44u8; 16]);
+
+        let mut sess_raw = [0x66u8; 32];
+        let sbase = sess_raw.as_mut_ptr();
+        // SAFETY: `out_hello_ptr_ptr` at byte 2 overlaps `out_pending_handle_ptr` (u32 at 0..4).
+        let rc = unsafe {
+            ctai_wasm_session_initiate(
+                0x0201,
+                2,
+                1,
+                0,
+                b"ek".as_ptr(),
+                2,
+                core::ptr::null(),
+                0,
+                sbase.cast::<u32>(),
+                sbase.add(2).cast::<usize>(),
+                sbase.add(16).cast::<usize>(),
+            )
+        };
+        assert_eq!(rc, CTAI_ERR_INVALID_ARGUMENT);
+        assert_eq!(sess_raw, [0x66u8; 32]);
+
+        let mut info_raw = [0x88u8; 32];
+        let ibase = info_raw.as_mut_ptr();
+        // SAFETY: `out_rx_gen_ptr` at byte 12 overlaps `out_tx_gen_ptr` (u64 at 8..16).
+        let rc = unsafe {
+            ctai_wasm_session_info(
+                0,
+                ibase.cast::<u32>(),
+                ibase.add(4).cast::<u32>(),
+                ibase.add(8).cast::<u64>(),
+                ibase.add(12).cast::<u64>(),
+            )
+        };
+        assert_eq!(rc, CTAI_ERR_INVALID_ARGUMENT);
+        assert_eq!(info_raw, [0x88u8; 32]);
     }
 }

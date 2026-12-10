@@ -565,8 +565,10 @@ impl AtomicStreamOpenerState {
         let aad = expected_ctx.to_canonical_aad().map_err(status_from_error)?;
         let cap = if max_output_bytes == 0 {
             CTAI_DEFAULT_ATOMIC_STREAM_MAX_BYTES
+        } else if max_output_bytes > MAX_ATOMIC_STREAM_OUTPUT_BYTES {
+            return Err(CTAI_ERR_INVALID_ARGUMENT);
         } else {
-            max_output_bytes.min(MAX_ATOMIC_STREAM_OUTPUT_BYTES)
+            max_output_bytes
         };
         let variant = match &key.variant {
             ExpandedKemVariant::Hqc(dk) => AtomicOpenerVariant::Hqc(

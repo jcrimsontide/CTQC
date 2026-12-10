@@ -10,7 +10,7 @@
     <packaging>jar</packaging>
 
     <name>CTQC Java Multi-Release SDK</name>
-    <description>JEP 238 Multi-Release JAR for CTQC (CTAI-PQ-ENV v1): Java 22-25 Foreign Function &amp; Memory (Panama FFM) primary fast path with surgical critical downcalls, plus Java 17/21 LTS JNI bridge compatibility layer.</description>
+    <description>JEP 238 Multi-Release JAR for CTQC (CTAI-PQ-ENV v1): Java 22-25 Foreign Function &amp; Memory (Panama FFM) overlay with safepoint-safe cryptographic downcalls, plus Java 17/21 LTS JNI bridge base layer.</description>
     <url>https://github.com/jcrimsontide/CTQC</url>
 
     <organization>
@@ -47,11 +47,54 @@
     <dependencies/>
 
     <build>
-        <!-- Primary Java 22-25 Panama FFM sources remain under src/ for 100% compatibility
-             with direct javac &#45;&#45;release 22 invocations; the JEP 238 MR-JAR build compiles
-             src-java17/ as the Java 17 base layer and src/ into META-INF/versions/22/. -->
+        <!-- Primary Java 22-25 Panama FFM sources remain under src/ for direct javac -release 22
+             compatibility. The JEP 238 MR-JAR layout compiles the 17 shared Java 17-compatible
+             classes from src/ together with src-java17/ into the base JAR root (major 61), and
+             compiles ONLY the 13 Java 22 Panama FFM overlay files into META-INF/versions/22/
+             (major 66), validated via `jar -validate`. -->
         <sourceDirectory>src</sourceDirectory>
         <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-resources-plugin</artifactId>
+                <version>3.3.1</version>
+                <executions>
+                    <execution>
+                        <id>stage-java17-base-sources</id>
+                        <phase>generate-sources</phase>
+                        <goals>
+                            <goal>copy-resources</goal>
+                        </goals>
+                        <configuration>
+                            <outputDirectory>${project.build.directory}/generated-sources/java17</outputDirectory>
+                            <resources>
+                                <resource>
+                                    <directory>${project.basedir}/src</directory>
+                                    <excludes>
+                                        <exclude>ai/crimsontide/ctai/NativeBindings.java</exclude>
+                                        <exclude>ai/crimsontide/ctai/CtqcRuntimeInfo.java</exclude>
+                                        <exclude>ai/crimsontide/ctai/Ctqc.java</exclude>
+                                        <exclude>ai/crimsontide/ctai/ExpandedKemKey.java</exclude>
+                                        <exclude>ai/crimsontide/ctai/PreparedSigKey.java</exclude>
+                                        <exclude>ai/crimsontide/ctai/StreamSealer.java</exclude>
+                                        <exclude>ai/crimsontide/ctai/AtomicStreamOpener.java</exclude>
+                                        <exclude>ai/crimsontide/ctai/StreamOpener.java</exclude>
+                                        <exclude>ai/crimsontide/ctai/MerkleBatch.java</exclude>
+                                        <exclude>ai/crimsontide/ctai/VerifiedMerkleRoot.java</exclude>
+                                        <exclude>ai/crimsontide/ctai/SessionChannel.java</exclude>
+                                        <exclude>ai/crimsontide/ctai/SessionPending.java</exclude>
+                                        <exclude>ai/crimsontide/ctai/SessionPendingRekey.java</exclude>
+                                    </excludes>
+                                </resource>
+                                <resource>
+                                    <directory>${project.basedir}/src-java17</directory>
+                                </resource>
+                            </resources>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-compiler-plugin</artifactId>
@@ -73,7 +116,7 @@
                         <configuration>
                             <release>${ctqc.base.java.release}</release>
                             <compileSourceRoots>
-                                <compileSourceRoot>${project.basedir}/src-java17</compileSourceRoot>
+                                <compileSourceRoot>${project.build.directory}/generated-sources/java17</compileSourceRoot>
                             </compileSourceRoots>
                         </configuration>
                     </execution>
@@ -89,6 +132,21 @@
                             <compileSourceRoots>
                                 <compileSourceRoot>${project.basedir}/src</compileSourceRoot>
                             </compileSourceRoots>
+                            <includes>
+                                <include>ai/crimsontide/ctai/NativeBindings.java</include>
+                                <include>ai/crimsontide/ctai/CtqcRuntimeInfo.java</include>
+                                <include>ai/crimsontide/ctai/Ctqc.java</include>
+                                <include>ai/crimsontide/ctai/ExpandedKemKey.java</include>
+                                <include>ai/crimsontide/ctai/PreparedSigKey.java</include>
+                                <include>ai/crimsontide/ctai/StreamSealer.java</include>
+                                <include>ai/crimsontide/ctai/AtomicStreamOpener.java</include>
+                                <include>ai/crimsontide/ctai/StreamOpener.java</include>
+                                <include>ai/crimsontide/ctai/MerkleBatch.java</include>
+                                <include>ai/crimsontide/ctai/VerifiedMerkleRoot.java</include>
+                                <include>ai/crimsontide/ctai/SessionChannel.java</include>
+                                <include>ai/crimsontide/ctai/SessionPending.java</include>
+                                <include>ai/crimsontide/ctai/SessionPendingRekey.java</include>
+                            </includes>
                         </configuration>
                     </execution>
                 </executions>
@@ -108,7 +166,7 @@
                 </configuration>
             </plugin>
 
-            <!-- Java 22-25 restricts FFM native access by default; pass &#45;&#45;enable-native-access=ALL-UNNAMED.
+            <!-- Java 22-25 restricts FFM native access by default; pass -enable-native-access=ALL-UNNAMED.
                  To override native library path cross-platform, pass -Dctai.ffi.lib=/path/to/lib or set CTAI_FFI_LIB,
                  or bundle under META-INF/native/<os>-<arch>/<libname>. -->
             <plugin>
@@ -132,6 +190,23 @@
                         <classpath/>
                     </arguments>
                 </configuration>
+                <executions>
+                    <execution>
+                        <id>validate-mrjar-jep238</id>
+                        <phase>verify</phase>
+                        <goals>
+                            <goal>exec</goal>
+                        </goals>
+                        <configuration>
+                            <executable>jar</executable>
+                            <arguments>
+                                <argument>--validate</argument>
+                                <argument>--file</argument>
+                                <argument>${project.build.directory}/${project.build.finalName}.jar</argument>
+                            </arguments>
+                        </configuration>
+                    </execution>
+                </executions>
             </plugin>
         </plugins>
     </build>
