@@ -162,6 +162,9 @@ impl ExpectedContext {
     /// Because entries are stored in a `BTreeMap`, encoding is strictly deterministic and
     /// independent of builder insertion order.
     pub fn to_canonical_aad(&self) -> Result<Vec<u8>, CtaiError> {
+        if self.schema_version == 0 || self.entries.is_empty() {
+            return Err(CtaiError::PolicyViolation);
+        }
         let entry_count =
             u16::try_from(self.entries.len()).map_err(|_| CtaiError::PolicyViolation)?;
 
@@ -245,14 +248,26 @@ impl ExpectedContext {
             return Err(CtaiError::MalformedHeader);
         }
 
-        let expires_at_unix_s = entries.get("expires_at_unix").and_then(|v| {
-            let arr: [u8; 8] = v.as_slice().try_into().ok()?;
-            Some(i64::from_be_bytes(arr))
-        });
-        let not_before_unix_s = entries.get("not_before_unix").and_then(|v| {
-            let arr: [u8; 8] = v.as_slice().try_into().ok()?;
-            Some(i64::from_be_bytes(arr))
-        });
+        let expires_at_unix_s = match entries.get("expires_at_unix") {
+            Some(v) => {
+                let arr: [u8; 8] = v
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| CtaiError::PolicyViolation)?;
+                Some(i64::from_be_bytes(arr))
+            }
+            None => None,
+        };
+        let not_before_unix_s = match entries.get("not_before_unix") {
+            Some(v) => {
+                let arr: [u8; 8] = v
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| CtaiError::PolicyViolation)?;
+                Some(i64::from_be_bytes(arr))
+            }
+            None => None,
+        };
         if let (Some(nb), Some(exp)) = (not_before_unix_s, expires_at_unix_s)
             && nb > exp
         {
@@ -335,21 +350,28 @@ impl ExpectedContextBuilder<'_> {
     /// Validates all required schema keys, non-empty key/value invariants, and time bounds,
     /// returning a canonical [`ExpectedContext`].
     pub fn build(mut self) -> Result<ExpectedContext, CtaiError> {
-        if let Some(exp) = self.expires_at_unix_s {
-            self.entries
-                .entry(String::from("expires_at_unix"))
-                .or_insert_with(|| exp.to_be_bytes().to_vec());
-        }
-        if let Some(nb) = self.not_before_unix_s {
-            self.entries
-                .entry(String::from("not_before_unix"))
-                .or_insert_with(|| nb.to_be_bytes().to_vec());
-        }
-
-        if self.schema.require_expiry_bounds && self.expires_at_unix_s.is_none() {
+        if self.schema.schema_version == 0 {
             return Err(CtaiError::PolicyViolation);
         }
-        if let (Some(nb), Some(exp)) = (self.not_before_unix_s, self.expires_at_unix_s)
+
+        let resolved_expires = resolve_canonical_timestamp(
+            &mut self.entries,
+            "expires_at_unix",
+            self.expires_at_unix_s,
+        )?;
+        let resolved_not_before = resolve_canonical_timestamp(
+            &mut self.entries,
+            "not_before_unix",
+            self.not_before_unix_s,
+        )?;
+
+        if self.entries.is_empty() {
+            return Err(CtaiError::PolicyViolation);
+        }
+        if self.schema.require_expiry_bounds && resolved_expires.is_none() {
+            return Err(CtaiError::PolicyViolation);
+        }
+        if let (Some(nb), Some(exp)) = (resolved_not_before, resolved_expires)
             && nb > exp
         {
             return Err(CtaiError::PolicyViolation);
@@ -378,10 +400,35 @@ impl ExpectedContextBuilder<'_> {
         Ok(ExpectedContext {
             schema_version: self.schema.schema_version,
             entries: self.entries,
-            expires_at_unix_s: self.expires_at_unix_s,
-            not_before_unix_s: self.not_before_unix_s,
+            expires_at_unix_s: resolved_expires,
+            not_before_unix_s: resolved_not_before,
         })
     }
+}
+
+fn resolve_canonical_timestamp(
+    entries: &mut BTreeMap<String, Vec<u8>>,
+    key: &str,
+    typed: Option<i64>,
+) -> Result<Option<i64>, CtaiError> {
+    if let Some(raw) = entries.get(key) {
+        let arr: [u8; 8] = raw
+            .as_slice()
+            .try_into()
+            .map_err(|_| CtaiError::PolicyViolation)?;
+        let parsed = i64::from_be_bytes(arr);
+        if let Some(t) = typed
+            && t != parsed
+        {
+            return Err(CtaiError::PolicyViolation);
+        }
+        return Ok(Some(parsed));
+    }
+    if let Some(t) = typed {
+        entries.insert(String::from(key), t.to_be_bytes().to_vec());
+        return Ok(Some(t));
+    }
+    Ok(None)
 }
 
 /// Typed wrapper around an **unauthenticated** `CTAI-PQ-ENV v1` common header.
@@ -487,4 +534,103 @@ pub fn inspect_header_untrusted(wire: &[u8]) -> Result<UntrustedHeaderHint, Ctai
             header_len,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_raw_aad(schema_version: u16, kvs: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(CTAI_CTX_V1_MAGIC);
+        out.extend_from_slice(&schema_version.to_be_bytes());
+        out.extend_from_slice(&(kvs.len() as u16).to_be_bytes());
+        for &(k, v) in kvs {
+            out.extend_from_slice(&(k.len() as u16).to_be_bytes());
+            out.extend_from_slice(k.as_bytes());
+            out.extend_from_slice(&(v.len() as u32).to_be_bytes());
+            out.extend_from_slice(v);
+        }
+        out
+    }
+
+    #[test]
+    fn builder_rejects_schema_version_zero_and_empty_entries() {
+        let ver0 = RequiredContextSchema::new(0, &[], false);
+        assert_eq!(
+            ExpectedContext::builder(&ver0).set("k", b"v").build(),
+            Err(CtaiError::PolicyViolation)
+        );
+
+        let custom = RequiredContextSchema::new(1, &[], false);
+        assert_eq!(
+            ExpectedContext::builder(&custom).build(),
+            Err(CtaiError::PolicyViolation)
+        );
+    }
+
+    #[test]
+    fn builder_validates_timestamp_entry_length_and_setter_consistency() -> Result<(), CtaiError> {
+        let custom = RequiredContextSchema::new(1, &[], false);
+        // Non-8-byte expires_at_unix rejected
+        assert_eq!(
+            ExpectedContext::builder(&custom)
+                .set("expires_at_unix", b"1700003600")
+                .build(),
+            Err(CtaiError::PolicyViolation)
+        );
+        // Non-8-byte not_before_unix rejected
+        assert_eq!(
+            ExpectedContext::builder(&custom)
+                .set("not_before_unix", b"short")
+                .build(),
+            Err(CtaiError::PolicyViolation)
+        );
+        // Conflicting raw entry vs typed setter rejected
+        assert_eq!(
+            ExpectedContext::builder(&custom)
+                .set("expires_at_unix", 1_700_000_100i64.to_be_bytes())
+                .expires_at_unix_s(1_700_000_200)
+                .build(),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            ExpectedContext::builder(&custom)
+                .set("not_before_unix", 1_700_000_100i64.to_be_bytes())
+                .not_before_unix_s(1_700_000_200)
+                .build(),
+            Err(CtaiError::PolicyViolation)
+        );
+        // Raw 8-byte entry alone derives typed accessors and enforces not_before <= expires
+        let ok_ctx = ExpectedContext::builder(&custom)
+            .set("not_before_unix", 1_000i64.to_be_bytes())
+            .set("expires_at_unix", 2_000i64.to_be_bytes())
+            .build()?;
+        assert_eq!(ok_ctx.not_before_unix_s(), Some(1_000));
+        assert_eq!(ok_ctx.expires_at_unix_s(), Some(2_000));
+
+        assert_eq!(
+            ExpectedContext::builder(&custom)
+                .set("not_before_unix", 3_000i64.to_be_bytes())
+                .set("expires_at_unix", 2_000i64.to_be_bytes())
+                .build(),
+            Err(CtaiError::PolicyViolation)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn from_canonical_aad_rejects_malformed_timestamp_length() {
+        let bad_exp = encode_raw_aad(1, &[("expires_at_unix", b"bad")]);
+        assert_eq!(
+            ExpectedContext::from_canonical_aad(&bad_exp),
+            Err(CtaiError::PolicyViolation)
+        );
+
+        let bad_nb = encode_raw_aad(1, &[("not_before_unix", b"123456789")]);
+        assert_eq!(
+            ExpectedContext::from_canonical_aad(&bad_nb),
+            Err(CtaiError::PolicyViolation)
+        );
+    }
 }

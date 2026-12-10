@@ -17,8 +17,8 @@ use ctai_fuzz::{
     ENVELOPE_AAD, SESSION_AAD, det_rng, standard_object_context, standard_rpc_context,
 };
 use ctai_primitives::{
-    CtaiError, CtaiInteropXWing, CtaiSovereignMaxFrodo, DecapsulationSeed, MinimumPolicy,
-    SigningSeed, SuiteId, VerifyingKey,
+    CtaiError, CtaiInteropXWing, CtaiSovereignMaxFrodo, DecapsulationSeed, ExperimentalSuiteAccess,
+    MinimumPolicy, SigningSeed, SuiteId, VerifyingKey,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -91,9 +91,10 @@ fn fixtures() -> Option<&'static PlanFixtures> {
     static FIX: OnceLock<Option<PlanFixtures>> = OnceLock::new();
     FIX.get_or_init(|| {
         let mut rng = det_rng(0x5A).ok()?;
+        let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
         let prod_v1 = MinimumPolicy::production_v1_any(1);
-        let interop = MinimumPolicy::interop_xwing(1);
-        let sov = MinimumPolicy::sovereign_max(1);
+        let interop = MinimumPolicy::interop_xwing(1, &exp);
+        let sov = MinimumPolicy::sovereign_max(1, &exp);
 
         let xw_dk = ExpandedDecapsulationKey::from_seed(
             &DecapsulationSeed::<CtaiInteropXWing>::from_seed([0x11u8; 64], 1),
@@ -413,9 +414,10 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
 
+    let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
     let prod_v1 = MinimumPolicy::production_v1_any(1);
-    let interop = MinimumPolicy::interop_xwing(1);
-    let sov = MinimumPolicy::sovereign_max(1);
+    let interop = MinimumPolicy::interop_xwing(1, &exp);
+    let sov = MinimumPolicy::sovereign_max(1, &exp);
 
     match plan.family {
         ObjectFamily::SingleRecipStE => {
@@ -713,7 +715,14 @@ fuzz_target!(|data: &[u8]| {
                         if let Ok(reencoded) = rcpt.to_bytes() {
                             assert_eq!(reencoded.as_slice(), mutated.as_slice());
                         }
-                        let vres = verify_ste_receipt(&rcpt, &f.frodo_vk, &f.pt_1k, ctx, &prod_v1);
+                        let vres = verify_ste_receipt(
+                            &rcpt,
+                            &f.frodo_vk,
+                            f.frodo_dk.encapsulation_key(),
+                            &f.pt_1k,
+                            ctx,
+                            &prod_v1,
+                        );
                         if changed {
                             assert!(vres.is_err());
                         } else {
@@ -731,7 +740,14 @@ fuzz_target!(|data: &[u8]| {
                         if let Ok(reencoded) = rcpt.to_bytes() {
                             assert_eq!(reencoded.as_slice(), mutated.as_slice());
                         }
-                        let vres = verify_ste_receipt(&rcpt, &f.xw_vk, &f.pt_1k, ctx, &prod_v1);
+                        let vres = verify_ste_receipt(
+                            &rcpt,
+                            &f.xw_vk,
+                            f.xw_dk.encapsulation_key(),
+                            &f.pt_1k,
+                            ctx,
+                            &prod_v1,
+                        );
                         if changed {
                             assert!(vres.is_err());
                         } else {

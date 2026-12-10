@@ -5,9 +5,7 @@
 //! (`SHA-384`, `SHA-512`, `HKDF-SHA-512` for `0x0201` RFC 10073 & `0x0301` CNSA 2.0).
 
 use hkdf::Hkdf;
-use libcrux_sha3::portable::incremental::{
-    CShake, CShake256, Shake256Xof, Xof, left_encode, left_encode_byte, right_encode,
-};
+use libcrux_sha3::portable::incremental::{left_encode, left_encode_byte, right_encode};
 use sha2::{Digest, Sha384, Sha512};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -41,9 +39,13 @@ pub fn shake256(data: &[u8], out: &mut [u8]) {
     libcrux_sha3::portable::shake256(out, data);
 }
 
-/// Incremental `SHAKE256` XOF absorber/squeezer over `libcrux-sha3`.
+/// Incremental `SHAKE256` XOF absorber/squeezer over an owned `Keccak-f[1600]` sponge
+/// (`ZeroizeOnDrop`).
+#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct Shake256Hasher {
-    inner: Shake256Xof,
+    lanes: [u64; 25],
+    #[zeroize(skip)]
+    pos: usize,
 }
 
 impl Default for Shake256Hasher {
@@ -55,23 +57,86 @@ impl Default for Shake256Hasher {
 impl Shake256Hasher {
     /// Initializes a fresh `SHAKE256` absorbing state.
     #[inline]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
-            inner: Shake256Xof::new(),
+            lanes: [0u64; 25],
+            pos: 0,
         }
     }
 
-    /// Absorbs an additional byte slice into the `SHAKE256` sponge.
     #[inline]
-    pub fn update(&mut self, data: &[u8]) {
-        self.inner.absorb(data);
+    fn permute(&mut self) {
+        crate::simd_accel::keccak_f1600(&mut self.lanes);
     }
 
-    /// Finalizes absorption and squeezes `out.len()` XOF bytes.
+    /// Absorbs an additional byte slice into the `SHAKE256` sponge (`r = 136` bytes).
+    #[inline]
+    pub fn update(&mut self, mut data: &[u8]) {
+        if self.pos != 0 && !data.is_empty() {
+            let need = KMAC256_RATE.saturating_sub(self.pos);
+            let take = need.min(data.len());
+            let (head, rest) = data.split_at(take);
+            for &b in head {
+                if let Some(lane) = self.lanes.get_mut(self.pos >> 3) {
+                    *lane ^= u64::from(b) << ((self.pos & 7) << 3);
+                }
+                self.pos += 1;
+            }
+            data = rest;
+            if self.pos == KMAC256_RATE {
+                self.permute();
+                self.pos = 0;
+            }
+        }
+
+        while data.len() >= KMAC256_RATE {
+            let (block, rest) = data.split_at(KMAC256_RATE);
+            let (chunks, _) = block.as_chunks::<8>();
+            for (lane, chunk) in self.lanes.iter_mut().zip(chunks.iter()) {
+                *lane ^= u64::from_le_bytes(*chunk);
+            }
+            self.permute();
+            data = rest;
+        }
+
+        for &b in data {
+            if let Some(lane) = self.lanes.get_mut(self.pos >> 3) {
+                *lane ^= u64::from(b) << ((self.pos & 7) << 3);
+            }
+            self.pos += 1;
+        }
+    }
+
+    /// Finalizes absorption with FIPS 202 `SHAKE256` domain padding (`0x1F..0x80`) and squeezes
+    /// `out.len()` XOF bytes; scrubs the sponge state on drop.
     #[inline]
     pub fn finalize_xof(mut self, out: &mut [u8]) {
-        self.inner.absorb_final(&[]);
-        self.inner.squeeze(out);
+        if let Some(lane) = self.lanes.get_mut(self.pos >> 3) {
+            *lane ^= 0x1Fu64 << ((self.pos & 7) << 3);
+        }
+        if let Some(last_rate_lane) = self.lanes.get_mut((KMAC256_RATE - 1) >> 3) {
+            *last_rate_lane ^= 0x80u64 << (((KMAC256_RATE - 1) & 7) << 3);
+        }
+
+        let mut remaining = out;
+        while !remaining.is_empty() {
+            self.permute();
+            let take = remaining.len().min(KMAC256_RATE);
+            let (dst, rest) = remaining.split_at_mut(take);
+            let (dst_chunks, dst_tail) = dst.as_chunks_mut::<8>();
+            for (chunk, &lane) in dst_chunks.iter_mut().zip(self.lanes.iter()) {
+                *chunk = lane.to_le_bytes();
+            }
+            if !dst_tail.is_empty()
+                && let Some(&lane) = self.lanes.get(dst_chunks.len())
+            {
+                let le = lane.to_le_bytes();
+                for (d, &s) in dst_tail.iter_mut().zip(le.iter()) {
+                    *d = s;
+                }
+            }
+            remaining = rest;
+        }
     }
 
     /// Finalizes absorption and returns a fixed-size `[u8; N]` XOF digest.
@@ -99,59 +164,36 @@ pub fn kmac256(
     Ok(())
 }
 
-/// Streaming multi-part `KMAC256(K, X, L, S)` hasher over `libcrux-sha3` `CShake256`.
+/// Streaming multi-part `KMAC256(K, X, L, S)` hasher backed by an owned zeroizing Keccak sponge
+/// (`ZeroizeOnDrop`).
 ///
 /// Produces bit-for-bit identical output to [`kmac256`] without requiring callers to
-/// allocate a contiguous concatenated buffer for large transcripts or AADs.
+/// allocate a contiguous concatenated buffer for large transcripts or AADs, and scrubs
+/// keyed sponge state unconditionally on drop.
+#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct Kmac256Hasher {
-    state: CShake256,
+    inner: Kmac256FastHasher,
 }
 
 impl Kmac256Hasher {
     /// Initializes a streaming `KMAC256` state with `key` (`>= 32` bytes) and `customization`.
     pub fn new(key: &[u8], customization: &[u8]) -> Result<Self, CtaiError> {
-        if key.len() < KMAC256_MIN_KEY_BYTES {
-            return Err(CtaiError::InvalidKeyLength);
-        }
-        let key_bits = key
-            .len()
-            .checked_mul(8)
-            .ok_or(CtaiError::InvalidKeyLength)?;
-
-        let mut state = CShake256::new_cshake(b"KMAC", customization);
-        let zeros = [0u8; KMAC256_RATE];
-        let mut enc_buf = [0u8; 9];
-
-        // SP 800-185 bytepad(encode_string(K), 136)
-        state.absorb_cshake(&left_encode_byte(KMAC256_RATE as u8));
-        let key_enc = left_encode(key_bits, &mut enc_buf);
-        state.absorb_cshake(key_enc);
-        state.absorb_cshake(key);
-
-        let buffer_len = 2usize
-            .wrapping_add(key_enc.len())
-            .wrapping_add(key.len() % KMAC256_RATE);
-        let n_zeros = (KMAC256_RATE - (buffer_len % KMAC256_RATE)) % KMAC256_RATE;
-        if let Some(pad) = zeros.get(..n_zeros) {
-            state.absorb_cshake(pad);
-        }
-
-        Ok(Self { state })
+        let keyed = Kmac256KeyedState::new(key, customization)?;
+        Ok(Self {
+            inner: keyed.hasher(),
+        })
     }
 
     /// Absorbs an additional chunk of message `X`.
     #[inline]
     pub fn update(&mut self, data: &[u8]) {
-        self.state.absorb_cshake(data);
+        self.inner.update(data);
     }
 
     /// Appends `right_encode(out.len() * 8)` and squeezes `out.len()` MAC bytes.
+    #[inline]
     pub fn finalize(mut self, out: &mut [u8]) {
-        let out_bits = out.len().saturating_mul(8);
-        let mut enc_buf = [0u8; 9];
-        self.state
-            .absorb_final_cshake(right_encode(out_bits, &mut enc_buf));
-        self.state.squeeze_cshake(out);
+        self.inner.finalize_in_place(out);
     }
 }
 
@@ -292,6 +334,11 @@ impl Kmac256FastHasher {
     /// and squeezes `out.len()` MAC bytes.
     #[inline]
     pub fn finalize(mut self, out: &mut [u8]) {
+        self.finalize_in_place(out);
+    }
+
+    #[inline]
+    fn finalize_in_place(&mut self, out: &mut [u8]) {
         let out_bits = out.len().saturating_mul(8);
         let mut enc_buf = [0u8; 9];
         self.update(right_encode(out_bits, &mut enc_buf));
@@ -356,4 +403,118 @@ pub fn hkdf_sha512(
     let hk = Hkdf::<Sha512>::new(salt, ikm);
     hk.expand(info, out)
         .map_err(|_| CtaiError::InvalidKeyLength)
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use zeroize::ZeroizeOnDrop;
+
+    use super::*;
+
+    fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+
+    fn pattern_bytes(len: usize, seed: u8) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+            out.push((i as u8).wrapping_mul(31).wrapping_add(seed));
+        }
+        out
+    }
+
+    #[test]
+    fn streaming_hashers_implement_zeroize_on_drop() {
+        assert_zeroize_on_drop::<Kmac256Hasher>();
+        assert_zeroize_on_drop::<Shake256Hasher>();
+    }
+
+    #[test]
+    fn shake256_hasher_matches_oneshot_across_boundaries_and_multi_block_squeezes() {
+        let input_lens = [0usize, 1, 135, 136, 137, 272, 500];
+        let out_lens = [0usize, 32, 64, 136, 300];
+        let chunk_plans: &[&[usize]] = &[&[500], &[1, 7, 136, 3, 135, 500], &[13, 17, 19, 23, 500]];
+
+        for &in_len in &input_lens {
+            let input = pattern_bytes(in_len, (in_len as u8).wrapping_add(0x11));
+            for &out_len in &out_lens {
+                let mut expected = vec![0u8; out_len];
+                shake256(&input, &mut expected);
+
+                for &plan in chunk_plans {
+                    let mut h = Shake256Hasher::new();
+                    let mut cursor = input.as_slice();
+                    for &sz in plan {
+                        if cursor.is_empty() {
+                            break;
+                        }
+                        let take = sz.min(cursor.len());
+                        let (head, rest) = cursor.split_at(take);
+                        h.update(head);
+                        cursor = rest;
+                    }
+                    if !cursor.is_empty() {
+                        h.update(cursor);
+                    }
+                    let mut actual = vec![0u8; out_len];
+                    h.finalize_xof(&mut actual);
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+
+        let mut h = Shake256Hasher::new();
+        h.update(b"ctai-shake-array");
+        let arr: [u8; 48] = h.finalize_array();
+        let mut expected = [0u8; 48];
+        shake256(b"ctai-shake-array", &mut expected);
+        assert_eq!(arr, expected);
+    }
+
+    #[test]
+    fn kmac256_hasher_matches_oneshot_across_boundaries_and_multi_block_squeezes()
+    -> Result<(), CtaiError> {
+        let key_lens = [32usize, 64, 132, 136, 200];
+        let input_lens = [0usize, 1, 135, 136, 137, 500];
+        let out_lens = [32usize, 64, 136, 300];
+        let customs: &[&[u8]] = &[b"", b"CTAI-KMAC-DIFF-v1"];
+
+        assert_eq!(
+            Kmac256Hasher::new(&[0u8; 31], b"short").err(),
+            Some(CtaiError::InvalidKeyLength)
+        );
+
+        for &key_len in &key_lens {
+            let key = pattern_bytes(key_len, 0x33);
+            for &custom in customs {
+                for &in_len in &input_lens {
+                    let input = pattern_bytes(in_len, (in_len as u8).wrapping_add(0x55));
+                    for &out_len in &out_lens {
+                        let mut expected = vec![0u8; out_len];
+                        kmac256(&key, &input, custom, &mut expected)?;
+
+                        let mut h = Kmac256Hasher::new(&key, custom)?;
+                        // Split across irregular boundaries to exercise partial & full rate paths
+                        let mut cursor = input.as_slice();
+                        for step in [1usize, 7, 128, 136, 5] {
+                            if cursor.is_empty() {
+                                break;
+                            }
+                            let take = step.min(cursor.len());
+                            let (head, rest) = cursor.split_at(take);
+                            h.update(head);
+                            cursor = rest;
+                        }
+                        if !cursor.is_empty() {
+                            h.update(cursor);
+                        }
+                        let mut actual = vec![0u8; out_len];
+                        h.finalize(&mut actual);
+                        assert_eq!(actual, expected);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }

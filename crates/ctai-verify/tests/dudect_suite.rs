@@ -1130,7 +1130,8 @@ fn dudect_frodokem1344_decap_valid_vs_implicit_reject() -> Result<(), CtaiError>
 #[test]
 fn dudect_multirecip_anonymous_enrolled_vs_absent_corrupted_payload() -> Result<(), CtaiError> {
     let mut rng = CtaiDrbg::new_from_entropy(DetEntropy(55))?;
-    let policy = MinimumPolicy::sovereign_max(1);
+    let exp = ctai_primitives::ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let policy = MinimumPolicy::sovereign_max(1, &exp);
 
     let enrolled_sk = DecapsulationSeed::<CtaiSovereignMaxFrodo>::from_seed([0x11u8; 64], 1);
     let other_sk = DecapsulationSeed::<CtaiSovereignMaxFrodo>::from_seed([0x22u8; 64], 1);
@@ -1201,7 +1202,8 @@ fn dudect_multirecip_anonymous_enrolled_vs_absent_corrupted_payload() -> Result<
 #[test]
 fn dudect_multirecip_0101_anonymous_forged_zero_dek_payload() -> Result<(), CtaiError> {
     let mut rng = CtaiDrbg::new_from_entropy(DetEntropy(88))?;
-    let policy = MinimumPolicy::sovereign_max_non_lattice(1);
+    let exp = ctai_primitives::ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let policy = MinimumPolicy::sovereign_max_non_lattice(1, &exp);
 
     let enrolled_sk = DecapsulationSeed::<CtaiSovereignMaxHqc>::from_seed([0x13u8; 64], 1);
     let other_sk = DecapsulationSeed::<CtaiSovereignMaxHqc>::from_seed([0x24u8; 64], 1);
@@ -1648,7 +1650,14 @@ fn dudect_m2_ste_receipt_and_split_custody_ct() -> Result<(), CtaiError> {
         &policy,
     )?;
     assert_eq!(opened_pt.as_slice(), payload.as_slice());
-    verify_ste_receipt(&valid_receipt, &sender_vk, &payload, &expected_ctx, &policy)?;
+    verify_ste_receipt(
+        &valid_receipt,
+        &sender_vk,
+        &recip_ek,
+        &payload,
+        &expected_ctx,
+        &policy,
+    )?;
 
     // Wire layout of CTAI-RCPT-v1:
     //   0..12 magic, 12..14 suite_id, 14..18 epoch, 18..82 sender_vk_dig,
@@ -1679,6 +1688,7 @@ fn dudect_m2_ste_receipt_and_split_custody_ct() -> Result<(), CtaiError> {
         verify_ste_receipt(
             &tampered_rcpt_first,
             &sender_vk,
+            &recip_ek,
             &payload,
             &expected_ctx,
             &policy
@@ -1689,6 +1699,7 @@ fn dudect_m2_ste_receipt_and_split_custody_ct() -> Result<(), CtaiError> {
         verify_ste_receipt(
             &tampered_rcpt_last,
             &sender_vk,
+            &recip_ek,
             &payload,
             &expected_ctx,
             &policy
@@ -1732,6 +1743,7 @@ fn dudect_m2_ste_receipt_and_split_custody_ct() -> Result<(), CtaiError> {
             let _ = black_box(verify_ste_receipt(
                 black_box(&tampered_rcpt_first),
                 black_box(&sender_vk),
+                black_box(&recip_ek),
                 black_box(&payload),
                 black_box(&expected_ctx),
                 black_box(&policy),
@@ -1741,6 +1753,7 @@ fn dudect_m2_ste_receipt_and_split_custody_ct() -> Result<(), CtaiError> {
             let _ = black_box(verify_ste_receipt(
                 black_box(&tampered_rcpt_last),
                 black_box(&sender_vk),
+                black_box(&recip_ek),
                 black_box(&payload),
                 black_box(&expected_ctx),
                 black_box(&policy),

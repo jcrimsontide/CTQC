@@ -10,7 +10,8 @@ use ctai_envelope::{
 };
 use ctai_primitives::drbg::{CtaiFastDrbg, EntropySource};
 use ctai_primitives::{
-    CtaiError, CtaiInteropXWing, CtaiSovereignMaxFrodo, MinimumPolicy, SigningSeed, VerifyingKey,
+    CtaiError, CtaiInteropXWing, CtaiSovereignMaxFrodo, ExperimentalSuiteAccess, MinimumPolicy,
+    SigningSeed, VerifyingKey,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -37,8 +38,9 @@ fn fixture() -> Option<&'static MerkleFixture> {
     static FIX: OnceLock<Option<MerkleFixture>> = OnceLock::new();
     FIX.get_or_init(|| {
         let mut rng = CtaiFastDrbg::new_from_entropy(FixedEntropy(7)).ok()?;
-        let interop = MinimumPolicy::interop_xwing(1);
-        let sov = MinimumPolicy::sovereign_max(1);
+        let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+        let interop = MinimumPolicy::interop_xwing(1, &exp);
+        let sov = MinimumPolicy::sovereign_max(1, &exp);
         let aad = b"ctqc-fuzz-merkle";
         let msgs: [&[u8]; 5] = [b"leaf0", b"leaf1", b"leaf2", b"leaf3", b"leaf4"];
 
@@ -72,9 +74,10 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
 
-    let mut interop = MinimumPolicy::interop_xwing(1);
+    let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let mut interop = MinimumPolicy::interop_xwing(1, &exp);
     interop.max_envelope_bytes = 1024 * 1024;
-    let mut sov = MinimumPolicy::sovereign_max(1);
+    let mut sov = MinimumPolicy::sovereign_max(1, &exp);
     sov.max_envelope_bytes = 1024 * 1024;
     let aad = b"ctqc-fuzz-merkle";
 

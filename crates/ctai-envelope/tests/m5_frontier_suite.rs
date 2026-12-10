@@ -18,11 +18,12 @@ use ctai_envelope::{
     padme_unpad, seal_multi_recipient_prepared_with_decoys, seal_multi_recipient_with_decoys,
     seal_padded_authenticated_object, seal_padded_authenticated_object_prepared,
     seal_seekable_archive, seal_seekable_archive_prepared, verify_chunk_proof_public,
+    verify_chunk_proof_with_pinned_root,
 };
-use ctai_primitives::drbg::{CtaiFastDrbg, EntropySource};
+use ctai_primitives::drbg::{CtaiDrbg, CtaiFastDrbg, EntropySource};
 use ctai_primitives::{
     Cnsa2Strict, CtaiError, CtaiInteropXWing, CtaiSovereignMaxFrodo, CtaiSovereignTurboMrae,
-    DecapsulationSeed, EncapsulationKey, MinimumPolicy, SigningSeed,
+    DecapsulationSeed, EncapsulationKey, ExperimentalSuiteAccess, MinimumPolicy, SigningSeed,
 };
 
 struct DetEntropy(u8);
@@ -182,7 +183,7 @@ fn padme_framing_roundtrip_and_constant_time_tamper_rejection() -> Result<(), Ct
 
 #[test]
 fn padme_authenticated_object_roundtrip_and_length_bucket_hiding() -> Result<(), CtaiError> {
-    let mut rng = CtaiFastDrbg::new_from_entropy(DetEntropy(0x21))?;
+    let mut rng = CtaiDrbg::new_from_entropy(DetEntropy(0x21))?;
     let ctx = sample_object_ctx()?;
 
     // 1. Works seamlessly under strict ctqc.prod.v1 (wire-identical 0x01!) on 0x0102
@@ -340,8 +341,9 @@ fn decoy_recipient_bucket_selection_boundaries() {
 #[test]
 fn decoy_anonymous_multi_recipient_hides_count_and_opens_with_standard_0x02()
 -> Result<(), CtaiError> {
-    let mut rng = CtaiFastDrbg::new_from_entropy(DetEntropy(0x42))?;
-    let pol_xwing = MinimumPolicy::interop_xwing(2);
+    let mut rng = CtaiDrbg::new_from_entropy(DetEntropy(0x42))?;
+    let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let pol_xwing = MinimumPolicy::interop_xwing(2, &exp);
     let aad = b"ctqc:m5:decoy-multi-test";
     let plaintext = b"classified-distribution-list-payload";
 
@@ -511,7 +513,7 @@ fn decoy_anonymous_multi_recipient_hides_count_and_opens_with_standard_0x02()
     // CNSA 2.0 (0x0301) MUST still forbid MultiRecip with decoys
     let cnsa_sk = DecapsulationSeed::<Cnsa2Strict>::from_seed([0x88u8; 64], 2);
     let cnsa_ek = keygen_from_seed(&cnsa_sk)?;
-    let cnsa_pol = MinimumPolicy::cnsa2_strict_opt_in(1);
+    let cnsa_pol = MinimumPolicy::cnsa2_strict_opt_in(1, &exp);
     assert_eq!(
         seal_multi_recipient_with_decoys(
             &mut rng,
@@ -675,24 +677,58 @@ fn run_seekable_archive_suite_roundtrip<S: EnvelopeSuite>(
     );
 
     // 3. Public CDN / auditor verification WITHOUT recipient private key!
-    verify_chunk_proof_public::<S>(
-        &sealed.manifest_wire,
-        expected_vk,
-        aad,
-        17,
-        chunk_17_enc,
-        &proof_17,
-        &policy,
-    )?;
-    SeekableArchiveReader::<S>::verify_chunk_proof_public(
-        &sealed.manifest_wire,
-        expected_vk,
-        aad,
-        24,
-        chunk_24_enc,
-        &proof_24,
-        &policy,
-    )?;
+    if signed {
+        verify_chunk_proof_public::<S>(
+            &sealed.manifest_wire,
+            &alice_vk,
+            aad,
+            17,
+            chunk_17_enc,
+            &proof_17,
+            &policy,
+        )?;
+        SeekableArchiveReader::<S>::verify_chunk_proof_public(
+            &sealed.manifest_wire,
+            &alice_vk,
+            aad,
+            24,
+            chunk_24_enc,
+            &proof_24,
+            &policy,
+        )?;
+    } else {
+        // Unsigned manifests MUST be rejected by verify_chunk_proof_public, and verified via pinned root.
+        assert_eq!(
+            verify_chunk_proof_public::<S>(
+                &sealed.manifest_wire,
+                &alice_vk,
+                aad,
+                17,
+                chunk_17_enc,
+                &proof_17,
+                &policy,
+            ),
+            Err(CtaiError::PolicyViolation)
+        );
+        verify_chunk_proof_with_pinned_root::<S>(
+            &sealed.manifest_wire,
+            sealed.outboard.merkle_root(),
+            aad,
+            17,
+            chunk_17_enc,
+            &proof_17,
+            &policy,
+        )?;
+        verify_chunk_proof_with_pinned_root::<S>(
+            &sealed.manifest_wire,
+            sealed.outboard.merkle_root(),
+            aad,
+            24,
+            chunk_24_enc,
+            &proof_24,
+            &policy,
+        )?;
+    }
 
     // 4. Adversarial attacks MUST ALL FAIL CLOSED:
     // (a) Chunk swap (chunk #5 bytes supplied for chunk #17)
@@ -704,18 +740,33 @@ fn run_seekable_archive_suite_roundtrip<S: EnvelopeSuite>(
         reader.open_chunk(17, chunk_5_enc, &proof_17),
         Err(CtaiError::AuthenticationFailed)
     );
-    assert_eq!(
-        verify_chunk_proof_public::<S>(
-            &sealed.manifest_wire,
-            expected_vk,
-            aad,
-            17,
-            chunk_5_enc,
-            &proof_17,
-            &policy,
-        ),
-        Err(CtaiError::AuthenticationFailed)
-    );
+    if signed {
+        assert_eq!(
+            verify_chunk_proof_public::<S>(
+                &sealed.manifest_wire,
+                &alice_vk,
+                aad,
+                17,
+                chunk_5_enc,
+                &proof_17,
+                &policy,
+            ),
+            Err(CtaiError::AuthenticationFailed)
+        );
+    } else {
+        assert_eq!(
+            verify_chunk_proof_with_pinned_root::<S>(
+                &sealed.manifest_wire,
+                sealed.outboard.merkle_root(),
+                aad,
+                17,
+                chunk_5_enc,
+                &proof_17,
+                &policy,
+            ),
+            Err(CtaiError::AuthenticationFailed)
+        );
+    }
 
     // (b) Chunk truncation (dropping 1 byte)
     let trunc_17 = chunk_17_enc
@@ -735,18 +786,33 @@ fn run_seekable_archive_suite_roundtrip<S: EnvelopeSuite>(
         reader.open_chunk(17, chunk_17_enc, &bad_proof),
         Err(CtaiError::AuthenticationFailed)
     );
-    assert_eq!(
-        verify_chunk_proof_public::<S>(
-            &sealed.manifest_wire,
-            expected_vk,
-            aad,
-            17,
-            chunk_17_enc,
-            &bad_proof,
-            &policy,
-        ),
-        Err(CtaiError::AuthenticationFailed)
-    );
+    if signed {
+        assert_eq!(
+            verify_chunk_proof_public::<S>(
+                &sealed.manifest_wire,
+                &alice_vk,
+                aad,
+                17,
+                chunk_17_enc,
+                &bad_proof,
+                &policy,
+            ),
+            Err(CtaiError::AuthenticationFailed)
+        );
+    } else {
+        assert_eq!(
+            verify_chunk_proof_with_pinned_root::<S>(
+                &sealed.manifest_wire,
+                sealed.outboard.merkle_root(),
+                aad,
+                17,
+                chunk_17_enc,
+                &bad_proof,
+                &policy,
+            ),
+            Err(CtaiError::AuthenticationFailed)
+        );
+    }
 
     // (d) Wrong AAD rejected on BOTH reader and public CDN verifier
     assert_eq!(
@@ -760,33 +826,48 @@ fn run_seekable_archive_suite_roundtrip<S: EnvelopeSuite>(
         .err(),
         Some(CtaiError::AuthenticationFailed)
     );
+    if signed {
+        assert_eq!(
+            verify_chunk_proof_public::<S>(
+                &sealed.manifest_wire,
+                &alice_vk,
+                b"wrong-aad",
+                17,
+                chunk_17_enc,
+                &proof_17,
+                &policy,
+            ),
+            Err(CtaiError::AuthenticationFailed)
+        );
+    } else {
+        assert_eq!(
+            verify_chunk_proof_with_pinned_root::<S>(
+                &sealed.manifest_wire,
+                sealed.outboard.merkle_root(),
+                b"wrong-aad",
+                17,
+                chunk_17_enc,
+                &proof_17,
+                &policy,
+            ),
+            Err(CtaiError::AuthenticationFailed)
+        );
+    }
+
+    // (e) Wrong recipient key fails immediately at manifest MAC verification
     assert_eq!(
-        verify_chunk_proof_public::<S>(
+        SeekableArchiveReader::<S>::new(
             &sealed.manifest_wire,
+            &wrong_bob_dk,
             expected_vk,
-            b"wrong-aad",
-            17,
-            chunk_17_enc,
-            &proof_17,
+            aad,
             &policy,
-        ),
-        Err(CtaiError::AuthenticationFailed)
+        )
+        .err(),
+        Some(CtaiError::AuthenticationFailed)
     );
 
-    // (e) Wrong recipient key fails AEAD decryption even if Merkle proof is valid
-    let wrong_reader = SeekableArchiveReader::<S>::new(
-        &sealed.manifest_wire,
-        &wrong_bob_dk,
-        expected_vk,
-        aad,
-        &policy,
-    )?;
-    assert_eq!(
-        wrong_reader.open_chunk(17, chunk_17_enc, &proof_17),
-        Err(CtaiError::AuthenticationFailed)
-    );
-
-    // (f) Archive truncation: mutating total_plaintext_bytes / total_chunks in manifest fails closed
+    // (f) Archive truncation: mutating total_plaintext_bytes / total_chunks fails closed immediately on BOTH signed and unsigned archives!
     let mut truncated_manifest = sealed.manifest_wire.clone();
     // Layout after 16 B common header: chunk_size[4] (16..20), total_plaintext_bytes[8] (20..28), total_chunks[8] (28..36)
     if let Some(slot) = truncated_manifest.get_mut(20..28) {
@@ -795,32 +876,11 @@ fn run_seekable_archive_suite_roundtrip<S: EnvelopeSuite>(
     if let Some(slot) = truncated_manifest.get_mut(28..36) {
         slot.copy_from_slice(&10u64.to_be_bytes());
     }
-    if signed {
-        assert_eq!(
-            SeekableArchiveReader::<S>::new(
-                &truncated_manifest,
-                &bob_dk,
-                expected_vk,
-                aad,
-                &policy,
-            )
+    assert_eq!(
+        SeekableArchiveReader::<S>::new(&truncated_manifest, &bob_dk, expected_vk, aad, &policy,)
             .err(),
-            Some(CtaiError::AuthenticationFailed)
-        );
-    } else {
-        // Unsigned forged truncated manifest cannot forge a valid proof OR open chunks
-        let forged_reader =
-            SeekableArchiveReader::<S>::new(&truncated_manifest, &bob_dk, None, aad, &policy)?;
-        let chunk_0_enc = sealed
-            .encrypted_chunks
-            .first()
-            .ok_or(CtaiError::MalformedHeader)?;
-        let proof_0 = sealed.outboard.extract_proof(0)?;
-        assert_eq!(
-            forged_reader.open_chunk(0, chunk_0_enc, &proof_0),
-            Err(CtaiError::AuthenticationFailed)
-        );
-    }
+        Some(CtaiError::AuthenticationFailed)
+    );
 
     // (g) Wrong sender VK / mismatched signature expectation
     if signed {
@@ -859,23 +919,24 @@ fn run_seekable_archive_suite_roundtrip<S: EnvelopeSuite>(
 
 #[test]
 fn seekable_archive_0x08_across_sovereign_interop_and_turbo_suites() -> Result<(), CtaiError> {
+    let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
     // 0x0102 Sovereign-Max-Frodo (signed)
     run_seekable_archive_suite_roundtrip::<CtaiSovereignMaxFrodo>(
-        MinimumPolicy::sovereign_max(1),
+        MinimumPolicy::sovereign_max(1, &exp),
         true,
     )?;
     // 0x0201 Interop-XWing (signed and unsigned)
     run_seekable_archive_suite_roundtrip::<CtaiInteropXWing>(
-        MinimumPolicy::interop_xwing(1),
+        MinimumPolicy::interop_xwing(1, &exp),
         true,
     )?;
     run_seekable_archive_suite_roundtrip::<CtaiInteropXWing>(
-        MinimumPolicy::interop_xwing(1),
+        MinimumPolicy::interop_xwing(1, &exp),
         false,
     )?;
     // 0x0112 Sovereign-Turbo-MRAE (signed)
     run_seekable_archive_suite_roundtrip::<CtaiSovereignTurboMrae>(
-        MinimumPolicy::sovereign_max(1),
+        MinimumPolicy::sovereign_max(1, &exp),
         true,
     )?;
     Ok(())
@@ -885,7 +946,8 @@ fn seekable_archive_0x08_across_sovereign_interop_and_turbo_suites() -> Result<(
 fn seekable_archive_0x08_empty_archive_and_chunk_size_and_outboard_overhead()
 -> Result<(), CtaiError> {
     let mut rng = CtaiFastDrbg::new_from_entropy(DetEntropy(0x79))?;
-    let pol = MinimumPolicy::interop_xwing(1);
+    let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let pol = MinimumPolicy::interop_xwing(1, &exp);
 
     let bob_sk = DecapsulationSeed::<CtaiInteropXWing>::from_seed([0x31u8; 64], 1);
     let bob_ek = keygen_from_seed(&bob_sk)?;
@@ -952,7 +1014,8 @@ fn seekable_archive_0x08_empty_archive_and_chunk_size_and_outboard_overhead()
 #[test]
 fn seekable_archive_0x08_strictly_blocked_by_production_v1_firewall() -> Result<(), CtaiError> {
     let mut rng = CtaiFastDrbg::new_from_entropy(DetEntropy(0x88))?;
-    let opt_in_pol = MinimumPolicy::interop_xwing(1);
+    let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let opt_in_pol = MinimumPolicy::interop_xwing(1, &exp);
 
     let bob_sk = DecapsulationSeed::<CtaiInteropXWing>::from_seed([0x41u8; 64], 1);
     let bob_dk = ExpandedDecapsulationKey::from_seed(&bob_sk)?;
@@ -1033,7 +1096,7 @@ fn seekable_archive_0x08_strictly_blocked_by_production_v1_firewall() -> Result<
         assert_eq!(
             verify_chunk_proof_public::<CtaiInteropXWing>(
                 &sealed.manifest_wire,
-                Some(&alice_vk),
+                &alice_vk,
                 b"aad",
                 0,
                 chunk_0,

@@ -5,7 +5,10 @@ use alloc::vec::Vec;
 use ctai_aead::{AeadSession, CNSA_MAX_STREAM_CHUNKS, derive_cnsa_stream_nonce};
 use ctai_combiners::{ExpandedDecapsulationKey, decapsulate_expanded, encapsulate};
 use ctai_primitives::drbg::CtaiRng;
-use ctai_primitives::{CtaiError, DecapsulationSeed, EncapsulationKey, MinimumPolicy, SuiteId};
+use ctai_primitives::hash::Shake256Hasher;
+use ctai_primitives::{
+    CtaiError, DecapsulationSeed, EncapsulationKey, MinimumPolicy, SuiteId, ct_eq,
+};
 use subtle::{Choice, ConstantTimeEq};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -16,6 +19,21 @@ use crate::wire::{
 };
 
 const STREAM_ID_BYTES: usize = 16;
+pub(crate) const DOM_STREAM_PT_DIGEST: &[u8] = b"CTAI-STREAM-PT-v1\0";
+
+#[inline]
+pub(crate) fn new_stream_pt_hasher() -> Shake256Hasher {
+    let mut h = Shake256Hasher::new();
+    h.update(DOM_STREAM_PT_DIGEST);
+    h
+}
+
+#[inline]
+pub(crate) fn absorb_stream_pt_chunk(hasher: &mut Shake256Hasher, chunk_seq: u64, pt: &[u8]) {
+    hasher.update(&chunk_seq.to_be_bytes());
+    hasher.update(&(pt.len() as u64).to_be_bytes());
+    hasher.update(pt);
+}
 
 /// Derives a unique stream chunk nonce from a random `base_nonce` and monotonic `chunk_seq`
 /// by XORing `u64be(chunk_seq)` into the trailing 8 bytes.
@@ -53,6 +71,7 @@ pub struct StreamSealer<S: EnvelopeSuite> {
     bytes_sealed: u64,
     max_stream_bytes: u64,
     max_envelope_bytes: usize,
+    require_prediction_resistant_rng: bool,
     finalized: bool,
 }
 
@@ -76,6 +95,9 @@ impl<S: EnvelopeSuite> StreamSealer<S> {
         aad: &[u8],
         policy: &MinimumPolicy,
     ) -> Result<Self, CtaiError> {
+        if policy.is_production_v1_only() && !R::IS_PER_DRAW_PREDICTION_RESISTANT {
+            return Err(CtaiError::PolicyViolation);
+        }
         if policy.require_sender_signature {
             return Err(CtaiError::PolicyViolation);
         }
@@ -114,6 +136,7 @@ impl<S: EnvelopeSuite> StreamSealer<S> {
             bytes_sealed: 0,
             max_stream_bytes: policy.max_stream_bytes,
             max_envelope_bytes: policy.max_envelope_bytes,
+            require_prediction_resistant_rng: policy.is_production_v1_only(),
             finalized: false,
         })
     }
@@ -174,6 +197,9 @@ impl<S: EnvelopeSuite> StreamSealer<S> {
         is_final: bool,
         out: &mut [u8],
     ) -> Result<usize, CtaiError> {
+        if self.require_prediction_resistant_rng && !R::IS_PER_DRAW_PREDICTION_RESISTANT {
+            return Err(CtaiError::PolicyViolation);
+        }
         if self.finalized || self.exhausted || plaintext.len() > MAX_STREAM_CHUNK_BYTES {
             return Err(CtaiError::StreamStateViolation);
         }
@@ -332,6 +358,7 @@ pub struct VerifiedStreamReceipt {
     key_epoch: u32,
     total_chunks: u64,
     total_bytes: u64,
+    plaintext_digest: [u8; 32],
     consumed: bool,
 }
 
@@ -354,6 +381,7 @@ impl PartialEq for VerifiedStreamReceipt {
             && self.key_epoch == other.key_epoch
             && self.total_chunks == other.total_chunks
             && self.total_bytes == other.total_bytes
+            && ct_eq(&self.plaintext_digest, &other.plaintext_digest)
     }
 }
 
@@ -390,8 +418,16 @@ impl VerifiedStreamReceipt {
         self.total_bytes
     }
 
+    /// Returns the 32-byte `SHAKE256` running digest committing every `(chunk_seq, len, plaintext)`
+    /// authenticated across the stream.
     #[inline]
-    pub(crate) const fn is_consumed(&self) -> bool {
+    pub const fn plaintext_digest(&self) -> &[u8; 32] {
+        &self.plaintext_digest
+    }
+
+    /// Returns `true` if this receipt is an already-consumed audit copy.
+    #[inline]
+    pub const fn is_consumed(&self) -> bool {
         self.consumed
     }
 
@@ -403,6 +439,7 @@ impl VerifiedStreamReceipt {
             key_epoch: self.key_epoch,
             total_chunks: self.total_chunks,
             total_bytes: self.total_bytes,
+            plaintext_digest: self.plaintext_digest,
             consumed: true,
         }
     }
@@ -422,12 +459,14 @@ pub struct StreamOpener<'a, S: EnvelopeSuite> {
     chunks_opened: u64,
     exhausted: bool,
     bytes_opened: u64,
+    plaintext_hasher: Shake256Hasher,
     finalized: bool,
 }
 
 impl<S: EnvelopeSuite> Drop for StreamOpener<'_, S> {
     fn drop(&mut self) {
         self.cnsa_base_iv.zeroize();
+        self.plaintext_hasher.zeroize();
     }
 }
 
@@ -455,6 +494,7 @@ impl<'a, S: EnvelopeSuite> StreamOpener<'a, S> {
             chunks_opened: 0,
             exhausted: false,
             bytes_opened: 0,
+            plaintext_hasher: new_stream_pt_hasher(),
             finalized: false,
         })
     }
@@ -481,6 +521,7 @@ impl<'a, S: EnvelopeSuite> StreamOpener<'a, S> {
             chunks_opened: 0,
             exhausted: false,
             bytes_opened: 0,
+            plaintext_hasher: new_stream_pt_hasher(),
             finalized: false,
         })
     }
@@ -703,6 +744,7 @@ impl<'a, S: EnvelopeSuite> StreamOpener<'a, S> {
         }
 
         // Infallible atomic state transition ONLY after cryptographic authentication succeeds
+        absorb_stream_pt_chunk(&mut self.plaintext_hasher, chunk_seq, out_slice);
         if chunk_seq == 0 {
             self.aead = chunk0_session;
             self.cnsa_base_iv = cnsa_iv;
@@ -739,17 +781,19 @@ impl<'a, S: EnvelopeSuite> StreamOpener<'a, S> {
     /// and mints a linear [`VerifiedStreamReceipt`] proving end-to-end stream completion.
     ///
     /// Rejects silent transport-close truncation with [`CtaiError::StreamStateViolation`].
-    pub fn finish_with_receipt(self) -> Result<VerifiedStreamReceipt, CtaiError> {
+    pub fn finish_with_receipt(mut self) -> Result<VerifiedStreamReceipt, CtaiError> {
         if !self.finalized {
             return Err(CtaiError::StreamStateViolation);
         }
         let stream_id = self.stream_id.ok_or(CtaiError::StreamStateViolation)?;
+        let plaintext_digest = core::mem::take(&mut self.plaintext_hasher).finalize_array::<32>();
         Ok(VerifiedStreamReceipt {
             stream_id,
             suite_id: S::ID,
             key_epoch: self.key.key_epoch(),
             total_chunks: self.chunks_opened,
             total_bytes: self.bytes_opened,
+            plaintext_digest,
             consumed: false,
         })
     }

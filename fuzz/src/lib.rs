@@ -6,7 +6,7 @@ pub mod seed_corpus;
 
 use ctai_envelope::{ExpectedContext, RequiredContextSchema};
 use ctai_primitives::CtaiError;
-use ctai_primitives::drbg::{CtaiFastDrbg, EntropySource};
+use ctai_primitives::drbg::{CtaiDrbg, EntropySource};
 
 /// Canonical AAD shared between `fuzz_envelope_parse` and its generated seed corpus.
 pub const ENVELOPE_AAD: &[u8] = b"ctqc-fuzz-aad";
@@ -30,9 +30,9 @@ impl EntropySource for DetEntropy {
     }
 }
 
-/// Instantiates a deterministic [`CtaiFastDrbg`] seeded by `tag`.
-pub fn det_rng(tag: u8) -> Result<CtaiFastDrbg<DetEntropy>, CtaiError> {
-    CtaiFastDrbg::new_from_entropy(DetEntropy(tag))
+/// Instantiates a deterministic [`CtaiDrbg`] seeded by `tag`.
+pub fn det_rng(tag: u8) -> Result<CtaiDrbg<DetEntropy>, CtaiError> {
+    CtaiDrbg::new_from_entropy(DetEntropy(tag))
 }
 
 /// Builds a canonical `CTAI-CTX-v1` object-storage [`ExpectedContext`] for `tenant`.

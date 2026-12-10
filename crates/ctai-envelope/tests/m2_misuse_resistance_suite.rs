@@ -16,15 +16,14 @@ use ctai_combiners::{
 use ctai_envelope::{
     AtomicFileSink, AtomicStreamOpener, BoundedMemorySink, CryptoAuditEvent, CryptoOperation,
     CtqcKeyring, DurableFileReplayStore, EnvelopeSuite, EnvelopeType, ExpectedContext,
-    KeyLifecycleState, LifecyclePolicy, RecipientMode, ReplayDecision, ReplayStoreError,
-    RequiredContextSchema, StagedSink, SteNonRepudiationReceipt, StreamOpener, StreamSealer,
-    TelemetryObserver, TransactionalReplayStore, compute_replay_id, inspect_header_untrusted,
-    open_anonymous_object, open_anonymous_object_expanded, open_authenticated_object,
-    open_authenticated_object_expanded, open_authenticated_object_expanded_once,
-    open_authenticated_object_expanded_with_receipt, open_authenticated_object_once,
-    open_authenticated_object_with_receipt, open_envelope, seal_anonymous_object,
-    seal_authenticated_object, seal_authenticated_object_prepared, seal_envelope,
-    seal_multi_recipient, sign_envelope, verify_ste_receipt,
+    KeyLifecycleState, LifecyclePolicy, RecipientMode, ReplayStoreError, RequiredContextSchema,
+    StagedSink, SteNonRepudiationReceipt, StreamOpener, StreamSealer, TelemetryObserver,
+    TransactionalReplayStore, compute_replay_id, inspect_header_untrusted, open_anonymous_object,
+    open_anonymous_object_expanded, open_authenticated_object, open_authenticated_object_expanded,
+    open_authenticated_object_expanded_once, open_authenticated_object_expanded_with_receipt,
+    open_authenticated_object_once, open_authenticated_object_with_receipt, open_envelope,
+    seal_anonymous_object, seal_authenticated_object, seal_authenticated_object_prepared,
+    seal_envelope, seal_multi_recipient, sign_envelope, verify_ste_receipt,
 };
 use ctai_primitives::drbg::{CtaiDrbg, EntropySource};
 use ctai_primitives::{
@@ -134,7 +133,8 @@ fn pillar_a_canonical_tlv_is_order_independent_and_rejects_tenant_swap() -> Resu
 
     // Tenant swap causes AEAD AuthenticationFailed with zero wire-format change
     let mut rng = test_rng(11)?;
-    let policy = MinimumPolicy::interop_xwing(1);
+    let exp = ctai_primitives::ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let policy = MinimumPolicy::interop_xwing(1, &exp);
     let recip_sk = DecapsulationSeed::<CtaiInteropXWing>::from_seed([0x11; 64], 3);
     let recip_ek = keygen_from_seed(&recip_sk)?;
 
@@ -208,7 +208,8 @@ fn pillar_a_time_bounds_and_untrusted_header_hint_routing() -> Result<(), CtaiEr
         Ok(())
     }
 
-    inspect_for::<CtaiInteropXWing>(MinimumPolicy::interop_xwing(1))?;
+    let exp = ctai_primitives::ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    inspect_for::<CtaiInteropXWing>(MinimumPolicy::interop_xwing(1, &exp))?;
     assert_eq!(
         inspect_header_untrusted(b"BAD!"),
         Err(CtaiError::MalformedHeader)
@@ -276,10 +277,7 @@ fn pillar_b_authenticated_and_anonymous_object_apis_are_mutually_exclusive() -> 
         Err(CtaiError::PolicyViolation)
     );
     // 3. Policy requiring sender signature rejected by anonymous API
-    let strict_sig_policy = MinimumPolicy {
-        require_sender_signature: true,
-        ..policy
-    };
+    let strict_sig_policy = policy.with_require_sender_signature(true);
     assert_eq!(
         seal_anonymous_object(&mut rng, &recip_ek, pt, &ctx, &strict_sig_policy),
         Err(CtaiError::PolicyViolation)
@@ -326,9 +324,16 @@ fn pillar_b_non_repudiation_receipt_third_party_verification_and_tamper_rejectio
         let parsed_rcpt = SteNonRepudiationReceipt::<S>::from_bytes(&wire_rcpt)?;
         assert_eq!(parsed_rcpt, receipt_1);
 
-        // Third-party judge verifies using ONLY public sender_vk
+        // Third-party judge verifies using ONLY public sender_vk and expected recipient_ek
         assert_eq!(
-            verify_ste_receipt(&parsed_rcpt, &sender_vk, plaintext, &ctx, &policy),
+            verify_ste_receipt(
+                &parsed_rcpt,
+                &sender_vk,
+                &recip_ek,
+                plaintext,
+                &ctx,
+                &policy
+            ),
             Ok(())
         );
 
@@ -337,6 +342,7 @@ fn pillar_b_non_repudiation_receipt_third_party_verification_and_tamper_rejectio
             verify_ste_receipt(
                 &parsed_rcpt,
                 &sender_vk,
+                &recip_ek,
                 b"wire-transfer-authorization-999999",
                 &ctx,
                 &policy,
@@ -347,13 +353,27 @@ fn pillar_b_non_repudiation_receipt_third_party_verification_and_tamper_rejectio
         // Tampered context MUST fail verification
         let wrong_ctx = standard_object_ctx(b"bank-us")?;
         assert_eq!(
-            verify_ste_receipt(&parsed_rcpt, &sender_vk, plaintext, &wrong_ctx, &policy),
+            verify_ste_receipt(
+                &parsed_rcpt,
+                &sender_vk,
+                &recip_ek,
+                plaintext,
+                &wrong_ctx,
+                &policy
+            ),
             Err(CtaiError::AuthenticationFailed)
         );
 
         // Wrong sender verifying key MUST fail verification
         assert_eq!(
-            verify_ste_receipt(&parsed_rcpt, &other_sender_vk, plaintext, &ctx, &policy),
+            verify_ste_receipt(
+                &parsed_rcpt,
+                &other_sender_vk,
+                &recip_ek,
+                plaintext,
+                &ctx,
+                &policy
+            ),
             Err(CtaiError::AuthenticationFailed)
         );
 
@@ -364,7 +384,14 @@ fn pillar_b_non_repudiation_receipt_third_party_verification_and_tamper_rejectio
         }
         let tampered_rcpt = SteNonRepudiationReceipt::<S>::from_bytes(&tampered_wire)?;
         assert_eq!(
-            verify_ste_receipt(&tampered_rcpt, &sender_vk, plaintext, &ctx, &policy),
+            verify_ste_receipt(
+                &tampered_rcpt,
+                &sender_vk,
+                &recip_ek,
+                plaintext,
+                &ctx,
+                &policy
+            ),
             Err(CtaiError::AuthenticationFailed)
         );
 
@@ -505,28 +532,9 @@ fn pillar_c_keyring_rotation_quarantine_archive_destruction_and_zero_leak_teleme
     assert_eq!(pt_e2.as_slice(), secret_payload.as_slice());
     assert_eq!(pt_e1.as_slice(), secret_payload.as_slice());
 
-    // Quarantine scream-test on epoch 1: MUST reject hot-path open AND emit quarantine-hit telemetry
-    ring.quarantine_epoch(1)?;
-    assert_eq!(ring.epoch_state(1), Some(KeyLifecycleState::Quarantined));
-    assert_eq!(
-        ring.open_authenticated_routed(&vk_e1, &env_e1, &ctx),
-        Err(CtaiError::PolicyViolation)
-    );
     let archive_cap = ArchiveReadCapability::acknowledge_historical_archive_read();
-    // Quarantine ALSO blocks archive reads
-    assert_eq!(
-        ring.open_archive_authenticated(&archive_cap, &vk_e1, &env_e1, &ctx),
-        Err(CtaiError::PolicyViolation)
-    );
-    let events_after_quarantine = observer.snapshot();
-    assert!(events_after_quarantine.iter().any(|ev| {
-        ev.operation == CryptoOperation::OpenHotPath
-            && ev.key_epoch == 1
-            && ev.key_state == Some(KeyLifecycleState::Quarantined)
-            && !ev.outcome_ok
-    }));
 
-    // Transition epoch 1 -> ArchiveOnly and raise hot-path min_open_epoch to 2 (archive floor stays 1)
+    // Transition ActiveLegacy epoch 1 -> ArchiveOnly and raise hot-path min_open_epoch to 2 (archive floor stays 1)
     ring.archive_epoch(1)?;
     ring.update_policy(LifecyclePolicy::new(2, 2, 2, 1, Some(1), base)?)?;
     assert_eq!(ring.epoch_state(1), Some(KeyLifecycleState::ArchiveOnly));
@@ -539,6 +547,29 @@ fn pillar_c_keyring_rotation_quarantine_archive_destruction_and_zero_leak_teleme
     // Explicit archive capability SUCCEEDS
     let pt_archived = ring.open_archive_authenticated(&archive_cap, &vk_e1, &env_e1, &ctx)?;
     assert_eq!(pt_archived.as_slice(), secret_payload.as_slice());
+
+    // Quarantine scream-test on epoch 1: MUST reject hot-path AND archive reads, hide public keys,
+    // reject transitioning back to ArchiveOnly, AND emit quarantine-hit telemetry!
+    ring.quarantine_epoch(1)?;
+    assert_eq!(ring.epoch_state(1), Some(KeyLifecycleState::Quarantined));
+    assert!(ring.encapsulation_key(1).is_none());
+    assert!(ring.verifying_key(1).is_none());
+    assert_eq!(ring.archive_epoch(1), Err(CtaiError::PolicyViolation));
+    assert_eq!(
+        ring.open_authenticated_routed(&vk_e1, &env_e1, &ctx),
+        Err(CtaiError::PolicyViolation)
+    );
+    assert_eq!(
+        ring.open_archive_authenticated(&archive_cap, &vk_e1, &env_e1, &ctx),
+        Err(CtaiError::PolicyViolation)
+    );
+    let events_after_quarantine = observer.snapshot();
+    assert!(events_after_quarantine.iter().any(|ev| {
+        ev.operation == CryptoOperation::OpenHotPath
+            && ev.key_epoch == 1
+            && ev.key_state == Some(KeyLifecycleState::Quarantined)
+            && !ev.outcome_ok
+    }));
 
     // Destroy epoch 1: zeroizes/removes private keys and leaves tombstone (epoch, pk_bundle_dig)
     ring.destroy_epoch(1)?;
@@ -611,7 +642,8 @@ fn rpc_ctx(msg_id: &[u8], expires_at: i64) -> Result<ExpectedContext, CtaiError>
 #[test]
 fn pillar_d_compute_replay_id_covers_all_four_core_envelope_types() -> Result<(), CtaiError> {
     let mut rng = test_rng(61)?;
-    let policy = MinimumPolicy::interop_xwing(1);
+    let exp = ctai_primitives::ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let policy = MinimumPolicy::interop_xwing(1, &exp);
     let recip_sk = DecapsulationSeed::<CtaiInteropXWing>::from_seed([0x61; 64], 1);
     let recip_ek = keygen_from_seed(&recip_sk)?;
     let recip2_sk = DecapsulationSeed::<CtaiInteropXWing>::from_seed([0x62; 64], 1);
@@ -861,12 +893,21 @@ fn pillar_d_durable_replay_store_restart_rollback_garbage_and_compaction() -> Re
             1
         );
 
-        let id_2 = compute_replay_id(&env_2, &ctx_2)?;
         let mut tx = post_compact.begin_tx();
-        let dec = post_compact
-            .claim_in_tx(&mut tx, &id_2, 20_000)
-            .map_err(|_| CtaiError::StreamStateViolation)?;
-        assert_eq!(dec, ReplayDecision::Duplicate);
+        assert_eq!(
+            open_authenticated_object_once(
+                &recip_sk,
+                &sender_vk,
+                &env_2,
+                &ctx_2,
+                &policy,
+                &post_compact,
+                &mut tx,
+                19_900,
+                30,
+            ),
+            Err(CtaiError::StreamStateViolation)
+        );
     }
 
     let _ = std::fs::remove_dir_all(&test_dir);
@@ -1080,6 +1121,7 @@ fn pillar_a_to_e_edge_cases_and_fail_closed_invariants() -> Result<(), CtaiError
         verify_ste_receipt(
             &rcpt,
             &sender_vk,
+            &recip_ek,
             b"edge-msg",
             &obj_ctx,
             &stricter_epoch_pol
@@ -1244,7 +1286,14 @@ fn split_custody_authenticated_envelope_and_fault_hardened_verify() -> Result<()
             &policy,
         )?;
         assert_eq!(opened2.as_slice(), pt);
-        verify_ste_receipt(&rcpt, sender_sig.verifying_key(), pt, &ctx, &policy)?;
+        verify_ste_receipt(
+            &rcpt,
+            sender_sig.verifying_key(),
+            recip_kem.encapsulation_key(),
+            pt,
+            &ctx,
+            &policy,
+        )?;
 
         // Interop: split-custody sealed envelope opens with standard single-seed recipient
         let std_recip_sk = DecapsulationSeed::<CtaiInteropXWing>::from_seed([0xA5; 64], 1);
@@ -1350,7 +1399,14 @@ fn split_custody_authenticated_envelope_and_fault_hardened_verify() -> Result<()
             &policy,
         )?;
         assert_eq!(opened.as_slice(), pt);
-        verify_ste_receipt(&rcpt, sender_sig.verifying_key(), pt, &ctx, &policy)?;
+        verify_ste_receipt(
+            &rcpt,
+            sender_sig.verifying_key(),
+            recip_kem.encapsulation_key(),
+            pt,
+            &ctx,
+            &policy,
+        )?;
     }
 
     Ok(())

@@ -12,7 +12,7 @@ use crate::error::CtaiError;
 use crate::hash::sha3_512;
 use crate::kem::kem_sizes;
 use crate::sig::sig_sizes;
-use crate::suite::{AlgId, Suite, SuiteId};
+use crate::suite::{AlgId, RawSeedExportAccess, Suite, SuiteId};
 
 /// Seed-only KEM private key bound to a compile-time [`Suite`] and fixed `key_epoch`.
 #[derive(Zeroize, ZeroizeOnDrop)]
@@ -40,9 +40,9 @@ impl<S: Suite> DecapsulationSeed<S> {
         self.key_epoch
     }
 
-    /// Exposes the raw 64-byte root seed strictly to internal/combiner key expansion.
+    /// Exposes the raw 64-byte root seed strictly under an explicit [`RawSeedExportAccess`] token.
     #[inline]
-    pub const fn as_seed_bytes(&self) -> &[u8; 64] {
+    pub const fn export_raw_seed(&self, _access: &RawSeedExportAccess) -> &[u8; 64] {
         &self.root_seed
     }
 }
@@ -174,9 +174,9 @@ impl<S: Suite> SigningSeed<S> {
         self.key_epoch
     }
 
-    /// Exposes the raw 64-byte root seed strictly to signing expansion routines.
+    /// Exposes the raw 64-byte root seed strictly under an explicit [`RawSeedExportAccess`] token.
     #[inline]
-    pub const fn as_seed_bytes(&self) -> &[u8; 64] {
+    pub const fn export_raw_seed(&self, _access: &RawSeedExportAccess) -> &[u8; 64] {
         &self.root_seed
     }
 }
@@ -543,10 +543,25 @@ mod tests {
 
     #[test]
     fn decapsulation_seed_zeroizes_and_preserves_epoch() {
+        let token = RawSeedExportAccess::acknowledge_cleartext_secret_export();
         let mut seed = DecapsulationSeed::<CtaiSovereignMaxHqc>::from_seed([0xA5u8; 64], 42);
         assert_eq!(seed.key_epoch(), 42);
         seed.zeroize();
-        assert_eq!(seed.as_seed_bytes(), &[0u8; 64]);
+        assert_eq!(seed.export_raw_seed(&token), &[0u8; 64]);
         assert_eq!(seed.key_epoch(), 42);
+    }
+
+    #[test]
+    fn raw_seed_export_requires_capability_token_for_kem_and_sig_seeds() {
+        let token = crate::suite::RawSeedExportAccess::acknowledge_cleartext_secret_export();
+        let mut kem_seed = DecapsulationSeed::<CtaiSovereignMaxHqc>::from_seed([0x5Au8; 64], 9);
+        assert_eq!(kem_seed.export_raw_seed(&token), &[0x5Au8; 64]);
+        kem_seed.zeroize();
+        assert_eq!(kem_seed.export_raw_seed(&token), &[0u8; 64]);
+
+        let mut sig_seed = SigningSeed::<CtaiInteropXWing>::from_seed([0xA5u8; 64], 11);
+        assert_eq!(sig_seed.export_raw_seed(&token), &[0xA5u8; 64]);
+        sig_seed.zeroize();
+        assert_eq!(sig_seed.export_raw_seed(&token), &[0u8; 64]);
     }
 }

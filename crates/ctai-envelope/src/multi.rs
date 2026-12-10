@@ -85,6 +85,9 @@ pub fn seal_multi_recipient<S: EnvelopeSuite, R: CtaiRng>(
     aad: &[u8],
     policy: &MinimumPolicy,
 ) -> Result<Vec<u8>, CtaiError> {
+    if policy.is_production_v1_only() && !R::IS_PER_DRAW_PREDICTION_RESISTANT {
+        return Err(CtaiError::PolicyViolation);
+    }
     if recipients.is_empty() || recipients.len() > MAX_RECIPIENTS {
         return Err(CtaiError::MalformedHeader);
     }
@@ -127,6 +130,9 @@ pub fn seal_multi_recipient_prepared<S: EnvelopeSuite, R: CtaiRng>(
     aad: &[u8],
     policy: &MinimumPolicy,
 ) -> Result<Vec<u8>, CtaiError> {
+    if policy.is_production_v1_only() && !R::IS_PER_DRAW_PREDICTION_RESISTANT {
+        return Err(CtaiError::PolicyViolation);
+    }
     if recipients.is_empty() || recipients.len() > MAX_RECIPIENTS {
         return Err(CtaiError::MalformedHeader);
     }
@@ -620,6 +626,9 @@ pub fn seal_multi_recipient_with_decoys<S: EnvelopeSuite, R: CtaiRng>(
     aad: &[u8],
     policy: &MinimumPolicy,
 ) -> Result<Vec<u8>, CtaiError> {
+    if policy.is_production_v1_only() && !R::IS_PER_DRAW_PREDICTION_RESISTANT {
+        return Err(CtaiError::PolicyViolation);
+    }
     if mode != RecipientMode::Anonymous {
         return Err(CtaiError::PolicyViolation);
     }
@@ -675,6 +684,9 @@ pub fn seal_multi_recipient_prepared_with_decoys<S: EnvelopeSuite, R: CtaiRng>(
     aad: &[u8],
     policy: &MinimumPolicy,
 ) -> Result<Vec<u8>, CtaiError> {
+    if policy.is_production_v1_only() && !R::IS_PER_DRAW_PREDICTION_RESISTANT {
+        return Err(CtaiError::PolicyViolation);
+    }
     if mode != RecipientMode::Anonymous {
         return Err(CtaiError::PolicyViolation);
     }

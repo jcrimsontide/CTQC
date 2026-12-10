@@ -7,9 +7,9 @@
 //! and **Non-Resignability (NR)** — inspired by `ePrint 2025/1749`:
 //! 1. `h_vk = SHA3-512("CTAI-BUFF-VK-v1\0" || suite_id_be[2] || epoch_be[4] || u32_be(|vk_wire|) || vk_wire)`
 //! 2. `h_msg = SHA3-512("CTAI-BUFF-MSG-v1\0" || h_vk[64] || u8(domain_tag) || u16_be(|ctx|) || ctx || u64_be(|msg|) || msg)`
-//! 3. `sig_bundle = CompositeSign(sk, domain, ctx, h_msg)`
-//! 4. `buff_mac = KMAC256(key = h_vk[..32], custom = "CTAI-BUFF-MAC-v1", input = h_vk[32..64] || h_msg[64] || u32_be(|sig_bundle|) || sig_bundle, 32 B)`
-//! 5. Wire format: `"CTAI-BUFF1\0"[11] || suite_id_be[2] || epoch_be[4] || u32_be(|sig_bundle|) || sig_bundle || buff_mac[32]`
+//! 3. `sig_bundle = CompositeSign(sk, SigDomain::BuffSandwich, ctx, h_msg)`
+//! 4. `buff_mac = KMAC256(key = h_vk[..32], custom = "CTAI-BUFF-MAC-v1", input = h_vk[32..64] || h_msg[64] || u32_be(|sig_bundle|) || sig_bundle, 48 B)`
+//! 5. Wire format: `"CTAI-BUFF1\0"[11] || suite_id_be[2] || epoch_be[4] || u32_be(|sig_bundle|) || sig_bundle || buff_mac[48]`
 //!
 //! # Part 2 — Rate-Aligned `CTAI-KEM-COMB-v2` Foundation
 //! Single-sponge rate-aligned hybrid KEM combiner matching quantum sponge indifferentiability
@@ -31,6 +31,7 @@ use ctai_primitives::hash::{Kmac256KeyedState, sha3_512};
 use ctai_primitives::kem::dh_kem::{X448DhKem, X25519DhKem};
 use ctai_primitives::kem::frodokem::{FRODO1344_MU_BYTES, FRODO1344_SALT_BYTES, FrodoKem1344Shake};
 use ctai_primitives::kem::hqc256::{HQC256_MSG_BYTES, HQC256_SALT_BYTES, Hqc256Kem};
+use ctai_primitives::kem::kem_sizes;
 use ctai_primitives::kem::ml_kem::{MLKEM_ENCAP_RAND_BYTES, MlKem768Kem, MlKem1024Kem};
 use ctai_primitives::sig::fault_guard::{verify_after_sign, verify_twice_hardened};
 use ctai_primitives::turbo_hash::{
@@ -50,8 +51,9 @@ use crate::xwing::{XWING_CT_BYTES, XWING_ENCAP_RAND_BYTES, XWING_PK_BYTES, XWing
 /// Canonical 11-byte magic header for Sandwich BUFF signatures (`CTAI-BUFF-SANDWICH-v1`).
 pub const BUFF_SANDWICH_MAGIC: &[u8; 11] = b"CTAI-BUFF1\0";
 
-/// Length in bytes of the outer Sandwich BUFF `KMAC256` commitment tag (`32 B`).
-pub const BUFF_TAG_BYTES: usize = 32;
+/// Length in bytes of the outer Sandwich BUFF `KMAC256` commitment tag (`48 B` / `384` bits:
+/// 192-bit classical birthday and 128-bit quantum BHT collision margin on public `buff_mac`).
+pub const BUFF_TAG_BYTES: usize = 48;
 
 /// Maximum permitted inner composite signature bundle byte length (`256 KiB`).
 pub const BUFF_MAX_SIG_BUNDLE_BYTES: usize = 256 * 1024;
@@ -88,6 +90,7 @@ const fn sig_domain_tag(domain: SigDomain) -> u8 {
         SigDomain::SignedContainer => 0x03,
         SigDomain::RawDetached => 0x05,
         SigDomain::MerkleBatch => 0x07,
+        SigDomain::BuffSandwich => 0x09,
     }
 }
 
@@ -194,6 +197,9 @@ fn buff_sign_prepared_inner<S: CompositeSigSuite, R: CtaiRng>(
     hardened: bool,
 ) -> Result<Vec<u8>, CtaiError> {
     let _dit = DitGuard::enter();
+    if domain == SigDomain::BuffSandwich {
+        return Err(CtaiError::PolicyViolation);
+    }
     if ctx.len() > MAX_SIG_CONTEXT_BYTES {
         return Err(CtaiError::InvalidKeyLength);
     }
@@ -203,9 +209,9 @@ fn buff_sign_prepared_inner<S: CompositeSigSuite, R: CtaiRng>(
     let mut h_msg = compute_buff_msg_digest(&h_vk, domain, ctx, message)?;
 
     let mut sig_bundle = if hardened {
-        sign_message_prepared_fault_hardened(sk, domain, ctx, &*h_msg, rng)?
+        sign_message_prepared_fault_hardened(sk, SigDomain::BuffSandwich, ctx, &*h_msg, rng)?
     } else {
-        sign_message_prepared(sk, domain, ctx, &*h_msg, rng)?
+        sign_message_prepared(sk, SigDomain::BuffSandwich, ctx, &*h_msg, rng)?
     };
 
     if sig_bundle.is_empty() || sig_bundle.len() > BUFF_MAX_SIG_BUNDLE_BYTES {
@@ -289,7 +295,7 @@ pub fn buff_verify<S: CompositeSigSuite>(
     buff_sig: &[u8],
 ) -> Result<(), CtaiError> {
     let _dit = DitGuard::enter();
-    if ctx.len() > MAX_SIG_CONTEXT_BYTES {
+    if domain == SigDomain::BuffSandwich || ctx.len() > MAX_SIG_CONTEXT_BYTES {
         return Err(CtaiError::AuthenticationFailed);
     }
 
@@ -303,7 +309,7 @@ pub fn buff_verify<S: CompositeSigSuite>(
         compute_buff_mac(&h_vk, &h_msg, sig_bundle).map_err(|_| CtaiError::AuthenticationFailed)?;
 
     let mac_ok = ct_eq(&*expected_mac, wire_mac);
-    let sig_ok = verify_message(vk, domain, ctx, &*h_msg, sig_bundle).is_ok();
+    let sig_ok = verify_message(vk, SigDomain::BuffSandwich, ctx, &*h_msg, sig_bundle).is_ok();
 
     expected_mac.zeroize();
     h_msg.zeroize();
@@ -436,6 +442,7 @@ pub fn combine_kem_v2(
         .iter()
         .zip(component_cts.iter().zip(component_pk_digests.iter()))
     {
+        let _ = kem_sizes(*alg_s)?;
         if alg_s != alg_c || alg_s != alg_p {
             return Err(CtaiError::MalformedHeader);
         }
@@ -447,6 +454,14 @@ pub fn combine_kem_v2(
         }
         if u32::try_from(ct_i.len()).is_err() {
             return Err(CtaiError::MalformedHeader);
+        }
+    }
+
+    for (i, (alg_a, _)) in component_secrets.iter().enumerate() {
+        for (alg_b, _) in component_secrets.iter().skip(i.saturating_add(1)) {
+            if alg_a == alg_b {
+                return Err(CtaiError::MalformedHeader);
+            }
         }
     }
 

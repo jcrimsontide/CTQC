@@ -17,7 +17,7 @@ use ctai_envelope::{
 };
 use ctai_primitives::{
     Cnsa2Strict, CtaiInteropXWing, CtaiSovereignMaxFrodo, CtaiSovereignStreamAegis,
-    DecapsulationSeed, MinimumPolicy, SigningSeed,
+    DecapsulationSeed, ExperimentalSuiteAccess, MinimumPolicy, SigningSeed,
 };
 
 use crate::{
@@ -71,13 +71,14 @@ fn write_seed(dir: &Path, name: &str, bytes: &[u8], counter: &mut usize) -> Resu
 pub fn generate_all_seed_corpora(corpus_root: &Path) -> Result<SeedCorpusSummary, String> {
     let mut rng = det_rng(0x19).map_err(|e| format!("DRBG init failed: {e:?}"))?;
 
-    let mut interop = MinimumPolicy::interop_xwing(1);
+    let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let mut interop = MinimumPolicy::interop_xwing(1, &exp);
     interop.max_envelope_bytes = 1024 * 1024;
-    let mut cnsa = MinimumPolicy::cnsa2_strict_opt_in(1);
+    let mut cnsa = MinimumPolicy::cnsa2_strict_opt_in(1, &exp);
     cnsa.max_envelope_bytes = 1024 * 1024;
-    let mut sov = MinimumPolicy::sovereign_max(1);
+    let mut sov = MinimumPolicy::sovereign_max(1, &exp);
     sov.max_envelope_bytes = 1024 * 1024;
-    let mut hft = MinimumPolicy::sovereign_stream_hft(1);
+    let mut hft = MinimumPolicy::sovereign_stream_hft(1, &exp);
     hft.max_envelope_bytes = 1024 * 1024;
     let prod_v1 = MinimumPolicy::production_v1_any(1);
 
@@ -544,6 +545,7 @@ pub fn generate_all_seed_corpora(corpus_root: &Path) -> Result<SeedCorpusSummary
     verify_ste_receipt(
         &frodo_rcpt_parsed,
         &frodo_vk,
+        frodo_dk.encapsulation_key(),
         &opened_frodo_pt,
         &ctx_obj,
         &prod_v1,
@@ -572,8 +574,15 @@ pub fn generate_all_seed_corpora(corpus_root: &Path) -> Result<SeedCorpusSummary
         .map_err(|e| format!("xw receipt to_bytes: {e:?}"))?;
     let xw_rcpt_parsed = SteNonRepudiationReceipt::<CtaiInteropXWing>::from_bytes(&xwing_rcpt_bytes)
         .map_err(|e| format!("xw receipt from_bytes: {e:?}"))?;
-    verify_ste_receipt(&xw_rcpt_parsed, &xw_vk, &opened_xw_pt, &ctx_obj, &prod_v1)
-        .map_err(|e| format!("verify xw receipt: {e:?}"))?;
+    verify_ste_receipt(
+        &xw_rcpt_parsed,
+        &xw_vk,
+        xw_dk.encapsulation_key(),
+        &opened_xw_pt,
+        &ctx_obj,
+        &prod_v1,
+    )
+    .map_err(|e| format!("verify xw receipt: {e:?}"))?;
 
     write_seed(
         &keys_dir,

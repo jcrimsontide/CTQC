@@ -60,7 +60,7 @@ pub use object_api::{
     open_authenticated_object_expanded_with_receipt, open_authenticated_object_with_receipt,
     open_authenticated_split_custody, open_authenticated_split_custody_with_receipt,
     seal_anonymous_object, seal_authenticated_object, seal_authenticated_object_prepared,
-    seal_authenticated_split_custody, verify_ste_receipt,
+    seal_authenticated_split_custody, verify_ste_receipt, verify_ste_receipt_for_recipient_digest,
 };
 pub use padme::{
     PADME_FRAME_MAGIC, PADME_HEADER_BYTES, PADME_MIN_FRAME_BYTES, open_padded_authenticated_object,
@@ -70,14 +70,15 @@ pub use padme::{
 #[cfg(feature = "std")]
 pub use replay::{DurableFileReplayStore, DurableReplayTx, ReplayStoreError};
 pub use replay::{
-    ReplayDecision, TransactionalReplayStore, compute_replay_id,
-    open_authenticated_object_expanded_once, open_authenticated_object_once,
+    ReplayDecision, TransactionalReplayStore, compute_authenticated_object_replay_id,
+    compute_replay_id, open_authenticated_object_expanded_once, open_authenticated_object_once,
 };
 pub use seekable_archive::{
-    ARCHIVE_HASH_BYTES, ARCHIVE_ID_BYTES, ARCHIVE_SALT_BYTES, ArchiveChunkProof, ArchiveHeader,
-    ArchiveOutboardTree, DEFAULT_ARCHIVE_CHUNK_BYTES, MAX_ARCHIVE_CHUNK_BYTES,
-    MIN_ARCHIVE_CHUNK_BYTES, SealedArchive, SeekableArchiveReader, seal_seekable_archive,
-    seal_seekable_archive_prepared, verify_chunk_proof_public,
+    ARCHIVE_HASH_BYTES, ARCHIVE_ID_BYTES, ARCHIVE_MANIFEST_MAC_BYTES, ARCHIVE_SALT_BYTES,
+    ArchiveChunkProof, ArchiveHeader, ArchiveOutboardTree, DEFAULT_ARCHIVE_CHUNK_BYTES,
+    MAX_ARCHIVE_CHUNK_BYTES, MIN_ARCHIVE_CHUNK_BYTES, SealedArchive, SeekableArchiveReader,
+    seal_seekable_archive, seal_seekable_archive_prepared, verify_chunk_proof_public,
+    verify_chunk_proof_with_pinned_root,
 };
 pub use session::{
     MAX_SESSION_KEY_PHASE_FRAMES, MIN_SESSION_KEY_PHASE_FRAMES, PendingPqRekey,

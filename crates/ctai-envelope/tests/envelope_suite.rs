@@ -70,10 +70,7 @@ fn single_recip_all_suites_roundtrip_sig_epoch_policy_and_trailing_bytes() -> Re
         );
 
         // 5. Expired key epoch under stricter policy MUST be rejected on BOTH seal and open
-        let strict_epoch_pol = MinimumPolicy {
-            min_key_epoch: 6,
-            ..policy
-        };
+        let strict_epoch_pol = policy.with_min_key_epoch(6);
         assert_eq!(
             seal_envelope(&mut rng, &recip_ek, None, msg, aad, &strict_epoch_pol),
             Err(CtaiError::KeyEpochExpired)
@@ -124,14 +121,13 @@ fn single_recip_all_suites_roundtrip_sig_epoch_policy_and_trailing_bytes() -> Re
         Ok(())
     }
 
-    let sov = MinimumPolicy::sovereign_max(1);
-    let bal_pol = MinimumPolicy {
-        min_pq_sig_families: 1,
-        require_mrae: false,
-        ..MinimumPolicy::sovereign_max(1)
-    };
-    let interop = MinimumPolicy::interop_xwing(1);
-    let cnsa = MinimumPolicy::cnsa2_strict_opt_in(1);
+    let exp = ctai_primitives::ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let sov = MinimumPolicy::sovereign_max(1, &exp);
+    let bal_pol = MinimumPolicy::sovereign_max(1, &exp)
+        .with_min_pq_sig_families(1)
+        .with_require_mrae(false);
+    let interop = MinimumPolicy::interop_xwing(1, &exp);
+    let cnsa = MinimumPolicy::cnsa2_strict_opt_in(1, &exp);
 
     exercise::<CtaiSovereignMaxHqc>(sov, 1)?;
     exercise::<CtaiSovereignMaxFrodo>(sov, 2)?;
@@ -169,7 +165,8 @@ fn single_recip_all_suites_roundtrip_sig_epoch_policy_and_trailing_bytes() -> Re
 #[test]
 fn multi_recip_routing_hint_anonymous_signed_and_cnsa_forbidden() -> Result<(), CtaiError> {
     let mut rng = test_rng(31)?;
-    let sov = MinimumPolicy::sovereign_max(1);
+    let exp = ctai_primitives::ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let sov = MinimumPolicy::sovereign_max(1, &exp);
 
     // 0x0101 MultiRecip (3 recipients, RoutingHint mode + attached sender sig)
     let sk1 = DecapsulationSeed::<CtaiSovereignMaxHqc>::from_seed([0x11; 64], 2);
@@ -251,7 +248,7 @@ fn multi_recip_routing_hint_anonymous_signed_and_cnsa_forbidden() -> Result<(), 
     );
 
     // 0x0301 CNSA-2.0-Strict strictly FORBIDS MultiRecip even under opt-in CNSA policy
-    let cnsa = MinimumPolicy::cnsa2_strict_opt_in(1);
+    let cnsa = MinimumPolicy::cnsa2_strict_opt_in(1, &exp);
     let c_sk = DecapsulationSeed::<Cnsa2Strict>::from_seed([0xC1; 64], 2);
     let c_ek = keygen_from_seed(&c_sk)?;
     assert_eq!(
@@ -273,7 +270,8 @@ fn multi_recip_routing_hint_anonymous_signed_and_cnsa_forbidden() -> Result<(), 
 #[test]
 fn signed_envelope_attached_and_detached_roundtrip_and_tamper() -> Result<(), CtaiError> {
     let mut rng = test_rng(44)?;
-    let interop = MinimumPolicy::interop_xwing(1);
+    let exp = ctai_primitives::ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let interop = MinimumPolicy::interop_xwing(1, &exp);
     let sk = SigningSeed::<CtaiInteropXWing>::from_seed([0x44; 64], 7);
     let vk = sig_keygen_from_seed(&sk)?;
 
@@ -347,10 +345,7 @@ fn stream_sealer_opener_multichunk_truncation_reorder_post_final_and_cnsa() -> R
         assert_eq!(reord.open_chunk(&c2), Err(CtaiError::StreamStateViolation));
 
         // Stream cap enforcement
-        let tiny_pol = MinimumPolicy {
-            max_stream_bytes: 15,
-            ..policy
-        };
+        let tiny_pol = policy.with_max_stream_bytes(15);
         let mut capped = StreamOpener::new(&sk, aad.to_vec(), tiny_pol)?;
         let _ = capped.open_chunk(&c0)?; // 11 B ok
         assert_eq!(
@@ -361,8 +356,9 @@ fn stream_sealer_opener_multichunk_truncation_reorder_post_final_and_cnsa() -> R
         Ok(())
     }
 
-    run_stream::<CtaiSovereignMaxHqc>(MinimumPolicy::sovereign_max(1), 61)?;
-    run_stream::<Cnsa2Strict>(MinimumPolicy::cnsa2_strict_opt_in(1), 62)?;
+    let exp = ctai_primitives::ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    run_stream::<CtaiSovereignMaxHqc>(MinimumPolicy::sovereign_max(1, &exp), 61)?;
+    run_stream::<Cnsa2Strict>(MinimumPolicy::cnsa2_strict_opt_in(1, &exp), 62)?;
     Ok(())
 }
 
@@ -517,7 +513,8 @@ fn ste_hides_signature_inside_aead_and_blocks_authorship_hijacking() -> Result<(
     use ctai_primitives::Suite;
 
     let mut rng = test_rng(91)?;
-    let sov = MinimumPolicy::sovereign_max(1);
+    let exp = ctai_primitives::ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let sov = MinimumPolicy::sovereign_max(1, &exp);
     let bob_sk = DecapsulationSeed::<CtaiSovereignMaxFrodo>::from_seed([0x11; 64], 2);
     let bob_ek = keygen_from_seed(&bob_sk)?;
     let alice_sk = SigningSeed::<CtaiSovereignMaxFrodo>::from_seed([0x22; 64], 2);
@@ -604,7 +601,8 @@ fn ste_multirecip_defeats_authorized_corecipient_aad_swap_and_recipient_substitu
     use ctai_primitives::hash::sha3_512;
 
     let mut rng = test_rng(92)?;
-    let sov = MinimumPolicy::sovereign_max(1);
+    let exp = ctai_primitives::ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let sov = MinimumPolicy::sovereign_max(1, &exp);
 
     let charlie_sk = DecapsulationSeed::<CtaiSovereignMaxFrodo>::from_seed([0x41; 64], 3);
     let charlie_ek = keygen_from_seed(&charlie_sk)?;
@@ -859,7 +857,8 @@ fn multirecip_rejects_mixed_anonymous_and_routing_hint_slots() -> Result<(), Cta
     use ctai_primitives::Suite;
 
     let mut rng = test_rng(93)?;
-    let sov = MinimumPolicy::sovereign_max(1);
+    let exp = ctai_primitives::ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let sov = MinimumPolicy::sovereign_max(1, &exp);
     let sk1 = DecapsulationSeed::<CtaiSovereignMaxFrodo>::from_seed([0x51; 64], 2);
     let sk2 = DecapsulationSeed::<CtaiSovereignMaxFrodo>::from_seed([0x52; 64], 2);
     let ek1 = keygen_from_seed(&sk1)?;
@@ -915,7 +914,8 @@ fn multirecip_rejects_mixed_anonymous_and_routing_hint_slots() -> Result<(), Cta
 #[test]
 fn multirecip_rejects_duplicate_recipients_even_in_anonymous_mode() -> Result<(), CtaiError> {
     let mut rng = test_rng(94)?;
-    let sov = MinimumPolicy::sovereign_max(1);
+    let exp = ctai_primitives::ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let sov = MinimumPolicy::sovereign_max(1, &exp);
     let sk1 = DecapsulationSeed::<CtaiSovereignMaxFrodo>::from_seed([0x61; 64], 2);
     let sk2 = DecapsulationSeed::<CtaiSovereignMaxFrodo>::from_seed([0x62; 64], 2);
     let ek1 = keygen_from_seed(&sk1)?;
@@ -956,7 +956,8 @@ fn multirecip_anonymous_shuffles_slots_and_runs_unconditional_payload_open() -> 
     use ctai_primitives::hash::Kmac256Hasher;
 
     let mut rng = test_rng(95)?;
-    let sov = MinimumPolicy::sovereign_max(1);
+    let exp = ctai_primitives::ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let sov = MinimumPolicy::sovereign_max(1, &exp);
     let sk1 = DecapsulationSeed::<CtaiSovereignMaxFrodo>::from_seed([0x71; 64], 2);
     let sk2 = DecapsulationSeed::<CtaiSovereignMaxFrodo>::from_seed([0x72; 64], 2);
     let sk3 = DecapsulationSeed::<CtaiSovereignMaxFrodo>::from_seed([0x73; 64], 2);
@@ -1057,7 +1058,8 @@ fn multirecip_anonymous_shuffles_slots_and_runs_unconditional_payload_open() -> 
 fn unsigned_single_and_multi_recip_rejected_when_expected_sender_pk_supplied()
 -> Result<(), CtaiError> {
     let mut rng = test_rng(96)?;
-    let sov = MinimumPolicy::sovereign_max(1);
+    let exp = ctai_primitives::ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let sov = MinimumPolicy::sovereign_max(1, &exp);
     assert!(!sov.require_sender_signature);
 
     let recip1_sk = DecapsulationSeed::<CtaiSovereignMaxFrodo>::from_seed([0x81; 64], 2);
@@ -1086,7 +1088,7 @@ fn unsigned_single_and_multi_recip_rejected_when_expected_sender_pk_supplied()
     );
 
     // Also test 0x0201 interop and 0x0301 CNSA default policies (both default require_sender_signature=false)
-    let interop = MinimumPolicy::interop_xwing(1);
+    let interop = MinimumPolicy::interop_xwing(1, &exp);
     let xw_sk = DecapsulationSeed::<CtaiInteropXWing>::from_seed([0x84; 64], 2);
     let xw_ek = keygen_from_seed(&xw_sk)?;
     let xw_sig_vk =
@@ -1104,7 +1106,7 @@ fn unsigned_single_and_multi_recip_rejected_when_expected_sender_pk_supplied()
         Err(CtaiError::PolicyViolation)
     );
 
-    let cnsa = MinimumPolicy::cnsa2_strict_opt_in(1);
+    let cnsa = MinimumPolicy::cnsa2_strict_opt_in(1, &exp);
     let cnsa_sk = DecapsulationSeed::<Cnsa2Strict>::from_seed([0x86; 64], 2);
     let cnsa_ek = keygen_from_seed(&cnsa_sk)?;
     let cnsa_sig_vk = sig_keygen_from_seed(&SigningSeed::<Cnsa2Strict>::from_seed([0x87; 64], 2))?;
@@ -1165,8 +1167,8 @@ fn compute_recip_set_digest_rejects_empty_and_over_max_recipients() -> Result<()
 #[test]
 fn stream_rejects_require_sender_signature_policy_immediately() -> Result<(), CtaiError> {
     let mut rng = test_rng(97)?;
-    let mut sig_pol = MinimumPolicy::sovereign_max(1);
-    sig_pol.require_sender_signature = true;
+    let exp = ctai_primitives::ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let sig_pol = MinimumPolicy::sovereign_max(1, &exp).with_require_sender_signature(true);
 
     let sk = DecapsulationSeed::<CtaiSovereignMaxFrodo>::from_seed([0x91; 64], 2);
     let ek = keygen_from_seed(&sk)?;
@@ -1180,8 +1182,8 @@ fn stream_rejects_require_sender_signature_policy_immediately() -> Result<(), Ct
         Err(CtaiError::PolicyViolation)
     ));
 
-    let mut cnsa_sig_pol = MinimumPolicy::cnsa2_strict_opt_in(1);
-    cnsa_sig_pol.require_sender_signature = true;
+    let cnsa_sig_pol =
+        MinimumPolicy::cnsa2_strict_opt_in(1, &exp).with_require_sender_signature(true);
     let cnsa_sk = DecapsulationSeed::<Cnsa2Strict>::from_seed([0x92; 64], 2);
     let cnsa_ek = keygen_from_seed(&cnsa_sk)?;
     assert!(matches!(
@@ -1215,10 +1217,8 @@ fn stream_cnsa2_rejects_oversized_chunk_before_encryption_and_never_reuses_nonce
     // Exact seq=0 wire overhead for Cnsa2Strict:
     // 16 (header) + 16 (stream_id) + 8 (seq) + 1 (is_final) + 4 + 1576 (kem_ct_wire)
     // + 12 (nonce) + 8 (pt_len) + 16 (GCM tag) = 1657 bytes.
-    let cnsa_capped_pol = MinimumPolicy {
-        max_envelope_bytes: 1700,
-        ..MinimumPolicy::cnsa2_strict_opt_in(1)
-    };
+    let exp = ctai_primitives::ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let cnsa_capped_pol = MinimumPolicy::cnsa2_strict_opt_in(1, &exp).with_max_envelope_bytes(1700);
     let mut sealer = StreamSealer::new(&mut rng, &ek, b"cnsa-cap", &cnsa_capped_pol)?;
 
     // 44 B plaintext -> 1657 + 44 = 1701 > 1700: rejected BEFORE encryption
@@ -1265,10 +1265,7 @@ fn stream_cnsa2_rejects_oversized_chunk_before_encryption_and_never_reuses_nonce
     // Also prove MRAE suites reject oversized chunks BEFORE drawing from `rng`
     let frodo_sk = DecapsulationSeed::<CtaiSovereignMaxFrodo>::from_seed([0x94; 64], 2);
     let frodo_ek = keygen_from_seed(&frodo_sk)?;
-    let frodo_cap = MinimumPolicy {
-        max_envelope_bytes: 128,
-        ..MinimumPolicy::sovereign_max(1)
-    };
+    let frodo_cap = MinimumPolicy::sovereign_max(1, &exp).with_max_envelope_bytes(128);
     let mut frodo_sealer = StreamSealer::new(&mut rng, &frodo_ek, b"frodo-cap", &frodo_cap)?;
     let mut fail_rng = PanicOnCallRng;
     assert_eq!(

@@ -113,8 +113,12 @@ pub fn padme_pad(plaintext: &[u8]) -> Result<Zeroizing<Vec<u8>>, CtaiError> {
 }
 
 /// Validates and unpads a canonical [`padme_pad`] frame, verifying magic, exact `PADMÉ` bucket
-/// length, and all trailing zero padding bytes in **constant time** (OR-accumulator without early
-/// exit).
+/// length, and trailing zero padding bytes via a branchless full-bucket scan over the entire
+/// public bucket (`padded[PADME_HEADER_BYTES..]`) independent of `pt_len`.
+///
+/// Note: padding validation scans every byte of the public bucket without branching on `pt_len`,
+/// while returning `Zeroizing<Vec<u8>>` exposes the unpadded length across the Rust `Vec::len()`
+/// API boundary to the local caller.
 ///
 /// Returns [`CtaiError::AuthenticationFailed`] on any malformed header, wrong length, or non-zero
 /// padding byte.
@@ -142,20 +146,18 @@ pub fn padme_unpad(padded: &[u8]) -> Result<Zeroizing<Vec<u8>>, CtaiError> {
         return Err(CtaiError::AuthenticationFailed);
     }
 
-    let pt_end = PADME_HEADER_BYTES
-        .checked_add(pt_len)
+    let body = padded
+        .get(PADME_HEADER_BYTES..)
         .ok_or(CtaiError::AuthenticationFailed)?;
-    let plaintext = padded
-        .get(PADME_HEADER_BYTES..pt_end)
-        .ok_or(CtaiError::AuthenticationFailed)?;
-    let trailing_pad = padded
-        .get(pt_end..)
-        .ok_or(CtaiError::AuthenticationFailed)?;
+    let plaintext = body.get(..pt_len).ok_or(CtaiError::AuthenticationFailed)?;
 
-    // Constant-time zero verification across every trailing padding byte
+    // Branchless full-bucket scan whose loop trip count depends solely on public `body.len()`.
     let mut pad_or: u8 = 0;
-    for &b in trailing_pad {
-        pad_or |= b;
+    let pt_len_u64 = pt_len as u64;
+    for (idx, &b) in body.iter().enumerate() {
+        let lt = (idx as u64).wrapping_sub(pt_len_u64) >> 63; // 1 if idx < pt_len, 0 if idx >= pt_len
+        let pad_mask = lt.wrapping_sub(1) as u8; // 0x00 if idx < pt_len, 0xFF if idx >= pt_len
+        pad_or |= b & pad_mask;
     }
     if !bool::from(pad_or.ct_eq(&0u8)) {
         return Err(CtaiError::AuthenticationFailed);
@@ -231,4 +233,56 @@ pub fn open_padded_authenticated_object_expanded<S: EnvelopeSuite>(
         policy,
     )?;
     padme_unpad(&padded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn padme_unpad_full_bucket_scan_boundary_cases() -> Result<(), CtaiError> {
+        // 1. pt_len == 0 (all body bytes are padding)
+        let empty = padme_pad(b"")?;
+        assert_eq!(empty.len(), PADME_MIN_FRAME_BYTES);
+        assert_eq!(padme_unpad(&empty)?.as_slice(), b"");
+
+        let mut empty_bad = empty.to_vec();
+        if let Some(b) = empty_bad.get_mut(PADME_HEADER_BYTES) {
+            *b = 0x01;
+        }
+        assert_eq!(
+            padme_unpad(&empty_bad),
+            Err(CtaiError::AuthenticationFailed)
+        );
+
+        // 2. pt_len == body.len() (12-byte plaintext fills the entire 32-byte minimum frame)
+        let exact_full = [0xFFu8; PADME_MIN_FRAME_BYTES - PADME_HEADER_BYTES];
+        let full_frame = padme_pad(&exact_full)?;
+        assert_eq!(full_frame.len(), PADME_MIN_FRAME_BYTES);
+        assert_eq!(padme_unpad(&full_frame)?.as_slice(), exact_full.as_slice());
+
+        // 3. Non-zero byte at pt_len - 1 accepted; non-zero byte at pt_len or bucket end rejected
+        let msg = [0xA5u8; 7];
+        let mut frame = padme_pad(&msg)?.to_vec();
+        assert_eq!(frame.len(), PADME_MIN_FRAME_BYTES);
+        // pt_len - 1 is already 0xA5 (non-zero) -> accepted
+        assert_eq!(padme_unpad(&frame)?.as_slice(), msg.as_slice());
+
+        // Flip byte at exact boundary index pt_len -> rejected
+        if let Some(b) = frame.get_mut(PADME_HEADER_BYTES + msg.len()) {
+            *b = 0x80;
+        }
+        assert_eq!(padme_unpad(&frame), Err(CtaiError::AuthenticationFailed));
+
+        // Restore pt_len byte and flip final padding byte -> rejected
+        if let Some(b) = frame.get_mut(PADME_HEADER_BYTES + msg.len()) {
+            *b = 0x00;
+        }
+        if let Some(last) = frame.last_mut() {
+            *last = 0x01;
+        }
+        assert_eq!(padme_unpad(&frame), Err(CtaiError::AuthenticationFailed));
+
+        Ok(())
+    }
 }

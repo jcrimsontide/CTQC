@@ -60,6 +60,9 @@ pub const ARCHIVE_ID_BYTES: usize = 32;
 /// Random per-archive root salt width in bytes (`32 B`).
 pub const ARCHIVE_SALT_BYTES: usize = 32;
 
+/// Mandatory symmetric manifest MAC width in bytes (`48 B` = 384 bits `KMAC256`).
+pub const ARCHIVE_MANIFEST_MAC_BYTES: usize = 48;
+
 const MERKLE_LEAF_PREFIX: u8 = 0x00;
 const MERKLE_NODE_PREFIX: u8 = 0x01;
 
@@ -68,12 +71,13 @@ const DOM_RAAE_ID: &[u8] = b"CTAI-RAAE-ID-v1";
 const DOM_RAAE_CHUNK_KEY: &[u8] = b"CTAI-RAAE-CHUNK-KEY-v1";
 const DOM_RAAE_CHUNK_NONCE: &[u8] = b"CTAI-RAAE-CHUNK-NONCE-v1";
 const DOM_RAAE_CHUNK_AAD: &[u8] = b"CTAI-RAAE-CHUNK-AAD-v1";
+const DOM_RAAE_MANIFEST_MAC: &[u8] = b"CTAI-RAAE-MANIFEST-MAC-v1";
 const DOM_RAAE_MANIFEST_SIG: &[u8] = b"CTAI-RAAE-MANIFEST-SIG-v1";
 
 /// Exact byte length of per-chunk authenticated associated data:
 /// `"CTAI-RAAE-CHUNK-AAD-v1"[22] || suite_id[2] || epoch[4] || archive_id[32] ||
-/// chunk_idx[8] || total_chunks[8] || is_final[1] || aad_hash[64]`.
-const CHUNK_AAD_BYTES: usize = 22 + 2 + 4 + ARCHIVE_ID_BYTES + 8 + 8 + 1 + ARCHIVE_HASH_BYTES;
+/// chunk_idx[8] || total_chunks[8] || total_plaintext_bytes[8] || is_final[1] || aad_hash[64]`.
+const CHUNK_AAD_BYTES: usize = 22 + 2 + 4 + ARCHIVE_ID_BYTES + 8 + 8 + 8 + 1 + ARCHIVE_HASH_BYTES;
 
 #[inline]
 const fn validate_chunk_size(chunk_size: usize) -> Result<u32, CtaiError> {
@@ -205,18 +209,20 @@ fn build_chunk_aad(
     archive_id: &[u8; ARCHIVE_ID_BYTES],
     chunk_idx: u64,
     total_chunks: u64,
+    total_plaintext_bytes: u64,
     is_final: bool,
     aad_hash: &[u8; ARCHIVE_HASH_BYTES],
 ) -> Result<[u8; CHUNK_AAD_BYTES], CtaiError> {
     let mut buf = [0u8; CHUNK_AAD_BYTES];
     let mut pos = 0usize;
-    let parts: [&[u8]; 8] = [
+    let parts: [&[u8]; 9] = [
         DOM_RAAE_CHUNK_AAD,
         &suite_id.to_be_bytes(),
         &key_epoch.to_be_bytes(),
         archive_id,
         &chunk_idx.to_be_bytes(),
         &total_chunks.to_be_bytes(),
+        &total_plaintext_bytes.to_be_bytes(),
         &[u8::from(is_final)],
         aad_hash,
     ];
@@ -264,6 +270,19 @@ fn hash_internal_node(
     let mut out = [0u8; ARCHIVE_HASH_BYTES];
     h.finalize_xof(TURBOSHAKE_DEFAULT_DOMAIN, &mut out)?;
     Ok(out)
+}
+
+fn compute_manifest_mac(
+    k_archive_root: &[u8; 32],
+    manifest_mac_prefix: &[u8],
+    aad_hash: &[u8; ARCHIVE_HASH_BYTES],
+) -> Result<[u8; ARCHIVE_MANIFEST_MAC_BYTES], CtaiError> {
+    let mut kmac = Kmac256Hasher::new(k_archive_root, DOM_RAAE_MANIFEST_MAC)?;
+    kmac.update(manifest_mac_prefix);
+    kmac.update(aad_hash);
+    let mut mac = [0u8; ARCHIVE_MANIFEST_MAC_BYTES];
+    kmac.finalize(&mut mac);
+    Ok(mac)
 }
 
 fn compute_manifest_sig_digest(manifest_prefix: &[u8], aad: &[u8]) -> [u8; 64] {
@@ -640,6 +659,7 @@ pub fn seal_seekable_archive_prepared<S: EnvelopeSuite, R: CtaiRng>(
             &archive_id,
             chunk_idx,
             total_chunks,
+            total_plaintext_bytes,
             is_final,
             &aad_hash,
         )?;
@@ -677,7 +697,8 @@ pub fn seal_seekable_archive_prepared<S: EnvelopeSuite, R: CtaiRng>(
             + ARCHIVE_SALT_BYTES
             + ARCHIVE_HASH_BYTES * 2
             + 4
-            + kem_ct.len(),
+            + kem_ct.len()
+            + ARCHIVE_MANIFEST_MAC_BYTES,
     );
     write_header(
         &mut manifest_wire,
@@ -696,6 +717,9 @@ pub fn seal_seekable_archive_prepared<S: EnvelopeSuite, R: CtaiRng>(
     manifest_wire.extend_from_slice(&merkle_root);
     manifest_wire.extend_from_slice(&kem_ct_len.to_be_bytes());
     manifest_wire.extend_from_slice(&kem_ct);
+
+    let manifest_mac = compute_manifest_mac(&k_archive_root, &manifest_wire, &aad_hash)?;
+    manifest_wire.extend_from_slice(&manifest_mac);
 
     if let Some(sk) = sender_sk {
         let sig_digest = compute_manifest_sig_digest(&manifest_wire, aad);
@@ -725,11 +749,14 @@ pub fn seal_seekable_archive_prepared<S: EnvelopeSuite, R: CtaiRng>(
 struct ParsedManifest<'a> {
     header: ArchiveHeader,
     kem_ct: &'a [u8],
+    manifest_mac_prefix: &'a [u8],
+    manifest_mac: [u8; ARCHIVE_MANIFEST_MAC_BYTES],
 }
 
 fn parse_and_verify_manifest<'a, S: EnvelopeSuite>(
     manifest_wire: &'a [u8],
     expected_sender_vk: Option<&VerifyingKey<S>>,
+    allow_unverified_sig: bool,
     expected_aad: &[u8],
     policy: &MinimumPolicy,
 ) -> Result<ParsedManifest<'a>, CtaiError> {
@@ -748,10 +775,10 @@ fn parse_and_verify_manifest<'a, S: EnvelopeSuite>(
     policy.check_suite::<S>(common.key_epoch, false)?;
 
     let has_sig = (common.flags & FLAG_ARCHIVE_SIGNED) != 0;
-    if policy.require_sender_signature && !has_sig {
+    if policy.require_sender_signature && (!has_sig || expected_sender_vk.is_none()) {
         return Err(CtaiError::PolicyViolation);
     }
-    if has_sig != expected_sender_vk.is_some() {
+    if !allow_unverified_sig && has_sig != expected_sender_vk.is_some() {
         return Err(CtaiError::PolicyViolation);
     }
     if let Some(vk) = expected_sender_vk {
@@ -786,12 +813,25 @@ fn parse_and_verify_manifest<'a, S: EnvelopeSuite>(
         usize::try_from(read_u32_be(&mut cursor)?).map_err(|_| CtaiError::MalformedHeader)?;
     let kem_ct = read_exact(&mut cursor, kem_ct_len)?;
 
-    let prefix_len = manifest_wire
+    let mac_prefix_len = manifest_wire
         .len()
         .checked_sub(cursor.len())
         .ok_or(CtaiError::MalformedHeader)?;
-    let manifest_prefix = manifest_wire
-        .get(..prefix_len)
+    let manifest_mac_prefix = manifest_wire
+        .get(..mac_prefix_len)
+        .ok_or(CtaiError::MalformedHeader)?;
+
+    let manifest_mac: [u8; ARCHIVE_MANIFEST_MAC_BYTES] =
+        read_exact(&mut cursor, ARCHIVE_MANIFEST_MAC_BYTES)?
+            .try_into()
+            .map_err(|_| CtaiError::MalformedHeader)?;
+
+    let sig_prefix_len = manifest_wire
+        .len()
+        .checked_sub(cursor.len())
+        .ok_or(CtaiError::MalformedHeader)?;
+    let manifest_sig_prefix = manifest_wire
+        .get(..sig_prefix_len)
         .ok_or(CtaiError::MalformedHeader)?;
 
     let sig_bundle_opt = if has_sig {
@@ -806,9 +846,9 @@ fn parse_and_verify_manifest<'a, S: EnvelopeSuite>(
         return Err(CtaiError::MalformedHeader);
     }
 
-    // Verify optional Dual-PQC signature over the full manifest prefix + expected_aad first
+    // Verify optional Dual-PQC signature over the full manifest prefix (including manifest_mac) + expected_aad first
     if let (Some(vk), Some(sig_bundle)) = (expected_sender_vk, sig_bundle_opt) {
-        let sig_digest = compute_manifest_sig_digest(manifest_prefix, expected_aad);
+        let sig_digest = compute_manifest_sig_digest(manifest_sig_prefix, expected_aad);
         verify_message(
             vk,
             SigDomain::SignedContainer,
@@ -842,37 +882,23 @@ fn parse_and_verify_manifest<'a, S: EnvelopeSuite>(
             merkle_root,
         },
         kem_ct,
+        manifest_mac_prefix,
+        manifest_mac,
     })
 }
 
-/// Publicly verifies an encrypted archive chunk and its `$O(\log_2 N)$` RFC 9162 Merkle inclusion
-/// proof against a `0x08 = SeekableArchive` manifest WITHOUT holding the recipient's private key.
-///
-/// Designed for untrusted CDNs, replication nodes, and storage auditors to validate chunk
-/// authenticity, exact length, and optional Dual-PQC manifest signatures before serving bytes.
-/// Strictly rejects `ctqc.prod.v1` policies (`policy.is_production_v1_only()`) with
-/// [`CtaiError::PolicyViolation`].
-pub fn verify_chunk_proof_public<S: EnvelopeSuite>(
-    manifest_wire: &[u8],
-    expected_sender_vk: Option<&VerifyingKey<S>>,
-    expected_aad: &[u8],
+fn verify_chunk_proof_against_header<S: EnvelopeSuite>(
+    header: &ArchiveHeader,
     chunk_idx: u64,
     encrypted_chunk: &[u8],
     proof: &ArchiveChunkProof,
-    policy: &MinimumPolicy,
 ) -> Result<(), CtaiError> {
-    if policy.is_production_v1_only() {
-        return Err(CtaiError::PolicyViolation);
-    }
-    let parsed =
-        parse_and_verify_manifest::<S>(manifest_wire, expected_sender_vk, expected_aad, policy)?;
-    let chunk_size =
-        usize::try_from(parsed.header.chunk_size).map_err(|_| CtaiError::MalformedHeader)?;
+    let chunk_size = usize::try_from(header.chunk_size).map_err(|_| CtaiError::MalformedHeader)?;
     let expected_pt_len = expected_chunk_plaintext_len(
         chunk_idx,
         chunk_size,
-        parsed.header.total_plaintext_bytes,
-        parsed.header.total_chunks,
+        header.total_plaintext_bytes,
+        header.total_chunks,
     )?;
     let expected_wire_len = expected_pt_len
         .checked_add(S::WIRE_TAG_BYTES)
@@ -882,24 +908,82 @@ pub fn verify_chunk_proof_public<S: EnvelopeSuite>(
     }
     let (ct, wire_tag) = encrypted_chunk.split_at(expected_pt_len);
     verify_merkle_proof_raw(
-        &parsed.header.merkle_root,
+        &header.merkle_root,
         chunk_idx,
-        parsed.header.total_chunks,
+        header.total_chunks,
         ct,
         wire_tag,
         proof,
     )
 }
 
+/// Publicly verifies an encrypted archive chunk and its `$O(\log_2 N)$` RFC 9162 Merkle inclusion
+/// proof against a signed `0x08 = SeekableArchive` manifest WITHOUT holding the recipient's private key.
+///
+/// Requires a non-optional `expected_sender_vk` and rejects unsigned manifests with
+/// [`CtaiError::PolicyViolation`] so untrusted storage nodes cannot substitute an unauthenticated
+/// manifest. For unsigned archives with an out-of-band pinned root, use
+/// [`verify_chunk_proof_with_pinned_root`].
+/// Strictly rejects `ctqc.prod.v1` policies (`policy.is_production_v1_only()`) with
+/// [`CtaiError::PolicyViolation`].
+pub fn verify_chunk_proof_public<S: EnvelopeSuite>(
+    manifest_wire: &[u8],
+    expected_sender_vk: &VerifyingKey<S>,
+    expected_aad: &[u8],
+    chunk_idx: u64,
+    encrypted_chunk: &[u8],
+    proof: &ArchiveChunkProof,
+    policy: &MinimumPolicy,
+) -> Result<(), CtaiError> {
+    if policy.is_production_v1_only() {
+        return Err(CtaiError::PolicyViolation);
+    }
+    let parsed = parse_and_verify_manifest::<S>(
+        manifest_wire,
+        Some(expected_sender_vk),
+        false,
+        expected_aad,
+        policy,
+    )?;
+    verify_chunk_proof_against_header::<S>(&parsed.header, chunk_idx, encrypted_chunk, proof)
+}
+
+/// Publicly verifies an encrypted archive chunk and its `$O(\log_2 N)$` RFC 9162 Merkle inclusion
+/// proof against an unsigned (or signed) `0x08 = SeekableArchive` manifest when the caller pins
+/// `expected_merkle_root` out-of-band.
+///
+/// Rejects manifests whose `merkle_root` does not match `expected_merkle_root` with
+/// [`CtaiError::AuthenticationFailed`], rejects policies with `policy.require_sender_signature`
+/// or `policy.is_production_v1_only()` with [`CtaiError::PolicyViolation`].
+pub fn verify_chunk_proof_with_pinned_root<S: EnvelopeSuite>(
+    manifest_wire: &[u8],
+    expected_merkle_root: &[u8; ARCHIVE_HASH_BYTES],
+    expected_aad: &[u8],
+    chunk_idx: u64,
+    encrypted_chunk: &[u8],
+    proof: &ArchiveChunkProof,
+    policy: &MinimumPolicy,
+) -> Result<(), CtaiError> {
+    if policy.is_production_v1_only() || policy.require_sender_signature {
+        return Err(CtaiError::PolicyViolation);
+    }
+    let parsed = parse_and_verify_manifest::<S>(manifest_wire, None, true, expected_aad, policy)?;
+    if !ct_eq(&parsed.header.merkle_root, expected_merkle_root) {
+        return Err(CtaiError::AuthenticationFailed);
+    }
+    verify_chunk_proof_against_header::<S>(&parsed.header, chunk_idx, encrypted_chunk, proof)
+}
+
 /// Stateful random-access reader for `0x08 = SeekableArchive` (`ZeroizeOnDrop`).
 ///
-/// Authenticates the manifest (including optional Dual-PQC sender signature and `aad_hash`) and
-/// decapsulates `k_archive_root` ONCE at construction, enabling `$O(\log_2 N)` Merkle-verified
-/// random-access chunk and byte-range decryption without scanning earlier chunks.
-/// Deliberately omits `Clone` and `Debug`.
+/// Authenticates the manifest (mandatory 48-byte `KMAC256` manifest MAC, optional Dual-PQC sender
+/// signature, and `aad_hash`) and decapsulates `k_archive_root` ONCE at construction, enabling
+/// `$O(\log_2 N)` Merkle-verified random-access chunk and byte-range decryption without scanning
+/// earlier chunks. Deliberately omits `Clone` and `Debug`.
 pub struct SeekableArchiveReader<S: EnvelopeSuite> {
     header: ArchiveHeader,
     chunk_key_state: Kmac256KeyedState,
+    max_stream_bytes: u64,
     _suite: PhantomData<S>,
 }
 
@@ -932,6 +1016,7 @@ impl<S: EnvelopeSuite> SeekableArchiveReader<S> {
         let parsed = parse_and_verify_manifest::<S>(
             manifest_wire,
             expected_sender_vk,
+            false,
             expected_aad,
             policy,
         )?;
@@ -944,12 +1029,24 @@ impl<S: EnvelopeSuite> SeekableArchiveReader<S> {
         let k_archive_root =
             derive_archive_root_key(&ss, recipient_dk.encapsulation_key(), parsed.kem_ct)
                 .map_err(|_| CtaiError::AuthenticationFailed)?;
+
+        let expected_mac = compute_manifest_mac(
+            &k_archive_root,
+            parsed.manifest_mac_prefix,
+            &parsed.header.aad_hash,
+        )
+        .map_err(|_| CtaiError::AuthenticationFailed)?;
+        if !ct_eq(&expected_mac, &parsed.manifest_mac) {
+            return Err(CtaiError::AuthenticationFailed);
+        }
+
         let chunk_key_state = Kmac256KeyedState::new(&*k_archive_root, DOM_RAAE_CHUNK_KEY)
             .map_err(|_| CtaiError::AuthenticationFailed)?;
 
         Ok(Self {
             header: parsed.header,
             chunk_key_state,
+            max_stream_bytes: policy.max_stream_bytes,
             _suite: PhantomData,
         })
     }
@@ -978,11 +1075,11 @@ impl<S: EnvelopeSuite> SeekableArchiveReader<S> {
     }
 
     /// Publicly verifies a chunk's `$O(\log_2 N)$` RFC 9162 Merkle inclusion proof against a
-    /// `0x08` manifest WITHOUT holding the recipient's private key (delegates to
+    /// signed `0x08` manifest WITHOUT holding the recipient's private key (delegates to
     /// [`verify_chunk_proof_public`]).
     pub fn verify_chunk_proof_public(
         manifest_wire: &[u8],
-        expected_sender_vk: Option<&VerifyingKey<S>>,
+        expected_sender_vk: &VerifyingKey<S>,
         expected_aad: &[u8],
         chunk_idx: u64,
         encrypted_chunk: &[u8],
@@ -1057,6 +1154,7 @@ impl<S: EnvelopeSuite> SeekableArchiveReader<S> {
             &self.header.archive_id,
             chunk_idx,
             self.header.total_chunks,
+            self.header.total_plaintext_bytes,
             is_final,
             &self.header.aad_hash,
         )?;
@@ -1074,6 +1172,9 @@ impl<S: EnvelopeSuite> SeekableArchiveReader<S> {
         mut fetch_chunk: impl FnMut(u64) -> Result<(Vec<u8>, ArchiveChunkProof), CtaiError>,
     ) -> Result<Zeroizing<Vec<u8>>, CtaiError> {
         let len_u64 = u64::try_from(len).map_err(|_| CtaiError::MalformedHeader)?;
+        if len_u64 > self.max_stream_bytes {
+            return Err(CtaiError::PolicyViolation);
+        }
         let end_byte = start_byte
             .checked_add(len_u64)
             .ok_or(CtaiError::MalformedHeader)?;
@@ -1124,14 +1225,246 @@ impl<S: EnvelopeSuite> SeekableArchiveReader<S> {
 
 #[cfg(test)]
 mod tests {
-    use ctai_primitives::CtaiInteropXWing;
+    use ctai_combiners::{keygen_from_seed, sig_keygen_from_seed};
+    use ctai_primitives::drbg::{CtaiDrbg, EntropySource};
+    use ctai_primitives::{CtaiInteropXWing, ExperimentalSuiteAccess};
 
     use super::*;
+
+    struct TestEntropy(u8);
+    impl EntropySource for TestEntropy {
+        fn fill_entropy(&mut self, dest: &mut [u8]) -> Result<(), CtaiError> {
+            for b in dest.iter_mut() {
+                *b = self.0;
+                self.0 = self.0.wrapping_add(17).wrapping_add(1);
+            }
+            Ok(())
+        }
+    }
+
+    fn test_rng(seed: u8) -> Result<CtaiDrbg<TestEntropy>, CtaiError> {
+        CtaiDrbg::new_from_entropy(TestEntropy(seed))
+    }
 
     fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
 
     #[test]
     fn seekable_archive_reader_implements_zeroize_on_drop() {
         assert_zeroize_on_drop::<SeekableArchiveReader<CtaiInteropXWing>>();
+    }
+
+    #[test]
+    fn unsigned_archive_forged_total_plaintext_bytes_rejected_on_reader_open()
+    -> Result<(), CtaiError> {
+        let mut rng = test_rng(1)?;
+        let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+        let pol = MinimumPolicy::interop_xwing(1, &exp);
+        let sk = DecapsulationSeed::<CtaiInteropXWing>::from_seed([0x11u8; 64], 1);
+        let ek = keygen_from_seed(&sk)?;
+        let dk = ExpandedDecapsulationKey::from_seed(&sk)?;
+
+        let sealed = seal_seekable_archive(
+            &mut rng,
+            &ek,
+            None,
+            &[0x42u8; 100],
+            b"archive-aad",
+            MIN_ARCHIVE_CHUNK_BYTES,
+            &pol,
+        )?;
+
+        // Forge total_plaintext_bytes (offset 16 + 4 = 20..28) from 100 to 0 while total_chunks stays 1.
+        let mut tampered = sealed.manifest_wire.clone();
+        let slot = tampered.get_mut(20..28).ok_or(CtaiError::MalformedHeader)?;
+        slot.copy_from_slice(&0u64.to_be_bytes());
+
+        let err = SeekableArchiveReader::new(&tampered, &dk, None, b"archive-aad", &pol).err();
+        assert_eq!(err, Some(CtaiError::AuthenticationFailed));
+        Ok(())
+    }
+
+    #[test]
+    fn unsigned_archive_tampered_merkle_root_and_header_ext_rejected_on_reader_open()
+    -> Result<(), CtaiError> {
+        let mut rng = test_rng(2)?;
+        let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+        let pol = MinimumPolicy::interop_xwing(1, &exp);
+        let sk = DecapsulationSeed::<CtaiInteropXWing>::from_seed([0x22u8; 64], 1);
+        let ek = keygen_from_seed(&sk)?;
+        let dk = ExpandedDecapsulationKey::from_seed(&sk)?;
+        let _sig_vk =
+            sig_keygen_from_seed(&SigningSeed::<CtaiInteropXWing>::from_seed([0x23u8; 64], 1))?;
+
+        let sealed = seal_seekable_archive(
+            &mut rng,
+            &ek,
+            None,
+            &[0x55u8; 256],
+            b"archive-aad",
+            MIN_ARCHIVE_CHUNK_BYTES,
+            &pol,
+        )?;
+
+        // 1. Flip a bit in merkle_root (offset 16 + 4 + 8 + 8 + 32 + 32 + 64 = 164).
+        let mut root_tampered = sealed.manifest_wire.clone();
+        let root_byte = root_tampered
+            .get_mut(164)
+            .ok_or(CtaiError::MalformedHeader)?;
+        *root_byte ^= 0x01;
+        let err_root =
+            SeekableArchiveReader::new(&root_tampered, &dk, None, b"archive-aad", &pol).err();
+        assert_eq!(err_root, Some(CtaiError::AuthenticationFailed));
+
+        // 2. Inject an unauthenticated non-critical TLV (tag=0x0001 < 0x8000, len=4, val=[1,2,3,4]) into header_ext.
+        let mut ext_tampered = Vec::with_capacity(sealed.manifest_wire.len() + 8);
+        let head = sealed
+            .manifest_wire
+            .get(..14)
+            .ok_or(CtaiError::MalformedHeader)?;
+        let tail = sealed
+            .manifest_wire
+            .get(16..)
+            .ok_or(CtaiError::MalformedHeader)?;
+        ext_tampered.extend_from_slice(head);
+        ext_tampered.extend_from_slice(&8u16.to_be_bytes());
+        ext_tampered.extend_from_slice(&0x0001u16.to_be_bytes());
+        ext_tampered.extend_from_slice(&4u16.to_be_bytes());
+        ext_tampered.extend_from_slice(&[1, 2, 3, 4]);
+        ext_tampered.extend_from_slice(tail);
+
+        let err_ext =
+            SeekableArchiveReader::new(&ext_tampered, &dk, None, b"archive-aad", &pol).err();
+        assert_eq!(err_ext, Some(CtaiError::AuthenticationFailed));
+        Ok(())
+    }
+
+    #[test]
+    fn read_range_rejects_request_exceeding_policy_max_stream_bytes() -> Result<(), CtaiError> {
+        let mut rng = test_rng(3)?;
+        let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+        let pol = MinimumPolicy::interop_xwing(1, &exp).with_max_stream_bytes(1024);
+        let sk = DecapsulationSeed::<CtaiInteropXWing>::from_seed([0x33u8; 64], 1);
+        let ek = keygen_from_seed(&sk)?;
+        let dk = ExpandedDecapsulationKey::from_seed(&sk)?;
+
+        let sealed = seal_seekable_archive(
+            &mut rng,
+            &ek,
+            None,
+            &[0x77u8; 8192],
+            b"archive-aad",
+            MIN_ARCHIVE_CHUNK_BYTES,
+            &pol,
+        )?;
+        let reader =
+            SeekableArchiveReader::new(&sealed.manifest_wire, &dk, None, b"archive-aad", &pol)?;
+        let err = reader
+            .read_range(0, 2048, |idx| {
+                let c = sealed
+                    .encrypted_chunks
+                    .get(usize::try_from(idx).map_err(|_| CtaiError::MalformedHeader)?)
+                    .ok_or(CtaiError::MalformedHeader)?
+                    .clone();
+                let p = sealed.outboard.extract_proof(idx)?;
+                Ok((c, p))
+            })
+            .err();
+        assert_eq!(err, Some(CtaiError::PolicyViolation));
+        Ok(())
+    }
+
+    #[test]
+    fn verify_chunk_proof_public_rejects_unsigned_and_pinned_root_enforces_root_match()
+    -> Result<(), CtaiError> {
+        let mut rng = test_rng(4)?;
+        let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+        let pol = MinimumPolicy::interop_xwing(1, &exp);
+        let sk = DecapsulationSeed::<CtaiInteropXWing>::from_seed([0x44u8; 64], 1);
+        let ek = keygen_from_seed(&sk)?;
+        let sig_sk = SigningSeed::<CtaiInteropXWing>::from_seed([0x45u8; 64], 1);
+        let sig_vk = sig_keygen_from_seed(&sig_sk)?;
+
+        let unsigned = seal_seekable_archive(
+            &mut rng,
+            &ek,
+            None,
+            &[0x99u8; 512],
+            b"archive-aad",
+            MIN_ARCHIVE_CHUNK_BYTES,
+            &pol,
+        )?;
+        let chunk0 = unsigned
+            .encrypted_chunks
+            .first()
+            .ok_or(CtaiError::MalformedHeader)?;
+        let proof0 = unsigned.outboard.extract_proof(0)?;
+
+        // Public proof verification MUST reject unsigned manifests even when sender VK is supplied.
+        assert_eq!(
+            verify_chunk_proof_public(
+                &unsigned.manifest_wire,
+                &sig_vk,
+                b"archive-aad",
+                0,
+                chunk0,
+                &proof0,
+                &pol,
+            ),
+            Err(CtaiError::PolicyViolation)
+        );
+
+        // Pinned-root verification succeeds for matching root and fails closed on mismatched root.
+        verify_chunk_proof_with_pinned_root::<CtaiInteropXWing>(
+            &unsigned.manifest_wire,
+            unsigned.outboard.merkle_root(),
+            b"archive-aad",
+            0,
+            chunk0,
+            &proof0,
+            &pol,
+        )?;
+
+        let mut wrong_root = *unsigned.outboard.merkle_root();
+        if let Some(b) = wrong_root.first_mut() {
+            *b ^= 0x80;
+        }
+        assert_eq!(
+            verify_chunk_proof_with_pinned_root::<CtaiInteropXWing>(
+                &unsigned.manifest_wire,
+                &wrong_root,
+                b"archive-aad",
+                0,
+                chunk0,
+                &proof0,
+                &pol,
+            ),
+            Err(CtaiError::AuthenticationFailed)
+        );
+
+        // Signed archive succeeds with verify_chunk_proof_public.
+        let signed = seal_seekable_archive(
+            &mut rng,
+            &ek,
+            Some(&sig_sk),
+            &[0x99u8; 512],
+            b"archive-aad",
+            MIN_ARCHIVE_CHUNK_BYTES,
+            &pol,
+        )?;
+        let s_chunk0 = signed
+            .encrypted_chunks
+            .first()
+            .ok_or(CtaiError::MalformedHeader)?;
+        let s_proof0 = signed.outboard.extract_proof(0)?;
+        verify_chunk_proof_public(
+            &signed.manifest_wire,
+            &sig_vk,
+            b"archive-aad",
+            0,
+            s_chunk0,
+            &s_proof0,
+            &pol,
+        )?;
+        Ok(())
     }
 }

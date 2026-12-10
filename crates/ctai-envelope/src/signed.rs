@@ -24,6 +24,9 @@ pub fn sign_envelope<S: EnvelopeSuite, R: CtaiRng>(
     detached: bool,
     policy: &MinimumPolicy,
 ) -> Result<Vec<u8>, CtaiError> {
+    if policy.is_production_v1_only() && !R::IS_PER_DRAW_PREDICTION_RESISTANT {
+        return Err(CtaiError::PolicyViolation);
+    }
     policy.check_suite::<S>(sender_sk.key_epoch(), false)?;
     let prepared = PreparedSigningKey::from_seed(sender_sk)?;
     sign_envelope_prepared(rng, &prepared, payload, aad, detached, policy)
@@ -39,6 +42,9 @@ pub fn sign_envelope_prepared<S: EnvelopeSuite, R: CtaiRng>(
     detached: bool,
     policy: &MinimumPolicy,
 ) -> Result<Vec<u8>, CtaiError> {
+    if policy.is_production_v1_only() && !R::IS_PER_DRAW_PREDICTION_RESISTANT {
+        return Err(CtaiError::PolicyViolation);
+    }
     policy.check_suite::<S>(sender_sk.key_epoch(), false)?;
 
     let flags = if detached { FLAG_DETACHED_SIG } else { 0x0000 };
@@ -83,6 +89,9 @@ pub fn sign_envelope_split_custody<S: EnvelopeSuite, C: SplitSigCustody<S>, R: C
     detached: bool,
     policy: &MinimumPolicy,
 ) -> Result<Vec<u8>, CtaiError> {
+    if policy.is_production_v1_only() && !R::IS_PER_DRAW_PREDICTION_RESISTANT {
+        return Err(CtaiError::PolicyViolation);
+    }
     let sender_epoch = sender_custody.key_epoch();
     policy.check_suite::<S>(sender_epoch, false)?;
     if sender_custody.verifying_key().key_epoch() != sender_epoch {

@@ -6,19 +6,23 @@
 //! `Keccak-p[1600, 12]` (`TurboSHAKE256` and `KangarooTwelve-256` / `KT256`, $c = 512$ bits,
 //! $r = 136$ bytes) with zero AES/GCM/Poly1305/ChaCha20 dependencies:
 //!
-//! - **Independent subkeys** (`k_auth`, `k_enc`) derived from `k_root` via domain-separated
-//!   `TurboSHAKE256`.
+//! - **Root key & domain-separated encryption subkey:** retains `k_root` directly for SIV/`CMT-4`
+//!   commitment hashing (avoiding any intermediate 256-bit authentication-subkey collision
+//!   bottleneck) and derives an independent `k_enc` via domain-separated `TurboSHAKE256`.
 //! - **Synthetic IV & `CMT-4` commitment tag (`48 B` / `384` bits)** computed via `KT256`
 //!   (parallel 8 KiB leaf tree under `std`, exact scalar equivalence under `portable-scalar` and
 //!   `#![no_std]`) over the injective length-prefixed frame
-//!   `k_auth || nonce[24] || u64_be(|aad|) || aad || u64_be(|pt|) || pt` with customization
-//!   `b"CTAI-FLIGHTDECK-BO-SIV-v1"`. The 384-bit tag provides 192-bit classical birthday,
-//!   `>= 128`-bit generic quantum BHT, and `>= 153.6`-bit CNS QROM sponge collision resistance,
-//!   acting simultaneously as a nonce-misuse-resistant Synthetic IV (MRAE) and a `CMT-4`
-//!   key/nonce/AAD/message commitment.
+//!   `k_root[32] || nonce[24] || u64_be(|aad|) || aad || u64_be(|pt|) || pt` with customization
+//!   `b"CTAI-FLIGHTDECK-BO-SIV-v2"`. Feeding `k_root` directly into 384-bit `KT256` ensures
+//!   key-commitment collision attempts (including empty-plaintext queries) confront the full
+//!   384-bit output width (192-bit classical birthday, `>= 128`-bit generic quantum BHT, and
+//!   `>= 153.6`-bit CNS QROM sponge collision resistance) while acting as a nonce-misuse-resistant
+//!   Synthetic IV (MRAE) and `CMT-4` commitment.
 //! - **Counter-indexed 8 KiB Deck keystream** generated via pre-keyed `TurboSHAKE256`
 //!   (`b"CTAI-FLIGHTDECK-BO-STREAM-v1"`, `k_enc`) over `nonce[24] || tag[48] || u32_be(block_idx)`
 //!   with zero heap allocations and unconditional zeroization of every temporary buffer.
+//! - **Assurance status:** This module is opt-in and outside `ctqc.prod.v1`; construction-specific
+//!   formal analysis of `CTAI-FLIGHTDECK-BO-v1` remains pending independent cryptographic review.
 //!
 //! Strictly `#![no_std]` + `alloc` and `#![forbid(unsafe_code)]`.
 
@@ -44,15 +48,17 @@ pub const FLIGHTDECK_TAG_BYTES: usize = 48;
 /// Bounded per-message plaintext/ciphertext size cap (`16 MiB`).
 pub const FLIGHTDECK_MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 
+/// Bounded per-message associated-data (AAD) size cap (`16 MiB`) preventing unbounded heap allocation.
+pub const FLIGHTDECK_MAX_AAD_BYTES: usize = 16 * 1024 * 1024;
+
 /// Counter-indexed Deck keystream block size (`8,192 B`, aligned 1:1 with `KT256` 8 KiB leaves).
 const FLIGHTDECK_STREAM_BLOCK_BYTES: usize = 8192;
 
 /// Stack frame threshold for zero-allocation SIV/CMT-4 tag derivation on small packets.
 const SIV_STACK_FRAME_CAP: usize = 512;
 
-const DOM_FDECK_AUTH_KEY: &[u8] = b"CTAI-FDECK-AUTH-KEY-v1";
 const DOM_FDECK_ENC_KEY: &[u8] = b"CTAI-FDECK-ENC-KEY-v1";
-const DOM_FDECK_SIV: &[u8] = b"CTAI-FLIGHTDECK-BO-SIV-v1";
+const DOM_FDECK_SIV: &[u8] = b"CTAI-FLIGHTDECK-BO-SIV-v2";
 const DOM_FDECK_STREAM: &[u8] = b"CTAI-FLIGHTDECK-BO-STREAM-v1";
 
 #[inline]
@@ -70,12 +76,12 @@ fn xor_in_place(dst: &mut [u8], mask: &[u8]) {
 
 /// Pre-keyed `CTAI-FLIGHTDECK-BO-v1` MRAE `CMT-4` AEAD session (`ZeroizeOnDrop`).
 ///
-/// Pre-derives independent domain-separated `k_auth` and `k_enc` subkeys from the 256-bit root
-/// key using `TurboSHAKE256`. Deliberately omits `Clone` and `Debug` to prevent accidental
-/// secret duplication or logging.
+/// Retains the 256-bit `k_root` directly for 384-bit `KT256` SIV/`CMT-4` hashing and pre-derives
+/// an independent domain-separated `k_enc` subkey via `TurboSHAKE256`. Deliberately omits `Clone`
+/// and `Debug` to prevent accidental secret duplication or logging.
 #[derive(ZeroizeOnDrop)]
 pub struct FlightDeckSession {
-    k_auth: [u8; FLIGHTDECK_KEY_BYTES],
+    k_root: [u8; FLIGHTDECK_KEY_BYTES],
     k_enc: [u8; FLIGHTDECK_KEY_BYTES],
 }
 
@@ -83,31 +89,29 @@ impl FlightDeckSession {
     /// Initializes a pre-keyed `CTAI-FLIGHTDECK-BO-v1` session from a 256-bit root key.
     pub fn new(key: &[u8; FLIGHTDECK_KEY_BYTES]) -> Self {
         let _dit = DitGuard::enter();
-        let mut k_auth = [0u8; FLIGHTDECK_KEY_BYTES];
+        let k_root = *key;
         let mut k_enc = [0u8; FLIGHTDECK_KEY_BYTES];
-
-        let mut h_auth = TurboShake256Hasher::new();
-        h_auth.update(DOM_FDECK_AUTH_KEY);
-        h_auth.update(key);
-        // `TURBOSHAKE_DEFAULT_DOMAIN` (`0x1F`) is strictly within RFC 9861 `0x01..=0x7F`.
-        let _ = h_auth.finalize_xof(TURBOSHAKE_DEFAULT_DOMAIN, &mut k_auth);
 
         let mut h_enc = TurboShake256Hasher::new();
         h_enc.update(DOM_FDECK_ENC_KEY);
         h_enc.update(key);
+        // `TURBOSHAKE_DEFAULT_DOMAIN` (`0x1F`) is strictly within RFC 9861 `0x01..=0x7F`.
         let _ = h_enc.finalize_xof(TURBOSHAKE_DEFAULT_DOMAIN, &mut k_enc);
 
-        Self { k_auth, k_enc }
+        Self { k_root, k_enc }
     }
 
     /// Derives the 48-byte Synthetic IV / `CMT-4` commitment tag via `KT256` over the injective
-    /// length-prefixed frame `k_auth || nonce || u64_be(|aad|) || aad || u64_be(|pt|) || pt`.
+    /// length-prefixed frame `k_root || nonce || u64_be(|aad|) || aad || u64_be(|pt|) || pt`.
     fn derive_siv_tag(
         &self,
         nonce: &[u8; FLIGHTDECK_NONCE_BYTES],
         aad: &[u8],
         plaintext: &[u8],
     ) -> Result<[u8; FLIGHTDECK_TAG_BYTES], CtaiError> {
+        if aad.len() > FLIGHTDECK_MAX_AAD_BYTES || plaintext.len() > FLIGHTDECK_MAX_MESSAGE_BYTES {
+            return Err(CtaiError::MalformedHeader);
+        }
         let aad_len_u64 = u64::try_from(aad.len()).map_err(|_| CtaiError::MalformedHeader)?;
         let pt_len_u64 = u64::try_from(plaintext.len()).map_err(|_| CtaiError::MalformedHeader)?;
         let aad_len_be = aad_len_u64.to_be_bytes();
@@ -128,7 +132,7 @@ impl FlightDeckSession {
                 .get_mut(..frame_len)
                 .ok_or(CtaiError::MalformedHeader)?;
             for part in [
-                self.k_auth.as_slice(),
+                self.k_root.as_slice(),
                 nonce.as_slice(),
                 aad_len_be.as_slice(),
                 aad,
@@ -150,7 +154,7 @@ impl FlightDeckSession {
             heap_frame
                 .try_reserve_exact(frame_len)
                 .map_err(|_| CtaiError::MalformedHeader)?;
-            heap_frame.extend_from_slice(&self.k_auth);
+            heap_frame.extend_from_slice(&self.k_root);
             heap_frame.extend_from_slice(nonce);
             heap_frame.extend_from_slice(&aad_len_be);
             heap_frame.extend_from_slice(aad);
@@ -202,8 +206,8 @@ impl FlightDeckSession {
 
     /// Encrypts `buffer` in-place and returns the 48-byte Synthetic IV / `CMT-4` tag.
     ///
-    /// Rejects messages exceeding [`FLIGHTDECK_MAX_MESSAGE_BYTES`] with
-    /// [`CtaiError::MalformedHeader`].
+    /// Rejects messages exceeding [`FLIGHTDECK_MAX_MESSAGE_BYTES`] or AAD exceeding
+    /// [`FLIGHTDECK_MAX_AAD_BYTES`] with [`CtaiError::MalformedHeader`].
     pub fn seal_in_place_detached(
         &self,
         nonce: &[u8; FLIGHTDECK_NONCE_BYTES],
@@ -211,7 +215,7 @@ impl FlightDeckSession {
         buffer: &mut [u8],
     ) -> Result<[u8; FLIGHTDECK_TAG_BYTES], CtaiError> {
         let _dit = DitGuard::enter();
-        if buffer.len() > FLIGHTDECK_MAX_MESSAGE_BYTES {
+        if buffer.len() > FLIGHTDECK_MAX_MESSAGE_BYTES || aad.len() > FLIGHTDECK_MAX_AAD_BYTES {
             return Err(CtaiError::MalformedHeader);
         }
         let mut tag = self.derive_siv_tag(nonce, aad, buffer)?;
@@ -235,7 +239,7 @@ impl FlightDeckSession {
         tag: &[u8; FLIGHTDECK_TAG_BYTES],
     ) -> Result<(), CtaiError> {
         let _dit = DitGuard::enter();
-        if buffer.len() > FLIGHTDECK_MAX_MESSAGE_BYTES {
+        if buffer.len() > FLIGHTDECK_MAX_MESSAGE_BYTES || aad.len() > FLIGHTDECK_MAX_AAD_BYTES {
             buffer.zeroize();
             return Err(CtaiError::MalformedHeader);
         }
@@ -266,7 +270,7 @@ impl FlightDeckSession {
         plaintext: &[u8],
     ) -> Result<(Vec<u8>, [u8; FLIGHTDECK_TAG_BYTES]), CtaiError> {
         let _dit = DitGuard::enter();
-        if plaintext.len() > FLIGHTDECK_MAX_MESSAGE_BYTES {
+        if plaintext.len() > FLIGHTDECK_MAX_MESSAGE_BYTES || aad.len() > FLIGHTDECK_MAX_AAD_BYTES {
             return Err(CtaiError::MalformedHeader);
         }
         let mut buf = Zeroizing::new(Vec::new());
@@ -287,7 +291,7 @@ impl FlightDeckSession {
         tag: &[u8; FLIGHTDECK_TAG_BYTES],
     ) -> Result<Zeroizing<Vec<u8>>, CtaiError> {
         let _dit = DitGuard::enter();
-        if ciphertext.len() > FLIGHTDECK_MAX_MESSAGE_BYTES {
+        if ciphertext.len() > FLIGHTDECK_MAX_MESSAGE_BYTES || aad.len() > FLIGHTDECK_MAX_AAD_BYTES {
             return Err(CtaiError::MalformedHeader);
         }
         let mut plaintext = Zeroizing::new(Vec::new());
@@ -337,11 +341,11 @@ mod tests {
     }
 
     #[test]
-    fn flightdeck_subkeys_are_independent_and_domain_separated() {
+    fn flightdeck_retains_k_root_and_derives_domain_separated_k_enc() {
         let key = [0x42u8; FLIGHTDECK_KEY_BYTES];
         let sess = FlightDeckSession::new(&key);
-        assert_ne!(sess.k_auth, key);
+        assert_eq!(sess.k_root, key);
         assert_ne!(sess.k_enc, key);
-        assert_ne!(sess.k_auth, sess.k_enc);
+        assert_ne!(sess.k_root, sess.k_enc);
     }
 }

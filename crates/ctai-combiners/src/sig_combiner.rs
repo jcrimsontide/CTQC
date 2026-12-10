@@ -17,7 +17,9 @@ use ctai_primitives::hash::{Kmac256Hasher, sha3_256, sha3_512, sha512, shake256}
 use ctai_primitives::sig::ed25519::{
     ED25519_SEED_BYTES, ED25519_SIG_BYTES, ED25519_VK_BYTES, Ed25519PreparedKey, Ed25519Sig,
 };
-use ctai_primitives::sig::fault_guard::{verify_after_sign, verify_twice_hardened};
+use ctai_primitives::sig::fault_guard::{
+    FaultCircuitBreaker, verify_after_sign, verify_twice_hardened,
+};
 use ctai_primitives::sig::ml_dsa::{
     MLDSA_SEED_BYTES, MLDSA_SIGN_RAND_BYTES, MlDsa65PreparedKey, MlDsa65Sig, MlDsa87PreparedKey,
     MlDsa87Sig,
@@ -30,7 +32,8 @@ use ctai_primitives::sig::slh_dsa::{
 use ctai_primitives::{
     AlgId, Cnsa2Strict, CtaiError, CtaiInteropXWing, CtaiSovereignBalanced, CtaiSovereignMaxFrodo,
     CtaiSovereignMaxHqc, CtaiSovereignStreamAegis, CtaiSovereignTurboMrae,
-    CtaiSovereignTurboSwMrae, DitGuard, SigningSeed, Suite, SuiteId, VerifyingKey,
+    CtaiSovereignTurboSwMrae, DitGuard, RawSeedExportAccess, SigningSeed, Suite, SuiteId,
+    VerifyingKey,
 };
 
 use crate::rfc10073::{RFC10073_MLDSA65_ED25519_LABEL, RFC10073_PREFIX, Rfc10073MlDsa65Ed25519};
@@ -53,6 +56,8 @@ pub enum SigDomain {
     RawDetached,
     /// Batch Merkle root attestation (`0x07 = MerkleBatchSigned`, `"CTAI-MERKLE-BATCH-v1"`).
     MerkleBatch,
+    /// Inner signature domain reserved exclusively for Sandwich BUFF transforms (`"CTAI-BUFF-SANDWICH-v1"`).
+    BuffSandwich,
 }
 
 impl SigDomain {
@@ -63,6 +68,7 @@ impl SigDomain {
             Self::SignedContainer => b"CTAI-SIGNED-ENV-v1",
             Self::RawDetached => b"CTAI-MSG-SIG-v1",
             Self::MerkleBatch => b"CTAI-MERKLE-BATCH-v1",
+            Self::BuffSandwich => b"CTAI-BUFF-SANDWICH-v1",
         }
     }
 
@@ -72,6 +78,7 @@ impl SigDomain {
             Self::SignedContainer => 0x03,
             Self::RawDetached => 0x05,
             Self::MerkleBatch => 0x07,
+            Self::BuffSandwich => 0x09,
         }
     }
 }
@@ -113,10 +120,12 @@ pub fn sig_keygen_from_seed<S: CompositeSigSuite>(
 ) -> Result<VerifyingKey<S>, CtaiError> {
     let _dit = DitGuard::enter();
     let epoch = seed.key_epoch();
+    let raw_seed =
+        seed.export_raw_seed(&RawSeedExportAccess::acknowledge_cleartext_secret_export());
     let mut comp_vks: Vec<(AlgId, Vec<u8>)> = Vec::with_capacity(S::SIG_ALGS.len());
 
     for &alg in S::SIG_ALGS {
-        let vk = derive_component_vk(seed.as_seed_bytes(), S::ID, epoch, alg)?;
+        let vk = derive_component_vk(raw_seed, S::ID, epoch, alg)?;
         comp_vks.push((alg, vk));
     }
 
@@ -178,7 +187,7 @@ impl PreparedSigComp {
 
     fn verify_key_integrity(&self) -> Result<(), CtaiError> {
         match self {
-            Self::Ed25519(_) => Ok(()),
+            Self::Ed25519(k) => k.verify_key_integrity(),
             Self::MlDsa87(k) => k.verify_key_integrity(),
             Self::SlhDsaShake256s(k) => k.verify_key_integrity(),
             Self::SlhDsaShake256f(k) => k.verify_key_integrity(),
@@ -188,7 +197,10 @@ impl PreparedSigComp {
     fn append_integrity_material(&self, buf: &mut Vec<u8>) {
         buf.extend_from_slice(&self.alg_id().to_be_bytes());
         match self {
-            Self::Ed25519(k) => buf.extend_from_slice(k.verifying_key_bytes()),
+            Self::Ed25519(k) => {
+                let d = Zeroizing::new(k.key_integrity_digest());
+                buf.extend_from_slice(&*d);
+            }
             Self::MlDsa87(k) => {
                 let d = Zeroizing::new(k.key_integrity_digest());
                 buf.extend_from_slice(&*d);
@@ -215,16 +227,24 @@ impl PreparedSigComp {
         match self {
             Self::Ed25519(k) => {
                 if ed_dual_exec {
-                    let s1 =
+                    let mut s1 =
                         core::hint::black_box(k.sign_unverified(core::hint::black_box(m_prime)));
-                    let s2 =
+                    let mut s2 =
                         core::hint::black_box(k.sign_unverified(core::hint::black_box(m_prime)));
-                    if !ct_eq(&s1, &s2) {
+                    let same = ct_eq(&s1, &s2);
+                    s2.zeroize();
+                    if !same {
+                        s1.zeroize();
                         return Err(CtaiError::FaultDetected);
                     }
-                    Ok(s1.to_vec())
+                    let out = s1.to_vec();
+                    s1.zeroize();
+                    Ok(out)
                 } else {
-                    Ok(k.sign_unverified(m_prime).to_vec())
+                    let mut s = k.sign_unverified(m_prime);
+                    let out = s.to_vec();
+                    s.zeroize();
+                    Ok(out)
                 }
             }
             Self::MlDsa87(k) => {
@@ -275,6 +295,8 @@ pub struct PreparedSigningKey<S: CompositeSigSuite> {
     #[zeroize(skip)]
     vk: VerifyingKey<S>,
     integrity_digest: Zeroizing<[u8; 32]>,
+    #[zeroize(skip)]
+    fault_breaker: FaultCircuitBreaker,
 }
 
 impl<S: CompositeSigSuite> PreparedSigningKey<S> {
@@ -282,25 +304,15 @@ impl<S: CompositeSigSuite> PreparedSigningKey<S> {
     pub fn from_seed(seed: &SigningSeed<S>) -> Result<Self, CtaiError> {
         let _dit = DitGuard::enter();
         let epoch = seed.key_epoch();
+        let raw_seed =
+            seed.export_raw_seed(&RawSeedExportAccess::acknowledge_cleartext_secret_export());
 
         let (inner, comp_vks) = match S::ID {
             SuiteId::CtaiInteropXWing => {
                 let mut mldsa_seed = Zeroizing::new([0u8; MLDSA_SEED_BYTES]);
                 let mut ed_seed = Zeroizing::new([0u8; ED25519_SEED_BYTES]);
-                expand_sig_seed(
-                    seed.as_seed_bytes(),
-                    S::ID,
-                    epoch,
-                    AlgId::MlDsa65,
-                    &mut *mldsa_seed,
-                )?;
-                expand_sig_seed(
-                    seed.as_seed_bytes(),
-                    S::ID,
-                    epoch,
-                    AlgId::Ed25519,
-                    &mut *ed_seed,
-                )?;
+                expand_sig_seed(raw_seed, S::ID, epoch, AlgId::MlDsa65, &mut *mldsa_seed)?;
+                expand_sig_seed(raw_seed, S::ID, epoch, AlgId::Ed25519, &mut *ed_seed)?;
                 let mldsa = MlDsa65PreparedKey::from_seed(&mldsa_seed);
                 let ed = Box::new(Ed25519PreparedKey::from_seed(&ed_seed));
                 let vks = alloc::vec![
@@ -311,13 +323,7 @@ impl<S: CompositeSigSuite> PreparedSigningKey<S> {
             }
             SuiteId::Cnsa2Strict => {
                 let mut mldsa_seed = Zeroizing::new([0u8; MLDSA_SEED_BYTES]);
-                expand_sig_seed(
-                    seed.as_seed_bytes(),
-                    S::ID,
-                    epoch,
-                    AlgId::MlDsa87,
-                    &mut *mldsa_seed,
-                )?;
+                expand_sig_seed(raw_seed, S::ID, epoch, AlgId::MlDsa87, &mut *mldsa_seed)?;
                 let key = MlDsa87PreparedKey::from_seed(&mldsa_seed);
                 let vks = alloc::vec![(AlgId::MlDsa87, key.verifying_key_bytes().to_vec())];
                 (PreparedSigInner::Cnsa2(key), vks)
@@ -326,8 +332,7 @@ impl<S: CompositeSigSuite> PreparedSigningKey<S> {
                 let mut comps = Vec::with_capacity(S::SIG_ALGS.len());
                 let mut vks = Vec::with_capacity(S::SIG_ALGS.len());
                 for &alg in S::SIG_ALGS {
-                    let (comp, vk) =
-                        prepare_sig_component(seed.as_seed_bytes(), S::ID, epoch, alg)?;
+                    let (comp, vk) = prepare_sig_component(raw_seed, S::ID, epoch, alg)?;
                     comps.push(comp);
                     vks.push((alg, vk));
                 }
@@ -341,6 +346,7 @@ impl<S: CompositeSigSuite> PreparedSigningKey<S> {
             inner,
             vk,
             integrity_digest,
+            fault_breaker: FaultCircuitBreaker::default(),
         })
     }
 
@@ -357,11 +363,12 @@ impl<S: CompositeSigSuite> PreparedSigningKey<S> {
 
         match inner {
             PreparedSigInner::Rfc10073 { mldsa, ed } => {
-                let d = Zeroizing::new(mldsa.key_integrity_digest());
+                let d_m = Zeroizing::new(mldsa.key_integrity_digest());
                 buf.extend_from_slice(&AlgId::MlDsa65.to_be_bytes());
-                buf.extend_from_slice(&*d);
+                buf.extend_from_slice(&*d_m);
+                let d_e = Zeroizing::new(ed.key_integrity_digest());
                 buf.extend_from_slice(&AlgId::Ed25519.to_be_bytes());
-                buf.extend_from_slice(ed.verifying_key_bytes());
+                buf.extend_from_slice(&*d_e);
             }
             PreparedSigInner::Cnsa2(mldsa) => {
                 let d = Zeroizing::new(mldsa.key_integrity_digest());
@@ -383,7 +390,10 @@ impl<S: CompositeSigSuite> PreparedSigningKey<S> {
     /// flip since [`Self::from_seed`].
     pub fn verify_key_integrity(&self) -> Result<(), CtaiError> {
         match &self.inner {
-            PreparedSigInner::Rfc10073 { mldsa, .. } => mldsa.verify_key_integrity()?,
+            PreparedSigInner::Rfc10073 { mldsa, ed } => {
+                mldsa.verify_key_integrity()?;
+                ed.verify_key_integrity()?;
+            }
             PreparedSigInner::Cnsa2(mldsa) => mldsa.verify_key_integrity()?,
             PreparedSigInner::Composite(comps) => {
                 for comp in comps {
@@ -397,6 +407,12 @@ impl<S: CompositeSigSuite> PreparedSigningKey<S> {
         } else {
             Err(CtaiError::FaultDetected)
         }
+    }
+
+    /// Returns the latching atomic [`FaultCircuitBreaker`] bound to this prepared signing key.
+    #[inline]
+    pub const fn fault_breaker(&self) -> &FaultCircuitBreaker {
+        &self.fault_breaker
     }
 
     /// Returns the cached validated [`VerifyingKey<S>`] matching this signing key.
@@ -503,98 +519,111 @@ fn sign_message_prepared_inner<S: CompositeSigSuite, R: CtaiRng>(
     hardened_verify: bool,
 ) -> Result<Vec<u8>, CtaiError> {
     let _dit = DitGuard::enter();
-    if ctx.len() > MAX_SIG_CONTEXT_BYTES {
-        return Err(CtaiError::InvalidKeyLength);
-    }
-
-    // Immediate pre-sign DRAM / Rowhammer integrity check across expanded key material & cached trees
-    sk.verify_key_integrity()?;
-
-    let epoch = sk.key_epoch();
-    let mut comp_sigs: Vec<(AlgId, Vec<u8>)> = match &sk.inner {
-        PreparedSigInner::Rfc10073 { mldsa, ed } => {
-            let mut mldsa_rand = Zeroizing::new([0u8; MLDSA_SIGN_RAND_BYTES]);
-            rng.fill_bytes(&mut *mldsa_rand)?;
-            let rfc_ctx = build_rfc10073_scoped_ctx(domain, epoch, ctx);
-            let m_prime = build_rfc10073_m_prime(message, &rfc_ctx)?;
-            let sig_m = if mldsa_dual_exec {
-                mldsa.sign_dual_exec_unverified(
-                    &m_prime,
-                    RFC10073_MLDSA65_ED25519_LABEL,
-                    &mldsa_rand,
-                )?
-            } else {
-                mldsa.sign_deterministic_unverified(
-                    &m_prime,
-                    RFC10073_MLDSA65_ED25519_LABEL,
-                    &mldsa_rand,
-                )?
-            };
-            let sig_e = if hardened_verify {
-                let s1 = core::hint::black_box(ed.sign_unverified(core::hint::black_box(&m_prime)));
-                let s2 = core::hint::black_box(ed.sign_unverified(core::hint::black_box(&m_prime)));
-                if !ct_eq(&s1, &s2) {
-                    return Err(CtaiError::FaultDetected);
-                }
-                s1.to_vec()
-            } else {
-                ed.sign_unverified(&m_prime).to_vec()
-            };
-            alloc::vec![(AlgId::MlDsa65, sig_m), (AlgId::Ed25519, sig_e)]
+    sk.fault_breaker.guard(|| {
+        if ctx.len() > MAX_SIG_CONTEXT_BYTES {
+            return Err(CtaiError::InvalidKeyLength);
         }
-        PreparedSigInner::Cnsa2(key) => {
-            let mut mldsa_rand = Zeroizing::new([0u8; MLDSA_SIGN_RAND_BYTES]);
-            rng.fill_bytes(&mut *mldsa_rand)?;
-            let cnsa_ctx = build_cnsa_scoped_ctx(domain, epoch, ctx);
-            let sig = if mldsa_dual_exec {
-                key.sign_dual_exec_unverified(message, &cnsa_ctx, &mldsa_rand)?
-            } else {
-                key.sign_deterministic_unverified(message, &cnsa_ctx, &mldsa_rand)?
-            };
-            alloc::vec![(AlgId::MlDsa87, sig)]
-        }
-        PreparedSigInner::Composite(comps) => {
-            let m_prime = build_ctai_m_prime(S::ID, sk.vk.sig_pk_digest(), domain, ctx, message)?;
-            let ctx_alg = build_native_ctx_alg(S::ID);
-            let mut out = Vec::with_capacity(comps.len());
-            for comp in comps {
-                let sig = comp.sign_unverified(
-                    &m_prime,
-                    &ctx_alg,
-                    rng,
-                    mldsa_dual_exec,
-                    hardened_verify,
-                )?;
-                out.push((comp.alg_id(), sig));
+
+        // Immediate pre-sign DRAM / Rowhammer integrity check across expanded key material & cached trees
+        sk.verify_key_integrity()?;
+
+        let epoch = sk.key_epoch();
+        let mut comp_sigs: Vec<(AlgId, Zeroizing<Vec<u8>>)> = match &sk.inner {
+            PreparedSigInner::Rfc10073 { mldsa, ed } => {
+                let mut mldsa_rand = Zeroizing::new([0u8; MLDSA_SIGN_RAND_BYTES]);
+                rng.fill_bytes(&mut *mldsa_rand)?;
+                let rfc_ctx = build_rfc10073_scoped_ctx(domain, epoch, ctx);
+                let m_prime = build_rfc10073_m_prime(message, &rfc_ctx)?;
+                let sig_m = Zeroizing::new(if mldsa_dual_exec {
+                    mldsa.sign_dual_exec_unverified(
+                        &m_prime,
+                        RFC10073_MLDSA65_ED25519_LABEL,
+                        &mldsa_rand,
+                    )?
+                } else {
+                    mldsa.sign_deterministic_unverified(
+                        &m_prime,
+                        RFC10073_MLDSA65_ED25519_LABEL,
+                        &mldsa_rand,
+                    )?
+                });
+                let sig_e = Zeroizing::new(if hardened_verify {
+                    let mut s1 =
+                        core::hint::black_box(ed.sign_unverified(core::hint::black_box(&m_prime)));
+                    let mut s2 =
+                        core::hint::black_box(ed.sign_unverified(core::hint::black_box(&m_prime)));
+                    let same = ct_eq(&s1, &s2);
+                    s2.zeroize();
+                    if !same {
+                        s1.zeroize();
+                        return Err(CtaiError::FaultDetected);
+                    }
+                    let out = s1.to_vec();
+                    s1.zeroize();
+                    out
+                } else {
+                    let mut s = ed.sign_unverified(&m_prime);
+                    let out = s.to_vec();
+                    s.zeroize();
+                    out
+                });
+                alloc::vec![(AlgId::MlDsa65, sig_m), (AlgId::Ed25519, sig_e)]
             }
-            out
+            PreparedSigInner::Cnsa2(key) => {
+                let mut mldsa_rand = Zeroizing::new([0u8; MLDSA_SIGN_RAND_BYTES]);
+                rng.fill_bytes(&mut *mldsa_rand)?;
+                let cnsa_ctx = build_cnsa_scoped_ctx(domain, epoch, ctx);
+                let sig = Zeroizing::new(if mldsa_dual_exec {
+                    key.sign_dual_exec_unverified(message, &cnsa_ctx, &mldsa_rand)?
+                } else {
+                    key.sign_deterministic_unverified(message, &cnsa_ctx, &mldsa_rand)?
+                });
+                alloc::vec![(AlgId::MlDsa87, sig)]
+            }
+            PreparedSigInner::Composite(comps) => {
+                let m_prime =
+                    build_ctai_m_prime(S::ID, sk.vk.sig_pk_digest(), domain, ctx, message)?;
+                let ctx_alg = build_native_ctx_alg(S::ID);
+                let mut out: Vec<(AlgId, Zeroizing<Vec<u8>>)> = Vec::with_capacity(comps.len());
+                for comp in comps {
+                    let sig = comp.sign_unverified(
+                        &m_prime,
+                        &ctx_alg,
+                        rng,
+                        mldsa_dual_exec,
+                        hardened_verify,
+                    )?;
+                    out.push((comp.alg_id(), Zeroizing::new(sig)));
+                }
+                out
+            }
+        };
+
+        let mut bundle = serialize_composite_sig(S::ID, epoch, &comp_sigs);
+        for (_, sig) in comp_sigs.iter_mut() {
+            sig.zeroize();
         }
-    };
 
-    let mut bundle = serialize_composite_sig(S::ID, epoch, &comp_sigs);
-    for (_, sig) in comp_sigs.iter_mut() {
-        sig.zeroize();
-    }
+        // Immediate post-sign DRAM / Rowhammer integrity check before releasing bundle
+        if let Err(e) = sk.verify_key_integrity() {
+            bundle.zeroize();
+            return Err(e);
+        }
 
-    // Immediate post-sign DRAM / Rowhammer integrity check before releasing bundle
-    if let Err(e) = sk.verify_key_integrity() {
-        bundle.zeroize();
-        return Err(e);
-    }
-
-    // Authoritative recomputed-M' verify-after-sign across the entire composite bundle
-    let verify_res = if hardened_verify {
-        verify_after_sign(&bundle, |b| {
-            verify_message_fault_hardened(&sk.vk, domain, ctx, message, b)
-        })
-    } else {
-        verify_after_sign(&bundle, |b| verify_message(&sk.vk, domain, ctx, message, b))
-    };
-    if let Err(e) = verify_res {
-        bundle.zeroize();
-        return Err(e);
-    }
-    Ok(bundle)
+        // Authoritative recomputed-M' verify-after-sign across the entire composite bundle
+        let verify_res = if hardened_verify {
+            verify_after_sign(&bundle, |b| {
+                verify_message_fault_hardened(&sk.vk, domain, ctx, message, b)
+            })
+        } else {
+            verify_after_sign(&bundle, |b| verify_message(&sk.vk, domain, ctx, message, b))
+        };
+        if let Err(e) = verify_res {
+            bundle.zeroize();
+            return Err(e);
+        }
+        Ok(bundle)
+    })
 }
 
 /// Signs `message` under `(domain, ctx)` with default fixed-hedged-nonce `ML-DSA` dual execution
@@ -654,30 +683,20 @@ fn sign_message_inner<S: CompositeSigSuite, R: CtaiRng>(
     }
 
     let epoch = seed.key_epoch();
-    let mut comp_sigs: Vec<(AlgId, Vec<u8>)> = match S::ID {
+    let raw_seed =
+        seed.export_raw_seed(&RawSeedExportAccess::acknowledge_cleartext_secret_export());
+    let mut comp_sigs: Vec<(AlgId, Zeroizing<Vec<u8>>)> = match S::ID {
         SuiteId::CtaiInteropXWing => {
             let mut mldsa_seed = Zeroizing::new([0u8; MLDSA_SEED_BYTES]);
             let mut ed_seed = Zeroizing::new([0u8; ED25519_SEED_BYTES]);
-            expand_sig_seed(
-                seed.as_seed_bytes(),
-                S::ID,
-                epoch,
-                AlgId::MlDsa65,
-                &mut *mldsa_seed,
-            )?;
-            expand_sig_seed(
-                seed.as_seed_bytes(),
-                S::ID,
-                epoch,
-                AlgId::Ed25519,
-                &mut *ed_seed,
-            )?;
+            expand_sig_seed(raw_seed, S::ID, epoch, AlgId::MlDsa65, &mut *mldsa_seed)?;
+            expand_sig_seed(raw_seed, S::ID, epoch, AlgId::Ed25519, &mut *ed_seed)?;
             let mut mldsa_rand = Zeroizing::new([0u8; MLDSA_SIGN_RAND_BYTES]);
             rng.fill_bytes(&mut *mldsa_rand)?;
 
             let rfc_ctx = build_rfc10073_scoped_ctx(domain, epoch, ctx);
             let m_prime = build_rfc10073_m_prime(message, &rfc_ctx)?;
-            let sig_m = if mldsa_dual_exec {
+            let sig_m = Zeroizing::new(if mldsa_dual_exec {
                 MlDsa65Sig::sign_dual_exec_unverified(
                     &mldsa_seed,
                     &m_prime,
@@ -691,23 +710,31 @@ fn sign_message_inner<S: CompositeSigSuite, R: CtaiRng>(
                     RFC10073_MLDSA65_ED25519_LABEL,
                     &mldsa_rand,
                 )?
-            };
-            let sig_e = if hardened_verify {
-                let s1 = core::hint::black_box(Ed25519Sig::sign_unverified(
+            });
+            let sig_e = Zeroizing::new(if hardened_verify {
+                let mut s1 = core::hint::black_box(Ed25519Sig::sign_unverified(
                     &ed_seed,
                     core::hint::black_box(&m_prime),
                 ));
-                let s2 = core::hint::black_box(Ed25519Sig::sign_unverified(
+                let mut s2 = core::hint::black_box(Ed25519Sig::sign_unverified(
                     &ed_seed,
                     core::hint::black_box(&m_prime),
                 ));
-                if !ct_eq(&s1, &s2) {
+                let same = ct_eq(&s1, &s2);
+                s2.zeroize();
+                if !same {
+                    s1.zeroize();
                     return Err(CtaiError::FaultDetected);
                 }
-                s1.to_vec()
+                let out = s1.to_vec();
+                s1.zeroize();
+                out
             } else {
-                Ed25519Sig::sign_unverified(&ed_seed, &m_prime).to_vec()
-            };
+                let mut s = Ed25519Sig::sign_unverified(&ed_seed, &m_prime);
+                let out = s.to_vec();
+                s.zeroize();
+                out
+            });
             mldsa_seed.zeroize();
             ed_seed.zeroize();
             mldsa_rand.zeroize();
@@ -716,18 +743,12 @@ fn sign_message_inner<S: CompositeSigSuite, R: CtaiRng>(
         }
         SuiteId::Cnsa2Strict => {
             let mut mldsa_seed = Zeroizing::new([0u8; MLDSA_SEED_BYTES]);
-            expand_sig_seed(
-                seed.as_seed_bytes(),
-                S::ID,
-                epoch,
-                AlgId::MlDsa87,
-                &mut *mldsa_seed,
-            )?;
+            expand_sig_seed(raw_seed, S::ID, epoch, AlgId::MlDsa87, &mut *mldsa_seed)?;
             let mut mldsa_rand = Zeroizing::new([0u8; MLDSA_SIGN_RAND_BYTES]);
             rng.fill_bytes(&mut *mldsa_rand)?;
 
             let cnsa_ctx = build_cnsa_scoped_ctx(domain, epoch, ctx);
-            let sig = if mldsa_dual_exec {
+            let sig = Zeroizing::new(if mldsa_dual_exec {
                 MlDsa87Sig::sign_dual_exec_unverified(&mldsa_seed, message, &cnsa_ctx, &mldsa_rand)?
             } else {
                 MlDsa87Sig::sign_deterministic_unverified(
@@ -736,7 +757,7 @@ fn sign_message_inner<S: CompositeSigSuite, R: CtaiRng>(
                     &cnsa_ctx,
                     &mldsa_rand,
                 )?
-            };
+            });
             mldsa_seed.zeroize();
             mldsa_rand.zeroize();
             alloc::vec![(AlgId::MlDsa87, sig)]
@@ -744,10 +765,10 @@ fn sign_message_inner<S: CompositeSigSuite, R: CtaiRng>(
         _ => {
             let m_prime = build_ctai_m_prime(S::ID, vk.sig_pk_digest(), domain, ctx, message)?;
             let ctx_alg = build_native_ctx_alg(S::ID);
-            let mut out = Vec::with_capacity(S::SIG_ALGS.len());
+            let mut out: Vec<(AlgId, Zeroizing<Vec<u8>>)> = Vec::with_capacity(S::SIG_ALGS.len());
             for &alg in S::SIG_ALGS {
                 let sig = sign_ctai_component(
-                    seed.as_seed_bytes(),
+                    raw_seed,
                     S::ID,
                     epoch,
                     alg,
@@ -757,7 +778,7 @@ fn sign_message_inner<S: CompositeSigSuite, R: CtaiRng>(
                     mldsa_dual_exec,
                     hardened_verify,
                 )?;
-                out.push((alg, sig));
+                out.push((alg, Zeroizing::new(sig)));
             }
             out
         }
@@ -963,17 +984,20 @@ fn sign_ctai_component<R: CtaiRng>(
         AlgId::Ed25519 => {
             let mut s = Zeroizing::new([0u8; ED25519_SEED_BYTES]);
             expand_sig_seed(root_seed, suite_id, epoch, alg, &mut *s)?;
-            let sig = if ed_dual_exec {
-                let s1 = core::hint::black_box(Ed25519Sig::sign_unverified(
+            let mut sig = if ed_dual_exec {
+                let mut s1 = core::hint::black_box(Ed25519Sig::sign_unverified(
                     &s,
                     core::hint::black_box(m_prime),
                 ));
-                let s2 = core::hint::black_box(Ed25519Sig::sign_unverified(
+                let mut s2 = core::hint::black_box(Ed25519Sig::sign_unverified(
                     &s,
                     core::hint::black_box(m_prime),
                 ));
                 s.zeroize();
-                if !ct_eq(&s1, &s2) {
+                let same = ct_eq(&s1, &s2);
+                s2.zeroize();
+                if !same {
+                    s1.zeroize();
                     return Err(CtaiError::FaultDetected);
                 }
                 s1
@@ -982,7 +1006,9 @@ fn sign_ctai_component<R: CtaiRng>(
                 s.zeroize();
                 sig
             };
-            Ok(sig.to_vec())
+            let out = sig.to_vec();
+            sig.zeroize();
+            Ok(out)
         }
         AlgId::MlDsa87 => {
             let mut s = Zeroizing::new([0u8; MLDSA_SEED_BYTES]);
@@ -1106,7 +1132,7 @@ fn split_vk_components<S: Suite>(wire: &[u8]) -> Result<Vec<&[u8]>, CtaiError> {
 pub(crate) fn serialize_composite_sig(
     suite_id: SuiteId,
     epoch: u32,
-    comp_sigs: &[(AlgId, Vec<u8>)],
+    comp_sigs: &[(AlgId, Zeroizing<Vec<u8>>)],
 ) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&suite_id.to_be_bytes());
@@ -1384,6 +1410,90 @@ mod tests {
         assert_suite_fault_hardened_consistency::<CtaiSovereignBalanced>(0x13)?;
         assert_suite_fault_hardened_consistency::<CtaiInteropXWing>(0x21)?;
         assert_suite_fault_hardened_consistency::<Cnsa2Strict>(0x31)?;
+        Ok(())
+    }
+
+    #[test]
+    fn buff_sandwich_domain_and_ed25519_dram_integrity_and_fault_breaker_latch()
+    -> Result<(), CtaiError> {
+        assert_eq!(SigDomain::BuffSandwich.as_bytes(), b"CTAI-BUFF-SANDWICH-v1");
+        assert_eq!(SigDomain::BuffSandwich.tag_byte(), 0x09);
+
+        let mut rng = CtaiDrbg::new_from_entropy(TestEntropy(0x55))?;
+
+        // 1. 0x0201 Ed25519 DRAM bit flip MUST be detected and trip the integrated FaultCircuitBreaker
+        let seed_0201 = SigningSeed::<CtaiInteropXWing>::from_seed([0x61u8; 64], 5);
+        let mut prep_0201 = PreparedSigningKey::from_seed(&seed_0201)?;
+        assert_eq!(prep_0201.fault_breaker().observed_faults(), 0);
+        assert!(!prep_0201.fault_breaker().is_tripped());
+        assert_eq!(prep_0201.verify_key_integrity(), Ok(()));
+
+        if let PreparedSigInner::Rfc10073 { ed, .. } = &mut prep_0201.inner {
+            ed.flip_signing_key_bit_for_test(11, 0x02);
+        }
+        assert_eq!(
+            prep_0201.verify_key_integrity(),
+            Err(CtaiError::FaultDetected)
+        );
+
+        let threshold = prep_0201.fault_breaker().max_faults();
+        for expected in 1..=threshold {
+            assert_eq!(
+                sign_message_prepared(
+                    &prep_0201,
+                    SigDomain::RawDetached,
+                    b"ctx",
+                    b"payload",
+                    &mut rng,
+                ),
+                Err(CtaiError::FaultDetected)
+            );
+            assert_eq!(prep_0201.fault_breaker().observed_faults(), expected);
+        }
+        assert!(prep_0201.fault_breaker().is_tripped());
+
+        // Repairing the flipped bit after latch MUST STILL fail closed because breaker is latched
+        if let PreparedSigInner::Rfc10073 { ed, .. } = &mut prep_0201.inner {
+            ed.flip_signing_key_bit_for_test(11, 0x02);
+        }
+        assert_eq!(prep_0201.verify_key_integrity(), Ok(()));
+        assert_eq!(
+            sign_message_prepared(
+                &prep_0201,
+                SigDomain::RawDetached,
+                b"ctx",
+                b"payload",
+                &mut rng,
+            ),
+            Err(CtaiError::FaultDetected)
+        );
+
+        // 2. 0x0103 Composite Ed25519 DRAM bit flip MUST also be detected
+        let seed_0103 = SigningSeed::<CtaiSovereignBalanced>::from_seed([0x62u8; 64], 6);
+        let mut prep_0103 = PreparedSigningKey::from_seed(&seed_0103)?;
+        assert_eq!(prep_0103.verify_key_integrity(), Ok(()));
+        if let PreparedSigInner::Composite(comps) = &mut prep_0103.inner {
+            for comp in comps.iter_mut() {
+                if let PreparedSigComp::Ed25519(k) = comp {
+                    k.flip_signing_key_bit_for_test(3, 0x80);
+                }
+            }
+        }
+        assert_eq!(
+            prep_0103.verify_key_integrity(),
+            Err(CtaiError::FaultDetected)
+        );
+        assert_eq!(
+            sign_message_prepared(
+                &prep_0103,
+                SigDomain::RawDetached,
+                b"ctx",
+                b"payload",
+                &mut rng,
+            ),
+            Err(CtaiError::FaultDetected)
+        );
+        assert_eq!(prep_0103.fault_breaker().observed_faults(), 1);
         Ok(())
     }
 }

@@ -67,7 +67,8 @@ fn main() -> Result<(), CtaiError> {
     println!("=== 04: Stateful Streaming Encryption (0x04 StreamChunk) ===");
 
     let mut rng = CtaiDrbg::new_from_entropy(OsEntropy)?;
-    let policy = MinimumPolicy::sovereign_max(1);
+    let exp = ctai_primitives::ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let policy = MinimumPolicy::sovereign_max(1, &exp);
     let (sk, ek) = generate_kem_keypair::<DefaultSovereignSuite>(&mut rng, 1)?;
     let aad = b"stream:telemetry-upload-0042";
 

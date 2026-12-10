@@ -207,15 +207,15 @@ fn m2_context_encode_canonical_schemas_and_negative_validation() {
         CTAI_OK
     );
 
-    // 3. Standard RPC v1 accepts ASCII decimal expires_at_unix and preserves caller value bytes
+    // 3. Standard RPC v1 normalizes ASCII decimal timestamps to canonical 8-byte BE i64 bytes
     let rpc_ascii_entries = [
         ctx_entry(b"tenant", b"acme"),
         ctx_entry(b"application", b"payments"),
         ctx_entry(b"purpose", b"transfer"),
         ctx_entry(b"record_type", b"rpc"),
-        ctx_entry(b"object_id", b"tx-78"),
+        ctx_entry(b"object_id", b"tx-77"),
         ctx_entry(b"policy_version", b"1"),
-        ctx_entry(b"message_id", b"msg-78"),
+        ctx_entry(b"message_id", b"msg-77"),
         ctx_entry(b"not_before_unix", b"1770000000"),
         ctx_entry(b"expires_at_unix", b"1780000000"),
     ];
@@ -232,11 +232,52 @@ fn m2_context_encode_canonical_schemas_and_negative_validation() {
         },
         CTAI_OK
     );
+    assert_eq!(rpc_ascii_aad.as_slice(), rpc_be_aad.as_slice());
     assert!(
-        rpc_ascii_aad
+        !rpc_ascii_aad
             .as_slice()
             .windows(10)
             .any(|w| w == b"1780000000")
+    );
+
+    // 3b. Standard Object v1 and Custom schemas also normalize valid timestamps and reject invalid ones
+    let obj_bad_ts = [
+        ctx_entry(b"tenant", b"acme"),
+        ctx_entry(b"application", b"vault"),
+        ctx_entry(b"purpose", b"backup"),
+        ctx_entry(b"record_type", b"snapshot"),
+        ctx_entry(b"object_id", b"snap-42"),
+        ctx_entry(b"policy_version", b"1"),
+        ctx_entry(b"expires_at_unix", b"bad-ts"),
+    ];
+    let mut ts_bad_out = OwnedBuf::new();
+    assert_eq!(
+        unsafe {
+            ctai_context_encode_canonical(
+                CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1,
+                1,
+                obj_bad_ts.as_ptr(),
+                obj_bad_ts.len(),
+                &mut ts_bad_out.0,
+            )
+        },
+        CTAI_ERR_POLICY_VIOLATION
+    );
+    let custom_bad_ts = [
+        ctx_entry(b"domain", b"custom-service"),
+        ctx_entry(b"not_before_unix", b"bad-ts"),
+    ];
+    assert_eq!(
+        unsafe {
+            ctai_context_encode_canonical(
+                CTAI_CTX_SCHEMA_CUSTOM,
+                1,
+                custom_bad_ts.as_ptr(),
+                custom_bad_ts.len(),
+                &mut ts_bad_out.0,
+            )
+        },
+        CTAI_ERR_POLICY_VIOLATION
     );
 
     // 4. Standard RPC v1 rejects not_before_unix > expires_at_unix (both ASCII and BE)

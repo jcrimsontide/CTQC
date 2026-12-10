@@ -25,7 +25,7 @@ use ctai_envelope::{
     verify_merkle_batch_header, verify_merkle_item_proof, verify_signed_envelope,
     verify_ste_receipt,
 };
-use ctai_primitives::drbg::{CtaiFastDrbg, EntropySource};
+use ctai_primitives::drbg::{CtaiDrbg, CtaiFastDrbg, EntropySource};
 use ctai_primitives::{
     Cnsa2Strict, CtaiError, CtaiInteropXWing, CtaiSovereignMaxFrodo, CtaiSovereignStreamAegis,
     DecapsulationSeed, MinimumPolicy, SigningSeed, SuiteId,
@@ -182,9 +182,10 @@ fn fuzz_regression_header_tlv_and_key_parsers() -> Result<(), CtaiError> {
     let mut prng = Xoshiro256Pp::from_seed(0xC7AC_0001_5EED_F001);
     let mut rng = CtaiFastDrbg::new_from_entropy(DetEntropy(1))?;
 
-    let sov = MinimumPolicy::sovereign_max(1);
-    let interop = MinimumPolicy::interop_xwing(1);
-    let cnsa = MinimumPolicy::cnsa2_strict_opt_in(1);
+    let exp = ctai_primitives::ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let sov = MinimumPolicy::sovereign_max(1, &exp);
+    let interop = MinimumPolicy::interop_xwing(1, &exp);
+    let cnsa = MinimumPolicy::cnsa2_strict_opt_in(1, &exp);
 
     let xw_sk = DecapsulationSeed::<CtaiInteropXWing>::from_seed([0x11u8; 64], 2);
     let xw_ek = keygen_from_seed(&xw_sk)?;
@@ -437,10 +438,11 @@ fn fuzz_regression_single_multi_signed_and_stream_envelopes() -> Result<(), Ctai
     let mut prng = Xoshiro256Pp::from_seed(0xC7AC_0002_5EED_F002);
     let mut rng = CtaiFastDrbg::new_from_entropy(DetEntropy(21))?;
 
-    let sov = MinimumPolicy::sovereign_max(1);
-    let hft = MinimumPolicy::sovereign_stream_hft(1);
-    let interop = MinimumPolicy::interop_xwing(1);
-    let cnsa = MinimumPolicy::cnsa2_strict_opt_in(1);
+    let exp = ctai_primitives::ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let sov = MinimumPolicy::sovereign_max(1, &exp);
+    let hft = MinimumPolicy::sovereign_stream_hft(1, &exp);
+    let interop = MinimumPolicy::interop_xwing(1, &exp);
+    let cnsa = MinimumPolicy::cnsa2_strict_opt_in(1, &exp);
 
     // 1. 0x01 SingleRecip across 0x0102, 0x0201, 0x0114, and 0x0301 (~550+ mutated + random inputs)
     fuzz_single_suite::<CtaiSovereignMaxFrodo>(&mut prng, &mut rng, sov, 31, 80, 10, true)?;
@@ -610,8 +612,9 @@ fn fuzz_regression_session_channel_parsers_and_state_machine() -> Result<(), Cta
     let mut prng = Xoshiro256Pp::from_seed(0xC7AC_0003_5EED_F003);
     let mut rng = CtaiFastDrbg::new_from_entropy(DetEntropy(51))?;
 
-    let interop = MinimumPolicy::interop_xwing(1);
-    let hft = MinimumPolicy::sovereign_stream_hft(1);
+    let exp = ctai_primitives::ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let interop = MinimumPolicy::interop_xwing(1, &exp);
+    let hft = MinimumPolicy::sovereign_stream_hft(1, &exp);
 
     let xw_sk = DecapsulationSeed::<CtaiInteropXWing>::from_seed([0x61u8; 64], 2);
     let xw_dk = ExpandedDecapsulationKey::from_seed(&xw_sk)?;
@@ -858,8 +861,9 @@ fn fuzz_regression_merkle_batch_header_and_proof_parsers() -> Result<(), CtaiErr
     let mut prng = Xoshiro256Pp::from_seed(0xC7AC_0004_5EED_F004);
     let mut rng = CtaiFastDrbg::new_from_entropy(DetEntropy(81))?;
 
-    let interop = MinimumPolicy::interop_xwing(1);
-    let sov = MinimumPolicy::sovereign_max(1);
+    let exp = ctai_primitives::ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let interop = MinimumPolicy::interop_xwing(1, &exp);
+    let sov = MinimumPolicy::sovereign_max(1, &exp);
 
     let xw_sk = SigningSeed::<CtaiInteropXWing>::from_seed([0x71u8; 64], 2);
     let xw_prep = PreparedSigningKey::from_seed(&xw_sk)?;
@@ -1067,7 +1071,7 @@ fn plan_mutate_wire(
 
 fn fuzz_deep_session_channel<S: EnvelopeSuite>(
     prng: &mut Xoshiro256Pp,
-    rng: &mut CtaiFastDrbg<DetEntropy>,
+    rng: &mut CtaiDrbg<DetEntropy>,
     dk: &ExpandedDecapsulationKey<S>,
     policy: &MinimumPolicy,
 ) -> Result<(), CtaiError> {
@@ -1293,11 +1297,12 @@ fn fuzz_deep_session_channel<S: EnvelopeSuite>(
 #[test]
 fn seeded_plan_and_mutate_deep_reachability_suite() -> Result<(), CtaiError> {
     let mut prng = Xoshiro256Pp::from_seed(0xC7AC_0005_5EED_F005);
-    let mut rng = CtaiFastDrbg::new_from_entropy(DetEntropy(97))?;
+    let mut rng = ctai_primitives::drbg::CtaiDrbg::new_from_entropy(DetEntropy(97))?;
 
+    let exp = ctai_primitives::ExperimentalSuiteAccess::acknowledge_non_v1_profile();
     let prod_v1 = MinimumPolicy::production_v1_any(2);
-    let interop = MinimumPolicy::interop_xwing(2);
-    let hft = MinimumPolicy::sovereign_stream_hft(2);
+    let interop = MinimumPolicy::interop_xwing(2, &exp);
+    let hft = MinimumPolicy::sovereign_stream_hft(2, &exp);
 
     let frodo_dk = ExpandedDecapsulationKey::from_seed(
         &DecapsulationSeed::<CtaiSovereignMaxFrodo>::from_seed([0x81u8; 64], 2),
@@ -1540,29 +1545,65 @@ fn seeded_plan_and_mutate_deep_reachability_suite() -> Result<(), CtaiError> {
         frodo_rcpt_rt.to_bytes()?.as_slice(),
         frodo_rcpt_wire.as_slice()
     );
-    verify_ste_receipt(&frodo_rcpt_rt, &frodo_vk, &pt_1k, &ctx_alpha, &prod_v1)?;
+    verify_ste_receipt(
+        &frodo_rcpt_rt,
+        &frodo_vk,
+        frodo_dk.encapsulation_key(),
+        &pt_1k,
+        &ctx_alpha,
+        &prod_v1,
+    )?;
 
     let xw_rcpt_rt = SteNonRepudiationReceipt::<CtaiInteropXWing>::from_bytes(&xw_rcpt_wire)?;
     assert_eq!(xw_rcpt_rt.to_bytes()?.as_slice(), xw_rcpt_wire.as_slice());
-    verify_ste_receipt(&xw_rcpt_rt, &xw_vk, &pt_1k, &ctx_alpha, &prod_v1)?;
+    verify_ste_receipt(
+        &xw_rcpt_rt,
+        &xw_vk,
+        xw_dk.encapsulation_key(),
+        &pt_1k,
+        &ctx_alpha,
+        &prod_v1,
+    )?;
 
     // Negative semantic checks on valid receipts
     assert_eq!(
-        verify_ste_receipt(&xw_rcpt_rt, &xw_vk, b"tampered-pt", &ctx_alpha, &prod_v1),
-        Err(CtaiError::AuthenticationFailed)
-    );
-    assert_eq!(
-        verify_ste_receipt(&xw_rcpt_rt, &xw_vk, &pt_1k, &ctx_evil, &prod_v1),
-        Err(CtaiError::AuthenticationFailed)
-    );
-    assert_eq!(
-        verify_ste_receipt(&xw_rcpt_rt, &xw_wrong_vk, &pt_1k, &ctx_alpha, &prod_v1),
+        verify_ste_receipt(
+            &xw_rcpt_rt,
+            &xw_vk,
+            xw_dk.encapsulation_key(),
+            b"tampered-pt",
+            &ctx_alpha,
+            &prod_v1
+        ),
         Err(CtaiError::AuthenticationFailed)
     );
     assert_eq!(
         verify_ste_receipt(
             &xw_rcpt_rt,
             &xw_vk,
+            xw_dk.encapsulation_key(),
+            &pt_1k,
+            &ctx_evil,
+            &prod_v1
+        ),
+        Err(CtaiError::AuthenticationFailed)
+    );
+    assert_eq!(
+        verify_ste_receipt(
+            &xw_rcpt_rt,
+            &xw_wrong_vk,
+            xw_dk.encapsulation_key(),
+            &pt_1k,
+            &ctx_alpha,
+            &prod_v1
+        ),
+        Err(CtaiError::AuthenticationFailed)
+    );
+    assert_eq!(
+        verify_ste_receipt(
+            &xw_rcpt_rt,
+            &xw_vk,
+            xw_dk.encapsulation_key(),
             &pt_1k,
             &ctx_alpha,
             &MinimumPolicy::production_v1_any(3),
@@ -1599,7 +1640,17 @@ fn seeded_plan_and_mutate_deep_reachability_suite() -> Result<(), CtaiError> {
         let bad = plan_mutate_wire(&mut prng, &frodo_rcpt_wire, round, 14, None);
         if let Ok(parsed) = SteNonRepudiationReceipt::<CtaiSovereignMaxFrodo>::from_bytes(&bad) {
             assert_eq!(parsed.to_bytes()?.as_slice(), bad.as_slice());
-            assert!(verify_ste_receipt(&parsed, &frodo_vk, &pt_1k, &ctx_alpha, &prod_v1).is_err());
+            assert!(
+                verify_ste_receipt(
+                    &parsed,
+                    &frodo_vk,
+                    frodo_dk.encapsulation_key(),
+                    &pt_1k,
+                    &ctx_alpha,
+                    &prod_v1
+                )
+                .is_err()
+            );
         }
     }
     for round in 0..120usize {
@@ -1610,7 +1661,17 @@ fn seeded_plan_and_mutate_deep_reachability_suite() -> Result<(), CtaiError> {
         };
         if let Ok(parsed) = SteNonRepudiationReceipt::<CtaiInteropXWing>::from_bytes(&bad) {
             assert_eq!(parsed.to_bytes()?.as_slice(), bad.as_slice());
-            assert!(verify_ste_receipt(&parsed, &xw_vk, &pt_1k, &ctx_alpha, &prod_v1).is_err());
+            assert!(
+                verify_ste_receipt(
+                    &parsed,
+                    &xw_vk,
+                    xw_dk.encapsulation_key(),
+                    &pt_1k,
+                    &ctx_alpha,
+                    &prod_v1
+                )
+                .is_err()
+            );
         }
     }
 

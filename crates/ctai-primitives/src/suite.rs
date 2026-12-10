@@ -450,8 +450,8 @@ impl ArchiveReadCapability {
 /// Symmetric security policy enforced on BOTH seal and open operations (`SPEC.md` §5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MinimumPolicy {
-    /// Explicit suite allowlist enforced prior to capability predicates.
-    pub suite_allowlist: SuiteAllowlist,
+    /// Explicit suite allowlist enforced prior to capability predicates (sealed against struct-update bypass).
+    suite_allowlist: SuiteAllowlist,
     /// Minimum number of distinct post-quantum KEM mathematical families (`1` allows `0x0102` interim; `2` requires non-lattice PQ).
     pub min_pq_kem_families: u8,
     /// Require an unstructured plain-LWE or non-lattice post-quantum KEM hedge (blocks `0x0201` and `0x0301`).
@@ -477,43 +477,9 @@ pub struct MinimumPolicy {
 }
 
 impl MinimumPolicy {
-    /// Strict `ctqc.prod.v1` sovereign production policy accepting ONLY `0x0102`
-    /// (`CTAI-Sovereign-Max-Frodo`) over core envelope types `0x01`–`0x04`.
-    pub const fn production_v1_sovereign(min_key_epoch: u32) -> Self {
+    const fn sovereign_max_inner(min_key_epoch: u32, suite_allowlist: SuiteAllowlist) -> Self {
         Self {
-            suite_allowlist: SuiteAllowlist::ProductionV1Sovereign,
-            ..Self::sovereign_max(min_key_epoch)
-        }
-    }
-
-    /// Strict `ctqc.prod.v1` compact interop production policy accepting ONLY `0x0201`
-    /// (`CTAI-Interop-XWing`) over core envelope types `0x01`–`0x04`.
-    pub const fn production_v1_compact(min_key_epoch: u32) -> Self {
-        Self {
-            suite_allowlist: SuiteAllowlist::ProductionV1Compact,
-            ..Self::interop_xwing(min_key_epoch)
-        }
-    }
-
-    /// Strict `ctqc.prod.v1` production policy accepting ONLY `0x0102` (`CTAI-Sovereign-Max-Frodo`)
-    /// or `0x0201` (`CTAI-Interop-XWing`) over core envelope types `0x01`–`0x04`.
-    pub const fn production_v1_any(min_key_epoch: u32) -> Self {
-        Self {
-            suite_allowlist: SuiteAllowlist::ProductionV1Any,
-            ..Self::interop_xwing(min_key_epoch)
-        }
-    }
-
-    /// Returns `true` when this policy enforces the narrow `ctqc.prod.v1` suite and envelope allowlist.
-    #[inline]
-    pub const fn is_production_v1_only(&self) -> bool {
-        !matches!(self.suite_allowlist, SuiteAllowlist::PredicateOnly)
-    }
-
-    /// Interim `CTAI-Sovereign-Max` default policy (accepts `0x0101`, `0x0102`, `0x0112`, and `0x0113`; rejects `0x0114`, `0x0201`, `0x0103`, and `0x0301`).
-    pub const fn sovereign_max(min_key_epoch: u32) -> Self {
-        Self {
-            suite_allowlist: SuiteAllowlist::PredicateOnly,
+            suite_allowlist,
             min_pq_kem_families: 1,
             require_unstructured_or_non_lattice_pq: true,
             min_pq_sig_families: 2,
@@ -528,8 +494,148 @@ impl MinimumPolicy {
         }
     }
 
+    const fn interop_xwing_inner(min_key_epoch: u32, suite_allowlist: SuiteAllowlist) -> Self {
+        Self {
+            suite_allowlist,
+            min_pq_kem_families: 1,
+            require_unstructured_or_non_lattice_pq: false,
+            min_pq_sig_families: 1,
+            min_nist_security_category: 3,
+            require_cmt4_min_bits: 384,
+            require_mrae: true,
+            allow_hft_stream_aegis: false,
+            require_sender_signature: false,
+            min_key_epoch,
+            max_envelope_bytes: 64 * 1024 * 1024,
+            max_stream_bytes: 1024 * 1024 * 1024,
+        }
+    }
+
+    /// Strict `ctqc.prod.v1` sovereign production policy accepting ONLY `0x0102`
+    /// (`CTAI-Sovereign-Max-Frodo`) over core envelope types `0x01`–`0x04`.
+    pub const fn production_v1_sovereign(min_key_epoch: u32) -> Self {
+        Self::sovereign_max_inner(min_key_epoch, SuiteAllowlist::ProductionV1Sovereign)
+    }
+
+    /// Strict `ctqc.prod.v1` compact interop production policy accepting ONLY `0x0201`
+    /// (`CTAI-Interop-XWing`) over core envelope types `0x01`–`0x04`.
+    pub const fn production_v1_compact(min_key_epoch: u32) -> Self {
+        Self::interop_xwing_inner(min_key_epoch, SuiteAllowlist::ProductionV1Compact)
+    }
+
+    /// Strict `ctqc.prod.v1` production policy accepting ONLY `0x0102` (`CTAI-Sovereign-Max-Frodo`)
+    /// or `0x0201` (`CTAI-Interop-XWing`) over core envelope types `0x01`–`0x04`.
+    pub const fn production_v1_any(min_key_epoch: u32) -> Self {
+        Self::interop_xwing_inner(min_key_epoch, SuiteAllowlist::ProductionV1Any)
+    }
+
+    /// Returns the immutable suite allowlist sealed into this policy.
+    #[inline]
+    pub const fn suite_allowlist(&self) -> SuiteAllowlist {
+        self.suite_allowlist
+    }
+
+    /// Returns `true` when this policy enforces the narrow `ctqc.prod.v1` suite and envelope allowlist.
+    #[inline]
+    pub const fn is_production_v1_only(&self) -> bool {
+        !matches!(self.suite_allowlist, SuiteAllowlist::PredicateOnly)
+    }
+
+    /// Returns a copy of this policy with an updated `min_key_epoch`, preserving `suite_allowlist`.
+    #[inline]
+    pub const fn with_min_key_epoch(mut self, min_key_epoch: u32) -> Self {
+        self.min_key_epoch = min_key_epoch;
+        self
+    }
+
+    /// Returns a copy of this policy with an updated `require_sender_signature`, preserving `suite_allowlist`.
+    #[inline]
+    pub const fn with_require_sender_signature(mut self, require_sender_signature: bool) -> Self {
+        self.require_sender_signature = require_sender_signature;
+        self
+    }
+
+    /// Returns a copy of this policy with an updated `max_envelope_bytes`, preserving `suite_allowlist`.
+    #[inline]
+    pub const fn with_max_envelope_bytes(mut self, max_envelope_bytes: usize) -> Self {
+        self.max_envelope_bytes = max_envelope_bytes;
+        self
+    }
+
+    /// Returns a copy of this policy with an updated `max_stream_bytes`, preserving `suite_allowlist`.
+    #[inline]
+    pub const fn with_max_stream_bytes(mut self, max_stream_bytes: u64) -> Self {
+        self.max_stream_bytes = max_stream_bytes;
+        self
+    }
+
+    /// Returns a copy of this policy with an updated `min_pq_kem_families`, preserving `suite_allowlist`.
+    #[inline]
+    pub const fn with_min_pq_kem_families(mut self, min_pq_kem_families: u8) -> Self {
+        self.min_pq_kem_families = min_pq_kem_families;
+        self
+    }
+
+    /// Returns a copy of this policy with an updated `require_unstructured_or_non_lattice_pq`, preserving `suite_allowlist`.
+    #[inline]
+    pub const fn with_require_unstructured_or_non_lattice_pq(
+        mut self,
+        require_unstructured_or_non_lattice_pq: bool,
+    ) -> Self {
+        self.require_unstructured_or_non_lattice_pq = require_unstructured_or_non_lattice_pq;
+        self
+    }
+
+    /// Returns a copy of this policy with an updated `min_pq_sig_families`, preserving `suite_allowlist`.
+    #[inline]
+    pub const fn with_min_pq_sig_families(mut self, min_pq_sig_families: u8) -> Self {
+        self.min_pq_sig_families = min_pq_sig_families;
+        self
+    }
+
+    /// Returns a copy of this policy with an updated `min_nist_security_category`, preserving `suite_allowlist`.
+    #[inline]
+    pub const fn with_min_nist_security_category(mut self, min_nist_security_category: u8) -> Self {
+        self.min_nist_security_category = min_nist_security_category;
+        self
+    }
+
+    /// Returns a copy of this policy with an updated `require_cmt4_min_bits`, preserving `suite_allowlist`.
+    #[inline]
+    pub const fn with_require_cmt4_min_bits(mut self, require_cmt4_min_bits: usize) -> Self {
+        self.require_cmt4_min_bits = require_cmt4_min_bits;
+        self
+    }
+
+    /// Returns a copy of this policy with an updated `require_mrae`, preserving `suite_allowlist`.
+    #[inline]
+    pub const fn with_require_mrae(mut self, require_mrae: bool) -> Self {
+        self.require_mrae = require_mrae;
+        self
+    }
+
+    /// Returns a copy of this policy with an updated `allow_hft_stream_aegis`, preserving `suite_allowlist`.
+    #[inline]
+    pub const fn with_allow_hft_stream_aegis(mut self, allow_hft_stream_aegis: bool) -> Self {
+        self.allow_hft_stream_aegis = allow_hft_stream_aegis;
+        self
+    }
+
+    /// Interim `CTAI-Sovereign-Max` predicate-only policy (accepts `0x0101`, `0x0102`, `0x0112`,
+    /// and `0x0113`; rejects `0x0114`, `0x0201`, `0x0103`, and `0x0301`).
+    ///
+    /// Requires an explicit [`ExperimentalSuiteAccess`] token acknowledging opt-in outside `ctqc.prod.v1`.
+    pub const fn sovereign_max(min_key_epoch: u32, _access: &ExperimentalSuiteAccess) -> Self {
+        Self::sovereign_max_inner(min_key_epoch, SuiteAllowlist::PredicateOnly)
+    }
+
     /// Strict non-lattice PQ diversity policy (accepts `0x0101` / `0x0F01`; rejects `0x0102` structured+unstructured LWE).
-    pub const fn sovereign_max_non_lattice(min_key_epoch: u32) -> Self {
+    ///
+    /// Requires an explicit [`ExperimentalSuiteAccess`] token acknowledging opt-in outside `ctqc.prod.v1`.
+    pub const fn sovereign_max_non_lattice(
+        min_key_epoch: u32,
+        _access: &ExperimentalSuiteAccess,
+    ) -> Self {
         Self {
             suite_allowlist: SuiteAllowlist::PredicateOnly,
             min_pq_kem_families: 2,
@@ -546,36 +652,35 @@ impl MinimumPolicy {
         }
     }
 
-    /// Explicit IETF interop policy permitting `CTAI-Interop-XWing (0x0201)` (Category 3, single-PQ family, MRAE + CMT-4).
-    pub const fn interop_xwing(min_key_epoch: u32) -> Self {
-        Self {
-            suite_allowlist: SuiteAllowlist::PredicateOnly,
-            min_pq_kem_families: 1,
-            require_unstructured_or_non_lattice_pq: false,
-            min_pq_sig_families: 1,
-            min_nist_security_category: 3,
-            require_cmt4_min_bits: 384,
-            require_mrae: true,
-            allow_hft_stream_aegis: false,
-            require_sender_signature: false,
-            min_key_epoch,
-            max_envelope_bytes: 64 * 1024 * 1024,
-            max_stream_bytes: 1024 * 1024 * 1024,
-        }
+    /// Explicit IETF interop predicate-only policy permitting `CTAI-Interop-XWing (0x0201)` (Category 3, single-PQ family, MRAE + CMT-4).
+    ///
+    /// Requires an explicit [`ExperimentalSuiteAccess`] token acknowledging opt-in outside `ctqc.prod.v1`.
+    pub const fn interop_xwing(min_key_epoch: u32, _access: &ExperimentalSuiteAccess) -> Self {
+        Self::interop_xwing_inner(min_key_epoch, SuiteAllowlist::PredicateOnly)
     }
 
     /// Explicit opt-in high-frequency streaming/session policy permitting `0x0114` (`AEGIS-256 + CTX-384`)
     /// while preserving full Category 5 Triple-Hedge PQ KEM, Dual-PQC signatures, and 384-bit `CMT-4`.
-    pub const fn sovereign_stream_hft(min_key_epoch: u32) -> Self {
+    ///
+    /// Requires an explicit [`ExperimentalSuiteAccess`] token acknowledging opt-in outside `ctqc.prod.v1`.
+    pub const fn sovereign_stream_hft(
+        min_key_epoch: u32,
+        _access: &ExperimentalSuiteAccess,
+    ) -> Self {
         Self {
             require_mrae: false,
             allow_hft_stream_aegis: true,
-            ..Self::sovereign_max(min_key_epoch)
+            ..Self::sovereign_max_inner(min_key_epoch, SuiteAllowlist::PredicateOnly)
         }
     }
 
     /// Explicit opt-in DoD/NSS compliance policy permitting `CNSA-2.0-Strict (0x0301)`.
-    pub const fn cnsa2_strict_opt_in(min_key_epoch: u32) -> Self {
+    ///
+    /// Requires an explicit [`ExperimentalSuiteAccess`] token acknowledging opt-in outside `ctqc.prod.v1`.
+    pub const fn cnsa2_strict_opt_in(
+        min_key_epoch: u32,
+        _access: &ExperimentalSuiteAccess,
+    ) -> Self {
         Self {
             suite_allowlist: SuiteAllowlist::PredicateOnly,
             min_pq_kem_families: 1,
@@ -656,7 +761,8 @@ mod tests {
 
     #[test]
     fn sovereign_default_accepts_hqc_and_frodo_but_rejects_cnsa_and_balanced() {
-        let pol = MinimumPolicy::sovereign_max(1);
+        let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+        let pol = MinimumPolicy::sovereign_max(1, &exp);
         assert_eq!(DefaultSovereignSuite::ID, SuiteId::CtaiSovereignMaxFrodo);
         assert_eq!(pol.check_suite::<CtaiSovereignMaxHqc>(1, true), Ok(()));
         assert_eq!(pol.check_suite::<CtaiSovereignMaxFrodo>(2, true), Ok(()));
@@ -676,7 +782,8 @@ mod tests {
 
     #[test]
     fn sovereign_max_non_lattice_accepts_hqc_and_rejects_frodo() {
-        let pol = MinimumPolicy::sovereign_max_non_lattice(1);
+        let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+        let pol = MinimumPolicy::sovereign_max_non_lattice(1, &exp);
         assert_eq!(pol.check_suite::<CtaiSovereignMaxHqc>(1, true), Ok(()));
         assert_eq!(
             pol.check_suite::<CtaiSovereignMaxFrodo>(1, true),
@@ -698,7 +805,8 @@ mod tests {
 
     #[test]
     fn interop_xwing_accepts_xwing_and_rejects_cnsa_and_balanced() {
-        let pol = MinimumPolicy::interop_xwing(1);
+        let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+        let pol = MinimumPolicy::interop_xwing(1, &exp);
         assert_eq!(pol.check_suite::<CtaiInteropXWing>(1, true), Ok(()));
         assert_eq!(pol.check_suite::<CtaiSovereignMaxFrodo>(1, true), Ok(()));
         assert_eq!(pol.check_suite::<CtaiSovereignMaxHqc>(1, true), Ok(()));
@@ -714,13 +822,11 @@ mod tests {
 
     #[test]
     fn granular_policy_fields_enforce_each_dimension_independently() {
-        let base = MinimumPolicy::cnsa2_strict_opt_in(1);
+        let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+        let base = MinimumPolicy::cnsa2_strict_opt_in(1, &exp);
 
         // 1. min_pq_kem_families = 2 rejects 0x0102 (1 PQ KEM family) while accepting 0x0101 (2)
-        let kem_fam_pol = MinimumPolicy {
-            min_pq_kem_families: 2,
-            ..base
-        };
+        let kem_fam_pol = base.with_min_pq_kem_families(2);
         assert_eq!(
             kem_fam_pol.check_suite::<CtaiSovereignMaxFrodo>(1, false),
             Err(CtaiError::PolicyViolation)
@@ -731,11 +837,9 @@ mod tests {
         );
 
         // 2. require_unstructured_or_non_lattice_pq = true rejects 0x0201/0x0301 while accepting 0x0102
-        let unstruct_pol = MinimumPolicy {
-            require_unstructured_or_non_lattice_pq: true,
-            min_nist_security_category: 3,
-            ..base
-        };
+        let unstruct_pol = base
+            .with_require_unstructured_or_non_lattice_pq(true)
+            .with_min_nist_security_category(3);
         assert_eq!(
             unstruct_pol.check_suite::<CtaiInteropXWing>(1, false),
             Err(CtaiError::PolicyViolation)
@@ -750,10 +854,7 @@ mod tests {
         );
 
         // 3. min_pq_sig_families = 2 rejects 0x0103 (1 PQ sig + Ed25519) even when MRAE is not required
-        let sig_fam_pol = MinimumPolicy {
-            min_pq_sig_families: 2,
-            ..base
-        };
+        let sig_fam_pol = base.with_min_pq_sig_families(2);
         assert_eq!(
             sig_fam_pol.check_suite::<CtaiSovereignBalanced>(1, false),
             Err(CtaiError::PolicyViolation)
@@ -764,10 +865,7 @@ mod tests {
         );
 
         // 4. min_nist_security_category = 5 rejects Cat-3 0x0201 even when MRAE/CMT4 match
-        let cat5_pol = MinimumPolicy {
-            min_nist_security_category: 5,
-            ..MinimumPolicy::interop_xwing(1)
-        };
+        let cat5_pol = MinimumPolicy::interop_xwing(1, &exp).with_min_nist_security_category(5);
         assert_eq!(
             cat5_pol.check_suite::<CtaiInteropXWing>(1, false),
             Err(CtaiError::PolicyViolation)
@@ -780,7 +878,8 @@ mod tests {
 
     #[test]
     fn cnsa2_strict_always_forbids_multi_recipient_even_under_opt_in_policy() {
-        let pol = MinimumPolicy::cnsa2_strict_opt_in(1);
+        let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+        let pol = MinimumPolicy::cnsa2_strict_opt_in(1, &exp);
         assert_eq!(pol.check_suite::<Cnsa2Strict>(1, false), Ok(()));
         assert_eq!(
             pol.check_suite::<Cnsa2Strict>(1, true),
@@ -790,7 +889,8 @@ mod tests {
 
     #[test]
     fn expired_key_epoch_is_rejected() {
-        let pol = MinimumPolicy::sovereign_max(10);
+        let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+        let pol = MinimumPolicy::sovereign_max(10, &exp);
         assert_eq!(
             pol.check_suite::<CtaiSovereignMaxHqc>(9, false),
             Err(CtaiError::KeyEpochExpired)
@@ -835,8 +935,10 @@ mod tests {
         assert_eq!(CtaiSovereignTurboSwMrae::WIRE_TAG_BYTES, 72);
         assert_eq!(CtaiSovereignStreamAegis::WIRE_TAG_BYTES, 48);
 
+        let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+
         // sovereign_max accepts 0x0112 & 0x0113 (MRAE) and rejects 0x0114 (non-MRAE)
-        let sov_max = MinimumPolicy::sovereign_max(1);
+        let sov_max = MinimumPolicy::sovereign_max(1, &exp);
         assert_eq!(
             sov_max.check_suite::<CtaiSovereignTurboMrae>(1, true),
             Ok(())
@@ -851,7 +953,7 @@ mod tests {
         );
 
         // sovereign_max_non_lattice rejects 0x0112/0x0113/0x0114 (single PQ KEM family)
-        let non_lat = MinimumPolicy::sovereign_max_non_lattice(1);
+        let non_lat = MinimumPolicy::sovereign_max_non_lattice(1, &exp);
         assert_eq!(
             non_lat.check_suite::<CtaiSovereignTurboMrae>(1, true),
             Err(CtaiError::PolicyViolation)
@@ -868,7 +970,7 @@ mod tests {
         // sovereign_stream_hft permits 0x0114 alongside MRAE Cat-5 Dual-PQC suites,
         // while still rejecting 0x0103 (single PQ sig), 0x0201 (Cat-3), 0x0301 (no CMT-4),
         // and enforcing min_key_epoch.
-        let hft = MinimumPolicy::sovereign_stream_hft(5);
+        let hft = MinimumPolicy::sovereign_stream_hft(5, &exp);
         assert_eq!(hft.check_suite::<CtaiSovereignStreamAegis>(5, true), Ok(()));
         assert_eq!(hft.check_suite::<CtaiSovereignTurboMrae>(5, true), Ok(()));
         assert_eq!(hft.check_suite::<CtaiSovereignTurboSwMrae>(5, true), Ok(()));
@@ -895,33 +997,33 @@ mod tests {
         // cnsa2_strict_opt_in (despite require_mrae == false and require_cmt4_min_bits == 0)
         // and interop_xwing.
         assert_eq!(
-            MinimumPolicy::cnsa2_strict_opt_in(1).check_suite::<CtaiSovereignStreamAegis>(1, false),
-            Err(CtaiError::PolicyViolation)
-        );
-        assert_eq!(
-            MinimumPolicy::interop_xwing(1).check_suite::<CtaiSovereignStreamAegis>(1, false),
-            Err(CtaiError::PolicyViolation)
-        );
-        assert_eq!(
-            MinimumPolicy::sovereign_max(1).check_suite::<CtaiSovereignStreamAegis>(1, false),
-            Err(CtaiError::PolicyViolation)
-        );
-        assert_eq!(
-            MinimumPolicy::sovereign_max_non_lattice(1)
+            MinimumPolicy::cnsa2_strict_opt_in(1, &exp)
                 .check_suite::<CtaiSovereignStreamAegis>(1, false),
             Err(CtaiError::PolicyViolation)
         );
-        let relaxed_no_opt_in = MinimumPolicy {
-            require_mrae: false,
-            allow_hft_stream_aegis: false,
-            ..MinimumPolicy::sovereign_max(1)
-        };
+        assert_eq!(
+            MinimumPolicy::interop_xwing(1, &exp).check_suite::<CtaiSovereignStreamAegis>(1, false),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            MinimumPolicy::sovereign_max(1, &exp).check_suite::<CtaiSovereignStreamAegis>(1, false),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            MinimumPolicy::sovereign_max_non_lattice(1, &exp)
+                .check_suite::<CtaiSovereignStreamAegis>(1, false),
+            Err(CtaiError::PolicyViolation)
+        );
+        let relaxed_no_opt_in = MinimumPolicy::sovereign_max(1, &exp)
+            .with_require_mrae(false)
+            .with_allow_hft_stream_aegis(false);
         assert_eq!(
             relaxed_no_opt_in.check_suite::<CtaiSovereignStreamAegis>(1, false),
             Err(CtaiError::PolicyViolation)
         );
         assert_eq!(
-            MinimumPolicy::sovereign_stream_hft(1).check_suite::<CtaiSovereignStreamAegis>(1, true),
+            MinimumPolicy::sovereign_stream_hft(1, &exp)
+                .check_suite::<CtaiSovereignStreamAegis>(1, true),
             Ok(())
         );
     }
@@ -929,8 +1031,9 @@ mod tests {
     #[cfg(feature = "legacy-mceliece-hybrid-only")]
     #[test]
     fn mceliece_archive_suite_requires_512bit_cmt4_and_hybrid_bundle() {
-        let pol = MinimumPolicy::sovereign_max(1);
-        let non_lat = MinimumPolicy::sovereign_max_non_lattice(1);
+        let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+        let pol = MinimumPolicy::sovereign_max(1, &exp);
+        let non_lat = MinimumPolicy::sovereign_max_non_lattice(1, &exp);
         assert_eq!(
             SuiteId::from_u16(0x0F01),
             Ok(SuiteId::CtaiArchiveMcElieceHybrid)
@@ -955,22 +1058,24 @@ mod tests {
         assert_audited_v1_suite::<CtaiSovereignMaxFrodo>();
         assert_audited_v1_suite::<CtaiInteropXWing>();
 
-        // Legacy predicate-only presets preserve existing behavior
+        let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+
+        // Legacy predicate-only presets preserve existing behavior (gated by ExperimentalSuiteAccess)
         for legacy in [
-            MinimumPolicy::sovereign_max(1),
-            MinimumPolicy::sovereign_max_non_lattice(1),
-            MinimumPolicy::interop_xwing(1),
-            MinimumPolicy::sovereign_stream_hft(1),
-            MinimumPolicy::cnsa2_strict_opt_in(1),
+            MinimumPolicy::sovereign_max(1, &exp),
+            MinimumPolicy::sovereign_max_non_lattice(1, &exp),
+            MinimumPolicy::interop_xwing(1, &exp),
+            MinimumPolicy::sovereign_stream_hft(1, &exp),
+            MinimumPolicy::cnsa2_strict_opt_in(1, &exp),
         ] {
-            assert_eq!(legacy.suite_allowlist, SuiteAllowlist::PredicateOnly);
+            assert_eq!(legacy.suite_allowlist(), SuiteAllowlist::PredicateOnly);
             assert!(!legacy.is_production_v1_only());
         }
 
         // 1. production_v1_sovereign accepts ONLY 0x0102
         let v1_sov = MinimumPolicy::production_v1_sovereign(2);
         assert_eq!(
-            v1_sov.suite_allowlist,
+            v1_sov.suite_allowlist(),
             SuiteAllowlist::ProductionV1Sovereign
         );
         assert!(v1_sov.is_production_v1_only());
@@ -1011,7 +1116,7 @@ mod tests {
         // 2. production_v1_compact accepts ONLY 0x0201
         let v1_compact = MinimumPolicy::production_v1_compact(2);
         assert_eq!(
-            v1_compact.suite_allowlist,
+            v1_compact.suite_allowlist(),
             SuiteAllowlist::ProductionV1Compact
         );
         assert!(v1_compact.is_production_v1_only());
@@ -1051,7 +1156,7 @@ mod tests {
 
         // 3. production_v1_any accepts ONLY 0x0102 and 0x0201
         let v1_any = MinimumPolicy::production_v1_any(2);
-        assert_eq!(v1_any.suite_allowlist, SuiteAllowlist::ProductionV1Any);
+        assert_eq!(v1_any.suite_allowlist(), SuiteAllowlist::ProductionV1Any);
         assert!(v1_any.is_production_v1_only());
         assert_eq!(v1_any.check_suite::<CtaiSovereignMaxFrodo>(2, true), Ok(()));
         assert_eq!(v1_any.check_suite::<CtaiInteropXWing>(2, true), Ok(()));
@@ -1112,5 +1217,71 @@ mod tests {
             arc,
             ArchiveReadCapability::acknowledge_historical_archive_read()
         );
+    }
+
+    #[test]
+    fn with_builders_preserve_sealed_suite_allowlist_and_tokens_gate_non_v1_presets() {
+        let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+
+        let v1_sov = MinimumPolicy::production_v1_sovereign(1)
+            .with_min_key_epoch(5)
+            .with_require_sender_signature(true)
+            .with_max_envelope_bytes(1024)
+            .with_max_stream_bytes(2048)
+            .with_min_pq_kem_families(1)
+            .with_require_unstructured_or_non_lattice_pq(false)
+            .with_min_pq_sig_families(1)
+            .with_min_nist_security_category(3)
+            .with_require_cmt4_min_bits(0)
+            .with_require_mrae(false)
+            .with_allow_hft_stream_aegis(true);
+
+        // Even with every predicate relaxed, sealed allowlist still permits ONLY 0x0102
+        assert_eq!(
+            v1_sov.suite_allowlist(),
+            SuiteAllowlist::ProductionV1Sovereign
+        );
+        assert!(v1_sov.is_production_v1_only());
+        assert_eq!(v1_sov.min_key_epoch, 5);
+        assert!(v1_sov.require_sender_signature);
+        assert_eq!(v1_sov.max_envelope_bytes, 1024);
+        assert_eq!(v1_sov.max_stream_bytes, 2048);
+        assert_eq!(v1_sov.check_suite::<CtaiSovereignMaxFrodo>(5, true), Ok(()));
+        assert_eq!(
+            v1_sov.check_suite::<CtaiSovereignStreamAegis>(5, false),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            v1_sov.check_suite::<CtaiInteropXWing>(5, false),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            v1_sov.check_suite::<Cnsa2Strict>(5, false),
+            Err(CtaiError::PolicyViolation)
+        );
+
+        let v1_compact =
+            MinimumPolicy::production_v1_compact(3).with_require_sender_signature(true);
+        assert_eq!(
+            v1_compact.suite_allowlist(),
+            SuiteAllowlist::ProductionV1Compact
+        );
+        assert_eq!(
+            v1_compact.check_suite::<CtaiSovereignMaxFrodo>(3, false),
+            Err(CtaiError::PolicyViolation)
+        );
+
+        // All 5 non-v1 / PredicateOnly constructors require &ExperimentalSuiteAccess
+        let presets = [
+            MinimumPolicy::sovereign_max(1, &exp),
+            MinimumPolicy::sovereign_max_non_lattice(1, &exp),
+            MinimumPolicy::interop_xwing(1, &exp),
+            MinimumPolicy::sovereign_stream_hft(1, &exp),
+            MinimumPolicy::cnsa2_strict_opt_in(1, &exp),
+        ];
+        for pol in presets {
+            assert_eq!(pol.suite_allowlist(), SuiteAllowlist::PredicateOnly);
+            assert!(!pol.is_production_v1_only());
+        }
     }
 }

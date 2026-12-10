@@ -31,7 +31,8 @@ impl EntropySource for DetEntropy {
 #[test]
 fn negative_abuse_wire_truncation_cross_stream_splice_and_dos_caps() -> Result<(), CtaiError> {
     let mut rng = CtaiDrbg::new_from_entropy(DetEntropy(3))?;
-    let sov = MinimumPolicy::sovereign_max(1);
+    let exp = ctai_primitives::ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let sov = MinimumPolicy::sovereign_max(1, &exp);
     let sk = DecapsulationSeed::<CtaiSovereignMaxHqc>::from_seed([0x12u8; 64], 2);
     let ek = keygen_from_seed(&sk)?;
 
@@ -73,10 +74,7 @@ fn negative_abuse_wire_truncation_cross_stream_splice_and_dos_caps() -> Result<(
 
     // DoS cap: max_envelope_bytes enforced on both seal & open
     let env = seal_envelope(&mut rng, &ek, None, b"payload", b"", &sov)?;
-    let tiny = MinimumPolicy {
-        max_envelope_bytes: 64,
-        ..sov
-    };
+    let tiny = sov.with_max_envelope_bytes(64);
     assert_eq!(
         seal_envelope(&mut rng, &ek, None, b"payload", b"", &tiny),
         Err(CtaiError::MalformedHeader)
@@ -102,7 +100,7 @@ fn negative_abuse_wire_truncation_cross_stream_splice_and_dos_caps() -> Result<(
     );
 
     // Cross-envelope-type confusion: opening a 0x03 Signed envelope via open_envelope (0x01) fails
-    let interop = MinimumPolicy::interop_xwing(1);
+    let interop = MinimumPolicy::interop_xwing(1, &exp);
     let sig_sk = SigningSeed::<CtaiInteropXWing>::from_seed([0x91u8; 64], 2);
     let sig_vk = sig_keygen_from_seed(&sig_sk)?;
     let xw_sk = DecapsulationSeed::<CtaiInteropXWing>::from_seed([0x92u8; 64], 2);
@@ -143,15 +141,14 @@ fn negative_abuse_wire_truncation_cross_stream_splice_and_dos_caps() -> Result<(
 #[test]
 fn negative_abuse_v011_policy_boundaries_and_ste_tamper() -> Result<(), CtaiError> {
     let mut rng = CtaiDrbg::new_from_entropy(DetEntropy(19))?;
-    let sov = MinimumPolicy::sovereign_max(1);
-    let non_lat = MinimumPolicy::sovereign_max_non_lattice(1);
-    let bal_pol = MinimumPolicy {
-        min_pq_sig_families: 1,
-        require_mrae: false,
-        ..MinimumPolicy::sovereign_max(1)
-    };
-    let interop = MinimumPolicy::interop_xwing(1);
-    let cnsa = MinimumPolicy::cnsa2_strict_opt_in(1);
+    let exp = ctai_primitives::ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let sov = MinimumPolicy::sovereign_max(1, &exp);
+    let non_lat = MinimumPolicy::sovereign_max_non_lattice(1, &exp);
+    let bal_pol = MinimumPolicy::sovereign_max(1, &exp)
+        .with_min_pq_sig_families(1)
+        .with_require_mrae(false);
+    let interop = MinimumPolicy::interop_xwing(1, &exp);
+    let cnsa = MinimumPolicy::cnsa2_strict_opt_in(1, &exp);
 
     // 1. MinimumPolicy::sovereign_max(1) rejects 0x0201, 0x0103, 0x0301 on BOTH seal and open
     let xw_sk = DecapsulationSeed::<CtaiInteropXWing>::from_seed([0x21u8; 64], 2);
@@ -319,8 +316,9 @@ fn negative_abuse_v011_policy_boundaries_and_ste_tamper() -> Result<(), CtaiErro
 #[test]
 fn negative_abuse_v03_suite_policies_and_session_channel_defenses() -> Result<(), CtaiError> {
     let mut rng = CtaiDrbg::new_from_entropy(DetEntropy(41))?;
-    let sov = MinimumPolicy::sovereign_max(1);
-    let hft = MinimumPolicy::sovereign_stream_hft(1);
+    let exp = ctai_primitives::ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let sov = MinimumPolicy::sovereign_max(1, &exp);
+    let hft = MinimumPolicy::sovereign_stream_hft(1, &exp);
 
     // 1. 0x0112 and 0x0113 are MRAE Cat-5 Dual-PQC suites accepted under sovereign_max
     let t112_sk = DecapsulationSeed::<CtaiSovereignTurboMrae>::from_seed([0x51u8; 64], 2);
@@ -349,9 +347,9 @@ fn negative_abuse_v03_suite_policies_and_session_channel_defenses() -> Result<()
     // 2. 0x0114 (non-MRAE AEGIS-256 + CTX-384) MUST be rejected under sovereign_max,
     //    sovereign_max_non_lattice, interop_xwing, AND cnsa2_strict_opt_in (seal, open, and 0x05 handshake),
     //    and accepted ONLY under explicit sovereign_stream_hft opt-in.
-    let non_lat = MinimumPolicy::sovereign_max_non_lattice(1);
-    let interop = MinimumPolicy::interop_xwing(1);
-    let cnsa = MinimumPolicy::cnsa2_strict_opt_in(1);
+    let non_lat = MinimumPolicy::sovereign_max_non_lattice(1, &exp);
+    let interop = MinimumPolicy::interop_xwing(1, &exp);
+    let cnsa = MinimumPolicy::cnsa2_strict_opt_in(1, &exp);
 
     let aegis_sk = DecapsulationSeed::<CtaiSovereignStreamAegis>::from_seed([0x53u8; 64], 2);
     let aegis_dk = ExpandedDecapsulationKey::from_seed(&aegis_sk)?;
@@ -571,15 +569,12 @@ fn negative_abuse_production_v1_profile_boundaries_and_envelope_allowlist() -> R
     let v1_compact = MinimumPolicy::production_v1_compact(1);
     let v1_any = MinimumPolicy::production_v1_any(1);
 
-    let sov = MinimumPolicy::sovereign_max(1);
-    let interop = MinimumPolicy::interop_xwing(1);
-    let hft = MinimumPolicy::sovereign_stream_hft(1);
-    let cnsa = MinimumPolicy::cnsa2_strict_opt_in(1);
-    let bal_pol = MinimumPolicy {
-        min_pq_sig_families: 1,
-        require_mrae: false,
-        ..sov
-    };
+    let exp = ctai_primitives::ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let sov = MinimumPolicy::sovereign_max(1, &exp);
+    let interop = MinimumPolicy::interop_xwing(1, &exp);
+    let hft = MinimumPolicy::sovereign_stream_hft(1, &exp);
+    let cnsa = MinimumPolicy::cnsa2_strict_opt_in(1, &exp);
+    let bal_pol = sov.with_min_pq_sig_families(1).with_require_mrae(false);
 
     // 1. Core envelopes 0x01, 0x02, 0x03, 0x04 MUST succeed for 0x0102 under v1_sov & v1_any,
     //    and for 0x0201 under v1_compact & v1_any, while cross-profile pairings are rejected.

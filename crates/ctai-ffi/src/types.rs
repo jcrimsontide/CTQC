@@ -326,20 +326,23 @@ pub const fn status_from_error(err: CtaiError) -> i32 {
 
 /// Validates and converts an ABI [`CtaiPolicy`] into [`MinimumPolicy`].
 pub fn parse_policy(policy: &CtaiPolicy) -> Result<MinimumPolicy, i32> {
-    let mut out = match policy.preset {
-        CTAI_POLICY_SOVEREIGN_MAX => MinimumPolicy::sovereign_max(policy.min_key_epoch),
+    let exp = ctai_primitives::ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let out = match policy.preset {
+        CTAI_POLICY_SOVEREIGN_MAX => MinimumPolicy::sovereign_max(policy.min_key_epoch, &exp),
         CTAI_POLICY_SOVEREIGN_MAX_NON_LATTICE => {
-            MinimumPolicy::sovereign_max_non_lattice(policy.min_key_epoch)
+            MinimumPolicy::sovereign_max_non_lattice(policy.min_key_epoch, &exp)
         }
-        CTAI_POLICY_INTEROP_XWING => MinimumPolicy::interop_xwing(policy.min_key_epoch),
-        CTAI_POLICY_CNSA2_STRICT_OPT_IN => MinimumPolicy::cnsa2_strict_opt_in(policy.min_key_epoch),
-        CTAI_POLICY_SOVEREIGN_BALANCED_NON_MRAE => MinimumPolicy {
-            min_pq_sig_families: 1,
-            require_mrae: false,
-            ..MinimumPolicy::sovereign_max(policy.min_key_epoch)
-        },
+        CTAI_POLICY_INTEROP_XWING => MinimumPolicy::interop_xwing(policy.min_key_epoch, &exp),
+        CTAI_POLICY_CNSA2_STRICT_OPT_IN => {
+            MinimumPolicy::cnsa2_strict_opt_in(policy.min_key_epoch, &exp)
+        }
+        CTAI_POLICY_SOVEREIGN_BALANCED_NON_MRAE => {
+            MinimumPolicy::sovereign_max(policy.min_key_epoch, &exp)
+                .with_min_pq_sig_families(1)
+                .with_require_mrae(false)
+        }
         CTAI_POLICY_SOVEREIGN_STREAM_HFT => {
-            MinimumPolicy::sovereign_stream_hft(policy.min_key_epoch)
+            MinimumPolicy::sovereign_stream_hft(policy.min_key_epoch, &exp)
         }
         CTAI_POLICY_PRODUCTION_V1_SOVEREIGN => {
             MinimumPolicy::production_v1_sovereign(policy.min_key_epoch)
@@ -350,8 +353,7 @@ pub fn parse_policy(policy: &CtaiPolicy) -> Result<MinimumPolicy, i32> {
         CTAI_POLICY_PRODUCTION_V1_ANY => MinimumPolicy::production_v1_any(policy.min_key_epoch),
         _ => return Err(CTAI_ERR_INVALID_ARGUMENT),
     };
-    out.require_sender_signature = policy.require_sender_signature != 0;
-    Ok(out)
+    Ok(out.with_require_sender_signature(policy.require_sender_signature != 0))
 }
 
 /// Validates and converts an ABI recipient mode constant into [`RecipientMode`].

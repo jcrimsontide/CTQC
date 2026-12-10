@@ -581,7 +581,8 @@ mod tests {
             remaining: 32,
             seed: 1,
         };
-        let pol = MinimumPolicy::interop_xwing(1);
+        let exp = ctai_primitives::ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+        let pol = MinimumPolicy::interop_xwing(1, &exp);
         assert_eq!(
             sign_merkle_batch_prepared(&mut rng_fail_mid, &prep, &msgs, b"aad", &pol).err(),
             Some(CtaiError::EntropyFailure)
@@ -592,10 +593,7 @@ mod tests {
             remaining: 4096,
             seed: 9,
         };
-        let tiny_pol = MinimumPolicy {
-            max_envelope_bytes: 32,
-            ..pol
-        };
+        let tiny_pol = pol.with_max_envelope_bytes(32);
         assert_eq!(
             sign_merkle_batch_prepared(&mut rng_ok, &prep, &msgs, b"aad", &tiny_pol).err(),
             Some(CtaiError::MalformedHeader)
