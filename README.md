@@ -524,16 +524,16 @@ CTQC/
 │   ├── ctai-envelope/     # Wire envelope (0x01-0x04, 0x05 SessionChannel, 0x07 MerkleBatch) + 7 examples
 │   ├── ctai-ffi/          # Panic-safe C99 ABI library powering C, Python, and Java
 │   ├── ctai-wasm/         # WebAssembly engine (wasm32-unknown-unknown +simd128) for Node.js & Browsers
-│   └── ctai-verify/       # Benchmarks, 17-class dudect CT tests, differential equivalence, fuzz regression & fault/abuse suites
+│   └── ctai-verify/       # Benchmarks, 21-class SILENT/RTLF + dudect CT, independent vectors, differential, fuzz & fault suites
 ├── bindings/
 │   ├── c/                 # C99/C++17 header (ctai.h) & quickstart
 │   ├── python/            # Zero-dep Python 3.9+ package (ctqc)
 │   ├── js/                # Zero-dep ESM + TypeScript SDK for Node.js & Browsers
 │   └── java/              # Pure Java 22–25 FFM SDK + Maven pom.xml (ai.crimsontide:ctqc)
 ├── formal/                # ProVerif 2.05 protocol models (ctai_envelope_v1.pv 16/16 + sanity 7/7; ctai_session_v1.pv 20/20 + 9/9)
-├── fuzz/                  # Standalone cargo-fuzz / libFuzzer workspace (4 targets across envelopes, keys/TLV, 0x05, 0x07)
-├── ci/                    # Gate 3 div/--forbid-hw-simd scanner, release inventory generator & Gate 5 Docker TIMECOP/BINSEC harnesses
-└── docs/                  # v1.0 Production Profile, machine-generated release inventory, ADRs, benchmarks & Tier-2 audit checklist
+├── fuzz/                  # Standalone cargo-fuzz workspace (5 targets incl. Plan-and-Mutate + 63-seed corpus generator, 256 KiB max_len)
+├── ci/                    # Gate 3 scanner, release inventory, 5-lang interop/conformance & Docker OpenSSL 3.5/Botan 3/TIMECOP/BINSEC scripts
+└── docs/                  # v1.0 Production Profile, release inventory, side-channel evidence, ADRs, benchmarks & Tier-2 audit checklist
 ```
 
 ---
@@ -548,9 +548,10 @@ CTQC/
 | [`CAPABILITY-MAP.md`](CAPABILITY-MAP.md) | Crate-by-crate architecture and capability boundaries |
 | [`docs/decisions/`](docs/decisions/) | Architecture Decision Records (`ADR-001` through `ADR-005`) |
 | [`docs/benchmarks-v0.3.md`](docs/benchmarks-v0.3.md) | Full v0.3 benchmarks (unsigned & signed `StE`, `0x05` handshake/rekey/frames, `0x07`, `p50/p95/p99`, wire sizes), `17`-class `dudect` & 6-gate log ([v0.1 baseline](docs/benchmarks-v0.1.md)) |
+| [`docs/side-channel-evidence-v1.md`](docs/side-channel-evidence-v1.md) | Reproducible side-channel verification specification: Gate 3 disassembly, Gate 4 `SILENT`/`RTLF` + Welch JSON reporting, Gate 5 `TIMECOP` & BINSEC `cargo-checkct`, and permitted-exceptions scope |
 | [`docs/tier2-audit-checklist.md`](docs/tier2-audit-checklist.md) | Pre-v1.0 Tier-1 vs. Tier-2 external audit & FIPS 207 tracker |
 | [`formal/README.md`](formal/README.md) | ProVerif 2.05 symbolic verification models (`0x01`–`0x05`), non-vacuity witnesses & modeling boundaries |
-| [`fuzz/README.md`](fuzz/README.md) | Standalone `cargo-fuzz` / `libFuzzer` targets and deterministic CI fuzz regression companion |
+| [`fuzz/README.md`](fuzz/README.md) | Standalone `cargo-fuzz` / `libFuzzer` targets (`-max_len=262144`, `gen_seed_corpus`, `fuzz_plan_and_mutate`), `cargo kani` harnesses, and deterministic CI fuzz regression companion |
 | [`SECURITY.md`](SECURITY.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`CHANGELOG.md`](CHANGELOG.md) | Vulnerability disclosure, contributor guide, and release history |
 
 ### License

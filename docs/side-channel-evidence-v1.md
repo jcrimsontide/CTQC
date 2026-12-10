@@ -1,0 +1,188 @@
+# CTQC Side-Channel Verification Evidence (v1)
+
+> **Status:** Active Pre-v1.0 Assurance Evidence (Gates 3, 4, and 5)
+> **Parent Spec:** [`SPEC.md`](../SPEC.md) §3–§4 · **v1.0 Production Scope:** [`docs/v1-production-profile.md`](v1-production-profile.md) · **Audit Tracker:** [`docs/tier2-audit-checklist.md`](tier2-audit-checklist.md) · **ADR:** [`ADR-004`](decisions/ADR-004-verified-rust-core-sidechannel-and-fault-defenses.md)
+
+This document summarizes the side-channel verification architecture, current measured evidence, reproducible execution procedures, hardware timing posture, and narrowly scoped upstream exceptions for **CTQC (Crimsontide Quantum Cryptographic)**.
+
+---
+
+## 1. Scope & Honest Threat Model
+
+CTQC combines three complementary machine-code and empirical verification gates — **Gate 3** (static disassembly scanning), **Gate 4** (empirical statistical timing analysis), and **Gate 5** (dynamic taint-tracking + symbolic binary constant-time analysis) — paired with hardware data-independent timing (`DitGuard`) and guarded memory isolation (`GuardedSecretBox<T>`).
+
+### 1.1 What Gates 3, 4, and 5 Establish
+
+| Gate | Mechanism | What Passing Evidence Establishes |
+|---|---|---|
+| **Gate 3 (Static Disassembly)** | [`ci/check_no_secret_div.py`](../ci/check_no_secret_div.py) over compiled release binaries (`llvm-objdump` / GNU `objdump` / MSVC `dumpbin`) | For the exact compiled binary, target ISA, compiler version, and feature profile scanned: **zero** variable-time hardware integer division opcodes (`div`/`idiv`/`udiv`/`sdiv`) in owned `ctai_*` symbols, **zero** unaudited divisions in scanned cryptographic dependencies, and (with `--forbid-hw-simd`) **zero** hardware cryptographic SIMD instructions in `portable-scalar` builds. |
+| **Gate 4 (Empirical Statistical CT)** | [`crates/ctai-verify/tests/dudect_suite.rs`](../crates/ctai-verify/tests/dudect_suite.rs) pairing **SILENT** (`arXiv:2504.19821`) / **RTLF** (`USENIX Security 2024`) non-parametric multi-quantile testing with classic CHES 2017 cropped Welch's `t`-test | Under the tested host CPU, OS timer, compiler, and workload conditions: no statistically significant secret-dependent execution-time shift exceeding practical equivalence margin $\Delta$ across any of the 9 empirical deciles (`q in {0.1..0.9}`) and no cropped mean shift (`|t| < 4.5`) across all tested secret-vs-secret / valid-vs-rejection classes. |
+| **Gate 5 (Dynamic + Symbolic Binary CT)** | Dynamic Valgrind **TIMECOP** ([`ci/run_timecop_docker.sh`](../ci/run_timecop_docker.sh), [`ci/timecop_harness.c`](../ci/timecop_harness.c)) + symbolic **BINSEC** (`cargo-checkct`, `BINSEC/Rel`, `BINSEC/Haunted` via [`ci/run_checkct_binsec_docker.sh`](../ci/run_checkct_binsec_docker.sh), [`ci/binsec_ct.ini`](../ci/binsec_ct.ini)) | On the compiled Linux ELF binary: **TIMECOP** verifies zero secret-dependent branches or secret-indexed memory accesses along exercised execution traces (subject to audited public-boundary declassification sites); **BINSEC** / `cargo-checkct` performs symbolic taint-tracking directly over compiled machine code (including speculative `Spectre-PHT` and `Spectre-STL` under `BINSEC/Haunted`). |
+
+### 1.2 Explicit Out-of-Scope Boundaries
+
+> **Scientific Honesty Requirement:** Passing statistical timing tests (Welch + SILENT/RTLF) and binary checks on a specific host and toolchain provides **regression evidence under the tested conditions** — it is **NOT** a universal hardware constant-time proof across all CPUs, microarchitectures, or compilers.
+
+The following attack classes remain explicitly outside what Gates 3–5 prove:
+
+1. **Untested Compilers, Optimization Flags & Target ISAs:** Future LLVM/rustc codegen changes can introduce secret-dependent branches (`cmov` lowering, jump threading, value-range optimizations) or variable-time opcodes on architectures not yet scanned. Gates 3–5 must be re-executed on every release artifact and target triple.
+2. **Microarchitectural & Transient-Execution Side Channels Beyond Software CT:**
+   - Apple M1/M2 Data Memory-Dependent Prefetcher (DMP) and `SLAP` (*IEEE S&P 2025*) are not mitigated by software CT or `PSTATE.DIT`.
+   - Frequency/power-throttling side channels (`Hertzbleed`) depend on data-dependent Hamming weight/power draw rather than instruction control flow.
+   - Cross-thread SMT/Hyper-Threading L1/execution-port contention requires OS/deployment scheduling isolation.
+   - x86-64 Intel `DOITM` (`IA32_UARCH_MISC_CTL`, `MSR 0x1B01`) is Ring-0 privileged and cannot be enabled from user-space libraries; it requires host OS or hypervisor configuration.
+3. **Physical Side Channels:** Power analysis (SPA/DPA/CPA), electromagnetic (EM) emanations, acoustic/optical channels, and multi-fault physical laser/voltage glitching beyond verify-after-sign and dual-execution boundaries require dedicated HSM / tamper-resistant hardware.
+4. **Managed-Runtime Heap Copies:** CPython immutable `bytes`, JavaScript GC compaction / WebAssembly `memory.grow()`, and JVM compacting GC copies fall outside Rust core zeroization (documented per SDK in [`docs/v1-production-profile.md`](v1-production-profile.md) §3.5).
+
+---
+
+## 2. Gate 3: Static Disassembly Verification
+
+Gate 3 scans release binaries (compiled with `[profile.release] debug = 1` to preserve PDB/DWARF symbol tables) via [`ci/check_no_secret_div.py`](../ci/check_no_secret_div.py):
+
+- **Variable-Time Division Scan:** Rejects any hardware integer division mnemonic matching `\b(?:i?div[bwlq]?|[us]div)\b` (x86_64 AT&T/Intel and AArch64/ARMv7) across all owned CTQC crates (`ctai_primitives`, `ctai_combiners`, `ctai_aead`, `ctai_envelope`, `ctai_ffi`, `ctai_wasm`) and, with `--audit-all-crypto-deps`, across cryptographic dependency namespaces (`libcrux_*`, `hqc_*`, `x25519_dalek`, `curve25519_dalek`, `ed25519_dalek`, `x448`, `slh_dsa`, `aes*`, `chacha20`, `poly1305`, `polyval`, `ghash`, `keccak`, `sha2`, `hkdf`, `subtle`, `hmac`).
+- **Pure-Scalar Hardware SIMD Enforcement (`--forbid-hw-simd`):** For `portable-scalar` builds paired with RustCrypto `soft` backend `RUSTFLAGS` (`--cfg aes_backend="soft" --cfg chacha20_backend="soft" --cfg polyval_backend="soft" --cfg keccak_backend="soft"`), rejects any x86_64 AES-NI/VAES/PCLMULQDQ/VPCLMULQDQ or AArch64 ARMv8 Crypto mnemonic (`aesenc*`, `aesdec*`, `aesimc`, `aeskeygenassist`, `pclmul*`, `aese`, `aesd`, `aesmc`, `pmull*`).
+- **Zero Owned-Crate Exceptions:** `matched_allowlist_bound()` explicitly refuses any allowlist match for `OWN_CRYPTO_PREFIXES`. Owned CTQC crates must always maintain **0** hardware division instructions.
+
+### Verified Gate 3 Commands & Recorded Baseline
+
+```bash
+# Default release build (owned crates + all crypto dependencies)
+cargo build --release -p ctai-verify --bin ctai-verify-harness
+python3 ci/check_no_secret_div.py \
+  --binary target/release/ctai-verify-harness \
+  --audit-all-crypto-deps
+
+# Pure-scalar release build (forbidding all hardware crypto SIMD)
+RUSTFLAGS='--cfg aes_backend="soft" --cfg chacha20_backend="soft" --cfg polyval_backend="soft" --cfg keccak_backend="soft"' \
+  cargo build --release -p ctai-verify --bin ctai-verify-harness --features portable-scalar
+python3 ci/check_no_secret_div.py \
+  --binary target/release/ctai-verify-harness \
+  --audit-all-crypto-deps --forbid-hw-simd
+```
+
+- **Recorded Baseline (CI & Release Verification):** `ctai-verify-harness` (`1,012` scanned symbols), `ctai_ffi.dll` (`871` scanned symbols), and `portable-scalar` + `soft` `ctai-verify-harness --forbid-hw-simd` (`846` scanned symbols) — **0** owned CTAI divisions, **0** unaudited dependency divisions, **0** forbidden hardware crypto SIMD instructions.
+
+---
+
+## 3. Gate 4: Empirical Statistical Constant-Time Verification (`SILENT` / `RTLF` + `dudect`)
+
+### 3.1 Why CTQC Pairs `SILENT` / `RTLF` with Classic `dudect` Welch's `t`-Test
+
+Classic `dudect` (Reparaz–Balasch–Verbauwhede, CHES 2017) applies Welch's two-sample `t`-test to 95th-percentile-cropped interleaved timing samples (`|t| < 4.5`). While valuable for backward-compatible continuity, point-null Welch testing has three well-documented statistical limitations in real OS environments (Dunsche et al., **RTLF**, *USENIX Security 2024*; Dunsche et al., **SILENT**, `arXiv:2504.19821`, 2025):
+
+1. **Skewed, Heavy-Tailed OS Timing Distributions:** Real execution timings are right-skewed with interrupt/cache-miss outliers, violating Gaussian mean assumptions. Conversely, a secret-dependent branch taken on only a minority of executions (e.g., 20%) can shift upper quantiles dramatically while barely moving the cropped mean or median.
+2. **Serial Autocorrelation (Thermal / DVFS Drift):** Consecutive measurements are not i.i.d.; CPU turbo boost, frequency scaling, and thermal throttling induce serial dependence that causes naive i.i.d. variance estimators to underestimate standard error and trigger false positives.
+3. **Point-Null Over-Rejection ($H_0: \Delta = 0$):** With large sample counts, a strict zero-difference null rejects tiny sub-resolution OS timer quantization artifacts (~100 ns Windows QPC ticks) or non-exploitable background noise.
+
+To address all three while retaining full Welch continuity, [`crates/ctai-verify/tests/dudect_suite.rs`](../crates/ctai-verify/tests/dudect_suite.rs) runs **both** estimators on the exact same chronologically ordered interleaved timing streams via `ct_analyze_classes`:
+
+- **Classic Cropped Welch's `t`-test:** Pooled 95th-percentile cropping across both classes combined; fails if `|t| >= 4.5`.
+- **`SILENT` / `RTLF` Non-Parametric Multi-Quantile Equivalence Test:**
+  - Evaluates all **9 empirical deciles** $\mathcal{Q} = \{0.1, 0.2, \dots, 0.9\}$ (Hyndman–Fan Type-7 order statistics, trimming the extreme outer 10% tails with zero normality assumption).
+  - Partitions the interleaved chronological sample streams into $K = \mathrm{clamp}(\lfloor n / 20 \rfloor, 4, 25)$ time-aligned contiguous blocks, computing within-block decile differences $d_k(q) = \hat{Q}(b_{1,k}, q) - \hat{Q}(b_{0,k}, q)$ so common-mode CPU frequency/thermal drift cancels within each block.
+  - Estimates the $m$-dependent long-run standard error $\mathrm{SE}_q$ across $\{d_k(q)\}_{k=0}^{K-1}$ using a positive semi-definite **Bartlett / Newey-West kernel** with lag bandwidth `lag_m` $= \mathrm{clamp}(\lfloor K / 4 \rfloor, 1, 4)$ and conservative variance floor $\max(\hat{v}_{\text{LR}}, \hat{\gamma}_0)$ with Bessel scaling $\sqrt{\cdot / (K - 1)}$.
+  - Defines an explicit practical equivalence margin:
+    $$\Delta = \max\left(\text{timer\_floor\_ns},\; \text{rel\_delta} \times \hat{Q}_0(0.5)\right)$$
+    with `timer_floor_ns = 125.0 ns` (covering ~100 ns OS `Instant` / QPC tick resolution) and `rel_delta = 0.03` (3% of class-0 median for multi-microsecond PQ operations).
+  - Tests the relevant-difference composite null $H_0: \max_{q \in \mathcal{Q}} |Q_1(q) - Q_0(q)| \le \Delta$ against $H_1: > \Delta$ with Bonferroni family-wise error control across $M = 9$ deciles ($\alpha_{\text{FWER}} = 10^{-4}$, $z_{\text{crit}} = \Phi^{-1}(1 - 10^{-4}/9) \approx 4.241$):
+    $$z_q(\Delta) = \begin{cases} 0 & \text{if } |\hat{\delta}_q| \le \Delta, \\ (|\hat{\delta}_q| - \Delta) / \mathrm{SE}_q & \text{if } |\hat{\delta}_q| > \Delta \text{ and } \mathrm{SE}_q > 0, \\ +\infty & \text{if } |\hat{\delta}_q| > \Delta \text{ and } \mathrm{SE}_q = 0. \end{cases}$$
+    A benchmark FAILS `SILENT/RTLF` if **any** decile $q \in \mathcal{Q}$ satisfies $|\hat{\delta}_q| > \Delta$ **and** $z_q(\Delta) > 4.241$.
+
+### 3.2 Statistical Self-Test & Latest Live Run Evidence
+
+- **Deterministic Self-Test (`silent_rtlf_engine_catches_synthetic_timing_leak_and_passes_equal_distributions`):** Verifies that the engine (1) PASSES equal right-skewed heavy-tailed distributions with a shared +20% thermal ramp and 5% outlier spikes, (2) FAILS a synthetic constant `+400 ns` shift, (3) FAILS a 20% bimodal tail-branch `+1,500 ns` leak at upper deciles (`q >= 0.8`) even when the median is nearly unchanged, and (4) FAILS a live wall-clock synthetic timing leak executed through the real `Instant` sampling loop.
+- **Latest Verified Run (`x86_64-pc-windows-msvc`, `rustc 1.100.1 --release`, `portable_scalar = false`):**
+  - **21 / 21** cryptographic timing classes PASSED **both** Welch (`max |t| = 2.437 < 4.5`) and SILENT/RTLF (`max z_excess = 0.9746 <= 4.241`) in `19.97 s`, covering:
+    - Core primitives & DH-KEM implicit rejection (`ct_eq`, `X25519`, `X448`)
+    - `0x0101` KEM combiner implicit rejection & `0x0101`/`0x0102` `RtC-384` unconditional verification
+    - `FrodoKEM-1344-SHAKE` decapsulation (seed-only, expanded uncached, and ISO/IEC 18033-2 §9.4 cached Matrix $A$)
+    - `0x0102` and `0x0101` (`[0u8; 32]`-forged) anonymous `MultiRecip` enrolled vs. absent open
+    - v0.3 `0x0112`, `0x0113`, `0x0114` `open_detached` and `AeadSession::open_in_place_detached`
+    - **M2 surfaces:** `SteNonRepudiationReceipt` (`CTAI-RCPT-v1`) digest `ct_eq` (valid vs. tampered@0), `verify_ste_receipt` tampered `canonical_aad_digest` (diff@0 vs. diff@63), and zero-MPC `decapsulate_split_custody` (`0x0201` and `0x0102`, valid vs. implicit rejection).
+
+### 3.3 Controlled-Host Execution Checklist & Raw JSON Archival
+
+For audit-grade pre-release runs (as opposed to noisy shared developer laptops or virtualized CI runners), execute on a dedicated bare-metal host following this checklist:
+
+1. **Pin CPU Core & Isolate SMT:** Pin execution to an isolated physical core (`taskset -c <core>` on Linux) and avoid sibling hyperthread load.
+2. **Stabilize CPU Frequency & Turbo:** Set the CPU governor to `performance` and disable dynamic turbo boost (`echo 1 > /sys/devices/system/cpu/intel_pstate/no_turbo` on Intel Linux, or `cpupower frequency-set -g performance`).
+3. **Eliminate Background Contention:** Close concurrent builds, browsers, and AV scanners; build and run strictly in `--release` mode. (Note: `dudect_suite.rs` also holds an internal process-wide `timing_bench_lock()` so individual benchmarks never contend with sibling tests.)
+4. **Archive Deterministic Raw JSON Evidence (`CTQC_CT_REPORT_PATH`):** Export schema `ctqc.gate4.ct-report.v1` recording host OS, architecture, build profile, `portable_scalar` flag, full Welch stats, and all 9 SILENT/RTLF deciles (`q0_ns`, `q1_ns`, `diff_ns`, `se_m_dep_ns`, `z_excess`), $\Delta$, $K$, and `lag_m`:
+
+```bash
+# Linux controlled-host archival example
+CTQC_CT_REPORT_PATH=target/ct-report-release.json \
+  taskset -c 2 cargo test --release -p ctai-verify --test dudect_suite -- --nocapture --test-threads=1
+
+# PowerShell archival example
+$env:CTQC_CT_REPORT_PATH = "target\ct-report-release.json"
+cargo test --release -p ctai-verify --test dudect_suite -- --nocapture
+```
+
+---
+
+## 4. Gate 5: Dynamic & Symbolic Binary Constant-Time Verification + Hardware Posture
+
+### 4.1 Dynamic Taint-Tracking: Linux Docker Valgrind `TIMECOP`
+
+[`ci/run_timecop_docker.sh`](../ci/run_timecop_docker.sh) mounts the repository read-only (`/work:ro`) into an `ubuntu:24.04` container with pinned `rustc 1.100.1`, compiles `libctai_ffi.a` and [`ci/timecop_harness.c`](../ci/timecop_harness.c) for **both** default and `portable-scalar` + RustCrypto `soft` profiles, and runs [`ci/run_timecop_binsec.sh`](../ci/run_timecop_binsec.sh) `--valgrind-only`:
+
+- **Coverage:** 5 suites (`0x0102`, `0x0201`, `0x0112`, `0x0113`, `0x0114`), covering `ctai_kem_keygen`, `ctai_seal`, `ctai_open`, cached Matrix $A$ `ctai_kem_key_expand_cached_matrix_a`, `ctai_open_expanded`, `ctai_multi_open`, `ctai_multi_open_expanded` (enrolled & absent), `0x04` streaming (`seal_chunk_into` / `open_chunk_into` / `finish`), and `--mode=taint-all` signing (`ctai_sign`).
+- **Verified Evidence (`valgrind-3.22.0`, Ubuntu 24.04, `rustc 1.100.1`):**
+  - **Stage 1 (`--mode=strict-seal`, zero-suppression):** `0 errors from 0 contexts` on both default and `portable-scalar` builds.
+  - **Stage 2 (`--mode=taint-open`) + exhaustive `--mode=taint-all`:** `807/807` (default) and `762/762` (portable-scalar) findings 100% accounted for by the 4 audited public-boundary declassification sites (§5.2), `0` unclassified findings, `0` memory leaks — **zero CTQC secret-dependent branches or secret-indexed memory accesses** along exercised paths.
+
+### 4.2 Symbolic Binary CT: Linux Docker `BINSEC` & Ledger Donjon `cargo-checkct`
+
+[`ci/run_checkct_binsec_docker.sh`](../ci/run_checkct_binsec_docker.sh) provides a reproducible Linux Docker workflow (with `--dry-run`, `--syntax-check`, `--suite`, `--portable-scalar`, and `--with-timecop` handoff to `ci/run_timecop_docker.sh`) automating two complementary symbolic engines over compiled ELF binaries:
+
+1. **Ledger Donjon `cargo-checkct` (Rust ELF Symbolic Taint-Tracking):** Builds isolated `#[checkct]` verification drivers using `PrivateRng` (symbolic secret taint) and `PublicRng` (public inputs) directly against `/work/crates/{ctai-primitives,ctai-aead,ctai-combiners}`:
+   - `ctai-primitives`: `checkct_ct_eq_64b`, `checkct_x25519_dh_kem_decap`, `checkct_x448_dh_kem_decap`
+   - `ctai-aead`: `checkct_xchacha20_siv_rtc384_open` (+ `unwrap_dek_ct`), `checkct_turbo_sw_mrae_open_in_place`, `checkct_aegis256_ctx384_open`
+   - `ctai-combiners`: `checkct_xwing_split_custody_decap`, `checkct_derive_multirecip_kek`
+2. **Direct `BINSEC/Rel` & `BINSEC/Haunted` (`ci/binsec_ct.ini`):** Runs `binsec -sse -checkct -isa x86-64` and `binsec -sse -checkct -sse-spectre-pht -sse-spectre-stl` against the static-linked `ctai-timecop-harness` entrypoints (`ctai_binsec_target_open`, `ctai_binsec_target_multi_open`) with concrete stack pointer and symbolic secret globals (`ctai_binsec_secret_sk`, `ctai_binsec_secret_pt`).
+
+```bash
+# Syntax check & dry-run plan verification (no container required)
+bash ci/run_checkct_binsec_docker.sh --syntax-check
+bash ci/run_checkct_binsec_docker.sh --dry-run
+
+# Full Linux Docker symbolic BINSEC + dynamic Valgrind TIMECOP handoff
+bash ci/run_checkct_binsec_docker.sh --suite all --with-timecop
+```
+
+- **Current Status:** [`ci/run_checkct_binsec_docker.sh`](../ci/run_checkct_binsec_docker.sh) is verified via `bash -n` (outer and inner container script), `--syntax-check`, and `--dry-run`. Executing the full live `BINSEC/Rel`, `BINSEC/Haunted`, and `cargo-checkct` campaign in Linux CI remains an open pre-v1.0 release exit criterion (tracked in [`docs/v1-production-profile.md`](v1-production-profile.md) §5.2).
+
+### 4.3 Hardware Data-Independent Timing (`FEAT_DIT` / `DitGuard`) & Guarded Memory Posture
+
+Implemented in [`crates/ctai-primitives/src/hw_guard.rs`](../crates/ctai-primitives/src/hw_guard.rs) (one of only two `#[allow(unsafe_code)]` core modules alongside `simd_accel.rs`):
+
+- **ARMv8.4 `FEAT_DIT` (`DitGuard::enter()`):** RAII guard wired across all KEM, signing, AEAD, split-custody, and DRBG secret entrypoints. Guards `mrs`/`msr` access to `PSTATE.DIT` (`S3_3_C4_C2_5`, bit 24) behind runtime `std::arch::is_aarch64_feature_detected!("dit")` (under `std`) or compile-time `cfg!(target_feature = "dit")` (under `#![no_std]`) so older ARMv8.0–v8.3 CPUs never trap with `SIGILL` (`ADR-004`). Intentionally omits `nomem` on the inline `asm!` barriers so LLVM cannot hoist or sink secret memory loads/stores across the `PSTATE.DIT` boundary. Zero-cost no-op on non-`aarch64`.
+- **GoFetch / DMP & Speculative Microarchitectural Disclosure:**
+  - On AArch64, `PSTATE.DIT` mitigates Apple M3/M4 DMP (`GoFetch`) and helps curb `FLOP` (*USENIX Security 2025*).
+  - `PSTATE.DIT` does **NOT** mitigate Apple M1/M2 DMP or `SLAP` (*IEEE S&P 2025*).
+  - On x86-64, Intel Data Operand Independent Timing Mode (`DOITM`, `IA32_UARCH_MISC_CTL`, `MSR 0x1B01`) is Ring-0 privileged and cannot be toggled by user-space libraries; security-critical deployments **MUST** enable `DOITM` via host OS / hypervisor policy.
+- **Page-Isolated Secret Custody (`GuardedSecretBox<T>`):** Dedicated page-aligned `mmap` / `VirtualAlloc` allocations bracketed by `PROT_NONE` / `PAGE_NOACCESS` guard pages, 16-byte random pre-payload canary checked via `ct_eq`, best-effort `mlock` / `VirtualLock` without POSIX shared-page `munlock` collisions, `MADV_DONTDUMP` + `MADV_WIPEONFORK` (Linux/Android) / `MADV_NOCORE` + `INHERIT_ZERO` (BSD) / `MADV_ZERO_WIRED_PAGES` (Apple), and volatile full-page wipe prior to unmap/free, complemented by `set_process_undumpable()`.
+
+---
+
+## 5. Explicit Permitted-Exceptions & Upstream Scope-Boundary Table
+
+### 5.1 Owned CTQC Crates (`ctai-*`)
+
+| Scope | Gate 3 (Hardware Divisions / HW-SIMD) | Gate 4 (Welch + SILENT/RTLF) | Gate 5 (TIMECOP / BINSEC Secret Branches or Indexing) |
+|---|---|---|---|
+| `ctai-primitives`, `ctai-combiners`, `ctai-aead`, `ctai-envelope`, `ctai-ffi`, `ctai-wasm` | **0 permitted exceptions** *(enforced in code — `OWN_CRYPTO_PREFIXES` can never be allowlisted)* | **0 permitted exceptions** *(all 21 classes pass both Welch and SILENT/RTLF)* | **0 permitted exceptions** *(only the single final boolean authentication return verdict in `open_*` is an architectural public output, §5.2)* |
+
+### 5.2 Narrowly Scoped Upstream Dependency & Public-Boundary Allowances
+
+Every non-zero allowance below is strictly scoped to upstream third-party crates or architectural public-output boundaries, bounded in CI scripts, and tracked for pre-v1.0 review:
+
+| Category | Component / Symbol | Exact Scope & Justification | Tracking & Enforcement |
+|---|---|---|---|
+| **Gate 3 Upstream Public-Param Divs** | `libcrux_ml_dsa::matrix_flat` (max `8` divs)<br>`hqc_kem::sample_fixed_wt_rej` (max `1` div)<br>`hqc_kem::code_decode` (max `2` divs)<br>`curve25519_dalek::as_radix_2w` (max `1` div) | Source-audited divisions operating **exclusively on compile-time/public algorithm parameters** (matrix dimensions, `p.n`, `p.delta`, radix window `w`) — never on secret data. Enforced with hard per-symbol count ceilings in [`ci/check_no_secret_div.py`](../ci/check_no_secret_div.py); `--strict-no-allowlist` disables even these entries. | Automated in Gate 3 CI; `hqc-kem` itself is excluded from `ctqc.prod.v1`. |
+| **Gate 5 TIMECOP Public-Boundary Declassifications** | 1. `libcrux_ml_kem::*sample_matrix_A` (`rej_sample` / `sample_from_xof` / `avx2`)<br>2. `libcrux_ml_kem::*build_unpacked_public_key` (`cond_subtract_3329`)<br>3. `EncapsulationKey::from_validated_parts` (`keys.rs`)<br>4. Final boolean auth verdict (`session.rs`, `aegis256.rs`, `aes_gcm_siv::Cipher::decrypt_inout_detached`, `multi.rs`) | Because `ctai-ffi` is tested as a black-box C ABI over `#![forbid(unsafe_code)]` Rust crates without internal Valgrind client-request annotations, taint from `sk_seed` propagates through public seed `rho` / derived public key `ek` and into the single final boolean `Ok` vs `AuthenticationFailed` return value. Every stack frame is strictly matched in [`ci/run_timecop_binsec.sh`](../ci/run_timecop_binsec.sh); any other branch or indexing fails immediately. | Automated in `ci/run_timecop_docker.sh`; 0 unclassified findings across 807 (default) and 762 (scalar) traces. |
+| **Upstream `libcrux` Zeroization Boundary** | `libcrux-sha3 0.0.12` (`Shake256Xof`, `CShake256`, AVX2 `x4` / NEON `x2` batched sponge stack buffers) | `libcrux-ml-kem` and `libcrux-sha3` carry Tier-1 F* functional/CT proofs, **but** `libcrux-sha3 0.0.12` keeps internal sponge state private without `ZeroizeOnDrop` and leaves transient SIMD sponge stack buffers unzeroized on return (relevant to secret-bearing inputs such as `SLH-DSA` chains). | Open pre-v1.0 blocker tracked in [`docs/tier2-audit-checklist.md`](tier2-audit-checklist.md) and [`docs/v1-production-profile.md`](v1-production-profile.md) §5.2. |
+| **Upstream `aes-gcm-siv 0.12.1` Boundary** | `aes-gcm-siv 0.12.1` (`0x0201`, `0x0101`, `0x0112`, `0x0F01` payload AEAD) | Underlying `aes`/`polyval` crates are audited, but the `aes-gcm-siv` composition crate itself is unaudited upstream (Tier 1.5). Gate 4 `dudect` previously exposed a ~41 ns re-encryption timing difference in `decrypt_inout_detached` on MAC failure; CTQC closed this oracle via `blind_tag_on_p_mismatch` (`crates/ctai-aead/src/rtc_cmt4.rs`, `session.rs`) and removed `aes-gcm-siv` completely from `MultiRecip` DEK wrapping (using 100% SW-CT `XChaCha20-SIV`). | Mitigated and continuously regression-tested in Gate 4 & Gate 5 TIMECOP; external audit of composition & hardware/soft dispatch tracked pre-v1.0. |
+| **Blocked Upstream Pre-Standard Crate (`HQC-256`)** | `hqc-kem 0.1.0-rc.0` (`pke.rs:147-150`, `sampling.rs:78-83,135-154`) | **NOT permitted in production.** Contains known secret-dependent loop termination, rejection branches, and secret-indexed bit-scatter during decapsulation. Blocked by code-enforced `ctqc.prod.v1` allowlists (`MinimumPolicy::production_v1_*` / `AuditedV1Suite`) and gated behind `ExperimentalSuiteAccess`. | Excluded from `ctqc.prod.v1`; requires upstream CT remediation + finalized NIST FIPS 207 (`0x0111`/`0x0115`) + Gate 5 verification. |

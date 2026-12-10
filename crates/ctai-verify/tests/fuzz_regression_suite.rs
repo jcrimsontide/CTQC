@@ -15,16 +15,20 @@ use ctai_combiners::{
 };
 use ctai_envelope::wire::{TlvEntry, encode_tlvs, parse_header, parse_tlvs};
 use ctai_envelope::{
-    EnvelopeSuite, MerkleInclusionProof, RecipientMode, SessionChannel, StreamOpener, StreamSealer,
+    AtomicStreamOpener, BoundedMemorySink, EnvelopeSuite, ExpectedContext, MerkleInclusionProof,
+    RecipientMode, RequiredContextSchema, SessionChannel, StagedSink, SteNonRepudiationReceipt,
+    StreamOpener, StreamSealer, inspect_header_untrusted, open_anonymous_object_expanded,
+    open_authenticated_object_expanded, open_authenticated_object_expanded_with_receipt,
     open_envelope, open_envelope_expanded, open_multi_recipient, open_multi_recipient_expanded,
-    seal_envelope, seal_envelope_prepared, seal_multi_recipient, sign_envelope_prepared,
-    sign_merkle_batch_prepared, verify_merkle_batch_header, verify_merkle_item_proof,
-    verify_signed_envelope,
+    seal_authenticated_object_prepared, seal_envelope, seal_envelope_prepared,
+    seal_multi_recipient, sign_envelope_prepared, sign_merkle_batch_prepared,
+    verify_merkle_batch_header, verify_merkle_item_proof, verify_signed_envelope,
+    verify_ste_receipt,
 };
 use ctai_primitives::drbg::{CtaiFastDrbg, EntropySource};
 use ctai_primitives::{
     Cnsa2Strict, CtaiError, CtaiInteropXWing, CtaiSovereignMaxFrodo, CtaiSovereignStreamAegis,
-    DecapsulationSeed, MinimumPolicy, SigningSeed,
+    DecapsulationSeed, MinimumPolicy, SigningSeed, SuiteId,
 };
 
 struct DetEntropy(u8);
@@ -925,6 +929,898 @@ fn fuzz_regression_merkle_batch_header_and_proof_parsers() -> Result<(), CtaiErr
             );
         }
     }
+
+    Ok(())
+}
+
+fn build_object_ctx(tenant: &str) -> Result<ExpectedContext, CtaiError> {
+    let schema = RequiredContextSchema::standard_object_v1();
+    ExpectedContext::builder(&schema)
+        .set("tenant", tenant)
+        .set("application", "ctqc-ci-fuzz")
+        .set("purpose", "object-storage")
+        .set("record_type", "audit-record")
+        .set("object_id", "obj-9001")
+        .set("policy_version", "v1.0")
+        .build()
+}
+
+fn build_rpc_ctx(
+    tenant: &str,
+    not_before_unix_s: i64,
+    expires_at_unix_s: i64,
+) -> Result<ExpectedContext, CtaiError> {
+    let schema = RequiredContextSchema::standard_rpc_v1();
+    ExpectedContext::builder(&schema)
+        .set("tenant", tenant)
+        .set("application", "ctqc-ci-rpc")
+        .set("purpose", "rpc-call")
+        .set("record_type", "command")
+        .set("object_id", "rpc-9001")
+        .set("policy_version", "v1.0")
+        .set("message_id", "msg-42")
+        .not_before_unix_s(not_before_unix_s)
+        .expires_at_unix_s(expires_at_unix_s)
+        .build()
+}
+
+/// Applies targeted Plan-and-Mutate wire edits hitting header, epoch, flags, tail (>64 KiB),
+/// truncation, trailing bytes, or length-field zones. Guaranteed to differ from `src`.
+fn plan_mutate_wire(
+    prng: &mut Xoshiro256Pp,
+    src: &[u8],
+    round: usize,
+    epoch_offset: usize,
+    flags_offset: Option<usize>,
+) -> Vec<u8> {
+    if src.is_empty() {
+        return vec![0x01];
+    }
+    let mut out = src.to_vec();
+    match round % 8 {
+        0 => {
+            // Common header / magic prefix flip
+            let pos = prng.next_usize(src.len().min(16));
+            if let Some(b) = out.get_mut(pos) {
+                *b ^= 1u8 << (prng.next_u64() & 7);
+            }
+        }
+        1 => {
+            // Targeted epoch bump at wire epoch_offset
+            if let Some(slot) = out.get_mut(epoch_offset..epoch_offset + 4)
+                && let Ok(arr) = <[u8; 4]>::try_from(&*slot)
+            {
+                let next = u32::from_be_bytes(arr).wrapping_add(1);
+                slot.copy_from_slice(&next.to_be_bytes());
+            } else if let Some(b) = out.first_mut() {
+                *b ^= 0x01;
+            }
+        }
+        2 => {
+            // Targeted flags toggle (or digest flip when no flags field exists)
+            let off = flags_offset.unwrap_or(12);
+            if let Some(slot) = out.get_mut(off..off + 2)
+                && let Ok(arr) = <[u8; 2]>::try_from(&*slot)
+            {
+                let mask = if flags_offset.is_some() {
+                    0x0004u16
+                } else {
+                    0x00FFu16
+                };
+                let next = u16::from_be_bytes(arr) ^ mask;
+                slot.copy_from_slice(&next.to_be_bytes());
+            } else if let Some(b) = out.last_mut() {
+                *b ^= 0x80;
+            }
+        }
+        3 => {
+            // Deep tail mutation: explicitly target bytes >= 65,536 on >64 KiB objects!
+            let start = if src.len() > 65_536 {
+                65_536
+            } else {
+                src.len().saturating_sub(256)
+            };
+            let span = src.len().saturating_sub(start).max(1);
+            let pos = start + prng.next_usize(span);
+            if let Some(b) = out.get_mut(pos) {
+                *b ^= 1u8 << (prng.next_u64() & 7);
+            }
+        }
+        4 => {
+            // Truncation (including exact 65,536 B boundary cut on >64 KiB objects)
+            let cut = if src.len() > 65_536 && (round & 8) == 0 {
+                65_536
+            } else {
+                prng.next_usize(src.len())
+            };
+            out.truncate(cut);
+        }
+        5 => {
+            // Trailing byte(s) appended
+            let extra = 1 + prng.next_usize(12);
+            for _ in 0..extra {
+                out.push(prng.next_u64() as u8);
+            }
+        }
+        6 => {
+            // Oversized length-field splice
+            if out.len() >= 4 {
+                let pos = prng.next_usize(out.len() - 3);
+                if let Some(slot) = out.get_mut(pos..pos + 4) {
+                    slot.copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+                }
+            }
+        }
+        _ => {
+            return prng.mutate_strict(src);
+        }
+    }
+    if out == src {
+        if let Some(b) = out.last_mut() {
+            *b ^= 0x40;
+        } else {
+            out.push(0x40);
+        }
+    }
+    out
+}
+
+fn fuzz_deep_session_channel<S: EnvelopeSuite>(
+    prng: &mut Xoshiro256Pp,
+    rng: &mut CtaiFastDrbg<DetEntropy>,
+    dk: &ExpandedDecapsulationKey<S>,
+    policy: &MinimumPolicy,
+) -> Result<(), CtaiError> {
+    let ek = dk.encapsulation_key();
+    let aad = b"ctqc-deep-session-aad";
+
+    let (pending, ch) = SessionChannel::<S>::initiate(rng, ek, aad, policy)?;
+    let (srv_raw, sf) = SessionChannel::<S>::accept_expanded(rng, dk, &ch, aad, policy)?;
+    let mut client = pending.finish(&sf)?.with_key_phase_limit(64)?;
+    let mut server = srv_raw.with_key_phase_limit(64)?;
+
+    struct QueuedFrame {
+        wire: Vec<u8>,
+        pt: Vec<u8>,
+        seq: u64,
+        epoch: u32,
+        phase_gen: u64,
+    }
+
+    let mut c2s_delayed: Vec<QueuedFrame> = Vec::new();
+    let mut s2c_delayed: Vec<QueuedFrame> = Vec::new();
+    let mut c2s_opened: Vec<Vec<u8>> = Vec::new();
+    let mut s2c_opened: Vec<Vec<u8>> = Vec::new();
+    let mut c2s_seq = 0u64;
+    let mut s2c_seq = 0u64;
+
+    let mut total_c2s_phases = 0u64;
+    let mut total_s2c_phases = 0u64;
+
+    // 4 PCS epochs x (multi-phase rotation bursts + 16 KiB payloads + out-of-order replay + PQ PCS rekeys)
+    for round in 0..4usize {
+        // 1. Large 16 KiB bidirectional payloads at start of each epoch
+        let large_len = 8192 + round * 2730;
+        let capped_len = large_len.min(16 * 1024);
+        let mut big_c2s = vec![0u8; capped_len];
+        prng.fill_bytes(&mut big_c2s);
+        let f_big_c2s = client.seal_frame(&big_c2s)?;
+        c2s_seq = c2s_seq.saturating_add(1);
+        assert_eq!(
+            server.open_frame(&f_big_c2s)?.as_slice(),
+            big_c2s.as_slice()
+        );
+        assert_eq!(
+            server.open_frame(&f_big_c2s),
+            Err(CtaiError::StreamStateViolation)
+        );
+        c2s_opened.push(f_big_c2s);
+
+        let mut big_s2c = vec![0u8; capped_len];
+        prng.fill_bytes(&mut big_s2c);
+        let f_big_s2c = server.seal_frame(&big_s2c)?;
+        s2c_seq = s2c_seq.saturating_add(1);
+        assert_eq!(
+            client.open_frame(&f_big_s2c)?.as_slice(),
+            big_s2c.as_slice()
+        );
+        assert_eq!(
+            client.open_frame(&f_big_s2c),
+            Err(CtaiError::StreamStateViolation)
+        );
+        s2c_opened.push(f_big_s2c);
+
+        // 2. Drive multi-phase frame bursts per direction:
+        //    - round 0 runs 196 frames (> 3x64) to exercise 3 consecutive symmetric Key Phase
+        //      rotations within a single PCS epoch (gen 0 -> 1 -> 2 -> 3);
+        //    - subsequent epochs run 66 frames each to cross a Key Phase boundary per PCS epoch.
+        let burst_len = if round == 0 { 196usize } else { 66usize };
+        for i in 0..burst_len {
+            let pt_c = [round as u8, i as u8, 0xC2, 0x51];
+            let epoch_c = client.pq_rekey_epoch();
+            let phase_c = client.tx_phase_generation();
+            let f_c = client.seal_frame(&pt_c)?;
+            let seq_c = c2s_seq;
+            c2s_seq = c2s_seq.saturating_add(1);
+
+            if i == 1 || i == burst_len.saturating_sub(5) || i == burst_len.saturating_sub(3) {
+                c2s_delayed.push(QueuedFrame {
+                    wire: f_c,
+                    pt: pt_c.to_vec(),
+                    seq: seq_c,
+                    epoch: epoch_c,
+                    phase_gen: phase_c,
+                });
+            } else {
+                assert_eq!(server.open_frame(&f_c)?.as_slice(), pt_c.as_slice());
+                if i + 1 == burst_len {
+                    c2s_opened.push(f_c);
+                }
+            }
+
+            let pt_s = [round as u8, i as u8, 0x52, 0xC1];
+            let epoch_s = server.pq_rekey_epoch();
+            let phase_s = server.tx_phase_generation();
+            let f_s = server.seal_frame(&pt_s)?;
+            let seq_s = s2c_seq;
+            s2c_seq = s2c_seq.saturating_add(1);
+
+            if i == burst_len.saturating_sub(4) {
+                s2c_delayed.push(QueuedFrame {
+                    wire: f_s,
+                    pt: pt_s.to_vec(),
+                    seq: seq_s,
+                    epoch: epoch_s,
+                    phase_gen: phase_s,
+                });
+            } else {
+                assert_eq!(client.open_frame(&f_s)?.as_slice(), pt_s.as_slice());
+                if i + 1 == burst_len {
+                    s2c_opened.push(f_s);
+                }
+            }
+        }
+
+        // Verify symmetric Key Phase rotations occurred within this PCS epoch BEFORE PQ rekey.
+        if round == 0 {
+            assert!(client.tx_phase_generation() >= 3);
+            assert!(server.tx_phase_generation() >= 3);
+        } else {
+            assert!(client.tx_phase_generation() >= 1);
+            assert!(server.tx_phase_generation() >= 1);
+        }
+        total_c2s_phases = total_c2s_phases.saturating_add(client.tx_phase_generation());
+        total_s2c_phases = total_s2c_phases.saturating_add(server.tx_phase_generation());
+
+        // 3. Drain out-of-order queues: verify cross-phase delivery within the 64-frame window
+        // and strict eviction beyond 64 frames, plus strict replay rejection.
+        while let Some(item) = c2s_delayed.pop() {
+            let res = server.open_frame(&item.wire);
+            let lag = c2s_seq.saturating_sub(item.seq);
+            if lag <= 60 && item.epoch == server.pq_rekey_epoch() {
+                let dec = res?;
+                assert_eq!(dec.as_slice(), item.pt.as_slice());
+                assert_eq!(
+                    server.open_frame(&item.wire),
+                    Err(CtaiError::StreamStateViolation)
+                );
+            } else if lag > 64 {
+                assert_eq!(res, Err(CtaiError::StreamStateViolation));
+            } else if let Ok(dec) = res {
+                assert_eq!(dec.as_slice(), item.pt.as_slice());
+                assert_eq!(
+                    server.open_frame(&item.wire),
+                    Err(CtaiError::StreamStateViolation)
+                );
+            }
+            let _ = item.phase_gen;
+        }
+        while let Some(item) = s2c_delayed.pop() {
+            let dec = client.open_frame(&item.wire)?;
+            assert_eq!(dec.as_slice(), item.pt.as_slice());
+            assert_eq!(
+                client.open_frame(&item.wire),
+                Err(CtaiError::StreamStateViolation)
+            );
+            let _ = (item.seq, item.epoch, item.phase_gen);
+        }
+
+        // 4. Inject adversarial mutated frames & replayed frames on both peers
+        if let Some(sample_c) = c2s_opened.last() {
+            assert_eq!(
+                server.open_frame(sample_c),
+                Err(CtaiError::StreamStateViolation)
+            );
+            for m_iter in 0..4usize {
+                let bad = plan_mutate_wire(prng, sample_c, round + m_iter, 8, Some(12));
+                assert!(server.open_frame(&bad).is_err());
+            }
+        }
+        if let Some(sample_s) = s2c_opened.last() {
+            assert_eq!(
+                client.open_frame(sample_s),
+                Err(CtaiError::StreamStateViolation)
+            );
+            let bad = prng.mutate_strict(sample_s);
+            assert!(client.open_frame(&bad).is_err());
+        }
+
+        // 5. Cancelled PQ PCS rekey followed by completed authenticated PQ PCS rekey
+        if round % 2 == 0 {
+            let (cancel_rk, cancel_wire) = client.initiate_pq_rekey(rng, ek, policy)?;
+            let bad_rk = plan_mutate_wire(prng, &cancel_wire, round, 8, Some(12));
+            assert!(server.apply_pq_rekey_expanded(dk, &bad_rk, policy).is_err());
+            client.cancel_pending_pq_rekey();
+            drop(cancel_rk);
+        }
+
+        let (pend_rk, rk_wire) = client.initiate_pq_rekey(rng, ek, policy)?;
+        let bad_rk = prng.mutate_strict(&rk_wire);
+        assert!(server.apply_pq_rekey_expanded(dk, &bad_rk, policy).is_err());
+        server.apply_pq_rekey_expanded(dk, &rk_wire, policy)?;
+        client.activate_pq_rekey(pend_rk)?;
+        // Atomic PQ PCS epoch promotion resets per-epoch symmetric phase generation to 0.
+        assert_eq!(client.tx_phase_generation(), 0);
+        // Replaying the same rekey wire MUST fail closed.
+        assert!(
+            server
+                .apply_pq_rekey_expanded(dk, &rk_wire, policy)
+                .is_err()
+        );
+    }
+
+    assert!(total_c2s_phases >= 6);
+    assert!(total_s2c_phases >= 6);
+    assert_eq!(client.pq_rekey_epoch(), 4);
+    assert_eq!(server.pq_rekey_epoch(), 4);
+
+    // Final 16 KiB bidirectional health check proving zero state poisoning.
+    let final_payload = vec![0x3Cu8; 16 * 1024];
+    let fin_c2s = client.seal_frame(&final_payload)?;
+    assert_eq!(
+        server.open_frame(&fin_c2s)?.as_slice(),
+        final_payload.as_slice()
+    );
+    let fin_s2c = server.seal_frame(&final_payload)?;
+    assert_eq!(
+        client.open_frame(&fin_s2c)?.as_slice(),
+        final_payload.as_slice()
+    );
+
+    Ok(())
+}
+
+#[test]
+fn seeded_plan_and_mutate_deep_reachability_suite() -> Result<(), CtaiError> {
+    let mut prng = Xoshiro256Pp::from_seed(0xC7AC_0005_5EED_F005);
+    let mut rng = CtaiFastDrbg::new_from_entropy(DetEntropy(97))?;
+
+    let prod_v1 = MinimumPolicy::production_v1_any(2);
+    let interop = MinimumPolicy::interop_xwing(2);
+    let hft = MinimumPolicy::sovereign_stream_hft(2);
+
+    let frodo_dk = ExpandedDecapsulationKey::from_seed(
+        &DecapsulationSeed::<CtaiSovereignMaxFrodo>::from_seed([0x81u8; 64], 2),
+    )?
+    .with_cached_frodo_matrix_a();
+    let frodo_sig_seed = SigningSeed::<CtaiSovereignMaxFrodo>::from_seed([0x82u8; 64], 2);
+    let frodo_sig_prep = PreparedSigningKey::from_seed(&frodo_sig_seed)?;
+    let frodo_vk = sig_keygen_from_seed(&frodo_sig_seed)?;
+
+    let xw_dk = ExpandedDecapsulationKey::from_seed(
+        &DecapsulationSeed::<CtaiInteropXWing>::from_seed([0x83u8; 64], 2),
+    )?;
+    let xw_sig_seed = SigningSeed::<CtaiInteropXWing>::from_seed([0x84u8; 64], 2);
+    let xw_sig_prep = PreparedSigningKey::from_seed(&xw_sig_seed)?;
+    let xw_vk = sig_keygen_from_seed(&xw_sig_seed)?;
+    let xw_wrong_vk =
+        sig_keygen_from_seed(&SigningSeed::<CtaiInteropXWing>::from_seed([0x85u8; 64], 2))?;
+
+    let aegis_dk = ExpandedDecapsulationKey::from_seed(&DecapsulationSeed::<
+        CtaiSovereignStreamAegis,
+    >::from_seed([0x86u8; 64], 2))?
+    .with_cached_frodo_matrix_a();
+
+    let ctx_alpha = build_object_ctx("tenant-alpha")?;
+    let ctx_evil = build_object_ctx("tenant-evil")?;
+    let ctx_rpc = build_rpc_ctx("tenant-alpha", 1_750_000_000, 1_750_003_600)?;
+
+    // =========================================================================
+    // 1. REAL 79,001 B 0x0102 StE + 5,665 B 0x0201 StE Plan-and-Mutate
+    // =========================================================================
+    let pt_1k = [0x5Au8; 1024];
+    let env_frodo = seal_authenticated_object_prepared(
+        &mut rng,
+        frodo_dk.encapsulation_key(),
+        &frodo_sig_prep,
+        &pt_1k,
+        &ctx_alpha,
+        &prod_v1,
+    )?;
+    assert_eq!(env_frodo.len(), 79_001);
+    assert!(env_frodo.len() > 65_536);
+
+    let env_xw = seal_authenticated_object_prepared(
+        &mut rng,
+        xw_dk.encapsulation_key(),
+        &xw_sig_prep,
+        &pt_1k,
+        &ctx_alpha,
+        &prod_v1,
+    )?;
+    assert_eq!(env_xw.len(), 5_665);
+
+    let (opened_frodo, frodo_rcpt) = open_authenticated_object_expanded_with_receipt(
+        &frodo_dk, &frodo_vk, &env_frodo, &ctx_alpha, &prod_v1,
+    )?;
+    assert_eq!(opened_frodo.as_slice(), pt_1k.as_slice());
+
+    let (opened_xw, xw_rcpt) = open_authenticated_object_expanded_with_receipt(
+        &xw_dk, &xw_vk, &env_xw, &ctx_alpha, &prod_v1,
+    )?;
+    assert_eq!(opened_xw.as_slice(), pt_1k.as_slice());
+
+    // Policy / API / context / cross-suite boundaries on unmutated wires
+    assert_eq!(
+        open_authenticated_object_expanded(&frodo_dk, &frodo_vk, &env_frodo, &ctx_evil, &prod_v1),
+        Err(CtaiError::AuthenticationFailed)
+    );
+    assert_eq!(
+        open_anonymous_object_expanded(&frodo_dk, &env_frodo, &ctx_alpha, &prod_v1),
+        Err(CtaiError::PolicyViolation)
+    );
+    assert_eq!(
+        open_authenticated_object_expanded(&xw_dk, &xw_vk, &env_frodo, &ctx_alpha, &prod_v1),
+        Err(CtaiError::PolicyViolation)
+    );
+    assert_eq!(
+        open_authenticated_object_expanded(
+            &frodo_dk,
+            &frodo_vk,
+            &env_frodo,
+            &ctx_alpha,
+            &MinimumPolicy::production_v1_any(3),
+        ),
+        Err(CtaiError::KeyEpochExpired)
+    );
+
+    // 60 rounds over real 79,001 B 0x0102 StE (explicitly hitting >65,536 B tail offsets)
+    for round in 0..60usize {
+        let bad = plan_mutate_wire(&mut prng, &env_frodo, round, 8, Some(12));
+        assert!(
+            open_authenticated_object_expanded(&frodo_dk, &frodo_vk, &bad, &ctx_alpha, &prod_v1)
+                .is_err(),
+            "mutated 79,001 B 0x0102 StE unexpectedly opened at round {round}"
+        );
+    }
+
+    // 120 rounds over 5,665 B 0x0201 StE
+    for round in 0..120usize {
+        let bad = plan_mutate_wire(&mut prng, &env_xw, round, 8, Some(12));
+        assert!(
+            open_authenticated_object_expanded(&xw_dk, &xw_vk, &bad, &ctx_alpha, &prod_v1).is_err(),
+            "mutated 5,665 B 0x0201 StE unexpectedly opened at round {round}"
+        );
+    }
+
+    // =========================================================================
+    // 2. CTAI-CTX-v1 Canonical Context & UntrustedHeaderHint Plan-and-Mutate
+    // =========================================================================
+    let ctx_alpha_bytes = ctx_alpha.to_canonical_aad()?;
+    let ctx_rpc_bytes = ctx_rpc.to_canonical_aad()?;
+    assert_eq!(
+        ExpectedContext::from_canonical_aad(&ctx_alpha_bytes)?,
+        ctx_alpha
+    );
+    assert_eq!(
+        ExpectedContext::from_canonical_aad(&ctx_rpc_bytes)?,
+        ctx_rpc
+    );
+    ctx_rpc.check_time_bounds(1_750_000_000, 0)?;
+    ctx_rpc.check_time_bounds(1_750_003_600, 0)?;
+    assert_eq!(
+        ctx_rpc.check_time_bounds(1_749_999_999, 0),
+        Err(CtaiError::PolicyViolation)
+    );
+    assert_eq!(
+        ctx_rpc.check_time_bounds(1_750_003_601, 0),
+        Err(CtaiError::PolicyViolation)
+    );
+    assert_eq!(
+        ctx_rpc.check_time_bounds(1_750_001_000, -1),
+        Err(CtaiError::PolicyViolation)
+    );
+
+    // Explicit malformed CTAI-CTX-v1 structural rejections
+    let mut inverted_bounds = Vec::new();
+    inverted_bounds.extend_from_slice(ctai_envelope::CTAI_CTX_V1_MAGIC);
+    inverted_bounds.extend_from_slice(&1u16.to_be_bytes());
+    inverted_bounds.extend_from_slice(&2u16.to_be_bytes());
+    inverted_bounds.extend_from_slice(&15u16.to_be_bytes());
+    inverted_bounds.extend_from_slice(b"expires_at_unix");
+    inverted_bounds.extend_from_slice(&8u32.to_be_bytes());
+    inverted_bounds.extend_from_slice(&100i64.to_be_bytes());
+    inverted_bounds.extend_from_slice(&15u16.to_be_bytes());
+    inverted_bounds.extend_from_slice(b"not_before_unix");
+    inverted_bounds.extend_from_slice(&8u32.to_be_bytes());
+    inverted_bounds.extend_from_slice(&200i64.to_be_bytes());
+    assert_eq!(
+        ExpectedContext::from_canonical_aad(&inverted_bounds),
+        Err(CtaiError::PolicyViolation)
+    );
+
+    let mut bad_utf8_key = Vec::new();
+    bad_utf8_key.extend_from_slice(ctai_envelope::CTAI_CTX_V1_MAGIC);
+    bad_utf8_key.extend_from_slice(&1u16.to_be_bytes());
+    bad_utf8_key.extend_from_slice(&1u16.to_be_bytes());
+    bad_utf8_key.extend_from_slice(&2u16.to_be_bytes());
+    bad_utf8_key.extend_from_slice(&[0xFF, 0xFE]);
+    bad_utf8_key.extend_from_slice(&1u32.to_be_bytes());
+    bad_utf8_key.push(0x41);
+    assert_eq!(
+        ExpectedContext::from_canonical_aad(&bad_utf8_key),
+        Err(CtaiError::MalformedHeader)
+    );
+
+    for round in 0..200usize {
+        let base = if (round & 1) == 0 {
+            &ctx_alpha_bytes
+        } else {
+            &ctx_rpc_bytes
+        };
+        let mutated = if round % 5 == 0 {
+            prng.random_vec(128)
+        } else {
+            plan_mutate_wire(&mut prng, base, round, 12, None)
+        };
+        if let Ok(parsed) = ExpectedContext::from_canonical_aad(&mutated) {
+            if let (Some(nb), Some(exp)) = (parsed.not_before_unix_s(), parsed.expires_at_unix_s())
+            {
+                assert!(nb <= exp);
+            }
+            assert_eq!(parsed.to_canonical_aad()?.as_slice(), mutated.as_slice());
+        }
+    }
+
+    // UntrustedHeaderHint inspection on real wires + 200 mutated/hostile headers
+    let hint_frodo = inspect_header_untrusted(&env_frodo)?;
+    assert_eq!(hint_frodo.suite_id(), SuiteId::CtaiSovereignMaxFrodo);
+    assert_eq!(hint_frodo.key_epoch(), 2);
+    assert!(hint_frodo.has_attached_signature_flag());
+    assert_eq!(hint_frodo.header_len(), 16);
+
+    let hint_xw = inspect_header_untrusted(&env_xw)?;
+    assert_eq!(hint_xw.suite_id(), SuiteId::CtaiInteropXWing);
+    assert_eq!(hint_xw.key_epoch(), 2);
+    assert!(hint_xw.has_attached_signature_flag());
+
+    let hdr_prefix = env_frodo.get(..16).unwrap_or(&env_frodo);
+    for round in 0..200usize {
+        let bad_hdr = match round % 4 {
+            0 => plan_mutate_wire(&mut prng, hdr_prefix, round, 8, Some(12)),
+            1 => {
+                // Illegal flag bit on SingleRecip (0x0001 belongs only to Signed)
+                let mut h = hdr_prefix.to_vec();
+                if let Some(slot) = h.get_mut(12..14) {
+                    slot.copy_from_slice(&0x0001u16.to_be_bytes());
+                }
+                assert_eq!(
+                    inspect_header_untrusted(&h),
+                    Err(CtaiError::MalformedHeader)
+                );
+                h
+            }
+            2 => {
+                // Unsupported version byte 0x02
+                let mut h = hdr_prefix.to_vec();
+                if let Some(v) = h.get_mut(4) {
+                    *v = 0x02;
+                }
+                assert_eq!(
+                    inspect_header_untrusted(&h),
+                    Err(CtaiError::UnsupportedVersion)
+                );
+                h
+            }
+            _ => prng.random_vec(64),
+        };
+        let _ = inspect_header_untrusted(&bad_hdr);
+    }
+
+    // =========================================================================
+    // 3. CTAI-RCPT-v1 SteNonRepudiationReceipt Plan-and-Mutate
+    // =========================================================================
+    let frodo_rcpt_wire = frodo_rcpt.to_bytes()?;
+    let xw_rcpt_wire = xw_rcpt.to_bytes()?;
+    assert!(frodo_rcpt_wire.len() > 54_000);
+
+    let frodo_rcpt_rt =
+        SteNonRepudiationReceipt::<CtaiSovereignMaxFrodo>::from_bytes(&frodo_rcpt_wire)?;
+    assert_eq!(
+        frodo_rcpt_rt.to_bytes()?.as_slice(),
+        frodo_rcpt_wire.as_slice()
+    );
+    verify_ste_receipt(&frodo_rcpt_rt, &frodo_vk, &pt_1k, &ctx_alpha, &prod_v1)?;
+
+    let xw_rcpt_rt = SteNonRepudiationReceipt::<CtaiInteropXWing>::from_bytes(&xw_rcpt_wire)?;
+    assert_eq!(xw_rcpt_rt.to_bytes()?.as_slice(), xw_rcpt_wire.as_slice());
+    verify_ste_receipt(&xw_rcpt_rt, &xw_vk, &pt_1k, &ctx_alpha, &prod_v1)?;
+
+    // Negative semantic checks on valid receipts
+    assert_eq!(
+        verify_ste_receipt(&xw_rcpt_rt, &xw_vk, b"tampered-pt", &ctx_alpha, &prod_v1),
+        Err(CtaiError::AuthenticationFailed)
+    );
+    assert_eq!(
+        verify_ste_receipt(&xw_rcpt_rt, &xw_vk, &pt_1k, &ctx_evil, &prod_v1),
+        Err(CtaiError::AuthenticationFailed)
+    );
+    assert_eq!(
+        verify_ste_receipt(&xw_rcpt_rt, &xw_wrong_vk, &pt_1k, &ctx_alpha, &prod_v1),
+        Err(CtaiError::AuthenticationFailed)
+    );
+    assert_eq!(
+        verify_ste_receipt(
+            &xw_rcpt_rt,
+            &xw_vk,
+            &pt_1k,
+            &ctx_alpha,
+            &MinimumPolicy::production_v1_any(3),
+        ),
+        Err(CtaiError::KeyEpochExpired)
+    );
+    assert_eq!(
+        SteNonRepudiationReceipt::<CtaiInteropXWing>::from_bytes(&frodo_rcpt_wire).err(),
+        Some(CtaiError::PolicyViolation)
+    );
+    assert_eq!(
+        SteNonRepudiationReceipt::<CtaiSovereignMaxFrodo>::from_bytes(&xw_rcpt_wire).err(),
+        Some(CtaiError::PolicyViolation)
+    );
+
+    // Zero-length and oversized (>256 KiB) receipt sig_len rejections
+    let mut zero_sig_rcpt = xw_rcpt_wire.get(..214).unwrap_or(&xw_rcpt_wire).to_vec();
+    if let Some(slot) = zero_sig_rcpt.get_mut(210..214) {
+        slot.copy_from_slice(&0u32.to_be_bytes());
+    }
+    assert_eq!(
+        SteNonRepudiationReceipt::<CtaiInteropXWing>::from_bytes(&zero_sig_rcpt).err(),
+        Some(CtaiError::MalformedHeader)
+    );
+    if let Some(slot) = zero_sig_rcpt.get_mut(210..214) {
+        slot.copy_from_slice(&((256u32 * 1024) + 1).to_be_bytes());
+    }
+    assert_eq!(
+        SteNonRepudiationReceipt::<CtaiInteropXWing>::from_bytes(&zero_sig_rcpt).err(),
+        Some(CtaiError::MalformedHeader)
+    );
+
+    for round in 0..40usize {
+        let bad = plan_mutate_wire(&mut prng, &frodo_rcpt_wire, round, 14, None);
+        if let Ok(parsed) = SteNonRepudiationReceipt::<CtaiSovereignMaxFrodo>::from_bytes(&bad) {
+            assert_eq!(parsed.to_bytes()?.as_slice(), bad.as_slice());
+            assert!(verify_ste_receipt(&parsed, &frodo_vk, &pt_1k, &ctx_alpha, &prod_v1).is_err());
+        }
+    }
+    for round in 0..120usize {
+        let bad = if round % 6 == 0 {
+            prng.random_vec(300)
+        } else {
+            plan_mutate_wire(&mut prng, &xw_rcpt_wire, round, 14, None)
+        };
+        if let Ok(parsed) = SteNonRepudiationReceipt::<CtaiInteropXWing>::from_bytes(&bad) {
+            assert_eq!(parsed.to_bytes()?.as_slice(), bad.as_slice());
+            assert!(verify_ste_receipt(&parsed, &xw_vk, &pt_1k, &ctx_alpha, &prod_v1).is_err());
+        }
+    }
+
+    // =========================================================================
+    // 4. AtomicStreamOpener + BoundedMemorySink Plan-and-Mutate
+    // =========================================================================
+    let p0: &[u8] = b"atomic-part-0-alpha-";
+    let p1: &[u8] = b"atomic-part-1-beta-";
+    let p2: &[u8] = b"atomic-part-2-gamma-";
+    let p3: &[u8] = b"atomic-part-3-final";
+    let mut stream_expected = Vec::new();
+    for part in [p0, p1, p2, p3] {
+        stream_expected.extend_from_slice(part);
+    }
+
+    let mut xw_sealer = StreamSealer::new(
+        &mut rng,
+        xw_dk.encapsulation_key(),
+        &ctx_alpha_bytes,
+        &prod_v1,
+    )?;
+    let xw_chunks = [
+        xw_sealer.seal_chunk(&mut rng, p0, false)?,
+        xw_sealer.seal_chunk(&mut rng, p1, false)?,
+        xw_sealer.seal_chunk(&mut rng, p2, false)?,
+        xw_sealer.seal_chunk(&mut rng, p3, true)?,
+    ];
+
+    let mut frodo_sealer = StreamSealer::new(
+        &mut rng,
+        frodo_dk.encapsulation_key(),
+        &ctx_alpha_bytes,
+        &prod_v1,
+    )?;
+    let frodo_chunks = [
+        frodo_sealer.seal_chunk(&mut rng, p0, false)?,
+        frodo_sealer.seal_chunk(&mut rng, p1, false)?,
+        frodo_sealer.seal_chunk(&mut rng, p2, false)?,
+        frodo_sealer.seal_chunk(&mut rng, p3, true)?,
+    ];
+
+    // Happy-path atomic commit for both 0x0201 and 0x0102
+    let mut ok_xw = AtomicStreamOpener::new_expanded(
+        &xw_dk,
+        &ctx_alpha,
+        prod_v1,
+        BoundedMemorySink::new(stream_expected.len()),
+    )?;
+    for c in &xw_chunks {
+        ok_xw.push_chunk(c)?;
+    }
+    let (xw_out, xw_audit) = ok_xw.finish_and_commit()?;
+    assert_eq!(xw_out.as_slice(), stream_expected.as_slice());
+    assert_eq!(xw_audit.total_bytes(), stream_expected.len() as u64);
+    assert_eq!(
+        BoundedMemorySink::new(stream_expected.len()).commit(xw_audit),
+        Err(CtaiError::StreamStateViolation)
+    );
+
+    let mut ok_frodo = AtomicStreamOpener::new_expanded(
+        &frodo_dk,
+        &ctx_alpha,
+        prod_v1,
+        BoundedMemorySink::new(stream_expected.len()),
+    )?;
+    for c in &frodo_chunks {
+        ok_frodo.push_chunk(c)?;
+    }
+    let (frodo_out, _) = ok_frodo.finish_and_commit()?;
+    assert_eq!(frodo_out.as_slice(), stream_expected.as_slice());
+
+    // Direct BoundedMemorySink cap boundary checks
+    let mut cap_sink = BoundedMemorySink::new(10);
+    cap_sink.write_authenticated_chunk(b"123456")?;
+    cap_sink.write_authenticated_chunk(b"7890")?;
+    assert_eq!(cap_sink.written_bytes(), 10);
+    assert_eq!(
+        cap_sink.write_authenticated_chunk(b"X"),
+        Err(CtaiError::StreamStateViolation)
+    );
+    assert!(cap_sink.written_bytes() <= cap_sink.max_bytes() as u64);
+    cap_sink.abort();
+
+    // 100 deterministic AtomicStreamOpener failure, rollback, and poison checks
+    for round in 0..100usize {
+        match round % 6 {
+            0 => {
+                // Early commit before final chunk (0, 1, 2, or 3 chunks fed)
+                let count = round % 4;
+                let mut op = AtomicStreamOpener::new_expanded(
+                    &xw_dk,
+                    &ctx_alpha,
+                    prod_v1,
+                    BoundedMemorySink::new(stream_expected.len()),
+                )?;
+                for c in xw_chunks.iter().take(count) {
+                    op.push_chunk(c)?;
+                }
+                assert_eq!(
+                    op.finish_and_commit().err(),
+                    Some(CtaiError::StreamStateViolation)
+                );
+            }
+            1 => {
+                // Reordered chunks: push chunk 0 then chunk 2 -> must poison opener
+                let mut op = AtomicStreamOpener::new_expanded(
+                    &xw_dk,
+                    &ctx_alpha,
+                    prod_v1,
+                    BoundedMemorySink::new(stream_expected.len()),
+                )?;
+                if let (Some(c0), Some(c2), Some(c1)) =
+                    (xw_chunks.first(), xw_chunks.get(2), xw_chunks.get(1))
+                {
+                    op.push_chunk(c0)?;
+                    assert!(op.push_chunk(c2).is_err());
+                    // Poisoned opener MUST reject even valid subsequent chunk and commit!
+                    assert_eq!(op.push_chunk(c1), Err(CtaiError::StreamStateViolation));
+                    assert_eq!(
+                        op.finish_and_commit().err(),
+                        Some(CtaiError::StreamStateViolation)
+                    );
+                }
+            }
+            2 => {
+                // Oversize cap (1 byte short of total stream length)
+                let mut op = AtomicStreamOpener::new_expanded(
+                    &xw_dk,
+                    &ctx_alpha,
+                    prod_v1,
+                    BoundedMemorySink::new(stream_expected.len().saturating_sub(1)),
+                )?;
+                let mut saw_err = false;
+                for c in &xw_chunks {
+                    if op.push_chunk(c).is_err() {
+                        saw_err = true;
+                        break;
+                    }
+                }
+                assert!(saw_err);
+                assert_eq!(
+                    op.finish_and_commit().err(),
+                    Some(CtaiError::StreamStateViolation)
+                );
+            }
+            3 => {
+                // Mutated chunk at index 0..4
+                let target = round % 4;
+                let mut op = AtomicStreamOpener::new_expanded(
+                    &xw_dk,
+                    &ctx_alpha,
+                    prod_v1,
+                    BoundedMemorySink::new(stream_expected.len()),
+                )?;
+                for (idx, c) in xw_chunks.iter().enumerate() {
+                    if idx == target {
+                        let bad = plan_mutate_wire(&mut prng, c, round, 8, Some(12));
+                        assert!(op.push_chunk(&bad).is_err());
+                        break;
+                    }
+                    op.push_chunk(c)?;
+                }
+                assert_eq!(
+                    op.finish_and_commit().err(),
+                    Some(CtaiError::StreamStateViolation)
+                );
+            }
+            4 => {
+                // Tenant-swapped ExpectedContext on chunk 0
+                let mut op = AtomicStreamOpener::new_expanded(
+                    &xw_dk,
+                    &ctx_evil,
+                    prod_v1,
+                    BoundedMemorySink::new(stream_expected.len()),
+                )?;
+                if let Some(c0) = xw_chunks.first() {
+                    assert!(op.push_chunk(c0).is_err());
+                }
+                assert_eq!(
+                    op.finish_and_commit().err(),
+                    Some(CtaiError::StreamStateViolation)
+                );
+            }
+            _ => {
+                // Extra trailing chunk after final chunk -> must poison opener
+                let mut op = AtomicStreamOpener::new_expanded(
+                    &xw_dk,
+                    &ctx_alpha,
+                    prod_v1,
+                    BoundedMemorySink::new(stream_expected.len().saturating_mul(2)),
+                )?;
+                for c in &xw_chunks {
+                    op.push_chunk(c)?;
+                }
+                if let Some(c3) = xw_chunks.last() {
+                    assert_eq!(op.push_chunk(c3), Err(CtaiError::StreamStateViolation));
+                }
+                assert_eq!(
+                    op.finish_and_commit().err(),
+                    Some(CtaiError::StreamStateViolation)
+                );
+            }
+        }
+    }
+
+    // =========================================================================
+    // 5. Expanded 0x05 SessionChannel Multi-Phase, Multi-Rekey, OOO, 16 KiB Fuzz
+    // =========================================================================
+    fuzz_deep_session_channel(&mut prng, &mut rng, &xw_dk, &interop)?;
+    fuzz_deep_session_channel(&mut prng, &mut rng, &aegis_dk, &hft)?;
 
     Ok(())
 }

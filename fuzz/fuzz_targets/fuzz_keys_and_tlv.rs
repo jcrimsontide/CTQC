@@ -5,6 +5,7 @@ use ctai_combiners::{
     CompositeSigSuite, HybridKemSuite, parse_encapsulation_key, parse_verifying_key,
 };
 use ctai_envelope::wire::{encode_tlvs, parse_header, parse_tlvs};
+use ctai_envelope::{ExpectedContext, SteNonRepudiationReceipt, inspect_header_untrusted};
 use ctai_primitives::{
     Cnsa2Strict, CtaiInteropXWing, CtaiSovereignBalanced, CtaiSovereignMaxFrodo,
     CtaiSovereignMaxHqc, CtaiSovereignStreamAegis, CtaiSovereignTurboMrae,
@@ -25,10 +26,32 @@ fn fuzz_suite_parsers<S: Suite + HybridKemSuite + CompositeSigSuite>(data: &[u8]
 }
 
 fuzz_target!(|data: &[u8]| {
-    if let Ok(entries) = parse_tlvs(data) {
-        if let Ok(reencoded) = encode_tlvs(&entries) {
+    if let Ok(entries) = parse_tlvs(data)
+        && let Ok(reencoded) = encode_tlvs(&entries)
+    {
+        assert_eq!(reencoded.as_slice(), data);
+    }
+
+    let _ = inspect_header_untrusted(data);
+
+    if let Ok(ctx) = ExpectedContext::from_canonical_aad(data) {
+        if let (Some(nb), Some(exp)) = (ctx.not_before_unix_s(), ctx.expires_at_unix_s()) {
+            assert!(nb <= exp);
+        }
+        if let Ok(reencoded) = ctx.to_canonical_aad() {
             assert_eq!(reencoded.as_slice(), data);
         }
+    }
+
+    if let Ok(rcpt) = SteNonRepudiationReceipt::<CtaiSovereignMaxFrodo>::from_bytes(data)
+        && let Ok(reencoded) = rcpt.to_bytes()
+    {
+        assert_eq!(reencoded.as_slice(), data);
+    }
+    if let Ok(rcpt) = SteNonRepudiationReceipt::<CtaiInteropXWing>::from_bytes(data)
+        && let Ok(reencoded) = rcpt.to_bytes()
+    {
+        assert_eq!(reencoded.as_slice(), data);
     }
 
     fuzz_suite_parsers::<CtaiSovereignMaxHqc>(data);

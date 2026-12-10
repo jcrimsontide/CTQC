@@ -11,6 +11,8 @@ extern crate std;
 
 pub mod atomic_stream;
 pub mod context;
+#[cfg(kani)]
+mod kani_proofs;
 pub mod keyring;
 pub mod merkle_batch;
 pub mod multi;

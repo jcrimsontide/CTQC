@@ -44,6 +44,7 @@ zeroize = { version = "1.8.2", default-features = false, features = ["alloc", "d
 [workspace.lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [workspace.lints.clippy]
 unwrap_used = "deny"
