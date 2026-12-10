@@ -2,7 +2,10 @@
 
 use alloc::vec::Vec;
 
-use ctai_combiners::{PreparedSigningKey, SigDomain, sign_message_prepared, verify_message};
+use ctai_combiners::{
+    PreparedSigningKey, SigDomain, SplitSigCustody, sign_message_prepared, sign_split_custody,
+    verify_message, verify_message_fault_hardened,
+};
 use ctai_primitives::drbg::CtaiRng;
 use ctai_primitives::{CtaiError, MinimumPolicy, SigningSeed, VerifyingKey};
 
@@ -70,6 +73,59 @@ pub fn sign_envelope_prepared<S: EnvelopeSuite, R: CtaiRng>(
     Ok(out)
 }
 
+/// Creates a `0x03 = Signed` envelope using zero-MPC split-custody signing (`SplitSigCustody`),
+/// emitting wire-identical `CTAI-PQ-ENV v1` bytes with zero shared root seed.
+pub fn sign_envelope_split_custody<S: EnvelopeSuite, C: SplitSigCustody<S>, R: CtaiRng>(
+    rng: &mut R,
+    sender_custody: &C,
+    payload: &[u8],
+    aad: &[u8],
+    detached: bool,
+    policy: &MinimumPolicy,
+) -> Result<Vec<u8>, CtaiError> {
+    let sender_epoch = sender_custody.key_epoch();
+    policy.check_suite::<S>(sender_epoch, false)?;
+    if sender_custody.verifying_key().key_epoch() != sender_epoch {
+        return Err(CtaiError::KeyEpochExpired);
+    }
+
+    let flags = if detached { FLAG_DETACHED_SIG } else { 0x0000 };
+    let mut out = Vec::new();
+    write_header(
+        &mut out,
+        EnvelopeType::Signed,
+        S::ID,
+        sender_epoch,
+        flags,
+        &[],
+    )?;
+
+    let digest = compute_signed_env_digest(&out, payload, aad);
+    let sig_bundle = sign_split_custody(
+        sender_custody,
+        SigDomain::SignedContainer,
+        &[],
+        &digest,
+        rng,
+    )?;
+    let sig_len = u32::try_from(sig_bundle.len()).map_err(|_| CtaiError::MalformedHeader)?;
+
+    if detached {
+        out.extend_from_slice(&0u64.to_be_bytes());
+    } else {
+        let payload_len = u64::try_from(payload.len()).map_err(|_| CtaiError::MalformedHeader)?;
+        out.extend_from_slice(&payload_len.to_be_bytes());
+        out.extend_from_slice(payload);
+    }
+    out.extend_from_slice(&sig_len.to_be_bytes());
+    out.extend_from_slice(&sig_bundle);
+
+    if out.len() > policy.max_envelope_bytes {
+        return Err(CtaiError::MalformedHeader);
+    }
+    Ok(out)
+}
+
 /// Verifies a `0x03 = Signed` envelope against explicit trusted `expected_sender_pk`.
 ///
 /// - For attached envelopes (`bit0 = 0`), `detached_payload` MUST be `None` and the verified payload is returned.
@@ -80,6 +136,44 @@ pub fn verify_signed_envelope<S: EnvelopeSuite>(
     detached_payload: Option<&[u8]>,
     expected_aad: &[u8],
     policy: &MinimumPolicy,
+) -> Result<Vec<u8>, CtaiError> {
+    verify_signed_envelope_inner(
+        expected_sender_pk,
+        envelope,
+        detached_payload,
+        expected_aad,
+        policy,
+        false,
+    )
+}
+
+/// Fault-hardened verifier for `0x03 = Signed` envelopes executing double-checked verification
+/// with non-trivial verification tokens (`verify_twice_hardened`) against single-skip fault
+/// injection attacks.
+pub fn verify_signed_envelope_fault_hardened<S: EnvelopeSuite>(
+    expected_sender_pk: &VerifyingKey<S>,
+    envelope: &[u8],
+    detached_payload: Option<&[u8]>,
+    expected_aad: &[u8],
+    policy: &MinimumPolicy,
+) -> Result<Vec<u8>, CtaiError> {
+    verify_signed_envelope_inner(
+        expected_sender_pk,
+        envelope,
+        detached_payload,
+        expected_aad,
+        policy,
+        true,
+    )
+}
+
+fn verify_signed_envelope_inner<S: EnvelopeSuite>(
+    expected_sender_pk: &VerifyingKey<S>,
+    envelope: &[u8],
+    detached_payload: Option<&[u8]>,
+    expected_aad: &[u8],
+    policy: &MinimumPolicy,
+    fault_hardened: bool,
 ) -> Result<Vec<u8>, CtaiError> {
     if envelope.len() > policy.max_envelope_bytes {
         return Err(CtaiError::MalformedHeader);
@@ -129,13 +223,23 @@ pub fn verify_signed_envelope<S: EnvelopeSuite>(
     }
 
     let digest = compute_signed_env_digest(header_bytes, signed_payload, expected_aad);
-    verify_message(
-        expected_sender_pk,
-        SigDomain::SignedContainer,
-        &[],
-        &digest,
-        sig_bundle,
-    )?;
+    if fault_hardened {
+        verify_message_fault_hardened(
+            expected_sender_pk,
+            SigDomain::SignedContainer,
+            &[],
+            &digest,
+            sig_bundle,
+        )?;
+    } else {
+        verify_message(
+            expected_sender_pk,
+            SigDomain::SignedContainer,
+            &[],
+            &digest,
+            sig_bundle,
+        )?;
+    }
 
     Ok(return_payload)
 }

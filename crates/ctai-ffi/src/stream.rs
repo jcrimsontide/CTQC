@@ -3,20 +3,25 @@
 use std::sync::Arc;
 
 use ctai_combiners::{ExpandedDecapsulationKey, parse_encapsulation_key};
-use ctai_envelope::{EnvelopeSuite, StreamOpener, StreamSealer};
+use ctai_envelope::{
+    AtomicStreamOpener, BoundedMemorySink, EnvelopeSuite, ExpectedContext, StreamOpener,
+    StreamSealer,
+};
 use ctai_primitives::{
     Cnsa2Strict, CtaiError, CtaiInteropXWing, CtaiSovereignBalanced, CtaiSovereignMaxFrodo,
     CtaiSovereignMaxHqc, CtaiSovereignStreamAegis, CtaiSovereignTurboMrae,
     CtaiSovereignTurboSwMrae, DecapsulationSeed, MinimumPolicy,
 };
-use zeroize::Zeroizing;
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
-use crate::dispatch::with_v1_drbg;
+use crate::dispatch::{expanded_kem_suite_id, with_v1_drbg};
 use crate::keys::{ExpandedKemState, ExpandedKemVariant};
 use crate::types::{
-    CTAI_ERR_BUFFER_TOO_SMALL, CTAI_ERR_POLICY_VIOLATION, CTAI_ERR_STREAM_STATE_VIOLATION,
-    status_from_error,
+    CTAI_DEFAULT_ATOMIC_STREAM_MAX_BYTES, CTAI_ERR_BUFFER_TOO_SMALL, CTAI_ERR_INVALID_ARGUMENT,
+    CTAI_ERR_POLICY_VIOLATION, CTAI_ERR_STREAM_STATE_VIOLATION, status_from_error,
 };
+
+const MAX_ATOMIC_STREAM_OUTPUT_BYTES: usize = 256 * 1024 * 1024;
 
 /// Suite trait mapping concrete stream sealers/openers into type-erased FFI variants.
 pub(crate) trait StreamSuiteExt: EnvelopeSuite {
@@ -432,6 +437,206 @@ impl OpenerState {
             OpenerVariant::TurboMrae(o) => o.finish(),
             OpenerVariant::TurboSwMrae(o) => o.finish(),
             OpenerVariant::StreamAegis(o) => o.finish(),
+        };
+        res.map_err(status_from_error)
+    }
+}
+
+/// Extracts the authenticated `is_final` flag (`0` or `1`) from a `0x04 = StreamChunk` wire
+/// frame that has already passed cryptographic authentication in `AtomicStreamOpener::push_chunk`.
+fn authenticated_chunk_is_final(chunk_wire: &[u8]) -> Result<bool, CtaiError> {
+    let ext_len_bytes: [u8; 2] = chunk_wire
+        .get(14..16)
+        .ok_or(CtaiError::MalformedHeader)?
+        .try_into()
+        .map_err(|_| CtaiError::MalformedHeader)?;
+    let ext_len = usize::from(u16::from_be_bytes(ext_len_bytes));
+    let is_final_offset = 16usize
+        .checked_add(ext_len)
+        .and_then(|n| n.checked_add(16 + 8))
+        .ok_or(CtaiError::MalformedHeader)?;
+    match chunk_wire.get(is_final_offset).copied() {
+        Some(0) => Ok(false),
+        Some(1) => Ok(true),
+        _ => Err(CtaiError::MalformedHeader),
+    }
+}
+
+/// Safely owns an `AtomicStreamOpener<'static, S, BoundedMemorySink>` paired with its
+/// reference-counted `Arc<ExpandedDecapsulationKey<S>>` backing via `OwnedStreamOpener`.
+///
+/// `Drop` unconditionally drops `atomic` (aborting/zeroizing any staged bytes and releasing
+/// the `'static` shared borrow on `ExpandedDecapsulationKey<S>`) strictly BEFORE `backing`
+/// decrements the `Arc` reference count.
+pub(crate) struct OwnedAtomicStreamOpener<S: EnvelopeSuite> {
+    atomic: Option<AtomicStreamOpener<'static, S, BoundedMemorySink>>,
+    backing: OwnedStreamOpener<S>,
+}
+
+impl<S: EnvelopeSuite> OwnedAtomicStreamOpener<S> {
+    fn new_expanded(
+        dk: Arc<ExpandedDecapsulationKey<S>>,
+        canonical_aad: Vec<u8>,
+        policy: MinimumPolicy,
+        max_output_bytes: usize,
+    ) -> Result<Self, CtaiError> {
+        let mut backing = OwnedStreamOpener::<S>::new_expanded(dk, canonical_aad, policy)?;
+        let raw_opener = backing
+            .opener
+            .take()
+            .ok_or(CtaiError::StreamStateViolation)?;
+        let sink = BoundedMemorySink::new(max_output_bytes);
+        let atomic = AtomicStreamOpener::from_opener(raw_opener, sink);
+        Ok(Self {
+            atomic: Some(atomic),
+            backing,
+        })
+    }
+
+    fn push_chunk(&mut self, chunk: &[u8]) -> Result<bool, CtaiError> {
+        let Some(atomic) = self.atomic.as_mut() else {
+            return Err(CtaiError::StreamStateViolation);
+        };
+        let _pt_len = atomic.push_chunk(chunk)?;
+        match authenticated_chunk_is_final(chunk) {
+            Ok(is_final) => Ok(is_final),
+            Err(err) => {
+                self.atomic = None;
+                Err(err)
+            }
+        }
+    }
+
+    fn finish_and_commit(&mut self) -> Result<Zeroizing<Vec<u8>>, CtaiError> {
+        let Some(atomic) = self.atomic.take() else {
+            return Err(CtaiError::StreamStateViolation);
+        };
+        let res = atomic.finish_and_commit().map(|(pt, _receipt)| pt);
+        self.backing.drop_backing();
+        res
+    }
+}
+
+impl<S: EnvelopeSuite> Drop for OwnedAtomicStreamOpener<S> {
+    fn drop(&mut self) {
+        self.atomic = None;
+        self.backing.drop_backing();
+    }
+}
+
+impl<S: EnvelopeSuite> ZeroizeOnDrop for OwnedAtomicStreamOpener<S> {}
+
+pub(crate) enum AtomicOpenerVariant {
+    Hqc(OwnedAtomicStreamOpener<CtaiSovereignMaxHqc>),
+    Frodo(OwnedAtomicStreamOpener<CtaiSovereignMaxFrodo>),
+    Balanced(OwnedAtomicStreamOpener<CtaiSovereignBalanced>),
+    XWing(OwnedAtomicStreamOpener<CtaiInteropXWing>),
+    Cnsa2(OwnedAtomicStreamOpener<Cnsa2Strict>),
+    TurboMrae(OwnedAtomicStreamOpener<CtaiSovereignTurboMrae>),
+    TurboSwMrae(OwnedAtomicStreamOpener<CtaiSovereignTurboSwMrae>),
+    StreamAegis(OwnedAtomicStreamOpener<CtaiSovereignStreamAegis>),
+}
+
+impl ZeroizeOnDrop for AtomicOpenerVariant {}
+
+/// Concrete heap-owned state backing opaque `CtaiAtomicStreamOpener`.
+pub(crate) struct AtomicStreamOpenerState {
+    variant: Option<AtomicOpenerVariant>,
+}
+
+impl ZeroizeOnDrop for AtomicStreamOpenerState {}
+
+impl AtomicStreamOpenerState {
+    pub(crate) fn new_expanded(
+        suite_id: u16,
+        key: &ExpandedKemState,
+        canonical_ctx_aad: &[u8],
+        max_output_bytes: usize,
+        policy: MinimumPolicy,
+    ) -> Result<Self, i32> {
+        if expanded_kem_suite_id(key) != suite_id {
+            return Err(CTAI_ERR_INVALID_ARGUMENT);
+        }
+        if policy.require_sender_signature {
+            return Err(CTAI_ERR_POLICY_VIOLATION);
+        }
+        let expected_ctx =
+            ExpectedContext::from_canonical_aad(canonical_ctx_aad).map_err(status_from_error)?;
+        let aad = expected_ctx.to_canonical_aad().map_err(status_from_error)?;
+        let cap = if max_output_bytes == 0 {
+            CTAI_DEFAULT_ATOMIC_STREAM_MAX_BYTES
+        } else {
+            max_output_bytes.min(MAX_ATOMIC_STREAM_OUTPUT_BYTES)
+        };
+        let variant = match &key.variant {
+            ExpandedKemVariant::Hqc(dk) => AtomicOpenerVariant::Hqc(
+                OwnedAtomicStreamOpener::new_expanded(Arc::clone(dk), aad, policy, cap)
+                    .map_err(status_from_error)?,
+            ),
+            ExpandedKemVariant::Frodo(dk) => AtomicOpenerVariant::Frodo(
+                OwnedAtomicStreamOpener::new_expanded(Arc::clone(dk), aad, policy, cap)
+                    .map_err(status_from_error)?,
+            ),
+            ExpandedKemVariant::Balanced(dk) => AtomicOpenerVariant::Balanced(
+                OwnedAtomicStreamOpener::new_expanded(Arc::clone(dk), aad, policy, cap)
+                    .map_err(status_from_error)?,
+            ),
+            ExpandedKemVariant::XWing(dk) => AtomicOpenerVariant::XWing(
+                OwnedAtomicStreamOpener::new_expanded(Arc::clone(dk), aad, policy, cap)
+                    .map_err(status_from_error)?,
+            ),
+            ExpandedKemVariant::Cnsa2(dk) => AtomicOpenerVariant::Cnsa2(
+                OwnedAtomicStreamOpener::new_expanded(Arc::clone(dk), aad, policy, cap)
+                    .map_err(status_from_error)?,
+            ),
+            ExpandedKemVariant::TurboMrae(dk) => AtomicOpenerVariant::TurboMrae(
+                OwnedAtomicStreamOpener::new_expanded(Arc::clone(dk), aad, policy, cap)
+                    .map_err(status_from_error)?,
+            ),
+            ExpandedKemVariant::TurboSwMrae(dk) => AtomicOpenerVariant::TurboSwMrae(
+                OwnedAtomicStreamOpener::new_expanded(Arc::clone(dk), aad, policy, cap)
+                    .map_err(status_from_error)?,
+            ),
+            ExpandedKemVariant::StreamAegis(dk) => AtomicOpenerVariant::StreamAegis(
+                OwnedAtomicStreamOpener::new_expanded(Arc::clone(dk), aad, policy, cap)
+                    .map_err(status_from_error)?,
+            ),
+        };
+        Ok(Self {
+            variant: Some(variant),
+        })
+    }
+
+    pub(crate) fn push_chunk(&mut self, chunk: &[u8]) -> Result<bool, i32> {
+        let Some(variant) = self.variant.as_mut() else {
+            return Err(CTAI_ERR_STREAM_STATE_VIOLATION);
+        };
+        let res = match variant {
+            AtomicOpenerVariant::Hqc(o) => o.push_chunk(chunk),
+            AtomicOpenerVariant::Frodo(o) => o.push_chunk(chunk),
+            AtomicOpenerVariant::Balanced(o) => o.push_chunk(chunk),
+            AtomicOpenerVariant::XWing(o) => o.push_chunk(chunk),
+            AtomicOpenerVariant::Cnsa2(o) => o.push_chunk(chunk),
+            AtomicOpenerVariant::TurboMrae(o) => o.push_chunk(chunk),
+            AtomicOpenerVariant::TurboSwMrae(o) => o.push_chunk(chunk),
+            AtomicOpenerVariant::StreamAegis(o) => o.push_chunk(chunk),
+        };
+        res.map_err(status_from_error)
+    }
+
+    pub(crate) fn finish_and_commit(&mut self) -> Result<Zeroizing<Vec<u8>>, i32> {
+        let Some(mut variant) = self.variant.take() else {
+            return Err(CTAI_ERR_STREAM_STATE_VIOLATION);
+        };
+        let res = match &mut variant {
+            AtomicOpenerVariant::Hqc(o) => o.finish_and_commit(),
+            AtomicOpenerVariant::Frodo(o) => o.finish_and_commit(),
+            AtomicOpenerVariant::Balanced(o) => o.finish_and_commit(),
+            AtomicOpenerVariant::XWing(o) => o.finish_and_commit(),
+            AtomicOpenerVariant::Cnsa2(o) => o.finish_and_commit(),
+            AtomicOpenerVariant::TurboMrae(o) => o.finish_and_commit(),
+            AtomicOpenerVariant::TurboSwMrae(o) => o.finish_and_commit(),
+            AtomicOpenerVariant::StreamAegis(o) => o.finish_and_commit(),
         };
         res.map_err(status_from_error)
     }

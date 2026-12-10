@@ -366,6 +366,11 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}/bindings/python
         run: python3 ci/test_cross_lang_v03_interop.py
 
+      - name: Cross-Language M2 Positive & Negative Conformance Matrix (0x0102 & 0x0201 across Python <-> JS/WASM <-> Java FFM)
+        env:
+          PYTHONPATH: ${{ github.workspace }}/bindings/python
+        run: python3 ci/test_cross_lang_m2_conformance.py
+
   cross-platform-smoke:
     name: Cross-Platform Build & FFI Smoke (${{ matrix.os }})
     strategy:

@@ -14,13 +14,18 @@ Zero-dependency ctypes bindings around the Rust ``ctai-ffi`` C ABI:
 
 from __future__ import annotations
 
+import collections.abc
 import ctypes
 import threading
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import Any, Callable, Dict, Iterable, Optional, Sequence, Type, Union
+from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Sequence, Type, Union
 
 from ._ffi import (
+    CTAI_CTX_SCHEMA_CUSTOM,
+    CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1,
+    CTAI_CTX_SCHEMA_STANDARD_RPC_V1,
+    CTAI_DEFAULT_ATOMIC_STREAM_MAX_BYTES,
     CTAI_ENV_MERKLE_BATCH_SIGNED,
     CTAI_ENV_MULTI_RECIP,
     CTAI_ENV_SESSION_CHANNEL,
@@ -69,8 +74,10 @@ from ._ffi import (
     CTAI_SUITE_SOVEREIGN_TURBO_SW_MRAE,
     BufferLike,
     CArgScope,
+    CtaiAtomicStreamOpenerHandle,
     CtaiBuffer,
     CtaiByteSlice,
+    CtaiContextEntry,
     CtaiExpandedKemKeyHandle,
     CtaiHeaderInfo,
     CtaiMerkleBatchHandle,
@@ -101,6 +108,28 @@ SESSION_KEY_PHASE_MIN: int = CTAI_SESSION_KEY_PHASE_MIN
 SESSION_KEY_PHASE_MAX: int = CTAI_SESSION_KEY_PHASE_MAX
 MAX_MERKLE_BATCH_LEAVES: int = CTAI_MAX_MERKLE_BATCH_LEAVES
 MAX_MERKLE_AGGREGATE_BYTES: int = CTAI_MAX_MERKLE_AGGREGATE_BYTES
+CTX_SCHEMA_CUSTOM: int = CTAI_CTX_SCHEMA_CUSTOM
+CTX_SCHEMA_STANDARD_OBJECT_V1: int = CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1
+CTX_SCHEMA_STANDARD_RPC_V1: int = CTAI_CTX_SCHEMA_STANDARD_RPC_V1
+DEFAULT_ATOMIC_STREAM_MAX_BYTES: int = CTAI_DEFAULT_ATOMIC_STREAM_MAX_BYTES
+STANDARD_OBJECT_V1_KEYS: tuple[str, ...] = (
+    "tenant",
+    "application",
+    "purpose",
+    "record_type",
+    "object_id",
+    "policy_version",
+)
+STANDARD_RPC_V1_KEYS: tuple[str, ...] = (
+    "tenant",
+    "application",
+    "purpose",
+    "record_type",
+    "object_id",
+    "policy_version",
+    "message_id",
+    "expires_at_unix",
+)
 FLAG_NONE: int = 0x0000
 FLAG_ATTACHED_SIG: int = CTAI_FLAG_ATTACHED_SIG
 FLAG_DETACHED_SIG: int = CTAI_FLAG_DETACHED_SIG
@@ -109,6 +138,7 @@ POLICY_PRODUCTION_V1_COMPACT: int = CTAI_POLICY_PRODUCTION_V1_COMPACT
 POLICY_PRODUCTION_V1_ANY: int = CTAI_POLICY_PRODUCTION_V1_ANY
 _MAX_RECIPIENTS: int = 64
 _MAX_BATCH_COUNT: int = 65_536
+_MAX_CTX_ENTRIES: int = 65_535
 
 
 class Suite(IntEnum):
@@ -2869,13 +2899,625 @@ def merkle_verify_header(
     )
 
 
+# ---------------------------------------------------------------------------
+# Misuse-Resistant Application Layer (CTAI-CTX-v1, Authenticated Objects,
+# Non-Repudiation Receipts, Atomic Streaming, Fault-Hardened Verification)
+# ---------------------------------------------------------------------------
+
+_ContextEntryInput = Union[
+    Mapping[Any, Any],
+    Iterable[tuple[Any, Any]],
+]
+
+
+def _coerce_ctx_bytes(value: Any, *, name: str) -> BufferLike:
+    if isinstance(value, str):
+        try:
+            return value.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise InvalidArgumentError(
+                CTAI_ERR_INVALID_ARGUMENT,
+                f"{name} contains invalid UTF-8 surrogate code points",
+            ) from exc
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return value
+    raise TypeError(
+        f"{name} must be str, bytes, bytearray, or memoryview, got {type(value).__name__}"
+    )
+
+
+def _collect_context_pairs(entries: _ContextEntryInput) -> list[tuple[Any, Any]]:
+    if isinstance(entries, (str, bytes, bytearray, memoryview)):
+        raise TypeError(
+            f"entries must be a mapping or iterable of (key, value) pairs, not {type(entries).__name__}"
+        )
+    if isinstance(entries, collections.abc.Mapping):
+        pairs: list[tuple[Any, Any]] = []
+        for k, v in entries.items():
+            if len(pairs) >= _MAX_CTX_ENTRIES:
+                raise InvalidArgumentError(
+                    CTAI_ERR_INVALID_ARGUMENT,
+                    f"entries count exceeds maximum ({_MAX_CTX_ENTRIES})",
+                )
+            pairs.append((k, v))
+        return pairs
+
+    if not isinstance(entries, collections.abc.Iterable):
+        raise TypeError(
+            f"entries must be a mapping or iterable of (key, value) pairs, got {type(entries).__name__}"
+        )
+
+    pairs = []
+    for idx, item in enumerate(entries):
+        if len(pairs) >= _MAX_CTX_ENTRIES:
+            raise InvalidArgumentError(
+                CTAI_ERR_INVALID_ARGUMENT,
+                f"entries count exceeds maximum ({_MAX_CTX_ENTRIES})",
+            )
+        if isinstance(item, (str, bytes, bytearray, memoryview)) or not isinstance(
+            item, collections.abc.Sequence
+        ):
+            raise TypeError(
+                f"entries[{idx}] must be a (key, value) 2-tuple, got {type(item).__name__}"
+            )
+        if len(item) != 2:
+            raise ValueError(f"entries[{idx}] must have length 2, got {len(item)}")
+        pairs.append((item[0], item[1]))
+    return pairs
+
+
+def encode_canonical_context(
+    entries: _ContextEntryInput,
+    schema_kind: int = CTX_SCHEMA_STANDARD_OBJECT_V1,
+    schema_version: int = 1,
+) -> bytes:
+    """Validate and encode application context entries into canonical ``CTAI-CTX-v1`` AAD."""
+    lib = get_lib()
+    kind_u16 = _validate_uint(schema_kind, bits=16, name="schema_kind")
+    ver_u16 = _validate_uint(schema_version, bits=16, name="schema_version")
+    pairs = _collect_context_pairs(entries)
+    count = len(pairs)
+
+    out_buf = CtaiBuffer()
+    if count == 0:
+        try:
+            status = lib.ctai_context_encode_canonical(
+                kind_u16,
+                ver_u16,
+                None,
+                0,
+                ctypes.byref(out_buf),
+            )
+            _check_status(lib, status)
+            return buffer_to_bytes(out_buf)
+        finally:
+            lib.ctai_buffer_free(ctypes.byref(out_buf))
+
+    with CArgScope() as scope:
+        c_entries = (CtaiContextEntry * count)()
+        for idx, (raw_key, raw_val) in enumerate(pairs):
+            key_buf = _coerce_ctx_bytes(raw_key, name=f"entries[{idx}].key")
+            val_buf = _coerce_ctx_bytes(raw_val, name=f"entries[{idx}].value")
+            k_ptr, k_len, k_ka = to_c_bytes(
+                key_buf,
+                name=f"entries[{idx}].key",
+                empty_as_non_null=True,
+            )
+            scope.track(k_ka)
+            v_ptr, v_len, v_ka = to_c_bytes(
+                val_buf,
+                name=f"entries[{idx}].value",
+                empty_as_non_null=True,
+            )
+            scope.track(v_ka)
+            c_entries[idx].key = k_ptr
+            c_entries[idx].key_len = k_len
+            c_entries[idx].val = v_ptr
+            c_entries[idx].val_len = v_len
+
+        try:
+            status = lib.ctai_context_encode_canonical(
+                kind_u16,
+                ver_u16,
+                c_entries,
+                count,
+                ctypes.byref(out_buf),
+            )
+            _check_status(lib, status)
+            return buffer_to_bytes(out_buf)
+        finally:
+            lib.ctai_buffer_free(ctypes.byref(out_buf))
+
+
+class ExpectedContext:
+    """Validated, order-independent ``CTAI-CTX-v1`` application context."""
+
+    __slots__ = ("_schema_kind", "_schema_version", "_canonical_aad")
+
+    def __init__(
+        self,
+        entries: _ContextEntryInput,
+        schema_kind: int = CTX_SCHEMA_STANDARD_OBJECT_V1,
+        schema_version: int = 1,
+    ) -> None:
+        kind_u16 = _validate_uint(schema_kind, bits=16, name="schema_kind")
+        ver_u16 = _validate_uint(schema_version, bits=16, name="schema_version")
+        self._canonical_aad: bytes = encode_canonical_context(
+            entries,
+            schema_kind=kind_u16,
+            schema_version=ver_u16,
+        )
+        self._schema_kind: int = kind_u16
+        self._schema_version: int = ver_u16
+
+    @classmethod
+    def standard_object_v1(cls, entries: _ContextEntryInput) -> ExpectedContext:
+        """Build a validated standard enterprise object-storage ``CTAI-CTX-v1`` context."""
+        return cls(entries, schema_kind=CTX_SCHEMA_STANDARD_OBJECT_V1, schema_version=1)
+
+    @classmethod
+    def standard_rpc_v1(cls, entries: _ContextEntryInput) -> ExpectedContext:
+        """Build a validated standard enterprise RPC ``CTAI-CTX-v1`` context with expiry bounds."""
+        return cls(entries, schema_kind=CTX_SCHEMA_STANDARD_RPC_V1, schema_version=1)
+
+    @classmethod
+    def custom(cls, entries: _ContextEntryInput, schema_version: int = 1) -> ExpectedContext:
+        """Build a validated custom ``CTAI-CTX-v1`` context (``schema_version >= 1``)."""
+        return cls(entries, schema_kind=CTX_SCHEMA_CUSTOM, schema_version=schema_version)
+
+    @property
+    def schema_kind(self) -> int:
+        """Context schema kind constant (``CTX_SCHEMA_*``)."""
+        return self._schema_kind
+
+    @property
+    def schema_version(self) -> int:
+        """Context schema version bound into canonical AAD."""
+        return self._schema_version
+
+    def to_canonical_aad(self) -> bytes:
+        """Return the deterministic canonical ``CTAI-CTX-v1`` binary TLV AAD bytes."""
+        return self._canonical_aad
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, ExpectedContext):
+            return NotImplemented
+        return self._canonical_aad == other._canonical_aad
+
+    def __hash__(self) -> int:
+        return hash(self._canonical_aad)
+
+    def __repr__(self) -> str:
+        return (
+            f"ExpectedContext(schema_kind={self._schema_kind}, "
+            f"schema_version={self._schema_version}, aad_len={len(self._canonical_aad)})"
+        )
+
+
+def _resolve_expected_ctx(expected_ctx: Union[ExpectedContext, BufferLike]) -> BufferLike:
+    if isinstance(expected_ctx, ExpectedContext):
+        return expected_ctx.to_canonical_aad()
+    if isinstance(expected_ctx, (bytes, bytearray, memoryview)):
+        return expected_ctx
+    raise TypeError(
+        "expected_ctx must be ExpectedContext, bytes, bytearray, or memoryview, "
+        f"got {type(expected_ctx).__name__}"
+    )
+
+
+def seal_authenticated_object_prepared(
+    suite_id: int,
+    recipient_ek: BufferLike,
+    sender_prepared_key: PreparedSigKey,
+    plaintext: BufferLike,
+    expected_ctx: Union[ExpectedContext, BufferLike],
+    policy: Optional[Policy] = None,
+) -> bytes:
+    """Seal a sender-authenticated ``0x01 SingleRecip`` object bound to canonical ``CTAI-CTX-v1`` AAD."""
+    if not isinstance(sender_prepared_key, PreparedSigKey):
+        raise TypeError(
+            "sender_prepared_key must be a PreparedSigKey, "
+            f"got {type(sender_prepared_key).__name__}"
+        )
+    lib = get_lib()
+    suite_u16 = _validate_uint(suite_id, bits=16, name="suite_id")
+    c_policy = _to_c_policy(policy)
+    ctx_buf = _resolve_expected_ctx(expected_ctx)
+
+    key_handle = sender_prepared_key._acquire_handle()
+    try:
+        with CArgScope() as scope:
+            ek_ptr, ek_len, ek_ka = to_c_bytes(
+                recipient_ek,
+                name="recipient_ek",
+                empty_as_non_null=True,
+            )
+            scope.track(ek_ka)
+            pt_ptr, pt_len, pt_ka = to_c_bytes(plaintext, name="plaintext")
+            scope.track(pt_ka)
+            ctx_ptr, ctx_len, ctx_ka = to_c_bytes(
+                ctx_buf,
+                name="expected_ctx",
+                empty_as_non_null=True,
+            )
+            scope.track(ctx_ka)
+
+            out_buf = CtaiBuffer()
+            try:
+                status = lib.ctai_seal_authenticated_object_prepared(
+                    suite_u16,
+                    ctypes.byref(c_policy),
+                    ek_ptr,
+                    ek_len,
+                    key_handle,
+                    pt_ptr,
+                    pt_len,
+                    ctx_ptr,
+                    ctx_len,
+                    ctypes.byref(out_buf),
+                )
+                _check_status(lib, status)
+                return buffer_to_bytes(out_buf)
+            finally:
+                lib.ctai_buffer_free(ctypes.byref(out_buf))
+    finally:
+        sender_prepared_key._release_handle()
+
+
+def open_authenticated_object_expanded(
+    suite_id: int,
+    recipient_expanded_key: ExpandedKemKey,
+    expected_sender_vk: BufferLike,
+    envelope: BufferLike,
+    expected_ctx: Union[ExpectedContext, BufferLike],
+    policy: Optional[Policy] = None,
+) -> bytes:
+    """Open a sender-signed ``0x01 SingleRecip`` object against mandatory sender VK and ``CTAI-CTX-v1`` AAD."""
+    if not isinstance(recipient_expanded_key, ExpandedKemKey):
+        raise TypeError(
+            "recipient_expanded_key must be an ExpandedKemKey, "
+            f"got {type(recipient_expanded_key).__name__}"
+        )
+    lib = get_lib()
+    suite_u16 = _validate_uint(suite_id, bits=16, name="suite_id")
+    c_policy = _to_c_policy(policy)
+    ctx_buf = _resolve_expected_ctx(expected_ctx)
+
+    key_handle = recipient_expanded_key._acquire_handle()
+    try:
+        with CArgScope() as scope:
+            vk_ptr, vk_len, vk_ka = to_c_bytes(
+                expected_sender_vk,
+                name="expected_sender_vk",
+                empty_as_non_null=True,
+            )
+            scope.track(vk_ka)
+            env_ptr, env_len, env_ka = to_c_bytes(envelope, name="envelope")
+            scope.track(env_ka)
+            ctx_ptr, ctx_len, ctx_ka = to_c_bytes(
+                ctx_buf,
+                name="expected_ctx",
+                empty_as_non_null=True,
+            )
+            scope.track(ctx_ka)
+
+            out_buf = CtaiBuffer()
+            try:
+                status = lib.ctai_open_authenticated_object_expanded(
+                    suite_u16,
+                    ctypes.byref(c_policy),
+                    key_handle,
+                    vk_ptr,
+                    vk_len,
+                    env_ptr,
+                    env_len,
+                    ctx_ptr,
+                    ctx_len,
+                    ctypes.byref(out_buf),
+                )
+                _check_status(lib, status)
+                return buffer_to_bytes(out_buf)
+            finally:
+                lib.ctai_buffer_free(ctypes.byref(out_buf))
+    finally:
+        recipient_expanded_key._release_handle()
+
+
+def open_authenticated_object_expanded_with_receipt(
+    suite_id: int,
+    recipient_expanded_key: ExpandedKemKey,
+    expected_sender_vk: BufferLike,
+    envelope: BufferLike,
+    expected_ctx: Union[ExpectedContext, BufferLike],
+    policy: Optional[Policy] = None,
+) -> tuple[bytes, bytes]:
+    """Open a sender-signed ``0x01 SingleRecip`` object and return ``(plaintext, receipt_bytes)``."""
+    if not isinstance(recipient_expanded_key, ExpandedKemKey):
+        raise TypeError(
+            "recipient_expanded_key must be an ExpandedKemKey, "
+            f"got {type(recipient_expanded_key).__name__}"
+        )
+    lib = get_lib()
+    suite_u16 = _validate_uint(suite_id, bits=16, name="suite_id")
+    c_policy = _to_c_policy(policy)
+    ctx_buf = _resolve_expected_ctx(expected_ctx)
+
+    key_handle = recipient_expanded_key._acquire_handle()
+    try:
+        with CArgScope() as scope:
+            vk_ptr, vk_len, vk_ka = to_c_bytes(
+                expected_sender_vk,
+                name="expected_sender_vk",
+                empty_as_non_null=True,
+            )
+            scope.track(vk_ka)
+            env_ptr, env_len, env_ka = to_c_bytes(envelope, name="envelope")
+            scope.track(env_ka)
+            ctx_ptr, ctx_len, ctx_ka = to_c_bytes(
+                ctx_buf,
+                name="expected_ctx",
+                empty_as_non_null=True,
+            )
+            scope.track(ctx_ka)
+
+            out_pt = CtaiBuffer()
+            out_receipt = CtaiBuffer()
+            try:
+                status = lib.ctai_open_authenticated_object_expanded_with_receipt(
+                    suite_u16,
+                    ctypes.byref(c_policy),
+                    key_handle,
+                    vk_ptr,
+                    vk_len,
+                    env_ptr,
+                    env_len,
+                    ctx_ptr,
+                    ctx_len,
+                    ctypes.byref(out_pt),
+                    ctypes.byref(out_receipt),
+                )
+                _check_status(lib, status)
+                return buffer_to_bytes(out_pt), buffer_to_bytes(out_receipt)
+            finally:
+                lib.ctai_buffer_free(ctypes.byref(out_pt))
+                lib.ctai_buffer_free(ctypes.byref(out_receipt))
+    finally:
+        recipient_expanded_key._release_handle()
+
+
+def verify_ste_receipt(
+    suite_id: int,
+    sender_vk: BufferLike,
+    plaintext: BufferLike,
+    expected_ctx: Union[ExpectedContext, BufferLike],
+    receipt: BufferLike,
+    policy: Optional[Policy] = None,
+) -> None:
+    """Verify a ``CTAI-RCPT-v1`` non-repudiation receipt using only ``sender_vk``."""
+    lib = get_lib()
+    suite_u16 = _validate_uint(suite_id, bits=16, name="suite_id")
+    c_policy = _to_c_policy(policy)
+    ctx_buf = _resolve_expected_ctx(expected_ctx)
+
+    with CArgScope() as scope:
+        vk_ptr, vk_len, vk_ka = to_c_bytes(
+            sender_vk,
+            name="sender_vk",
+            empty_as_non_null=True,
+        )
+        scope.track(vk_ka)
+        pt_ptr, pt_len, pt_ka = to_c_bytes(plaintext, name="plaintext")
+        scope.track(pt_ka)
+        ctx_ptr, ctx_len, ctx_ka = to_c_bytes(
+            ctx_buf,
+            name="expected_ctx",
+            empty_as_non_null=True,
+        )
+        scope.track(ctx_ka)
+        rcpt_ptr, rcpt_len, rcpt_ka = to_c_bytes(
+            receipt,
+            name="receipt",
+            empty_as_non_null=True,
+        )
+        scope.track(rcpt_ka)
+
+        status = lib.ctai_verify_ste_receipt(
+            suite_u16,
+            ctypes.byref(c_policy),
+            vk_ptr,
+            vk_len,
+            pt_ptr,
+            pt_len,
+            ctx_ptr,
+            ctx_len,
+            rcpt_ptr,
+            rcpt_len,
+        )
+        _check_status(lib, status)
+
+
+def verify_signed_fault_hardened(
+    suite_id: int,
+    sender_vk: BufferLike,
+    envelope: BufferLike,
+    aad: Optional[Union[ExpectedContext, BufferLike]] = b"",
+    policy: Optional[Policy] = None,
+    detached_payload: Optional[BufferLike] = None,
+) -> bytes:
+    """Verify an attached or detached ``0x03 Signed`` envelope with double-checked fault hardening."""
+    lib = get_lib()
+    suite_u16 = _validate_uint(suite_id, bits=16, name="suite_id")
+    c_policy = _to_c_policy(policy)
+    resolved_aad: Optional[BufferLike] = (
+        aad.to_canonical_aad() if isinstance(aad, ExpectedContext) else aad
+    )
+
+    with CArgScope() as scope:
+        vk_ptr, vk_len, vk_ka = to_c_bytes(
+            sender_vk,
+            name="sender_vk",
+            empty_as_non_null=True,
+        )
+        scope.track(vk_ka)
+        env_ptr, env_len, env_ka = to_c_bytes(envelope, name="envelope")
+        scope.track(env_ka)
+        det_ptr, det_len, det_ka = to_c_bytes(
+            detached_payload,
+            name="detached_payload",
+            allow_none=True,
+            empty_as_non_null=True,
+        )
+        scope.track(det_ka)
+        aad_ptr, aad_len, aad_ka = to_c_bytes(resolved_aad, name="aad", allow_none=True)
+        scope.track(aad_ka)
+
+        out_buf = CtaiBuffer()
+        try:
+            status = lib.ctai_verify_fault_hardened(
+                suite_u16,
+                ctypes.byref(c_policy),
+                vk_ptr,
+                vk_len,
+                env_ptr,
+                env_len,
+                det_ptr,
+                det_len,
+                aad_ptr,
+                aad_len,
+                ctypes.byref(out_buf),
+            )
+            _check_status(lib, status)
+            return buffer_to_bytes(out_buf)
+        finally:
+            lib.ctai_buffer_free(ctypes.byref(out_buf))
+
+
+class AtomicStreamOpener(_OwnedHandle):
+    """Atomic ``0x04 StreamChunk`` opener that releases zero plaintext until terminal commit."""
+
+    @classmethod
+    def open_expanded(
+        cls,
+        suite_id: int,
+        recipient_expanded_key: ExpandedKemKey,
+        expected_ctx: Union[ExpectedContext, BufferLike],
+        policy: Optional[Policy] = None,
+        max_output_bytes: int = 0,
+    ) -> AtomicStreamOpener:
+        """Initialize an :class:`AtomicStreamOpener` backed by a cached :class:`ExpandedKemKey`."""
+        if not isinstance(recipient_expanded_key, ExpandedKemKey):
+            raise TypeError(
+                "recipient_expanded_key must be an ExpandedKemKey, "
+                f"got {type(recipient_expanded_key).__name__}"
+            )
+        lib = get_lib()
+        suite_u16 = _validate_uint(suite_id, bits=16, name="suite_id")
+        max_bytes = _validate_uint(
+            max_output_bytes,
+            bits=ctypes.sizeof(ctypes.c_size_t) * 8,
+            name="max_output_bytes",
+        )
+        c_policy = _to_c_policy(policy)
+        ctx_buf = _resolve_expected_ctx(expected_ctx)
+
+        owned_handle: Optional[Any] = None
+        try:
+            key_handle = recipient_expanded_key._acquire_handle()
+            try:
+                with CArgScope() as scope:
+                    ctx_ptr, ctx_len, ctx_ka = to_c_bytes(
+                        ctx_buf,
+                        name="expected_ctx",
+                        empty_as_non_null=True,
+                    )
+                    scope.track(ctx_ka)
+                    out_handle = ctypes.POINTER(CtaiAtomicStreamOpenerHandle)()
+                    status = lib.ctai_atomic_stream_opener_new_expanded(
+                        suite_u16,
+                        ctypes.byref(c_policy),
+                        key_handle,
+                        ctx_ptr,
+                        ctx_len,
+                        max_bytes,
+                        ctypes.byref(out_handle),
+                    )
+                    _check_status(lib, status)
+                    owned_handle = out_handle
+            finally:
+                recipient_expanded_key._release_handle()
+
+            opener = cls._from_handle(
+                owned_handle,
+                lib,
+                lib.ctai_atomic_stream_opener_free,
+            )
+            owned_handle = None
+            return opener
+        except BaseException:
+            if owned_handle:
+                lib.ctai_atomic_stream_opener_free(owned_handle)
+            raise
+
+    def push_chunk(self, chunk: BufferLike) -> bool:
+        """Authenticate and stage the next stream chunk without revealing plaintext.
+
+        Returns ``True`` if the terminal chunk was processed, ``False`` otherwise.
+        """
+        with self._lock:
+            if not self._handle:
+                raise StreamStateViolationError(
+                    CTAI_ERR_STREAM_STATE_VIOLATION,
+                    "atomic stream opener is closed",
+                )
+            with CArgScope() as scope:
+                chunk_ptr, chunk_len, chunk_ka = to_c_bytes(chunk, name="chunk")
+                scope.track(chunk_ka)
+                out_is_final = ctypes.c_uint8(0)
+                status = self._lib.ctai_atomic_stream_push_chunk(
+                    self._handle,
+                    chunk_ptr,
+                    chunk_len,
+                    ctypes.byref(out_is_final),
+                )
+                _check_status(self._lib, status)
+                return bool(out_is_final.value)
+
+    def finish_and_commit(self) -> bytes:
+        """Verify terminal completion and atomically commit all staged plaintext bytes."""
+        with self._lock:
+            if not self._handle:
+                raise StreamStateViolationError(
+                    CTAI_ERR_STREAM_STATE_VIOLATION,
+                    "atomic stream opener is closed",
+                )
+            out_buf = CtaiBuffer()
+            try:
+                status = self._lib.ctai_atomic_stream_finish_and_commit(
+                    self._handle,
+                    ctypes.byref(out_buf),
+                )
+                _check_status(self._lib, status)
+                return buffer_to_bytes(out_buf)
+            finally:
+                self._lib.ctai_buffer_free(ctypes.byref(out_buf))
+
+    def __enter__(self) -> AtomicStreamOpener:
+        return self
+
+
 __all__ = [
+    "AtomicStreamOpener",
     "AuthenticationFailedError",
     "BufferTooSmallError",
+    "CTX_SCHEMA_CUSTOM",
+    "CTX_SCHEMA_STANDARD_OBJECT_V1",
+    "CTX_SCHEMA_STANDARD_RPC_V1",
     "CtaiError",
+    "DEFAULT_ATOMIC_STREAM_MAX_BYTES",
     "EntropyFailureError",
     "EnvelopeType",
     "ExpandedKemKey",
+    "ExpectedContext",
     "FLAG_ATTACHED_SIG",
     "FLAG_DETACHED_SIG",
     "FLAG_NONE",
@@ -2902,6 +3544,8 @@ __all__ = [
     "SEED_BYTES",
     "SESSION_KEY_PHASE_MAX",
     "SESSION_KEY_PHASE_MIN",
+    "STANDARD_OBJECT_V1_KEYS",
+    "STANDARD_RPC_V1_KEYS",
     "SessionChannel",
     "SessionInfo",
     "SessionPending",
@@ -2913,6 +3557,7 @@ __all__ = [
     "StreamStateViolationError",
     "Suite",
     "VerifiedMerkleRoot",
+    "encode_canonical_context",
     "expand_kem_key",
     "inspect_header",
     "kem_keygen",
@@ -2922,11 +3567,14 @@ __all__ = [
     "multi_open_expanded",
     "multi_seal",
     "multi_seal_prepared",
+    "open_authenticated_object_expanded",
+    "open_authenticated_object_expanded_with_receipt",
     "open_batch_expanded",
     "open_envelope",
     "open_expanded",
     "prepare_sig_key",
     "seal",
+    "seal_authenticated_object_prepared",
     "seal_prepared",
     "session_accept_expanded",
     "session_initiate",
@@ -2936,5 +3584,7 @@ __all__ = [
     "status_message",
     "verify",
     "verify_batch",
+    "verify_signed_fault_hardened",
+    "verify_ste_receipt",
     "version",
 ]

@@ -453,7 +453,7 @@ pub struct SharedSecretMaster {
 
 impl SharedSecretMaster {
     #[inline]
-    fn from_32(src: &[u8; 32]) -> Self {
+    pub(crate) fn from_32(src: &[u8; 32]) -> Self {
         let mut bytes = [0u8; 64];
         let (head, _) = bytes.split_at_mut(32);
         head.copy_from_slice(src);
@@ -461,7 +461,7 @@ impl SharedSecretMaster {
     }
 
     #[inline]
-    const fn from_64(bytes: [u8; 64]) -> Self {
+    pub(crate) const fn from_64(bytes: [u8; 64]) -> Self {
         Self { bytes, len: 64 }
     }
 
@@ -1193,7 +1193,7 @@ fn decapsulate_component(
     }
 }
 
-fn build_encapsulation_key<S: Suite>(
+pub(crate) fn build_encapsulation_key<S: Suite>(
     epoch: u32,
     comp_pks: &[(AlgId, Vec<u8>)],
 ) -> Result<EncapsulationKey<S>, CtaiError> {
@@ -1229,7 +1229,7 @@ fn build_encapsulation_key<S: Suite>(
     EncapsulationKey::from_validated_parts(wire, epoch, comp_digests, pk_bundle_dig)
 }
 
-fn split_ek_components<S: Suite>(wire: &[u8]) -> Result<Vec<&[u8]>, CtaiError> {
+pub(crate) fn split_ek_components<S: Suite>(wire: &[u8]) -> Result<Vec<&[u8]>, CtaiError> {
     let mut cursor = wire;
     let raw_suite = read_u16_be(&mut cursor)?;
     if SuiteId::from_u16(raw_suite)? != S::ID {
@@ -1268,7 +1268,7 @@ fn serialize_composite_ct(suite_id: SuiteId, comp_cts: &[(AlgId, &[u8])]) -> Vec
     out
 }
 
-fn parse_composite_ct<S: Suite>(ct_wire: &[u8]) -> Result<Vec<&[u8]>, CtaiError> {
+pub(crate) fn parse_composite_ct<S: Suite>(ct_wire: &[u8]) -> Result<Vec<&[u8]>, CtaiError> {
     let mut cursor = ct_wire;
     let raw_suite = read_u16_be(&mut cursor)?;
     if SuiteId::from_u16(raw_suite)? != S::ID {
@@ -1294,7 +1294,7 @@ fn parse_composite_ct<S: Suite>(ct_wire: &[u8]) -> Result<Vec<&[u8]>, CtaiError>
     Ok(parts)
 }
 
-fn build_transcript(
+pub(crate) fn build_transcript(
     suite_id: SuiteId,
     key_epoch: u32,
     comp_cts: &[(AlgId, &[u8])],
@@ -1317,7 +1317,7 @@ fn build_transcript(
 }
 
 /// Two-Stage `CTAI-KEM-COMB-v1`: Stage 1 GHP18 Split-Key XOR-of-KMAC256 -> Stage 2 SHAKE256 bind.
-fn combine_two_stage(
+pub(crate) fn combine_two_stage(
     secrets: &[(AlgId, Zeroizing<Vec<u8>>)],
     transcript: &[u8],
 ) -> Result<SharedSecretMaster, CtaiError> {
@@ -1346,7 +1346,7 @@ fn combine_two_stage(
     Ok(SharedSecretMaster::from_64(*ss_master))
 }
 
-fn bind_xwing_ss(ss_xwing: &[u8; 32], transcript: &[u8]) -> SharedSecretMaster {
+pub(crate) fn bind_xwing_ss(ss_xwing: &[u8; 32], transcript: &[u8]) -> SharedSecretMaster {
     let mut outer = Shake256Hasher::new();
     outer.update(KEM_BIND_DOMAIN);
     outer.update(ss_xwing);

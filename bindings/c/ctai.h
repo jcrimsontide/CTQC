@@ -118,6 +118,14 @@ extern "C" {
 #define CTAI_MAX_MERKLE_BATCH_LEAVES   ((size_t)65536u)
 /** Maximum aggregate leaf byte length summed across a single 0x07 MerkleBatchSigned batch (256 MiB). */
 #define CTAI_MAX_MERKLE_AGGREGATE_BYTES ((size_t)(256u * 1024u * 1024u))
+/** Custom CTAI-CTX-v1 context schema kind (requires schema_version >= 1). */
+#define CTAI_CTX_SCHEMA_CUSTOM              ((uint16_t)0u)
+/** Standard enterprise object-storage CTAI-CTX-v1 schema (schema_version == 1). */
+#define CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1  ((uint16_t)1u)
+/** Standard enterprise RPC CTAI-CTX-v1 schema (schema_version == 1, mandatory expiry bound). */
+#define CTAI_CTX_SCHEMA_STANDARD_RPC_V1     ((uint16_t)2u)
+/** Default memory staging cap for CtaiAtomicStreamOpener (64 MiB). */
+#define CTAI_DEFAULT_ATOMIC_STREAM_MAX_BYTES ((size_t)(64u * 1024u * 1024u))
 
 /* --------------------------------------------------------------------------
  * Status Codes (1-to-1 with Rust `CtaiError`)
@@ -153,6 +161,14 @@ typedef struct CtaiByteSlice {
     const uint8_t *ptr;
     size_t len;
 } CtaiByteSlice;
+
+/** Non-owning read-only CTAI-CTX-v1 context key/value entry for `ctai_context_encode_canonical`. */
+typedef struct CtaiContextEntry {
+    const uint8_t *key;
+    size_t key_len;
+    const uint8_t *val;
+    size_t val_len;
+} CtaiContextEntry;
 
 /** Symmetric minimum security policy enforced on both seal and open. */
 typedef struct CtaiPolicy {
@@ -198,6 +214,9 @@ typedef struct CtaiMerkleBatch CtaiMerkleBatch;
 
 /** Opaque authenticated `0x07 = MerkleBatchSigned` Merkle root handle. */
 typedef struct CtaiMerkleVerifiedRoot CtaiMerkleVerifiedRoot;
+
+/** Opaque atomic complete-stream opener handle (`0x04 StreamChunk`, zeroized/aborted on free). */
+typedef struct CtaiAtomicStreamOpener CtaiAtomicStreamOpener;
 
 /* --------------------------------------------------------------------------
  * Metadata & Memory Lifecycle
@@ -889,6 +908,197 @@ void ctai_merkle_batch_free(CtaiMerkleBatch *batch);
 
 /** Frees a `CtaiMerkleVerifiedRoot` handle. Safe on `NULL`. */
 void ctai_merkle_verified_root_free(CtaiMerkleVerifiedRoot *verified_root);
+
+/* --------------------------------------------------------------------------
+ * Misuse-Resistant Application Layer (CTAI-CTX-v1, Authenticated Objects,
+ * Non-Repudiation Receipts, Atomic Streaming, Fault-Hardened Verification)
+ * -------------------------------------------------------------------------- */
+
+/**
+ * Validates `entries[0..entry_count]` against `schema_kind` / `schema_version`
+ * and encodes a deterministic, order-independent canonical `CTAI-CTX-v1` binary
+ * TLV associated-data buffer into `*out_aad`.
+ *
+ * Schema rules:
+ *   - `CTAI_CTX_SCHEMA_CUSTOM` (0): requires `schema_version >= 1`.
+ *   - `CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1` (1): requires `schema_version == 1`
+ *     and non-empty keys `tenant`, `application`, `purpose`, `record_type`,
+ *     `object_id`, `policy_version`.
+ *   - `CTAI_CTX_SCHEMA_STANDARD_RPC_V1` (2): requires `schema_version == 1`,
+ *     all standard object keys plus `message_id` and `expires_at_unix` (8-byte
+ *     big-endian `int64_t` or ASCII decimal `int64_t`), enforcing
+ *     `not_before_unix <= expires_at_unix` when both are present.
+ *
+ * Rejects empty entry arrays, duplicate or non-UTF-8 keys, and empty keys or
+ * values. Callers MUST free `*out_aad` via `ctai_buffer_free`.
+ */
+int32_t ctai_context_encode_canonical(
+    uint16_t schema_kind,
+    uint16_t schema_version,
+    const CtaiContextEntry *entries,
+    size_t entry_count,
+    CtaiBuffer *out_aad
+);
+
+/**
+ * Seals a sender-authenticated `0x01 = SingleRecip` object bound to canonical
+ * `CTAI-CTX-v1` AAD using a cached `CtaiPreparedSigKey` whose suite MUST match
+ * `suite_id` and per-draw `CtaiDrbg` entropy.
+ *
+ * Unconditionally enforces `require_sender_signature = true` regardless of
+ * `policy->require_sender_signature`. Rejects non-canonical raw AAD and `NULL`
+ * `sender_key`.
+ */
+int32_t ctai_seal_authenticated_object_prepared(
+    uint16_t suite_id,
+    const CtaiPolicy *policy,
+    const uint8_t *recipient_ek,
+    size_t recipient_ek_len,
+    const CtaiPreparedSigKey *sender_key,
+    const uint8_t *plaintext,
+    size_t plaintext_len,
+    const uint8_t *canonical_ctx_aad,
+    size_t canonical_ctx_aad_len,
+    CtaiBuffer *out_envelope
+);
+
+/**
+ * Opens and authenticates a sender-signed `0x01 = SingleRecip` object against a
+ * mandatory `expected_sender_vk` and canonical `CTAI-CTX-v1` AAD using a cached
+ * `CtaiExpandedKemKey` matching `suite_id`.
+ *
+ * Rejects unsigned envelopes with `CTAI_ERR_POLICY_VIOLATION` regardless of
+ * `policy->require_sender_signature`.
+ */
+int32_t ctai_open_authenticated_object_expanded(
+    uint16_t suite_id,
+    const CtaiPolicy *policy,
+    const CtaiExpandedKemKey *recipient_dk,
+    const uint8_t *expected_sender_vk,
+    size_t expected_sender_vk_len,
+    const uint8_t *envelope,
+    size_t envelope_len,
+    const uint8_t *canonical_ctx_aad,
+    size_t canonical_ctx_aad_len,
+    CtaiBuffer *out_plaintext
+);
+
+/**
+ * Opens a sender-signed `0x01 = SingleRecip` object using a cached
+ * `CtaiExpandedKemKey` and outputs BOTH verified plaintext (`*out_plaintext`)
+ * and a serialized third-party verifiable Malone-Lee `StE` non-repudiation
+ * receipt (`*out_receipt`, `CTAI-RCPT-v1`).
+ *
+ * `out_plaintext` and `out_receipt` MUST be non-`NULL`, mutually disjoint, and
+ * disjoint from all inputs. Callers MUST free both via `ctai_buffer_free`.
+ */
+int32_t ctai_open_authenticated_object_expanded_with_receipt(
+    uint16_t suite_id,
+    const CtaiPolicy *policy,
+    const CtaiExpandedKemKey *recipient_dk,
+    const uint8_t *expected_sender_vk,
+    size_t expected_sender_vk_len,
+    const uint8_t *envelope,
+    size_t envelope_len,
+    const uint8_t *canonical_ctx_aad,
+    size_t canonical_ctx_aad_len,
+    CtaiBuffer *out_plaintext,
+    CtaiBuffer *out_receipt
+);
+
+/**
+ * Verifies a serialized `CTAI-RCPT-v1` Sign-then-Encrypt non-repudiation
+ * receipt over `(plaintext, canonical_ctx_aad)` using ONLY the sender's public
+ * `VerifyingKey` (no recipient private key required).
+ */
+int32_t ctai_verify_ste_receipt(
+    uint16_t suite_id,
+    const CtaiPolicy *policy,
+    const uint8_t *sender_vk,
+    size_t sender_vk_len,
+    const uint8_t *plaintext,
+    size_t plaintext_len,
+    const uint8_t *canonical_ctx_aad,
+    size_t canonical_ctx_aad_len,
+    const uint8_t *receipt_wire,
+    size_t receipt_wire_len
+);
+
+/**
+ * Initializes a `0x04 = StreamChunk` atomic complete-stream opener backed by a
+ * cached `CtaiExpandedKemKey` matching `suite_id`, validated canonical
+ * `CTAI-CTX-v1` AAD, and a bounded in-memory staging sink.
+ *
+ * If `max_output_bytes == 0`, defaults to `CTAI_DEFAULT_ATOMIC_STREAM_MAX_BYTES`
+ * (64 MiB); larger values are capped at 256 MiB. Retains an internal reference
+ * so `recipient_dk` may safely be freed before the stream finishes. Callers MUST
+ * free `*out_opener` via `ctai_atomic_stream_opener_free`.
+ */
+int32_t ctai_atomic_stream_opener_new_expanded(
+    uint16_t suite_id,
+    const CtaiPolicy *policy,
+    const CtaiExpandedKemKey *recipient_dk,
+    const uint8_t *canonical_ctx_aad,
+    size_t canonical_ctx_aad_len,
+    size_t max_output_bytes,
+    CtaiAtomicStreamOpener **out_opener
+);
+
+/**
+ * Authenticates and stages the next sequential `0x04 = StreamChunk` frame into
+ * `opener`, revealing ZERO plaintext until `ctai_atomic_stream_finish_and_commit`.
+ *
+ * When `out_is_final` is non-`NULL`, writes `1` if the authenticated terminal
+ * chunk was processed and `0` otherwise. Any authentication, ordering, or cap
+ * failure immediately poisons `opener` and zeroizes all staged plaintext.
+ */
+int32_t ctai_atomic_stream_push_chunk(
+    CtaiAtomicStreamOpener *opener,
+    const uint8_t *chunk,
+    size_t chunk_len,
+    uint8_t *out_is_final
+);
+
+/**
+ * Verifies that the terminal `is_final == 1` chunk was authenticated and
+ * atomically transfers all staged plaintext into `*out_plaintext`.
+ *
+ * Calling before `is_final == 1`, after any error, or more than once returns
+ * `CTAI_ERR_STREAM_STATE_VIOLATION` and wipes all staged bytes. Callers MUST
+ * still release `opener` via `ctai_atomic_stream_opener_free`.
+ */
+int32_t ctai_atomic_stream_finish_and_commit(
+    CtaiAtomicStreamOpener *opener,
+    CtaiBuffer *out_plaintext
+);
+
+/**
+ * Aborts any uncommitted staged plaintext (zeroizing memory) and frees a
+ * `CtaiAtomicStreamOpener` handle. Safe on `NULL`.
+ */
+void ctai_atomic_stream_opener_free(CtaiAtomicStreamOpener *opener);
+
+/**
+ * Fault-hardened verifier for attached or detached `0x03 = Signed` envelopes
+ * executing double-checked verification with non-trivial verification tokens
+ * against single-skip fault-injection attacks.
+ *
+ * `out_payload` is optional (`NULL` skips copying the verified payload, e.g.
+ * for detached signatures).
+ */
+int32_t ctai_verify_fault_hardened(
+    uint16_t suite_id,
+    const CtaiPolicy *policy,
+    const uint8_t *sender_vk,
+    size_t sender_vk_len,
+    const uint8_t *envelope,
+    size_t envelope_len,
+    const uint8_t *detached_payload_opt,
+    size_t detached_payload_len,
+    const uint8_t *aad_opt,
+    size_t aad_len,
+    CtaiBuffer *out_payload
+);
 
 #ifdef __cplusplus
 }

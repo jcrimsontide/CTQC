@@ -1,6 +1,45 @@
 /** Fixed private seed size in bytes for both KEM and signature seeds. */
 export const SEED_BYTES: 64;
 
+/** Canonical application context schema kind: custom caller-defined keys (`schemaVersion >= 1`, non-empty). */
+export const CTAI_CTX_SCHEMA_CUSTOM: 0;
+
+/** Canonical application context schema kind: standard enterprise object storage v1. */
+export const CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1: 1;
+
+/** Canonical application context schema kind: standard enterprise RPC v1 (mandatory expiry bound). */
+export const CTAI_CTX_SCHEMA_STANDARD_RPC_V1: 2;
+
+/** Default maximum staged plaintext byte budget (`64 MiB`) for `openAtomicStreamExpanded`. */
+export const CTAI_DEFAULT_ATOMIC_STREAM_MAX_BYTES: 67108864;
+
+export type ContextSchemaKind =
+  | typeof CTAI_CTX_SCHEMA_CUSTOM
+  | typeof CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1
+  | typeof CTAI_CTX_SCHEMA_STANDARD_RPC_V1;
+
+/** Required context keys for `CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1`. */
+export declare const STANDARD_OBJECT_V1_KEYS: readonly [
+  'tenant',
+  'application',
+  'purpose',
+  'record_type',
+  'object_id',
+  'policy_version',
+];
+
+/** Required context keys for `CTAI_CTX_SCHEMA_STANDARD_RPC_V1`. */
+export declare const STANDARD_RPC_V1_KEYS: readonly [
+  'tenant',
+  'application',
+  'purpose',
+  'record_type',
+  'object_id',
+  'policy_version',
+  'message_id',
+  'expires_at_unix',
+];
+
 /** Frozen CTAI-PQ-ENV v1 cryptographic suite identifiers (`0x0101..0x0301`). */
 export declare const Suite: Readonly<{
   readonly SOVEREIGN_MAX_HQC: 0x0101;
@@ -82,6 +121,105 @@ export declare const Status: Readonly<{
 export type StatusCode = (typeof Status)[keyof typeof Status];
 
 export type ByteInput = Uint8Array | ArrayBuffer | string;
+
+export type ContextValueInput = Uint8Array | ArrayBuffer | string | number | bigint;
+
+export type ContextEntriesInput =
+  | Record<string, ContextValueInput>
+  | ReadonlyMap<string, ContextValueInput>
+  | ReadonlyArray<readonly [string, ContextValueInput]>;
+
+export type ExpectedContextInput = ExpectedContext | Uint8Array | ArrayBuffer;
+
+export type PolicyArg =
+  | PolicyPreset
+  | {
+      policy?: PolicyPreset;
+      minEpoch?: number;
+    };
+
+export interface EncodeCanonicalContextOptions {
+  schemaKind?: ContextSchemaKind;
+  schemaVersion?: number;
+}
+
+export interface EncodeCanonicalContextObjectOptions extends EncodeCanonicalContextOptions {
+  entries: ContextEntriesInput;
+}
+
+/**
+ * Declarative application context bound into deterministic `CTAI-CTX-v1\0` canonical AAD.
+ */
+export declare class ExpectedContext {
+  readonly schemaKind: ContextSchemaKind;
+  readonly schemaVersion: number;
+  constructor(entries: ContextEntriesInput, options?: EncodeCanonicalContextOptions);
+  static standardObjectV1(entries: ContextEntriesInput): ExpectedContext;
+  static standardRpcV1(entries: ContextEntriesInput): ExpectedContext;
+  static custom(entries: ContextEntriesInput, schemaVersion?: number): ExpectedContext;
+  entries(): Array<[string, Uint8Array]>;
+  toCanonicalAad(ctai: Pick<CtaiClient, 'encodeCanonicalContext'>): Uint8Array;
+}
+
+export interface SealAuthenticatedObjectPreparedOptions {
+  suiteId?: SuiteId;
+  suite?: SuiteId;
+  policy?: PolicyPreset;
+  minEpoch?: number;
+  recipientEk: Uint8Array;
+  senderKey: PreparedSigKey;
+  plaintext: ByteInput;
+  expectedContext: ExpectedContextInput;
+}
+
+export interface OpenAuthenticatedObjectExpandedOptions {
+  suiteId?: SuiteId;
+  suite?: SuiteId;
+  policy?: PolicyPreset;
+  minEpoch?: number;
+  recipientKey: ExpandedKemKey;
+  expectedSenderVk: Uint8Array;
+  envelope: Uint8Array;
+  expectedContext: ExpectedContextInput;
+}
+
+export interface OpenedAuthenticatedObjectWithReceipt {
+  plaintext: Uint8Array;
+  receipt: Uint8Array;
+}
+
+export interface VerifySteReceiptOptions {
+  suiteId?: SuiteId;
+  suite?: SuiteId;
+  policy?: PolicyPreset;
+  minEpoch?: number;
+  senderVk: Uint8Array;
+  plaintext: ByteInput;
+  expectedContext: ExpectedContextInput;
+  receipt: Uint8Array;
+}
+
+export interface VerifySignedFaultHardenedOptions {
+  suiteId?: SuiteId;
+  suite?: SuiteId;
+  policy?: PolicyPreset;
+  minEpoch?: number;
+  senderVk: Uint8Array;
+  envelope: Uint8Array;
+  detachedMessage?: ByteInput | null;
+  aad?: ExpectedContext | ByteInput | null;
+}
+
+export interface OpenAtomicStreamExpandedOptions {
+  suiteId?: SuiteId;
+  suite?: SuiteId;
+  policy?: PolicyPreset;
+  minEpoch?: number;
+  recipientKey: ExpandedKemKey;
+  expectedContext: ExpectedContextInput;
+  /** Maximum staged plaintext bytes (`0` defaults to `64 MiB`, capped at `256 MiB`). */
+  maxOutputBytes?: number;
+}
 
 export declare function statusMessage(code: number): string;
 
@@ -461,6 +599,22 @@ export type VerifiedMerkleRoot = {
   close(): void;
 } & MaybeDisposable;
 
+/**
+ * Atomic complete-stream `0x04 StreamChunk` opener backed by `BoundedMemorySink`.
+ *
+ * Stages authenticated chunks without exposing decrypted plaintext until `finishAndCommit()`
+ * verifies the terminal `is_final == 1` chunk via linear `VerifiedStreamReceipt`.
+ * Also implements `[Symbol.dispose]()` (or `Symbol.for('Symbol.dispose')` fallback).
+ */
+export type AtomicStreamOpener = {
+  /** Stages one authenticated chunk and returns `true` if `is_final == 1`. */
+  pushChunk(chunk: Uint8Array): boolean;
+  /** Verifies completion and commits staged plaintext; aborts & zeroizes on truncation/error. */
+  finishAndCommit(): Uint8Array;
+  /** Aborts uncommitted staged memory, zeroizes buffers, and frees the handle. Idempotent. */
+  close(): void;
+} & MaybeDisposable;
+
 export interface CtaiClient {
   readonly version: string;
   kemKeygen(options?: KeygenOptions): KemKeypair;
@@ -486,6 +640,66 @@ export interface CtaiClient {
   merkleSignBatchPrepared(options: MerkleSignBatchPreparedOptions): MerkleBatch;
   merkleVerifyHeader(options: MerkleVerifyHeaderOptions): VerifiedMerkleRoot;
   inspectHeader(envelope: Uint8Array): HeaderInfo;
+  encodeCanonicalContext(
+    entries: ExpectedContext | ContextEntriesInput,
+    options?: EncodeCanonicalContextOptions,
+  ): Uint8Array;
+  encodeCanonicalContext(options: EncodeCanonicalContextObjectOptions): Uint8Array;
+  sealAuthenticatedObjectPrepared(options: SealAuthenticatedObjectPreparedOptions): Uint8Array;
+  sealAuthenticatedObjectPrepared(
+    suiteId: SuiteId,
+    recipientEk: Uint8Array,
+    senderPreparedKey: PreparedSigKey,
+    plaintext: ByteInput,
+    expectedCtx: ExpectedContextInput,
+    policy?: PolicyArg,
+  ): Uint8Array;
+  openAuthenticatedObjectExpanded(options: OpenAuthenticatedObjectExpandedOptions): Uint8Array;
+  openAuthenticatedObjectExpanded(
+    suiteId: SuiteId,
+    recipientExpandedKey: ExpandedKemKey,
+    expectedSenderVk: Uint8Array,
+    envelope: Uint8Array,
+    expectedCtx: ExpectedContextInput,
+    policy?: PolicyArg,
+  ): Uint8Array;
+  openAuthenticatedObjectExpandedWithReceipt(
+    options: OpenAuthenticatedObjectExpandedOptions,
+  ): OpenedAuthenticatedObjectWithReceipt;
+  openAuthenticatedObjectExpandedWithReceipt(
+    suiteId: SuiteId,
+    recipientExpandedKey: ExpandedKemKey,
+    expectedSenderVk: Uint8Array,
+    envelope: Uint8Array,
+    expectedCtx: ExpectedContextInput,
+    policy?: PolicyArg,
+  ): OpenedAuthenticatedObjectWithReceipt;
+  verifySteReceipt(options: VerifySteReceiptOptions): void;
+  verifySteReceipt(
+    suiteId: SuiteId,
+    senderVk: Uint8Array,
+    plaintext: ByteInput,
+    expectedCtx: ExpectedContextInput,
+    receipt: Uint8Array,
+    policy?: PolicyArg,
+  ): void;
+  verifySignedFaultHardened(options: VerifySignedFaultHardenedOptions): Uint8Array;
+  verifySignedFaultHardened(
+    suiteId: SuiteId,
+    senderVk: Uint8Array,
+    envelope: Uint8Array,
+    aad?: ExpectedContext | ByteInput | null,
+    policy?: PolicyArg,
+    detachedPayload?: ByteInput | null,
+  ): Uint8Array;
+  openAtomicStreamExpanded(options: OpenAtomicStreamExpandedOptions): AtomicStreamOpener;
+  openAtomicStreamExpanded(
+    suiteId: SuiteId,
+    recipientExpandedKey: ExpandedKemKey,
+    expectedCtx: ExpectedContextInput,
+    policy?: PolicyArg,
+    maxOutputBytes?: number,
+  ): AtomicStreamOpener;
 }
 
 export type WasmSource = Uint8Array | ArrayBuffer | ArrayBufferView | URL | string;

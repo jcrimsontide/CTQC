@@ -12,26 +12,27 @@ mod types;
 
 pub use dispatch::MAX_BATCH_AGGREGATE_BYTES;
 pub use types::{
-    CTAI_ENV_MERKLE_BATCH_SIGNED, CTAI_ENV_MULTI_RECIP, CTAI_ENV_SESSION_CHANNEL, CTAI_ENV_SIGNED,
-    CTAI_ENV_SINGLE_RECIP, CTAI_ENV_STREAM_CHUNK, CTAI_ERR_AUTHENTICATION_FAILED,
-    CTAI_ERR_BUFFER_TOO_SMALL, CTAI_ERR_ENTROPY_FAILURE, CTAI_ERR_FAULT_DETECTED,
-    CTAI_ERR_INTERNAL_PANIC, CTAI_ERR_INVALID_ARGUMENT, CTAI_ERR_INVALID_KEY_LENGTH,
-    CTAI_ERR_KEY_EPOCH_EXPIRED, CTAI_ERR_MALFORMED_HEADER, CTAI_ERR_NULL_POINTER,
-    CTAI_ERR_POLICY_VIOLATION, CTAI_ERR_STREAM_STATE_VIOLATION, CTAI_FLAG_ATTACHED_SIG,
-    CTAI_FLAG_DETACHED_SIG, CTAI_MAX_MERKLE_AGGREGATE_BYTES, CTAI_MAX_MERKLE_BATCH_LEAVES, CTAI_OK,
-    CTAI_POLICY_CNSA2_STRICT_OPT_IN, CTAI_POLICY_INTEROP_XWING, CTAI_POLICY_PRODUCTION_V1_ANY,
-    CTAI_POLICY_PRODUCTION_V1_COMPACT, CTAI_POLICY_PRODUCTION_V1_SOVEREIGN,
-    CTAI_POLICY_SOVEREIGN_BALANCED_NON_MRAE, CTAI_POLICY_SOVEREIGN_MAX,
-    CTAI_POLICY_SOVEREIGN_MAX_NON_LATTICE, CTAI_POLICY_SOVEREIGN_STREAM_HFT,
-    CTAI_RECIPIENT_ANONYMOUS, CTAI_RECIPIENT_ROUTING_HINT, CTAI_SEED_BYTES,
-    CTAI_SESSION_KEY_PHASE_MAX, CTAI_SESSION_KEY_PHASE_MIN, CTAI_SUITE_CNSA2_STRICT,
-    CTAI_SUITE_DEFAULT, CTAI_SUITE_INTEROP_XWING, CTAI_SUITE_SOVEREIGN_BALANCED,
-    CTAI_SUITE_SOVEREIGN_MAX_FRODO, CTAI_SUITE_SOVEREIGN_MAX_HQC,
+    CTAI_CTX_SCHEMA_CUSTOM, CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1, CTAI_CTX_SCHEMA_STANDARD_RPC_V1,
+    CTAI_DEFAULT_ATOMIC_STREAM_MAX_BYTES, CTAI_ENV_MERKLE_BATCH_SIGNED, CTAI_ENV_MULTI_RECIP,
+    CTAI_ENV_SESSION_CHANNEL, CTAI_ENV_SIGNED, CTAI_ENV_SINGLE_RECIP, CTAI_ENV_STREAM_CHUNK,
+    CTAI_ERR_AUTHENTICATION_FAILED, CTAI_ERR_BUFFER_TOO_SMALL, CTAI_ERR_ENTROPY_FAILURE,
+    CTAI_ERR_FAULT_DETECTED, CTAI_ERR_INTERNAL_PANIC, CTAI_ERR_INVALID_ARGUMENT,
+    CTAI_ERR_INVALID_KEY_LENGTH, CTAI_ERR_KEY_EPOCH_EXPIRED, CTAI_ERR_MALFORMED_HEADER,
+    CTAI_ERR_NULL_POINTER, CTAI_ERR_POLICY_VIOLATION, CTAI_ERR_STREAM_STATE_VIOLATION,
+    CTAI_FLAG_ATTACHED_SIG, CTAI_FLAG_DETACHED_SIG, CTAI_MAX_MERKLE_AGGREGATE_BYTES,
+    CTAI_MAX_MERKLE_BATCH_LEAVES, CTAI_OK, CTAI_POLICY_CNSA2_STRICT_OPT_IN,
+    CTAI_POLICY_INTEROP_XWING, CTAI_POLICY_PRODUCTION_V1_ANY, CTAI_POLICY_PRODUCTION_V1_COMPACT,
+    CTAI_POLICY_PRODUCTION_V1_SOVEREIGN, CTAI_POLICY_SOVEREIGN_BALANCED_NON_MRAE,
+    CTAI_POLICY_SOVEREIGN_MAX, CTAI_POLICY_SOVEREIGN_MAX_NON_LATTICE,
+    CTAI_POLICY_SOVEREIGN_STREAM_HFT, CTAI_RECIPIENT_ANONYMOUS, CTAI_RECIPIENT_ROUTING_HINT,
+    CTAI_SEED_BYTES, CTAI_SESSION_KEY_PHASE_MAX, CTAI_SESSION_KEY_PHASE_MIN,
+    CTAI_SUITE_CNSA2_STRICT, CTAI_SUITE_DEFAULT, CTAI_SUITE_INTEROP_XWING,
+    CTAI_SUITE_SOVEREIGN_BALANCED, CTAI_SUITE_SOVEREIGN_MAX_FRODO, CTAI_SUITE_SOVEREIGN_MAX_HQC,
     CTAI_SUITE_SOVEREIGN_STREAM_AEGIS, CTAI_SUITE_SOVEREIGN_TURBO_MRAE,
-    CTAI_SUITE_SOVEREIGN_TURBO_SW_MRAE, CtaiBuffer, CtaiByteSlice, CtaiExpandedKemKey,
-    CtaiHeaderInfo, CtaiMerkleBatch, CtaiMerkleVerifiedRoot, CtaiPolicy, CtaiPreparedSigKey,
-    CtaiSessionChannel, CtaiSessionPending, CtaiSessionPendingRekey, CtaiStreamOpener,
-    CtaiStreamSealer,
+    CTAI_SUITE_SOVEREIGN_TURBO_SW_MRAE, CtaiAtomicStreamOpener, CtaiBuffer, CtaiByteSlice,
+    CtaiContextEntry, CtaiExpandedKemKey, CtaiHeaderInfo, CtaiMerkleBatch, CtaiMerkleVerifiedRoot,
+    CtaiPolicy, CtaiPreparedSigKey, CtaiSessionChannel, CtaiSessionPending,
+    CtaiSessionPendingRekey, CtaiStreamOpener, CtaiStreamSealer,
 };
 
 #[allow(unsafe_code)]
@@ -49,24 +50,27 @@ mod boundary {
         SessionPendingState, dispatch_kem_keygen, dispatch_merkle_sign_batch_prepared,
         dispatch_merkle_verify_header, dispatch_multi_open, dispatch_multi_open_expanded,
         dispatch_multi_seal, dispatch_multi_seal_prepared, dispatch_open,
-        dispatch_open_batch_expanded, dispatch_open_expanded, dispatch_seal,
+        dispatch_open_authenticated_object_expanded,
+        dispatch_open_authenticated_object_expanded_with_receipt, dispatch_open_batch_expanded,
+        dispatch_open_expanded, dispatch_seal, dispatch_seal_authenticated_object_prepared,
         dispatch_seal_prepared, dispatch_session_accept_expanded, dispatch_session_initiate,
         dispatch_sig_keygen, dispatch_sign, dispatch_sign_prepared, dispatch_stream_opener_new,
-        dispatch_stream_sealer_new, dispatch_verify, dispatch_verify_batch, inspect_header_impl,
-        is_known_suite,
+        dispatch_stream_sealer_new, dispatch_verify, dispatch_verify_batch,
+        dispatch_verify_fault_hardened, dispatch_verify_ste_receipt, encode_canonical_context_impl,
+        inspect_header_impl, is_known_suite,
     };
     use crate::keys::{ExpandedKemState, PreparedSigState};
-    use crate::stream::{OpenerState, SealerState};
+    use crate::stream::{AtomicStreamOpenerState, OpenerState, SealerState};
     use crate::types::{
         CTAI_ERR_AUTHENTICATION_FAILED, CTAI_ERR_BUFFER_TOO_SMALL, CTAI_ERR_ENTROPY_FAILURE,
         CTAI_ERR_FAULT_DETECTED, CTAI_ERR_INTERNAL_PANIC, CTAI_ERR_INVALID_ARGUMENT,
         CTAI_ERR_INVALID_KEY_LENGTH, CTAI_ERR_KEY_EPOCH_EXPIRED, CTAI_ERR_MALFORMED_HEADER,
         CTAI_ERR_NULL_POINTER, CTAI_ERR_POLICY_VIOLATION, CTAI_ERR_STREAM_STATE_VIOLATION,
         CTAI_MAX_MERKLE_AGGREGATE_BYTES, CTAI_MAX_MERKLE_BATCH_LEAVES, CTAI_OK, CTAI_SEED_BYTES,
-        CtaiBuffer, CtaiByteSlice, CtaiExpandedKemKey, CtaiHeaderInfo, CtaiMerkleBatch,
-        CtaiMerkleVerifiedRoot, CtaiPolicy, CtaiPreparedSigKey, CtaiSessionChannel,
-        CtaiSessionPending, CtaiSessionPendingRekey, CtaiStreamOpener, CtaiStreamSealer,
-        parse_policy, parse_recipient_mode, zeroize_full_vec,
+        CtaiAtomicStreamOpener, CtaiBuffer, CtaiByteSlice, CtaiContextEntry, CtaiExpandedKemKey,
+        CtaiHeaderInfo, CtaiMerkleBatch, CtaiMerkleVerifiedRoot, CtaiPolicy, CtaiPreparedSigKey,
+        CtaiSessionChannel, CtaiSessionPending, CtaiSessionPendingRekey, CtaiStreamOpener,
+        CtaiStreamSealer, parse_policy, parse_recipient_mode, zeroize_full_vec,
     };
 
     const MAX_BATCH_COUNT: usize = 65_536;
@@ -2382,26 +2386,492 @@ mod boundary {
             }
         }));
     }
+
+    /* ----------------------------------------------------------------------
+     * M2 Misuse-Resistant Application Layer C99 FFI Exports
+     * ---------------------------------------------------------------------- */
+
+    /// Encodes validated application context entries into canonical `CTAI-CTX-v1` binary TLV AAD.
+    ///
+    /// # Safety
+    /// `entries` must point to `entry_count` valid aligned `CtaiContextEntry` items with readable
+    /// key/value slices; `out_aad` must be valid, non-null, and disjoint from all input memory.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ctai_context_encode_canonical(
+        schema_kind: u16,
+        schema_version: u16,
+        entries: *const CtaiContextEntry,
+        entry_count: usize,
+        out_aad: *mut CtaiBuffer,
+    ) -> i32 {
+        run_ffi_i32(|| {
+            // SAFETY: Output/input ranges, alignment, and disjointness validated before writes.
+            unsafe {
+                let out_rng = checked_range(out_aad, 1)?;
+                if entry_count == 0 || entry_count > usize::from(u16::MAX) {
+                    *out_aad = CtaiBuffer::empty();
+                    return Err(CTAI_ERR_INVALID_ARGUMENT);
+                }
+                if entries.is_null() {
+                    *out_aad = CtaiBuffer::empty();
+                    return Err(CTAI_ERR_NULL_POINTER);
+                }
+                let entries_rng = checked_range(entries, entry_count)?;
+                check_ranges_disjoint(&[out_rng], &[entries_rng])?;
+
+                let outputs = [out_rng];
+                let raw_entries = core::slice::from_raw_parts(entries, entry_count);
+                for entry in raw_entries {
+                    check_disjoint_from_outputs(entry.key, entry.key_len, &outputs)?;
+                    check_disjoint_from_outputs(entry.val, entry.val_len, &outputs)?;
+                }
+
+                *out_aad = CtaiBuffer::empty();
+                let mut pairs: Vec<(&[u8], &[u8])> = Vec::with_capacity(entry_count);
+                for entry in raw_entries {
+                    let k = read_required_bytes(entry.key, entry.key_len)?;
+                    let v = read_required_bytes(entry.val, entry.val_len)?;
+                    pairs.push((k, v));
+                }
+
+                let canonical = encode_canonical_context_impl(schema_kind, schema_version, &pairs)?;
+                *out_aad = CtaiBuffer::from_vec(canonical);
+            }
+            Ok(())
+        })
+    }
+
+    /// Seals a sender-authenticated `0x01 = SingleRecip` object bound to canonical `CTAI-CTX-v1`
+    /// AAD using a cached `CtaiPreparedSigKey` matching `suite_id` and per-draw `CtaiDrbg`.
+    ///
+    /// Unconditionally enforces `require_sender_signature = true` regardless of
+    /// `policy->require_sender_signature`.
+    ///
+    /// # Safety
+    /// Pointer arguments must satisfy the null, disjointness, and length contract in `ctai.h`.
+    #[unsafe(no_mangle)]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe extern "C" fn ctai_seal_authenticated_object_prepared(
+        suite_id: u16,
+        policy: *const CtaiPolicy,
+        recipient_ek: *const u8,
+        recipient_ek_len: usize,
+        sender_key: *const CtaiPreparedSigKey,
+        plaintext: *const u8,
+        plaintext_len: usize,
+        canonical_ctx_aad: *const u8,
+        canonical_ctx_aad_len: usize,
+        out_envelope: *mut CtaiBuffer,
+    ) -> i32 {
+        run_ffi_i32(|| {
+            // SAFETY: Output/input ranges and alignment validated before reads/writes.
+            unsafe {
+                let out_rng = checked_range(out_envelope, 1)?;
+                let pol_rng = opt_checked_range(policy, 1)?;
+                let ek_rng = opt_checked_range(recipient_ek, recipient_ek_len)?;
+                let key_rng = opt_checked_range(sender_key.cast::<PreparedSigState>(), 1)?;
+                let pt_rng = opt_checked_range(plaintext, plaintext_len)?;
+                let aad_rng = opt_checked_range(canonical_ctx_aad, canonical_ctx_aad_len)?;
+                check_ranges_disjoint(&[out_rng], &[pol_rng, ek_rng, key_rng, pt_rng, aad_rng])?;
+
+                *out_envelope = CtaiBuffer::empty();
+                if sender_key.is_null() {
+                    return Err(CTAI_ERR_NULL_POINTER);
+                }
+                let pol = read_policy(policy)?;
+                if !is_known_suite(suite_id) {
+                    return Err(CTAI_ERR_INVALID_ARGUMENT);
+                }
+                let ek = read_required_bytes(recipient_ek, recipient_ek_len)?;
+                let pt = read_bytes(plaintext, plaintext_len)?;
+                let ctx_aad = read_required_bytes(canonical_ctx_aad, canonical_ctx_aad_len)?;
+                let key = &*sender_key.cast::<PreparedSigState>();
+                let env = dispatch_seal_authenticated_object_prepared(
+                    suite_id, &pol, ek, key, pt, ctx_aad,
+                )?;
+                *out_envelope = CtaiBuffer::from_vec(env);
+            }
+            Ok(())
+        })
+    }
+
+    /// Opens and authenticates a sender-signed `0x01 = SingleRecip` object against a mandatory
+    /// `expected_sender_vk` and canonical `CTAI-CTX-v1` AAD using a cached `CtaiExpandedKemKey`.
+    ///
+    /// Rejects unsigned envelopes with `CTAI_ERR_POLICY_VIOLATION` regardless of
+    /// `policy->require_sender_signature`.
+    ///
+    /// # Safety
+    /// Pointer arguments must satisfy the null, disjointness, and length contract in `ctai.h`.
+    #[unsafe(no_mangle)]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe extern "C" fn ctai_open_authenticated_object_expanded(
+        suite_id: u16,
+        policy: *const CtaiPolicy,
+        recipient_dk: *const CtaiExpandedKemKey,
+        expected_sender_vk: *const u8,
+        expected_sender_vk_len: usize,
+        envelope: *const u8,
+        envelope_len: usize,
+        canonical_ctx_aad: *const u8,
+        canonical_ctx_aad_len: usize,
+        out_plaintext: *mut CtaiBuffer,
+    ) -> i32 {
+        run_ffi_i32(|| {
+            // SAFETY: Output/input ranges and alignment validated before reads/writes.
+            unsafe {
+                let out_rng = checked_range(out_plaintext, 1)?;
+                let pol_rng = opt_checked_range(policy, 1)?;
+                let dk_rng = opt_checked_range(recipient_dk.cast::<ExpandedKemState>(), 1)?;
+                let vk_rng = opt_checked_range(expected_sender_vk, expected_sender_vk_len)?;
+                let env_rng = opt_checked_range(envelope, envelope_len)?;
+                let aad_rng = opt_checked_range(canonical_ctx_aad, canonical_ctx_aad_len)?;
+                check_ranges_disjoint(&[out_rng], &[pol_rng, dk_rng, vk_rng, env_rng, aad_rng])?;
+
+                *out_plaintext = CtaiBuffer::empty();
+                if recipient_dk.is_null() {
+                    return Err(CTAI_ERR_NULL_POINTER);
+                }
+                let pol = read_policy(policy)?;
+                if !is_known_suite(suite_id) {
+                    return Err(CTAI_ERR_INVALID_ARGUMENT);
+                }
+                let vk = read_required_bytes(expected_sender_vk, expected_sender_vk_len)?;
+                let env = read_bytes(envelope, envelope_len)?;
+                let ctx_aad = read_required_bytes(canonical_ctx_aad, canonical_ctx_aad_len)?;
+                let dk = &*recipient_dk.cast::<ExpandedKemState>();
+                let mut pt = dispatch_open_authenticated_object_expanded(
+                    suite_id, &pol, dk, vk, env, ctx_aad,
+                )?;
+                let vec = core::mem::take(&mut *pt);
+                *out_plaintext = CtaiBuffer::from_vec(vec);
+            }
+            Ok(())
+        })
+    }
+
+    /// Opens a sender-signed `0x01 = SingleRecip` object using a cached `CtaiExpandedKemKey`,
+    /// returning both verified plaintext and a serialized third-party verifiable Malone-Lee
+    /// `StE` non-repudiation receipt (`CTAI-RCPT-v1`).
+    ///
+    /// # Safety
+    /// `out_plaintext` and `out_receipt` must be non-null, mutually disjoint, and disjoint from
+    /// all input buffers.
+    #[unsafe(no_mangle)]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe extern "C" fn ctai_open_authenticated_object_expanded_with_receipt(
+        suite_id: u16,
+        policy: *const CtaiPolicy,
+        recipient_dk: *const CtaiExpandedKemKey,
+        expected_sender_vk: *const u8,
+        expected_sender_vk_len: usize,
+        envelope: *const u8,
+        envelope_len: usize,
+        canonical_ctx_aad: *const u8,
+        canonical_ctx_aad_len: usize,
+        out_plaintext: *mut CtaiBuffer,
+        out_receipt: *mut CtaiBuffer,
+    ) -> i32 {
+        run_ffi_i32(|| {
+            // SAFETY: Output/input ranges and pairwise disjointness validated before writes.
+            unsafe {
+                let pt_rng = opt_checked_range(out_plaintext, 1)?;
+                let rcpt_rng = opt_checked_range(out_receipt, 1)?;
+                let pol_rng = opt_checked_range(policy, 1)?;
+                let dk_rng = opt_checked_range(recipient_dk.cast::<ExpandedKemState>(), 1)?;
+                let vk_rng = opt_checked_range(expected_sender_vk, expected_sender_vk_len)?;
+                let env_rng = opt_checked_range(envelope, envelope_len)?;
+                let aad_rng = opt_checked_range(canonical_ctx_aad, canonical_ctx_aad_len)?;
+                check_pairwise_disjoint(&[pt_rng, rcpt_rng])?;
+                check_ranges_disjoint(
+                    &[pt_rng, rcpt_rng],
+                    &[pol_rng, dk_rng, vk_rng, env_rng, aad_rng],
+                )?;
+
+                if !out_plaintext.is_null() {
+                    *out_plaintext = CtaiBuffer::empty();
+                }
+                if !out_receipt.is_null() {
+                    *out_receipt = CtaiBuffer::empty();
+                }
+                if out_plaintext.is_null() || out_receipt.is_null() || recipient_dk.is_null() {
+                    return Err(CTAI_ERR_NULL_POINTER);
+                }
+                let pol = read_policy(policy)?;
+                if !is_known_suite(suite_id) {
+                    return Err(CTAI_ERR_INVALID_ARGUMENT);
+                }
+                let vk = read_required_bytes(expected_sender_vk, expected_sender_vk_len)?;
+                let env = read_bytes(envelope, envelope_len)?;
+                let ctx_aad = read_required_bytes(canonical_ctx_aad, canonical_ctx_aad_len)?;
+                let dk = &*recipient_dk.cast::<ExpandedKemState>();
+                let (mut pt, receipt_bytes) =
+                    dispatch_open_authenticated_object_expanded_with_receipt(
+                        suite_id, &pol, dk, vk, env, ctx_aad,
+                    )?;
+                let vec = core::mem::take(&mut *pt);
+                *out_plaintext = CtaiBuffer::from_vec(vec);
+                *out_receipt = CtaiBuffer::from_vec(receipt_bytes);
+            }
+            Ok(())
+        })
+    }
+
+    /// Verifies a serialized `CTAI-RCPT-v1` Malone-Lee Sign-then-Encrypt non-repudiation receipt
+    /// using ONLY the sender's public `VerifyingKey` (zero recipient private key required).
+    ///
+    /// # Safety
+    /// Pointer arguments must satisfy the null and length contract in `ctai.h`.
+    #[unsafe(no_mangle)]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe extern "C" fn ctai_verify_ste_receipt(
+        suite_id: u16,
+        policy: *const CtaiPolicy,
+        sender_vk: *const u8,
+        sender_vk_len: usize,
+        plaintext: *const u8,
+        plaintext_len: usize,
+        canonical_ctx_aad: *const u8,
+        canonical_ctx_aad_len: usize,
+        receipt_wire: *const u8,
+        receipt_wire_len: usize,
+    ) -> i32 {
+        run_ffi_i32(|| {
+            // SAFETY: All pointer reads validate non-null and length bounds first.
+            unsafe {
+                let pol = read_policy(policy)?;
+                if !is_known_suite(suite_id) {
+                    return Err(CTAI_ERR_INVALID_ARGUMENT);
+                }
+                let vk = read_required_bytes(sender_vk, sender_vk_len)?;
+                let pt = read_bytes(plaintext, plaintext_len)?;
+                let ctx_aad = read_required_bytes(canonical_ctx_aad, canonical_ctx_aad_len)?;
+                let rcpt = read_required_bytes(receipt_wire, receipt_wire_len)?;
+                dispatch_verify_ste_receipt(suite_id, &pol, vk, pt, ctx_aad, rcpt)
+            }
+        })
+    }
+
+    /// Initializes a `0x04 = StreamChunk` atomic complete-stream opener backed by a cached
+    /// `CtaiExpandedKemKey` matching `suite_id` and a bounded in-memory staging sink.
+    ///
+    /// Retains an internal reference-counted handle so `recipient_dk` may safely be freed while
+    /// the returned `CtaiAtomicStreamOpener` remains active.
+    ///
+    /// # Safety
+    /// `out_opener` must be non-null and disjoint from input arguments; the returned handle must
+    /// be freed via `ctai_atomic_stream_opener_free`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ctai_atomic_stream_opener_new_expanded(
+        suite_id: u16,
+        policy: *const CtaiPolicy,
+        recipient_dk: *const CtaiExpandedKemKey,
+        canonical_ctx_aad: *const u8,
+        canonical_ctx_aad_len: usize,
+        max_output_bytes: usize,
+        out_opener: *mut *mut CtaiAtomicStreamOpener,
+    ) -> i32 {
+        run_ffi_i32(|| {
+            // SAFETY: Output/input ranges and alignment validated before reads/writes.
+            unsafe {
+                let out_rng = checked_range(out_opener, 1)?;
+                let pol_rng = opt_checked_range(policy, 1)?;
+                let dk_rng = opt_checked_range(recipient_dk.cast::<ExpandedKemState>(), 1)?;
+                let aad_rng = opt_checked_range(canonical_ctx_aad, canonical_ctx_aad_len)?;
+                check_ranges_disjoint(&[out_rng], &[pol_rng, dk_rng, aad_rng])?;
+
+                *out_opener = ptr::null_mut();
+                if recipient_dk.is_null() {
+                    return Err(CTAI_ERR_NULL_POINTER);
+                }
+                let pol = read_policy(policy)?;
+                if !is_known_suite(suite_id) {
+                    return Err(CTAI_ERR_INVALID_ARGUMENT);
+                }
+                let ctx_aad = read_required_bytes(canonical_ctx_aad, canonical_ctx_aad_len)?;
+                let key = &*recipient_dk.cast::<ExpandedKemState>();
+                let state = AtomicStreamOpenerState::new_expanded(
+                    suite_id,
+                    key,
+                    ctx_aad,
+                    max_output_bytes,
+                    pol,
+                )?;
+                *out_opener = Box::into_raw(Box::new(state)).cast::<CtaiAtomicStreamOpener>();
+            }
+            Ok(())
+        })
+    }
+
+    /// Authenticates and stages the next sequential `0x04 = StreamChunk` frame into `opener`,
+    /// revealing ZERO plaintext until `ctai_atomic_stream_finish_and_commit`.
+    ///
+    /// If `out_is_final` is non-null, writes `1` when the authenticated terminal chunk was
+    /// processed and `0` otherwise. Any failure immediately poisons `opener` and zeroizes staged
+    /// plaintext.
+    ///
+    /// # Safety
+    /// `opener` must be a live handle; if `out_is_final` is non-null, it must be writable and
+    /// disjoint from `opener` and `chunk`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ctai_atomic_stream_push_chunk(
+        opener: *mut CtaiAtomicStreamOpener,
+        chunk: *const u8,
+        chunk_len: usize,
+        out_is_final: *mut u8,
+    ) -> i32 {
+        run_ffi_i32(|| {
+            // SAFETY: Output/input ranges and alignment validated before writes.
+            unsafe {
+                let out_rng = opt_checked_range(out_is_final, 1)?;
+                let op_rng = opt_checked_range(opener.cast::<AtomicStreamOpenerState>(), 1)?;
+                let ch_rng = opt_checked_range(chunk, chunk_len)?;
+                check_ranges_disjoint(&[out_rng], &[op_rng, ch_rng])?;
+
+                if !out_is_final.is_null() {
+                    *out_is_final = 0;
+                }
+                if opener.is_null() {
+                    return Err(CTAI_ERR_NULL_POINTER);
+                }
+                let chunk_bytes = read_bytes(chunk, chunk_len)?;
+                let state = &mut *opener.cast::<AtomicStreamOpenerState>();
+                let is_final = state.push_chunk(chunk_bytes)?;
+                if !out_is_final.is_null() {
+                    *out_is_final = u8::from(is_final);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Verifies that the terminal `is_final == 1` chunk was authenticated and atomically commits
+    /// all staged plaintext into `out_plaintext`.
+    ///
+    /// Calling before `is_final == 1`, after any error, or more than once returns
+    /// `CTAI_ERR_STREAM_STATE_VIOLATION` and wipes all staged bytes. Callers MUST still free
+    /// `opener` via `ctai_atomic_stream_opener_free`.
+    ///
+    /// # Safety
+    /// `opener` and `out_plaintext` must be valid, non-null, and disjoint.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ctai_atomic_stream_finish_and_commit(
+        opener: *mut CtaiAtomicStreamOpener,
+        out_plaintext: *mut CtaiBuffer,
+    ) -> i32 {
+        run_ffi_i32(|| {
+            // SAFETY: Output/input ranges validated before writes.
+            unsafe {
+                let out_rng = checked_range(out_plaintext, 1)?;
+                let op_rng = opt_checked_range(opener.cast::<AtomicStreamOpenerState>(), 1)?;
+                check_ranges_disjoint(&[out_rng], &[op_rng])?;
+
+                *out_plaintext = CtaiBuffer::empty();
+                if opener.is_null() {
+                    return Err(CTAI_ERR_NULL_POINTER);
+                }
+                let state = &mut *opener.cast::<AtomicStreamOpenerState>();
+                let mut pt = state.finish_and_commit()?;
+                let vec = core::mem::take(&mut *pt);
+                *out_plaintext = CtaiBuffer::from_vec(vec);
+            }
+            Ok(())
+        })
+    }
+
+    /// Aborts any uncommitted staging buffer (zeroizing memory) and frees a
+    /// `CtaiAtomicStreamOpener` handle. Safe on `NULL`.
+    ///
+    /// # Safety
+    /// `opener` must be `NULL` or a handle returned by `ctai_atomic_stream_opener_new_expanded`.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ctai_atomic_stream_opener_free(opener: *mut CtaiAtomicStreamOpener) {
+        let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+            if !opener.is_null() {
+                // SAFETY: `opener` originated from `Box::into_raw(Box::new(AtomicStreamOpenerState))`.
+                unsafe {
+                    drop(Box::from_raw(opener.cast::<AtomicStreamOpenerState>()));
+                }
+            }
+        }));
+    }
+
+    /// Fault-hardened verifier for attached or detached `0x03 = Signed` envelopes executing
+    /// double-checked verification with non-trivial verification tokens against single-skip
+    /// fault-injection attacks.
+    ///
+    /// # Safety
+    /// Pointer arguments must satisfy the null, disjointness, and length contract in `ctai.h`.
+    #[unsafe(no_mangle)]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe extern "C" fn ctai_verify_fault_hardened(
+        suite_id: u16,
+        policy: *const CtaiPolicy,
+        sender_vk: *const u8,
+        sender_vk_len: usize,
+        envelope: *const u8,
+        envelope_len: usize,
+        detached_payload_opt: *const u8,
+        detached_payload_len: usize,
+        aad_opt: *const u8,
+        aad_len: usize,
+        out_payload: *mut CtaiBuffer,
+    ) -> i32 {
+        run_ffi_i32(|| {
+            // SAFETY: Output/input ranges and alignment validated before writes.
+            unsafe {
+                let out_rng = opt_checked_range(out_payload, 1)?;
+                let pol_rng = opt_checked_range(policy, 1)?;
+                let vk_rng = opt_checked_range(sender_vk, sender_vk_len)?;
+                let env_rng = opt_checked_range(envelope, envelope_len)?;
+                let det_rng = opt_checked_range(detached_payload_opt, detached_payload_len)?;
+                let aad_rng = opt_checked_range(aad_opt, aad_len)?;
+                check_ranges_disjoint(&[out_rng], &[pol_rng, vk_rng, env_rng, det_rng, aad_rng])?;
+
+                if !out_payload.is_null() {
+                    *out_payload = CtaiBuffer::empty();
+                }
+                let pol = read_policy(policy)?;
+                if !is_known_suite(suite_id) {
+                    return Err(CTAI_ERR_INVALID_ARGUMENT);
+                }
+                let vk = read_required_bytes(sender_vk, sender_vk_len)?;
+                let env = read_bytes(envelope, envelope_len)?;
+                let detached = read_opt_bytes(detached_payload_opt, detached_payload_len)?;
+                let aad = read_bytes(aad_opt, aad_len)?;
+                let payload =
+                    dispatch_verify_fault_hardened(suite_id, &pol, vk, env, detached, aad)?;
+                if !out_payload.is_null() {
+                    *out_payload = CtaiBuffer::from_vec(payload);
+                }
+            }
+            Ok(())
+        })
+    }
 }
 
 pub use boundary::{
-    ctai_buffer_free, ctai_inspect_header, ctai_kem_key_expand,
+    ctai_atomic_stream_finish_and_commit, ctai_atomic_stream_opener_free,
+    ctai_atomic_stream_opener_new_expanded, ctai_atomic_stream_push_chunk, ctai_buffer_free,
+    ctai_context_encode_canonical, ctai_inspect_header, ctai_kem_key_expand,
     ctai_kem_key_expand_cached_matrix_a, ctai_kem_key_free, ctai_kem_keygen,
     ctai_merkle_batch_extract_proof, ctai_merkle_batch_free, ctai_merkle_batch_header,
     ctai_merkle_batch_leaf_count, ctai_merkle_sign_batch_prepared, ctai_merkle_verified_root_free,
     ctai_merkle_verify_header, ctai_merkle_verify_item_proof, ctai_multi_open,
     ctai_multi_open_expanded, ctai_multi_seal, ctai_multi_seal_prepared, ctai_open,
-    ctai_open_batch_expanded, ctai_open_expanded, ctai_seal, ctai_seal_prepared,
-    ctai_session_accept_expanded, ctai_session_activate_pq_rekey,
-    ctai_session_apply_pq_rekey_expanded, ctai_session_cancel_pending_pq_rekey,
-    ctai_session_channel_free, ctai_session_finish_initiator, ctai_session_frame_wire_len,
-    ctai_session_info, ctai_session_initiate, ctai_session_initiate_pq_rekey,
-    ctai_session_open_frame_into, ctai_session_pending_free, ctai_session_pending_rekey_free,
-    ctai_session_seal_frame_into, ctai_session_set_key_phase_limit, ctai_sig_key_free,
-    ctai_sig_key_prepare, ctai_sig_keygen, ctai_sign, ctai_sign_prepared, ctai_status_message,
-    ctai_stream_opener_finish, ctai_stream_opener_free, ctai_stream_opener_new,
-    ctai_stream_opener_new_expanded, ctai_stream_opener_open_chunk,
-    ctai_stream_opener_open_chunk_into, ctai_stream_sealer_free, ctai_stream_sealer_new,
-    ctai_stream_sealer_seal_chunk, ctai_stream_sealer_seal_chunk_into, ctai_verify,
-    ctai_verify_batch, ctai_version,
+    ctai_open_authenticated_object_expanded, ctai_open_authenticated_object_expanded_with_receipt,
+    ctai_open_batch_expanded, ctai_open_expanded, ctai_seal,
+    ctai_seal_authenticated_object_prepared, ctai_seal_prepared, ctai_session_accept_expanded,
+    ctai_session_activate_pq_rekey, ctai_session_apply_pq_rekey_expanded,
+    ctai_session_cancel_pending_pq_rekey, ctai_session_channel_free, ctai_session_finish_initiator,
+    ctai_session_frame_wire_len, ctai_session_info, ctai_session_initiate,
+    ctai_session_initiate_pq_rekey, ctai_session_open_frame_into, ctai_session_pending_free,
+    ctai_session_pending_rekey_free, ctai_session_seal_frame_into,
+    ctai_session_set_key_phase_limit, ctai_sig_key_free, ctai_sig_key_prepare, ctai_sig_keygen,
+    ctai_sign, ctai_sign_prepared, ctai_status_message, ctai_stream_opener_finish,
+    ctai_stream_opener_free, ctai_stream_opener_new, ctai_stream_opener_new_expanded,
+    ctai_stream_opener_open_chunk, ctai_stream_opener_open_chunk_into, ctai_stream_sealer_free,
+    ctai_stream_sealer_new, ctai_stream_sealer_seal_chunk, ctai_stream_sealer_seal_chunk_into,
+    ctai_verify, ctai_verify_batch, ctai_verify_fault_hardened, ctai_verify_ste_receipt,
+    ctai_version,
 };

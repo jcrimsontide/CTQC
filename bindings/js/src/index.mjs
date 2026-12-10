@@ -5,6 +5,40 @@
 /** Fixed private seed size in bytes for both KEM and signature seeds. */
 export const SEED_BYTES = 64;
 
+/** Canonical application context schema kind: custom caller-defined keys (`schemaVersion >= 1`, non-empty). */
+export const CTAI_CTX_SCHEMA_CUSTOM = 0;
+
+/** Canonical application context schema kind: standard enterprise object storage v1. */
+export const CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1 = 1;
+
+/** Canonical application context schema kind: standard enterprise RPC v1 (mandatory expiry bound). */
+export const CTAI_CTX_SCHEMA_STANDARD_RPC_V1 = 2;
+
+/** Default maximum staged plaintext byte budget (`64 MiB`) for `openAtomicStreamExpanded`. */
+export const CTAI_DEFAULT_ATOMIC_STREAM_MAX_BYTES = 64 * 1024 * 1024;
+
+/** Required context keys for `CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1`. */
+export const STANDARD_OBJECT_V1_KEYS = Object.freeze([
+  'tenant',
+  'application',
+  'purpose',
+  'record_type',
+  'object_id',
+  'policy_version',
+]);
+
+/** Required context keys for `CTAI_CTX_SCHEMA_STANDARD_RPC_V1`. */
+export const STANDARD_RPC_V1_KEYS = Object.freeze([
+  'tenant',
+  'application',
+  'purpose',
+  'record_type',
+  'object_id',
+  'policy_version',
+  'message_id',
+  'expires_at_unix',
+]);
+
 /** Frozen CTAI-PQ-ENV v1 cryptographic suite identifiers (`0x0101..0x0301`). */
 export const Suite = Object.freeze({
   SOVEREIGN_MAX_HQC: 0x0101,
@@ -160,7 +194,234 @@ const DISPOSE_SYMBOL = Symbol.dispose ?? Symbol.for('Symbol.dispose');
 const MAX_RECIPIENTS = 64;
 const MAX_MERKLE_BATCH_ITEMS = 65536;
 const MAX_MERKLE_BATCH_AGGREGATE_BYTES = 256 * 1024 * 1024;
+const MAX_ATOMIC_STREAM_MAX_BYTES = 256 * 1024 * 1024;
 const MAX_WEBCRYPTO_BYTES = 65536;
+const CTX_ENTRIES = Symbol('ctai.ctxEntries');
+
+function encodeI64Be(value, label) {
+  let bi;
+  if (typeof value === 'bigint') {
+    if (value < -(1n << 63n) || value > (1n << 63n) - 1n) {
+      throw new CtaiError(Status.INVALID_ARGUMENT, `${label} must fit in signed int64`);
+    }
+    bi = value;
+  } else {
+    if (!Number.isSafeInteger(value)) {
+      throw new CtaiError(Status.INVALID_ARGUMENT, `${label} must be a safe integer or bigint`);
+    }
+    bi = BigInt(value);
+  }
+  const buf = new Uint8Array(8);
+  new DataView(buf.buffer).setBigInt64(0, bi, false);
+  return buf;
+}
+
+function normalizeContextValue(key, value) {
+  if (typeof value === 'string') {
+    return textEncoder.encode(value);
+  }
+  if (value instanceof Uint8Array) {
+    return value.slice();
+  }
+  if (value instanceof ArrayBuffer) {
+    return new Uint8Array(value).slice();
+  }
+  if (
+    (typeof value === 'number' || typeof value === 'bigint') &&
+    (key === 'expires_at_unix' || key === 'not_before_unix')
+  ) {
+    return encodeI64Be(value, `context["${key}"]`);
+  }
+  throw new CtaiError(
+    Status.INVALID_ARGUMENT,
+    `context value for "${key}" must be a string, Uint8Array, or ArrayBuffer (or integer timestamp for expires_at_unix/not_before_unix)`,
+  );
+}
+
+function extractContextEntries(entries) {
+  if (entries instanceof ExpectedContext) {
+    return entries[CTX_ENTRIES]();
+  }
+  /** @type {Array<[string, Uint8Array]>} */
+  const pairs = [];
+  if (entries instanceof Map) {
+    for (const [k, v] of entries.entries()) {
+      if (typeof k !== 'string') {
+        throw new CtaiError(Status.INVALID_ARGUMENT, 'context keys must be strings');
+      }
+      pairs.push([k, normalizeContextValue(k, v)]);
+    }
+    return pairs;
+  }
+  if (Array.isArray(entries)) {
+    for (let i = 0; i < entries.length; i += 1) {
+      const pair = entries[i];
+      if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== 'string') {
+        throw new CtaiError(
+          Status.INVALID_ARGUMENT,
+          `context entry at index ${i} must be a [string, value] tuple`,
+        );
+      }
+      pairs.push([pair[0], normalizeContextValue(pair[0], pair[1])]);
+    }
+    return pairs;
+  }
+  if (
+    entries !== null &&
+    typeof entries === 'object' &&
+    !ArrayBuffer.isView(entries) &&
+    !(entries instanceof ArrayBuffer)
+  ) {
+    for (const [k, v] of Object.entries(entries)) {
+      pairs.push([k, normalizeContextValue(k, v)]);
+    }
+    return pairs;
+  }
+  throw new CtaiError(
+    Status.INVALID_ARGUMENT,
+    'context entries must be a plain object, Map, array of [key, value] tuples, or ExpectedContext',
+  );
+}
+
+function packContextEntriesBlob(pairs) {
+  if (pairs.length > 0xffffffff) {
+    throw new CtaiError(Status.POLICY_VIOLATION, 'too many context entries');
+  }
+  let total = 4;
+  /** @type {Array<[Uint8Array, Uint8Array]>} */
+  const encoded = new Array(pairs.length);
+  for (let i = 0; i < pairs.length; i += 1) {
+    const [key, valBytes] = pairs[i];
+    const keyBytes = textEncoder.encode(key);
+    if (keyBytes.byteLength > 0xffff) {
+      throw new CtaiError(
+        Status.POLICY_VIOLATION,
+        `context key "${key}" exceeds 65535 UTF-8 bytes`,
+      );
+    }
+    if (valBytes.byteLength > 0xffffffff) {
+      throw new CtaiError(
+        Status.POLICY_VIOLATION,
+        `context value for "${key}" exceeds uint32 byte length`,
+      );
+    }
+    encoded[i] = [keyBytes, valBytes];
+    total += 2 + keyBytes.byteLength + 4 + valBytes.byteLength;
+  }
+  const blob = new Uint8Array(total);
+  const dv = new DataView(blob.buffer);
+  dv.setUint32(0, encoded.length, false);
+  let offset = 4;
+  for (let i = 0; i < encoded.length; i += 1) {
+    const [keyBytes, valBytes] = encoded[i];
+    dv.setUint16(offset, keyBytes.byteLength, false);
+    offset += 2;
+    blob.set(keyBytes, offset);
+    offset += keyBytes.byteLength;
+    dv.setUint32(offset, valBytes.byteLength, false);
+    offset += 4;
+    blob.set(valBytes, offset);
+    offset += valBytes.byteLength;
+  }
+  return blob;
+}
+
+/**
+ * Declarative application context bound into deterministic `CTAI-CTX-v1\0` canonical AAD.
+ */
+export class ExpectedContext {
+  #schemaKind;
+  #schemaVersion;
+  #entries;
+
+  /**
+   * @param {Record<string, Uint8Array | ArrayBuffer | string | number | bigint> | Map<string, Uint8Array | ArrayBuffer | string | number | bigint> | ReadonlyArray<readonly [string, Uint8Array | ArrayBuffer | string | number | bigint]>} entries
+   * @param {{ schemaKind?: number, schemaVersion?: number }} [options]
+   */
+  constructor(
+    entries,
+    { schemaKind = CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1, schemaVersion = 1 } = {},
+  ) {
+    this.#schemaKind = assertU32(schemaKind, 'schemaKind');
+    this.#schemaVersion = assertU32(schemaVersion, 'schemaVersion');
+    this.#entries = extractContextEntries(entries);
+  }
+
+  /** Creates a `CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1` context. */
+  static standardObjectV1(entries) {
+    return new ExpectedContext(entries, {
+      schemaKind: CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1,
+      schemaVersion: 1,
+    });
+  }
+
+  /** Creates a `CTAI_CTX_SCHEMA_STANDARD_RPC_V1` context. */
+  static standardRpcV1(entries) {
+    return new ExpectedContext(entries, {
+      schemaKind: CTAI_CTX_SCHEMA_STANDARD_RPC_V1,
+      schemaVersion: 1,
+    });
+  }
+
+  /** Creates a `CTAI_CTX_SCHEMA_CUSTOM` context (`schemaVersion >= 1`). */
+  static custom(entries, schemaVersion = 1) {
+    return new ExpectedContext(entries, {
+      schemaKind: CTAI_CTX_SCHEMA_CUSTOM,
+      schemaVersion,
+    });
+  }
+
+  get schemaKind() {
+    return this.#schemaKind;
+  }
+
+  get schemaVersion() {
+    return this.#schemaVersion;
+  }
+
+  /** Returns a defensive copy of the `[key, valueBytes]` entries. */
+  entries() {
+    return this.#entries.map(([k, v]) => [k, v.slice()]);
+  }
+
+  /**
+   * Validates and canonically encodes this context into `CTAI-CTX-v1\0` AAD using `ctai`.
+   * @param {{ encodeCanonicalContext(ctx: ExpectedContext): Uint8Array }} ctai
+   * @returns {Uint8Array}
+   */
+  toCanonicalAad(ctai) {
+    if (!ctai || typeof ctai.encodeCanonicalContext !== 'function') {
+      throw new CtaiError(
+        Status.INVALID_ARGUMENT,
+        'toCanonicalAad(ctai) requires an initialized CTAI client',
+      );
+    }
+    return ctai.encodeCanonicalContext(this);
+  }
+
+  [CTX_ENTRIES]() {
+    return this.#entries;
+  }
+}
+
+function parsePolicyParam(policyArg) {
+  if (policyArg === undefined || policyArg === null) {
+    return { policy: Policy.SOVEREIGN_MAX, minEpoch: 1 };
+  }
+  if (typeof policyArg === 'number') {
+    return { policy: assertPolicy(policyArg), minEpoch: 1 };
+  }
+  if (typeof policyArg === 'object') {
+    return {
+      policy: assertPolicy(policyArg.policy ?? Policy.SOVEREIGN_MAX),
+      minEpoch: assertU32(policyArg.minEpoch ?? 1, 'minEpoch'),
+    };
+  }
+  throw new CtaiError(
+    Status.INVALID_ARGUMENT,
+    'policy must be a Policy preset integer or { policy?, minEpoch? } object',
+  );
+}
 
 /**
  * Cryptographically overwrites a `Uint8Array` buffer with zeros in-place.
@@ -707,6 +968,54 @@ export async function initCtai(source) {
         }
       })
     : null;
+
+  const atomicOpenerRegistry = typeof FinalizationRegistry === 'function'
+    ? new FinalizationRegistry((handle) => {
+        if (handle !== 0) {
+          exports.ctai_wasm_atomic_stream_opener_free(handle);
+        }
+      })
+    : null;
+
+  function encodeCanonicalContextPairs(pairs, schemaKind, schemaVersion) {
+    const blob = packContextEntriesBlob(pairs);
+    return withScope((s) => {
+      const blobMem = s.allocNonNullBytes(blob);
+      const outPair = s.allocOutPair();
+      const rc = exports.ctai_wasm_context_encode_canonical(
+        schemaKind,
+        schemaVersion,
+        blobMem.ptr,
+        blobMem.len,
+        outPair.ptrSlot,
+        outPair.lenSlot,
+      );
+      if (rc !== Status.OK) {
+        throw new CtaiError(rc);
+      }
+      return s.takeOutBuffer(outPair);
+    });
+  }
+
+  function resolveCanonicalContextAad(expectedCtx) {
+    if (expectedCtx instanceof ExpectedContext) {
+      return encodeCanonicalContextPairs(
+        expectedCtx[CTX_ENTRIES](),
+        expectedCtx.schemaKind,
+        expectedCtx.schemaVersion,
+      );
+    }
+    if (expectedCtx instanceof Uint8Array) {
+      return expectedCtx;
+    }
+    if (expectedCtx instanceof ArrayBuffer) {
+      return new Uint8Array(expectedCtx);
+    }
+    throw new CtaiError(
+      Status.INVALID_ARGUMENT,
+      'expectedCtx must be an ExpectedContext or canonical CTAI-CTX-v1 Uint8Array',
+    );
+  }
 
   const GET_HANDLE = Symbol('ctai.handle');
   const CONSUME_HANDLE = Symbol('ctai.consumeHandle');
@@ -1883,6 +2192,91 @@ export async function initCtai(source) {
     }
   }
 
+  class AtomicStreamOpener {
+    #handle;
+    #token;
+
+    constructor(handle) {
+      this.#handle = handle;
+      this.#token = {};
+      if (atomicOpenerRegistry) {
+        atomicOpenerRegistry.register(this, handle, this.#token);
+      }
+    }
+
+    /**
+     * Authenticates and stages the next sequential stream chunk without revealing plaintext.
+     * Returns `true` when the authenticated chunk carried `is_final == 1`.
+     * @param {Uint8Array} chunk
+     * @returns {boolean}
+     */
+    pushChunk(chunk) {
+      if (this.#handle === 0) {
+        throw new CtaiError(
+          Status.STREAM_STATE_VIOLATION,
+          'AtomicStreamOpener is already closed',
+        );
+      }
+      const chunkBytes = assertUint8Array(chunk, 'chunk');
+      return withScope((s) => {
+        const chunkMem = s.allocBytes(chunkBytes);
+        const isFinalSlot = s.allocRaw(4);
+        const rc = exports.ctai_wasm_atomic_stream_push_chunk(
+          this.#handle,
+          chunkMem.ptr,
+          chunkMem.len,
+          isFinalSlot,
+        );
+        if (rc !== Status.OK) {
+          throw new CtaiError(rc);
+        }
+        return s.readU8(isFinalSlot) !== 0;
+      });
+    }
+
+    /**
+     * Verifies stream completion via linear `VerifiedStreamReceipt`, atomically commits
+     * the staged memory sink, and returns the full authenticated plaintext.
+     * Aborts and zeroizes staged bytes on truncated streams, prior errors, or double commit.
+     * @returns {Uint8Array}
+     */
+    finishAndCommit() {
+      if (this.#handle === 0) {
+        throw new CtaiError(
+          Status.STREAM_STATE_VIOLATION,
+          'AtomicStreamOpener is already closed',
+        );
+      }
+      return withScope((s) => {
+        const outPair = s.allocOutPair();
+        const rc = exports.ctai_wasm_atomic_stream_finish_and_commit(
+          this.#handle,
+          outPair.ptrSlot,
+          outPair.lenSlot,
+        );
+        if (rc !== Status.OK) {
+          throw new CtaiError(rc);
+        }
+        return s.takeOutBuffer(outPair);
+      });
+    }
+
+    /** Aborts any uncommitted staged buffer (zeroizing memory) and frees the handle. Idempotent. */
+    close() {
+      if (this.#handle !== 0) {
+        if (atomicOpenerRegistry) {
+          atomicOpenerRegistry.unregister(this.#token);
+        }
+        exports.ctai_wasm_atomic_stream_opener_free(this.#handle);
+        this.#handle = 0;
+      }
+    }
+
+    [DISPOSE_SYMBOL]() {
+      this.close();
+    }
+  }
+
   return Object.freeze({
     version,
 
@@ -2950,6 +3344,510 @@ export async function initCtai(source) {
         return s.readU32(rootHandleSlot);
       });
       return new VerifiedMerkleRoot(handle);
+    },
+
+    /**
+     * Validates application context entries against a schema and encodes deterministic
+     * canonical `CTAI-CTX-v1\0` AAD matching Rust `ExpectedContext::to_canonical_aad()`.
+     */
+    encodeCanonicalContext(entriesOrOptions, options) {
+      if (entriesOrOptions instanceof ExpectedContext) {
+        const schemaKind = options?.schemaKind !== undefined
+          ? assertU32(options.schemaKind, 'schemaKind')
+          : entriesOrOptions.schemaKind;
+        const schemaVersion = options?.schemaVersion !== undefined
+          ? assertU32(options.schemaVersion, 'schemaVersion')
+          : entriesOrOptions.schemaVersion;
+        return encodeCanonicalContextPairs(
+          entriesOrOptions[CTX_ENTRIES](),
+          schemaKind,
+          schemaVersion,
+        );
+      }
+      let rawEntries = entriesOrOptions;
+      let opts = options;
+      if (
+        options === undefined &&
+        entriesOrOptions !== null &&
+        typeof entriesOrOptions === 'object' &&
+        !(entriesOrOptions instanceof Map) &&
+        !Array.isArray(entriesOrOptions) &&
+        Object.prototype.hasOwnProperty.call(entriesOrOptions, 'entries') &&
+        entriesOrOptions.entries !== null &&
+        typeof entriesOrOptions.entries === 'object' &&
+        !ArrayBuffer.isView(entriesOrOptions.entries) &&
+        !(entriesOrOptions.entries instanceof ArrayBuffer)
+      ) {
+        rawEntries = entriesOrOptions.entries;
+        opts = entriesOrOptions;
+      }
+      const schemaKind = assertU32(
+        opts?.schemaKind ?? CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1,
+        'schemaKind',
+      );
+      const schemaVersion = assertU32(opts?.schemaVersion ?? 1, 'schemaVersion');
+      const pairs = extractContextEntries(rawEntries);
+      return encodeCanonicalContextPairs(pairs, schemaKind, schemaVersion);
+    },
+
+    /**
+     * Seals a sender-authenticated `0x01 SingleRecip` object bound to canonical `CTAI-CTX-v1` AAD
+     * using a cached `PreparedSigKey`, unconditionally enforcing mandatory sender signing.
+     */
+    sealAuthenticatedObjectPrepared(
+      suiteOrOptions,
+      recipientEkArg,
+      senderPreparedKeyArg,
+      plaintextArg,
+      expectedCtxArg,
+      policyArg,
+    ) {
+      let suite;
+      let policy;
+      let minEpoch;
+      let recipientEk;
+      let senderKey;
+      let plaintextInput;
+      let expectedCtx;
+      if (typeof suiteOrOptions === 'number') {
+        suite = assertSuite(suiteOrOptions);
+        recipientEk = assertUint8Array(recipientEkArg, 'recipientEk');
+        senderKey = senderPreparedKeyArg;
+        plaintextInput = plaintextArg;
+        expectedCtx = expectedCtxArg;
+        ({ policy, minEpoch } = parsePolicyParam(policyArg));
+      } else {
+        if (!suiteOrOptions || typeof suiteOrOptions !== 'object') {
+          throw new CtaiError(
+            Status.INVALID_ARGUMENT,
+            'sealAuthenticatedObjectPrepared requires (options) or (suiteId, recipientEk, senderPreparedKey, plaintext, expectedCtx, policy)',
+          );
+        }
+        senderKey = suiteOrOptions.senderKey;
+        suite = resolveSuiteOption(
+          suiteOrOptions,
+          senderKey instanceof PreparedSigKey ? senderKey.suite : Suite.DEFAULT,
+        );
+        policy = assertPolicy(suiteOrOptions.policy ?? Policy.SOVEREIGN_MAX);
+        minEpoch = assertU32(suiteOrOptions.minEpoch ?? 1, 'minEpoch');
+        recipientEk = assertUint8Array(suiteOrOptions.recipientEk, 'recipientEk');
+        plaintextInput = suiteOrOptions.plaintext;
+        expectedCtx = suiteOrOptions.expectedContext;
+      }
+      const sigHandle = requireSigKeyHandle(senderKey, 'senderKey');
+      const ctxAad = resolveCanonicalContextAad(expectedCtx);
+
+      return withScope((s) => {
+        const pt = s.toByteSlice(plaintextInput, 'plaintext');
+        const ekMem = s.allocNonNullBytes(recipientEk);
+        const ptMem = s.allocBytes(pt);
+        const ctxMem = s.allocNonNullBytes(ctxAad);
+        const outPair = s.allocOutPair();
+
+        const rc = exports.ctai_wasm_seal_authenticated_object_prepared(
+          suite,
+          policy,
+          minEpoch,
+          ekMem.ptr,
+          ekMem.len,
+          sigHandle,
+          ptMem.ptr,
+          ptMem.len,
+          ctxMem.ptr,
+          ctxMem.len,
+          outPair.ptrSlot,
+          outPair.lenSlot,
+        );
+        if (rc !== Status.OK) {
+          throw new CtaiError(rc);
+        }
+        return s.takeOutBuffer(outPair);
+      });
+    },
+
+    /**
+     * Opens and authenticates a sender-signed `0x01 SingleRecip` object bound to canonical
+     * `CTAI-CTX-v1` AAD using a cached `ExpandedKemKey`, rejecting unsigned downgrades.
+     */
+    openAuthenticatedObjectExpanded(
+      suiteOrOptions,
+      recipientExpandedKeyArg,
+      expectedSenderVkArg,
+      envelopeArg,
+      expectedCtxArg,
+      policyArg,
+    ) {
+      let suite;
+      let policy;
+      let minEpoch;
+      let recipientKey;
+      let expectedSenderVk;
+      let envelope;
+      let expectedCtx;
+      if (typeof suiteOrOptions === 'number') {
+        suite = assertSuite(suiteOrOptions);
+        recipientKey = recipientExpandedKeyArg;
+        expectedSenderVk = assertUint8Array(expectedSenderVkArg, 'expectedSenderVk');
+        envelope = assertUint8Array(envelopeArg, 'envelope');
+        expectedCtx = expectedCtxArg;
+        ({ policy, minEpoch } = parsePolicyParam(policyArg));
+      } else {
+        if (!suiteOrOptions || typeof suiteOrOptions !== 'object') {
+          throw new CtaiError(
+            Status.INVALID_ARGUMENT,
+            'openAuthenticatedObjectExpanded requires (options) or (suiteId, recipientExpandedKey, expectedSenderVk, envelope, expectedCtx, policy)',
+          );
+        }
+        recipientKey = suiteOrOptions.recipientKey;
+        suite = resolveSuiteOption(
+          suiteOrOptions,
+          recipientKey instanceof ExpandedKemKey ? recipientKey.suite : Suite.DEFAULT,
+        );
+        policy = assertPolicy(suiteOrOptions.policy ?? Policy.SOVEREIGN_MAX);
+        minEpoch = assertU32(suiteOrOptions.minEpoch ?? 1, 'minEpoch');
+        expectedSenderVk = assertUint8Array(suiteOrOptions.expectedSenderVk, 'expectedSenderVk');
+        envelope = assertUint8Array(suiteOrOptions.envelope, 'envelope');
+        expectedCtx = suiteOrOptions.expectedContext;
+      }
+      const keyHandle = requireKemKeyHandle(recipientKey, 'recipientKey');
+      const ctxAad = resolveCanonicalContextAad(expectedCtx);
+
+      return withScope((s) => {
+        const vkMem = s.allocNonNullBytes(expectedSenderVk);
+        const envMem = s.allocBytes(envelope);
+        const ctxMem = s.allocNonNullBytes(ctxAad);
+        const outPair = s.allocOutPair();
+
+        const rc = exports.ctai_wasm_open_authenticated_object_expanded(
+          suite,
+          policy,
+          minEpoch,
+          keyHandle,
+          vkMem.ptr,
+          vkMem.len,
+          envMem.ptr,
+          envMem.len,
+          ctxMem.ptr,
+          ctxMem.len,
+          outPair.ptrSlot,
+          outPair.lenSlot,
+        );
+        if (rc !== Status.OK) {
+          throw new CtaiError(rc);
+        }
+        return s.takeOutBuffer(outPair);
+      });
+    },
+
+    /**
+     * Opens a sender-signed `0x01 SingleRecip` object using a cached `ExpandedKemKey`, returning
+     * both the verified plaintext and a third-party verifiable `SteNonRepudiationReceipt`.
+     */
+    openAuthenticatedObjectExpandedWithReceipt(
+      suiteOrOptions,
+      recipientExpandedKeyArg,
+      expectedSenderVkArg,
+      envelopeArg,
+      expectedCtxArg,
+      policyArg,
+    ) {
+      let suite;
+      let policy;
+      let minEpoch;
+      let recipientKey;
+      let expectedSenderVk;
+      let envelope;
+      let expectedCtx;
+      if (typeof suiteOrOptions === 'number') {
+        suite = assertSuite(suiteOrOptions);
+        recipientKey = recipientExpandedKeyArg;
+        expectedSenderVk = assertUint8Array(expectedSenderVkArg, 'expectedSenderVk');
+        envelope = assertUint8Array(envelopeArg, 'envelope');
+        expectedCtx = expectedCtxArg;
+        ({ policy, minEpoch } = parsePolicyParam(policyArg));
+      } else {
+        if (!suiteOrOptions || typeof suiteOrOptions !== 'object') {
+          throw new CtaiError(
+            Status.INVALID_ARGUMENT,
+            'openAuthenticatedObjectExpandedWithReceipt requires (options) or (suiteId, recipientExpandedKey, expectedSenderVk, envelope, expectedCtx, policy)',
+          );
+        }
+        recipientKey = suiteOrOptions.recipientKey;
+        suite = resolveSuiteOption(
+          suiteOrOptions,
+          recipientKey instanceof ExpandedKemKey ? recipientKey.suite : Suite.DEFAULT,
+        );
+        policy = assertPolicy(suiteOrOptions.policy ?? Policy.SOVEREIGN_MAX);
+        minEpoch = assertU32(suiteOrOptions.minEpoch ?? 1, 'minEpoch');
+        expectedSenderVk = assertUint8Array(suiteOrOptions.expectedSenderVk, 'expectedSenderVk');
+        envelope = assertUint8Array(suiteOrOptions.envelope, 'envelope');
+        expectedCtx = suiteOrOptions.expectedContext;
+      }
+      const keyHandle = requireKemKeyHandle(recipientKey, 'recipientKey');
+      const ctxAad = resolveCanonicalContextAad(expectedCtx);
+
+      return withScope((s) => {
+        const vkMem = s.allocNonNullBytes(expectedSenderVk);
+        const envMem = s.allocBytes(envelope);
+        const ctxMem = s.allocNonNullBytes(ctxAad);
+        const ptPair = s.allocOutPair();
+        const rcptPair = s.allocOutPair();
+
+        const rc = exports.ctai_wasm_open_authenticated_object_expanded_with_receipt(
+          suite,
+          policy,
+          minEpoch,
+          keyHandle,
+          vkMem.ptr,
+          vkMem.len,
+          envMem.ptr,
+          envMem.len,
+          ctxMem.ptr,
+          ctxMem.len,
+          ptPair.ptrSlot,
+          ptPair.lenSlot,
+          rcptPair.ptrSlot,
+          rcptPair.lenSlot,
+        );
+        if (rc !== Status.OK) {
+          throw new CtaiError(rc);
+        }
+        /** @type {Uint8Array | null} */
+        let plaintext = null;
+        try {
+          plaintext = s.takeOutBuffer(ptPair);
+          const receipt = s.takeOutBuffer(rcptPair);
+          return { plaintext, receipt };
+        } catch (err) {
+          if (plaintext !== null) {
+            plaintext.fill(0);
+          }
+          s.freeOutPair(ptPair);
+          s.freeOutPair(rcptPair);
+          throw err;
+        }
+      });
+    },
+
+    /**
+     * Verifies a third-party `SteNonRepudiationReceipt` over `(plaintext, expectedCtx)` using
+     * ONLY the sender's public verifying key (no recipient private key required).
+     */
+    verifySteReceipt(
+      suiteOrOptions,
+      senderVkArg,
+      plaintextArg,
+      expectedCtxArg,
+      receiptArg,
+      policyArg,
+    ) {
+      let suite;
+      let policy;
+      let minEpoch;
+      let senderVk;
+      let plaintextInput;
+      let expectedCtx;
+      let receipt;
+      if (typeof suiteOrOptions === 'number') {
+        suite = assertSuite(suiteOrOptions);
+        senderVk = assertUint8Array(senderVkArg, 'senderVk');
+        plaintextInput = plaintextArg;
+        expectedCtx = expectedCtxArg;
+        receipt = assertUint8Array(receiptArg, 'receipt');
+        ({ policy, minEpoch } = parsePolicyParam(policyArg));
+      } else {
+        if (!suiteOrOptions || typeof suiteOrOptions !== 'object') {
+          throw new CtaiError(
+            Status.INVALID_ARGUMENT,
+            'verifySteReceipt requires (options) or (suiteId, senderVk, plaintext, expectedCtx, receipt, policy)',
+          );
+        }
+        suite = resolveSuiteOption(suiteOrOptions, Suite.DEFAULT);
+        policy = assertPolicy(suiteOrOptions.policy ?? Policy.SOVEREIGN_MAX);
+        minEpoch = assertU32(suiteOrOptions.minEpoch ?? 1, 'minEpoch');
+        senderVk = assertUint8Array(suiteOrOptions.senderVk, 'senderVk');
+        plaintextInput = suiteOrOptions.plaintext;
+        expectedCtx = suiteOrOptions.expectedContext;
+        receipt = assertUint8Array(suiteOrOptions.receipt, 'receipt');
+      }
+      const ctxAad = resolveCanonicalContextAad(expectedCtx);
+
+      withScope((s) => {
+        const pt = s.toByteSlice(plaintextInput, 'plaintext');
+        const vkMem = s.allocNonNullBytes(senderVk);
+        const ptMem = s.allocBytes(pt);
+        const ctxMem = s.allocNonNullBytes(ctxAad);
+        const rcptMem = s.allocNonNullBytes(receipt);
+
+        const rc = exports.ctai_wasm_verify_ste_receipt(
+          suite,
+          policy,
+          minEpoch,
+          vkMem.ptr,
+          vkMem.len,
+          ptMem.ptr,
+          ptMem.len,
+          ctxMem.ptr,
+          ctxMem.len,
+          rcptMem.ptr,
+          rcptMem.len,
+        );
+        if (rc !== Status.OK) {
+          throw new CtaiError(rc);
+        }
+      });
+    },
+
+    /**
+     * Fault-hardened verifier for `0x03 Signed` attached or detached containers executing
+     * double-checked signature verification (`verify_signed_envelope_fault_hardened`).
+     */
+    verifySignedFaultHardened(
+      suiteOrOptions,
+      senderVkArg,
+      envelopeArg,
+      aadArg,
+      policyArg,
+      detachedPayloadArg = null,
+    ) {
+      let suite;
+      let policy;
+      let minEpoch;
+      let senderVk;
+      let envelope;
+      let aadInput;
+      let detachedInput;
+      if (typeof suiteOrOptions === 'number') {
+        suite = assertSuite(suiteOrOptions);
+        senderVk = assertUint8Array(senderVkArg, 'senderVk');
+        envelope = assertUint8Array(envelopeArg, 'envelope');
+        aadInput = aadArg;
+        ({ policy, minEpoch } = parsePolicyParam(policyArg));
+        detachedInput = detachedPayloadArg;
+      } else {
+        if (!suiteOrOptions || typeof suiteOrOptions !== 'object') {
+          throw new CtaiError(
+            Status.INVALID_ARGUMENT,
+            'verifySignedFaultHardened requires (options) or (suiteId, senderVk, envelope, aad, policy, detachedPayload?)',
+          );
+        }
+        suite = resolveSuiteOption(suiteOrOptions, Suite.DEFAULT);
+        policy = assertPolicy(suiteOrOptions.policy ?? Policy.SOVEREIGN_MAX);
+        minEpoch = assertU32(suiteOrOptions.minEpoch ?? 1, 'minEpoch');
+        senderVk = assertUint8Array(suiteOrOptions.senderVk, 'senderVk');
+        envelope = assertUint8Array(suiteOrOptions.envelope, 'envelope');
+        aadInput = suiteOrOptions.aad;
+        detachedInput = suiteOrOptions.detachedMessage ?? null;
+      }
+      const hasDetached = detachedInput !== undefined && detachedInput !== null;
+      const encodedCtxAad = aadInput instanceof ExpectedContext
+        ? resolveCanonicalContextAad(aadInput)
+        : null;
+
+      return withScope((s) => {
+        const detachedMsg = hasDetached
+          ? s.toByteSlice(detachedInput, 'detachedPayload')
+          : new Uint8Array(0);
+        const aad = encodedCtxAad !== null
+          ? encodedCtxAad
+          : s.toOptionalByteSlice(aadInput, 'aad');
+        const vkMem = s.allocNonNullBytes(senderVk);
+        const envMem = s.allocBytes(envelope);
+        const detMem = hasDetached ? s.allocNonNullBytes(detachedMsg) : { ptr: 0, len: 0 };
+        const aadMem = s.allocBytes(aad);
+        const outPair = s.allocOutPair();
+
+        const rc = exports.ctai_wasm_verify_fault_hardened(
+          suite,
+          policy,
+          minEpoch,
+          vkMem.ptr,
+          vkMem.len,
+          envMem.ptr,
+          envMem.len,
+          detMem.ptr,
+          detMem.len,
+          aadMem.ptr,
+          aadMem.len,
+          outPair.ptrSlot,
+          outPair.lenSlot,
+        );
+        if (rc !== Status.OK) {
+          throw new CtaiError(rc);
+        }
+        return s.takeOutBuffer(outPair);
+      });
+    },
+
+    /**
+     * Opens an atomic complete-stream opener (`AtomicStreamOpener` + `BoundedMemorySink`) backed
+     * by a cached `ExpandedKemKey` and canonical `CTAI-CTX-v1` AAD.
+     * `maxOutputBytes = 0` defaults to `64 MiB` (capped at `256 MiB`).
+     */
+    openAtomicStreamExpanded(
+      suiteOrOptions,
+      recipientExpandedKeyArg,
+      expectedCtxArg,
+      policyArg,
+      maxOutputBytesArg = 0,
+    ) {
+      let suite;
+      let policy;
+      let minEpoch;
+      let recipientKey;
+      let expectedCtx;
+      let maxOutputBytes;
+      if (typeof suiteOrOptions === 'number') {
+        suite = assertSuite(suiteOrOptions);
+        recipientKey = recipientExpandedKeyArg;
+        expectedCtx = expectedCtxArg;
+        ({ policy, minEpoch } = parsePolicyParam(policyArg));
+        maxOutputBytes = assertU32(maxOutputBytesArg ?? 0, 'maxOutputBytes');
+      } else {
+        if (!suiteOrOptions || typeof suiteOrOptions !== 'object') {
+          throw new CtaiError(
+            Status.INVALID_ARGUMENT,
+            'openAtomicStreamExpanded requires (options) or (suiteId, recipientExpandedKey, expectedCtx, policy, maxOutputBytes?)',
+          );
+        }
+        recipientKey = suiteOrOptions.recipientKey;
+        suite = resolveSuiteOption(
+          suiteOrOptions,
+          recipientKey instanceof ExpandedKemKey ? recipientKey.suite : Suite.DEFAULT,
+        );
+        policy = assertPolicy(suiteOrOptions.policy ?? Policy.SOVEREIGN_MAX);
+        minEpoch = assertU32(suiteOrOptions.minEpoch ?? 1, 'minEpoch');
+        expectedCtx = suiteOrOptions.expectedContext;
+        maxOutputBytes = assertU32(suiteOrOptions.maxOutputBytes ?? 0, 'maxOutputBytes');
+      }
+      if (maxOutputBytes > MAX_ATOMIC_STREAM_MAX_BYTES) {
+        throw new CtaiError(
+          Status.INVALID_ARGUMENT,
+          `maxOutputBytes (${maxOutputBytes}) exceeds maximum ${MAX_ATOMIC_STREAM_MAX_BYTES}`,
+        );
+      }
+      const keyHandle = requireKemKeyHandle(recipientKey, 'recipientKey');
+      const ctxAad = resolveCanonicalContextAad(expectedCtx);
+
+      const handle = withScope((s) => {
+        const ctxMem = s.allocNonNullBytes(ctxAad);
+        const handleSlot = s.allocRaw(4);
+        const rc = exports.ctai_wasm_atomic_stream_opener_new_expanded(
+          suite,
+          policy,
+          minEpoch,
+          keyHandle,
+          ctxMem.ptr,
+          ctxMem.len,
+          maxOutputBytes,
+          handleSlot,
+        );
+        if (rc !== Status.OK) {
+          throw new CtaiError(rc);
+        }
+        return s.readU32(handleSlot);
+      });
+      return new AtomicStreamOpener(handle);
     },
   });
 }

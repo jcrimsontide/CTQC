@@ -1,11 +1,14 @@
+import ai.crimsontide.ctai.AtomicStreamOpener;
 import ai.crimsontide.ctai.BatchOpenResult;
 import ai.crimsontide.ctai.CtaiException;
 import ai.crimsontide.ctai.Ctqc;
 import ai.crimsontide.ctai.EnvelopeType;
 import ai.crimsontide.ctai.ExpandedKemKey;
+import ai.crimsontide.ctai.ExpectedContext;
 import ai.crimsontide.ctai.HeaderInfo;
 import ai.crimsontide.ctai.KemKeypair;
 import ai.crimsontide.ctai.MerkleBatch;
+import ai.crimsontide.ctai.OpenedAuthenticatedObject;
 import ai.crimsontide.ctai.Policy;
 import ai.crimsontide.ctai.PreparedSigKey;
 import ai.crimsontide.ctai.RecipientMode;
@@ -35,8 +38,10 @@ import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -91,6 +96,10 @@ public final class CtaiTest {
         run("0x07 MerkleBatchSigned (0x0102 & 0x0201, 32 leaves, proof verify, tamper & range checks)", () -> testMerkleBatchSigned(ctai));
         run("0x07 MerkleBatchSigned defensive List snapshot, concurrent close race & Cleaners", () -> testMerkleDefensiveSnapshotAndLifecycle(ctai));
         run("ctqc.prod.v1 allowlist presets (PRODUCTION_V1_SOVEREIGN/COMPACT/ANY) across 0x01-0x04, 0x05, 0x07", () -> testProductionV1AllowlistPresets(ctai));
+        run("CTAI-CTX-v1 canonical context encoding, schemas, order-independence & validation", () -> testCanonicalContextEncoding(ctai));
+        run("Authenticated Objects & StE non-repudiation receipts across 0x0102/0x0201 prod v1 policies", () -> testAuthenticatedObjectsAndReceipts(ctai));
+        run("AtomicStreamOpener complete-stream staging, truncation, poison, cap, lifecycle & Cleaners", () -> testAtomicStreamOpener(ctai));
+        run("verifySignedFaultHardened attached/detached, tamper & policy checks across 0x0102/0x0201", () -> testVerifySignedFaultHardened(ctai));
 
         System.out.println("ALL " + passed + " TEST SUITES PASSED.");
     }
@@ -2970,6 +2979,610 @@ public final class CtaiTest {
                     CtaiException.ERR_POLICY_VIOLATION,
                     tag + " on 0x04 createStreamOpener",
                     () -> ctai.createStreamOpener(suite, pol, recip, aad));
+        }
+    }
+
+    private static ExpectedContext standardObjectContext(String tenant, String objectId) {
+        Map<String, String> fields = new LinkedHashMap<>();
+        fields.put("tenant", tenant);
+        fields.put("application", "ctqc-vault");
+        fields.put("purpose", "object-at-rest");
+        fields.put("record_type", "ledger-entry");
+        fields.put("object_id", objectId);
+        fields.put("policy_version", "v1");
+        return ExpectedContext.standardObjectV1Strings(fields);
+    }
+
+    private static void testCanonicalContextEncoding(Ctqc ctai) {
+        assertEquals(0, Ctqc.CTX_SCHEMA_CUSTOM, "CTX_SCHEMA_CUSTOM");
+        assertEquals(1, Ctqc.CTX_SCHEMA_STANDARD_OBJECT_V1, "CTX_SCHEMA_STANDARD_OBJECT_V1");
+        assertEquals(2, Ctqc.CTX_SCHEMA_STANDARD_RPC_V1, "CTX_SCHEMA_STANDARD_RPC_V1");
+        assertTrue(Ctqc.DEFAULT_ATOMIC_STREAM_MAX_BYTES == 64L * 1024L * 1024L, "DEFAULT_ATOMIC_STREAM_MAX_BYTES == 64 MiB");
+        assertEquals(Ctqc.CTX_SCHEMA_CUSTOM, ExpectedContext.SCHEMA_CUSTOM, "ExpectedContext.SCHEMA_CUSTOM");
+        assertEquals(Ctqc.CTX_SCHEMA_STANDARD_OBJECT_V1, ExpectedContext.SCHEMA_STANDARD_OBJECT_V1, "ExpectedContext.SCHEMA_STANDARD_OBJECT_V1");
+        assertEquals(Ctqc.CTX_SCHEMA_STANDARD_RPC_V1, ExpectedContext.SCHEMA_STANDARD_RPC_V1, "ExpectedContext.SCHEMA_STANDARD_RPC_V1");
+
+        // 1. Order-independent deterministic canonical encoding for STANDARD_OBJECT_V1
+        Map<String, String> orderA = new LinkedHashMap<>();
+        orderA.put("tenant", "tenant-kingston");
+        orderA.put("application", "payments");
+        orderA.put("purpose", "settlement");
+        orderA.put("record_type", "wire-transfer");
+        orderA.put("object_id", "obj-001");
+        orderA.put("policy_version", "1");
+
+        Map<String, String> orderB = new LinkedHashMap<>();
+        orderB.put("policy_version", "1");
+        orderB.put("object_id", "obj-001");
+        orderB.put("record_type", "wire-transfer");
+        orderB.put("purpose", "settlement");
+        orderB.put("application", "payments");
+        orderB.put("tenant", "tenant-kingston");
+
+        ExpectedContext ctxA = ExpectedContext.standardObjectV1Strings(orderA);
+        ExpectedContext ctxB = ExpectedContext.standardObjectV1Strings(orderB);
+        byte[] aadA = ctxA.toCanonicalAad();
+        byte[] aadB = ctxB.toCanonicalAad(ctai);
+        assertArrayEquals(aadA, aadB, "STANDARD_OBJECT_V1 canonical encoding is order-independent");
+        assertTrue(aadA.length > 16, "canonical AAD contains CTAI-CTX-v1 header and TLVs");
+        byte[] directEncoded = ctai.encodeCanonicalContext(
+                Ctqc.CTX_SCHEMA_STANDARD_OBJECT_V1,
+                1,
+                ctxA.entries());
+        assertArrayEquals(aadA, directEncoded, "encodeCanonicalContext matches ExpectedContext.toCanonicalAad");
+
+        // Deep immutability: mutating caller map/array or returned entries map must not affect ExpectedContext
+        byte[] mutableTenant = "tenant-kingston".getBytes(StandardCharsets.UTF_8);
+        Map<String, byte[]> mutableInput = new LinkedHashMap<>(ctxA.entries());
+        mutableInput.put("tenant", mutableTenant);
+        ExpectedContext immutableCtx = ExpectedContext.standardObjectV1(mutableInput);
+        mutableTenant[0] = 'X';
+        mutableInput.put("extra", "mutated".getBytes(StandardCharsets.UTF_8));
+        assertArrayEquals(aadA, immutableCtx.toCanonicalAad(), "input byte[]/Map mutation must not mutate ExpectedContext");
+        byte[] gotTenant = immutableCtx.get("tenant");
+        assertTrue(gotTenant != null, "get(tenant) present");
+        gotTenant[0] = 'Z';
+        assertArrayEquals(aadA, immutableCtx.toCanonicalAad(), "get() returns defensive copy");
+
+        // 2. STANDARD_RPC_V1 with ASCII decimal & 8-byte big-endian timestamps + expiry validation
+        Map<String, String> rpcFields = new LinkedHashMap<>(orderA);
+        rpcFields.put("message_id", "msg-9981");
+        rpcFields.put("not_before_unix", "1700000000");
+        rpcFields.put("expires_at_unix", "1700003600");
+        ExpectedContext rpcCtx = ExpectedContext.standardRpcV1Strings(rpcFields);
+        byte[] rpcAad = rpcCtx.toCanonicalAad();
+        assertTrue(rpcAad.length > aadA.length, "RPC canonical AAD includes message_id and timestamps");
+
+        ExpectedContext rpcBinaryTs = ExpectedContext.standardRpcV1Strings(Map.of(
+                "tenant", "tenant-kingston",
+                "application", "payments",
+                "purpose", "settlement",
+                "record_type", "wire-transfer",
+                "object_id", "obj-001",
+                "policy_version", "1",
+                "message_id", "msg-9981"))
+                .withNotBeforeUnix(1700000000L)
+                .withExpiresAtUnix(1700003600L);
+        assertTrue(rpcBinaryTs.toCanonicalAad().length > 0, "RPC with 8-byte BE timestamps encodes cleanly");
+
+        // 3. Custom schema (including high uint16 schemaVersion >= 0x8000 for unsigned DarwinPCS ABI check)
+        ExpectedContext customCtx = ExpectedContext.customStrings(0x8001, Map.of("domain", "telemetry", "region", "jm"));
+        byte[] customAad = customCtx.toCanonicalAad();
+        assertTrue(customAad.length > 16, "custom schema with schemaVersion=0x8001 encodes cleanly");
+        // Verify schema_version big-endian bytes right after 12-byte magic "CTAI-CTX-v1\0"
+        assertEquals((byte) 0x80, customAad[12], "high schema_version MSB");
+        assertEquals((byte) 0x01, customAad[13], "high schema_version LSB");
+
+        // 4. Negative validation cases
+        // Missing required key in STANDARD_OBJECT_V1
+        Map<String, String> missingObjId = new LinkedHashMap<>(orderA);
+        missingObjId.remove("object_id");
+        assertCtaiStatus(
+                CtaiException.ERR_POLICY_VIOLATION,
+                "STANDARD_OBJECT_V1 missing required key object_id",
+                () -> ExpectedContext.standardObjectV1Strings(missingObjId).toCanonicalAad());
+
+        // Missing required key in STANDARD_RPC_V1
+        assertCtaiStatus(
+                CtaiException.ERR_POLICY_VIOLATION,
+                "STANDARD_RPC_V1 missing message_id/expires_at_unix",
+                () -> ExpectedContext.standardRpcV1Strings(orderA).toCanonicalAad());
+
+        // Inverted not_before_unix > expires_at_unix
+        ExpectedContext invertedWindow = rpcBinaryTs
+                .withNotBeforeUnix(1700009999L)
+                .withExpiresAtUnix(1700000000L);
+        assertCtaiStatus(
+                CtaiException.ERR_POLICY_VIOLATION,
+                "STANDARD_RPC_V1 rejects not_before_unix > expires_at_unix",
+                invertedWindow::toCanonicalAad);
+
+        // Empty entry map -> ERR_INVALID_ARGUMENT
+        assertCtaiStatus(
+                CtaiException.ERR_INVALID_ARGUMENT,
+                "empty entries rejected",
+                () -> ctai.encodeCanonicalContext(Ctqc.CTX_SCHEMA_CUSTOM, 1, Map.of()));
+
+        // Empty key / empty value -> ERR_POLICY_VIOLATION
+        assertCtaiStatus(
+                CtaiException.ERR_POLICY_VIOLATION,
+                "empty key rejected",
+                () -> ctai.encodeCanonicalContext(
+                        Ctqc.CTX_SCHEMA_CUSTOM, 1, Map.of("", "val".getBytes(StandardCharsets.UTF_8))));
+        assertCtaiStatus(
+                CtaiException.ERR_POLICY_VIOLATION,
+                "empty value rejected",
+                () -> ctai.encodeCanonicalContext(
+                        Ctqc.CTX_SCHEMA_CUSTOM, 1, Map.of("key", new byte[0])));
+
+        // Invalid schema_kind and schema_version
+        assertCtaiStatus(
+                CtaiException.ERR_INVALID_ARGUMENT,
+                "custom schema_version=0 rejected",
+                () -> ExpectedContext.customStrings(0, Map.of("k", "v")).toCanonicalAad());
+        assertCtaiStatus(
+                CtaiException.ERR_INVALID_ARGUMENT,
+                "STANDARD_OBJECT_V1 schema_version=2 rejected",
+                () -> ctai.encodeCanonicalContext(Ctqc.CTX_SCHEMA_STANDARD_OBJECT_V1, 2, ctxA.entries()));
+        assertCtaiStatus(
+                CtaiException.ERR_INVALID_ARGUMENT,
+                "unknown schema_kind=99 rejected",
+                () -> ctai.encodeCanonicalContext(99, 1, ctxA.entries()));
+        assertCtaiStatus(
+                CtaiException.ERR_INVALID_ARGUMENT,
+                "negative schema_version rejected",
+                () -> ctai.encodeCanonicalContext(Ctqc.CTX_SCHEMA_CUSTOM, -1, ctxA.entries()));
+    }
+
+    private static void testAuthenticatedObjectsAndReceipts(Ctqc ctai) {
+        record AuthCase(Suite suite, Policy prodPolicy, Policy disallowedPolicy, Suite otherSuite) {
+        }
+
+        List<AuthCase> cases = List.of(
+                new AuthCase(
+                        Suite.SOVEREIGN_MAX_FRODO,
+                        Policy.PRODUCTION_V1_SOVEREIGN,
+                        Policy.PRODUCTION_V1_COMPACT,
+                        Suite.INTEROP_XWING),
+                new AuthCase(
+                        Suite.INTEROP_XWING,
+                        Policy.PRODUCTION_V1_COMPACT,
+                        Policy.PRODUCTION_V1_SOVEREIGN,
+                        Suite.SOVEREIGN_MAX_FRODO)
+        );
+
+        ExpectedContext tenantACtx = standardObjectContext("tenant-alpha", "doc-4401");
+        ExpectedContext tenantBCtx = standardObjectContext("tenant-beta", "doc-4401");
+        byte[] canonicalAadA = tenantACtx.toCanonicalAad();
+        byte[] rawNonCanonicalAad = "tenant=tenant-alpha|raw-aad".getBytes(StandardCharsets.UTF_8);
+
+        for (AuthCase ac : cases) {
+            Suite suite = ac.suite();
+            // Intentionally pass requireSenderSignature = false in policy to verify
+            // authenticated-object APIs UNCONDITIONALLY enforce sender authentication.
+            Policy prodPol = ac.prodPolicy();
+            Policy prodAnyPol = Policy.PRODUCTION_V1_ANY;
+            byte[] plaintext = ("authenticated-object-" + suite).getBytes(StandardCharsets.UTF_8);
+
+            try (KemKeypair recipient = ctai.kemKeygen(suite, 2);
+                 ExpandedKemKey recipientDk = ctai.expandKemKey(suite, recipient);
+                 SigKeypair sender = ctai.sigKeygen(suite, 2);
+                 PreparedSigKey senderPrep = ctai.prepareSigKey(suite, sender);
+                 SigKeypair impostor = ctai.sigKeygen(suite, 2);
+                 KemKeypair otherRecip = ctai.kemKeygen(ac.otherSuite(), 2);
+                 ExpandedKemKey otherDk = ctai.expandKemKey(ac.otherSuite(), otherRecip);
+                 SigKeypair otherSig = ctai.sigKeygen(ac.otherSuite(), 2);
+                 PreparedSigKey otherPrep = ctai.prepareSigKey(ac.otherSuite(), otherSig)) {
+
+                // 1. Positive roundtrip via ExpectedContext + openAuthenticatedObjectExpanded
+                byte[] envelope = ctai.sealAuthenticatedObjectPrepared(
+                        suite, prodPol, recipient.ek(), senderPrep, plaintext, tenantACtx);
+                HeaderInfo hdr = ctai.inspectHeader(envelope);
+                assertEquals(suite, hdr.suite(), suite + " auth object header suite");
+                assertEquals(EnvelopeType.SINGLE_RECIP, hdr.envelopeType(), suite + " auth object header type");
+                assertTrue(hdr.hasAttachedSignature(), suite + " auth object unconditionally attaches StE signature");
+
+                byte[] opened = ctai.openAuthenticatedObjectExpanded(
+                        suite, prodAnyPol, recipientDk, sender.vk(), envelope, tenantACtx);
+                assertArrayEquals(plaintext, opened, suite + " openAuthenticatedObjectExpanded roundtrip");
+
+                // 2. Positive roundtrip with third-party StE non-repudiation receipt (CTAI-RCPT-v1)
+                OpenedAuthenticatedObject withReceipt = ctai.openAuthenticatedObjectExpandedWithReceipt(
+                        suite, prodPol, recipientDk, sender.vk(), envelope, tenantACtx);
+                assertArrayEquals(plaintext, withReceipt.plaintext(), suite + " withReceipt plaintext");
+                assertTrue(withReceipt.receipt().length > 32, suite + " withReceipt non-empty receipt");
+
+                // Third-party receipt verification requires ONLY senderVk (no recipient private key!)
+                ctai.verifySteReceipt(suite, prodAnyPol, sender.vk(), plaintext, tenantACtx, withReceipt.receipt());
+                // Also verify pre-encoded canonical AAD overload
+                ctai.verifySteReceipt(suite, prodPol, sender.vk(), plaintext, canonicalAadA, withReceipt.receipt());
+
+                // 3. Empty plaintext roundtrip
+                byte[] emptyEnv = ctai.sealAuthenticatedObjectPrepared(
+                        suite, prodPol, recipient.ek(), senderPrep, new byte[0], tenantACtx);
+                OpenedAuthenticatedObject emptyOpened = ctai.openAuthenticatedObjectExpandedWithReceipt(
+                        suite, prodPol, recipientDk, sender.vk(), emptyEnv, tenantACtx);
+                assertEquals(0, emptyOpened.plaintext().length, suite + " empty auth object plaintext");
+                ctai.verifySteReceipt(suite, prodPol, sender.vk(), new byte[0], tenantACtx, emptyOpened.receipt());
+
+                // 4. Negative: non-canonical raw AAD rejected everywhere with ERR_MALFORMED_HEADER
+                assertCtaiStatus(
+                        CtaiException.ERR_MALFORMED_HEADER,
+                        suite + " sealAuthenticatedObjectPrepared rejects raw non-canonical AAD",
+                        () -> ctai.sealAuthenticatedObjectPrepared(
+                                suite, prodPol, recipient.ek(), senderPrep, plaintext, rawNonCanonicalAad));
+                assertCtaiStatus(
+                        CtaiException.ERR_MALFORMED_HEADER,
+                        suite + " sealAuthenticatedObjectPrepared rejects empty AAD",
+                        () -> ctai.sealAuthenticatedObjectPrepared(
+                                suite, prodPol, recipient.ek(), senderPrep, plaintext, new byte[0]));
+                assertCtaiStatus(
+                        CtaiException.ERR_MALFORMED_HEADER,
+                        suite + " openAuthenticatedObjectExpanded rejects raw non-canonical AAD",
+                        () -> ctai.openAuthenticatedObjectExpanded(
+                                suite, prodPol, recipientDk, sender.vk(), envelope, rawNonCanonicalAad));
+                assertCtaiStatus(
+                        CtaiException.ERR_MALFORMED_HEADER,
+                        suite + " openAuthenticatedObjectExpandedWithReceipt rejects raw non-canonical AAD",
+                        () -> ctai.openAuthenticatedObjectExpandedWithReceipt(
+                                suite, prodPol, recipientDk, sender.vk(), envelope, rawNonCanonicalAad));
+                assertCtaiStatus(
+                        CtaiException.ERR_MALFORMED_HEADER,
+                        suite + " verifySteReceipt rejects raw non-canonical AAD",
+                        () -> ctai.verifySteReceipt(
+                                suite, prodPol, sender.vk(), plaintext, rawNonCanonicalAad, withReceipt.receipt()));
+
+                // 5. Negative: unsigned 0x01 envelope downgrade rejected even with requireSenderSignature = false
+                byte[] unsignedEnv = ctai.seal(suite, prodPol, recipient.ek(), plaintext, canonicalAadA);
+                assertCtaiStatus(
+                        CtaiException.ERR_POLICY_VIOLATION,
+                        suite + " openAuthenticatedObjectExpanded rejects unsigned downgrade",
+                        () -> ctai.openAuthenticatedObjectExpanded(
+                                suite, prodPol, recipientDk, sender.vk(), unsignedEnv, tenantACtx));
+                assertCtaiStatus(
+                        CtaiException.ERR_POLICY_VIOLATION,
+                        suite + " openAuthenticatedObjectExpandedWithReceipt rejects unsigned downgrade",
+                        () -> ctai.openAuthenticatedObjectExpandedWithReceipt(
+                                suite, prodPol, recipientDk, sender.vk(), unsignedEnv, tenantACtx));
+
+                // 6. Negative: tenant swap rejected with ERR_AUTHENTICATION_FAILED
+                assertCtaiStatus(
+                        CtaiException.ERR_AUTHENTICATION_FAILED,
+                        suite + " openAuthenticatedObjectExpanded rejects tenant swap",
+                        () -> ctai.openAuthenticatedObjectExpanded(
+                                suite, prodPol, recipientDk, sender.vk(), envelope, tenantBCtx));
+                assertCtaiStatus(
+                        CtaiException.ERR_AUTHENTICATION_FAILED,
+                        suite + " openAuthenticatedObjectExpandedWithReceipt rejects tenant swap",
+                        () -> ctai.openAuthenticatedObjectExpandedWithReceipt(
+                                suite, prodPol, recipientDk, sender.vk(), envelope, tenantBCtx));
+                assertCtaiStatus(
+                        CtaiException.ERR_AUTHENTICATION_FAILED,
+                        suite + " verifySteReceipt rejects tenant swap",
+                        () -> ctai.verifySteReceipt(
+                                suite, prodPol, sender.vk(), plaintext, tenantBCtx, withReceipt.receipt()));
+
+                // 7. Negative: wrong expectedSenderVk rejected
+                assertCtaiStatus(
+                        CtaiException.ERR_AUTHENTICATION_FAILED,
+                        suite + " openAuthenticatedObjectExpanded rejects wrong sender VK",
+                        () -> ctai.openAuthenticatedObjectExpanded(
+                                suite, prodPol, recipientDk, impostor.vk(), envelope, tenantACtx));
+                assertCtaiStatus(
+                        CtaiException.ERR_AUTHENTICATION_FAILED,
+                        suite + " verifySteReceipt rejects wrong sender VK",
+                        () -> ctai.verifySteReceipt(
+                                suite, prodPol, impostor.vk(), plaintext, tenantACtx, withReceipt.receipt()));
+
+                // 8. Negative: tampered receipt & tampered plaintext rejected
+                byte[] tamperedReceipt = withReceipt.receipt().clone();
+                tamperedReceipt[tamperedReceipt.length - 1] ^= 0x01;
+                assertCtaiStatus(
+                        CtaiException.ERR_AUTHENTICATION_FAILED,
+                        suite + " verifySteReceipt rejects tampered receipt signature byte",
+                        () -> ctai.verifySteReceipt(
+                                suite, prodPol, sender.vk(), plaintext, tenantACtx, tamperedReceipt));
+
+                byte[] tamperedMagicReceipt = withReceipt.receipt().clone();
+                tamperedMagicReceipt[0] ^= (byte) 0xFF;
+                assertCtaiStatus(
+                        CtaiException.ERR_MALFORMED_HEADER,
+                        suite + " verifySteReceipt rejects corrupted receipt header magic",
+                        () -> ctai.verifySteReceipt(
+                                suite, prodPol, sender.vk(), plaintext, tenantACtx, tamperedMagicReceipt));
+
+                byte[] tamperedPt = plaintext.clone();
+                tamperedPt[0] ^= 0x01;
+                assertCtaiStatus(
+                        CtaiException.ERR_AUTHENTICATION_FAILED,
+                        suite + " verifySteReceipt rejects tampered plaintext",
+                        () -> ctai.verifySteReceipt(
+                                suite, prodPol, sender.vk(), tamperedPt, tenantACtx, withReceipt.receipt()));
+
+                // 9. Negative: policy disallowing suite & mismatched key suite
+                assertCtaiStatus(
+                        CtaiException.ERR_POLICY_VIOLATION,
+                        suite + " disallowed production policy rejected on seal",
+                        () -> ctai.sealAuthenticatedObjectPrepared(
+                                suite, ac.disallowedPolicy(), recipient.ek(), senderPrep, plaintext, tenantACtx));
+                assertCtaiStatus(
+                        CtaiException.ERR_POLICY_VIOLATION,
+                        suite + " disallowed production policy rejected on verifySteReceipt",
+                        () -> ctai.verifySteReceipt(
+                                suite, ac.disallowedPolicy(), sender.vk(), plaintext, tenantACtx, withReceipt.receipt()));
+                assertCtaiStatus(
+                        CtaiException.ERR_INVALID_ARGUMENT,
+                        suite + " sealAuthenticatedObjectPrepared rejects mismatched PreparedSigKey suite",
+                        () -> ctai.sealAuthenticatedObjectPrepared(
+                                suite, prodPol, recipient.ek(), otherPrep, plaintext, tenantACtx));
+                assertCtaiStatus(
+                        CtaiException.ERR_INVALID_ARGUMENT,
+                        suite + " openAuthenticatedObjectExpanded rejects mismatched ExpandedKemKey suite",
+                        () -> ctai.openAuthenticatedObjectExpanded(
+                                suite, prodPol, otherDk, sender.vk(), envelope, tenantACtx));
+            }
+
+            // 10. Closed key handle guards
+            try (KemKeypair kp = ctai.kemKeygen(suite, 2);
+                 SigKeypair sp = ctai.sigKeygen(suite, 2)) {
+                ExpandedKemKey closedDk = ctai.expandKemKey(suite, kp);
+                PreparedSigKey closedPrep = ctai.prepareSigKey(suite, sp);
+                closedDk.close();
+                closedPrep.close();
+                assertThrows(IllegalStateException.class, suite + " closed PreparedSigKey",
+                        () -> ctai.sealAuthenticatedObjectPrepared(suite, prodPol, kp.ek(), closedPrep, plaintext, tenantACtx));
+                assertThrows(IllegalStateException.class, suite + " closed ExpandedKemKey",
+                        () -> ctai.openAuthenticatedObjectExpanded(suite, prodPol, closedDk, sp.vk(), new byte[16], tenantACtx));
+            }
+        }
+    }
+
+    private static void testAtomicStreamOpener(Ctqc ctai) {
+        record StreamCase(Suite suite, Policy prodPolicy) {
+        }
+
+        ExpectedContext ctx = standardObjectContext("tenant-stream", "blob-7721");
+        ExpectedContext wrongTenantCtx = standardObjectContext("tenant-other", "blob-7721");
+        byte[] canonicalAad = ctx.toCanonicalAad();
+        byte[] rawAad = "non-canonical-stream-aad".getBytes(StandardCharsets.UTF_8);
+
+        for (StreamCase sc : List.of(
+                new StreamCase(Suite.SOVEREIGN_MAX_FRODO, Policy.PRODUCTION_V1_SOVEREIGN),
+                new StreamCase(Suite.INTEROP_XWING, Policy.PRODUCTION_V1_COMPACT))) {
+
+            Suite suite = sc.suite();
+            Policy prodPol = sc.prodPolicy();
+
+            try (KemKeypair recipient = ctai.kemKeygen(suite, 2)) {
+                byte[] part0 = ("[" + suite + "]chunk-0|").getBytes(StandardCharsets.UTF_8);
+                byte[] part1 = "chunk-1-middle|".getBytes(StandardCharsets.UTF_8);
+                byte[] part2 = "chunk-2-final".getBytes(StandardCharsets.UTF_8);
+                byte[] expectedFull = new byte[part0.length + part1.length + part2.length];
+                System.arraycopy(part0, 0, expectedFull, 0, part0.length);
+                System.arraycopy(part1, 0, expectedFull, part0.length, part1.length);
+                System.arraycopy(part2, 0, expectedFull, part0.length + part1.length, part2.length);
+
+                byte[] c0;
+                byte[] c1;
+                byte[] c2;
+                try (StreamSealer sealer = ctai.createStreamSealer(suite, prodPol, recipient.ek(), canonicalAad)) {
+                    c0 = sealer.sealChunk(part0, false);
+                    c1 = sealer.sealChunk(part1, false);
+                    c2 = sealer.sealChunk(part2, true);
+                }
+
+                // 1. Positive roundtrip via Ctqc.atomicStreamOpenerNewExpanded & AtomicStreamOpener.openExpanded
+                //    Also verify closing ExpandedKemKey before chunk 0 is safe (internal Arc retention).
+                AtomicStreamOpener openerViaCtqc;
+                try (ExpandedKemKey dk = ctai.expandKemKey(suite, recipient)) {
+                    openerViaCtqc = ctai.atomicStreamOpenerNewExpanded(suite, prodPol, dk, ctx);
+                }
+                try (AtomicStreamOpener opener = openerViaCtqc) {
+                    assertTrue(!opener.isClosed(), suite + " AtomicStreamOpener open initially");
+                    assertTrue(!opener.pushChunk(c0), suite + " chunk 0 isFinal == false");
+                    assertTrue(!opener.pushChunk(c1), suite + " chunk 1 isFinal == false");
+                    assertTrue(opener.pushChunk(c2), suite + " chunk 2 isFinal == true");
+                    byte[] committed = opener.finishAndCommit();
+                    assertArrayEquals(expectedFull, committed, suite + " atomic stream reassembled plaintext");
+
+                    // Double commit MUST fail with ERR_STREAM_STATE_VIOLATION
+                    assertCtaiStatus(
+                            CtaiException.ERR_STREAM_STATE_VIOLATION,
+                            suite + " double finishAndCommit rejected",
+                            opener::finishAndCommit);
+                }
+                assertTrue(openerViaCtqc.isClosed(), suite + " AtomicStreamOpener closed after try-with-resources");
+                openerViaCtqc.close(); // idempotent
+                assertCtaiStatus(
+                        CtaiException.ERR_STREAM_STATE_VIOLATION,
+                        suite + " pushChunk after close rejected",
+                        () -> openerViaCtqc.pushChunk(c0));
+                assertCtaiStatus(
+                        CtaiException.ERR_STREAM_STATE_VIOLATION,
+                        suite + " finishAndCommit after close rejected",
+                        openerViaCtqc::finishAndCommit);
+
+                try (ExpandedKemKey dk = ctai.expandKemKey(suite, recipient)) {
+                    // 2. Static AtomicStreamOpener.openExpanded factory with explicit maxOutputBytes
+                    try (AtomicStreamOpener opener = AtomicStreamOpener.openExpanded(
+                            suite, Policy.PRODUCTION_V1_ANY, dk, ctx, expectedFull.length)) {
+                        assertTrue(!opener.pushChunk(c0), suite + " static openExpanded c0");
+                        assertTrue(!opener.pushChunk(c1), suite + " static openExpanded c1");
+                        assertTrue(opener.pushChunk(c2), suite + " static openExpanded c2");
+                        assertArrayEquals(expectedFull, opener.finishAndCommit(), suite + " static openExpanded commit");
+                    }
+
+                    // 3. Truncated stream (finishAndCommit before isFinal == true) rejected
+                    try (AtomicStreamOpener trunc = AtomicStreamOpener.openExpanded(suite, prodPol, dk, ctx)) {
+                        assertTrue(!trunc.pushChunk(c0), suite + " truncated stream c0");
+                        assertCtaiStatus(
+                                CtaiException.ERR_STREAM_STATE_VIOLATION,
+                                suite + " truncated atomic stream rejected on finishAndCommit",
+                                trunc::finishAndCommit);
+                        // Poisoned after premature commit
+                        assertCtaiStatus(
+                                CtaiException.ERR_STREAM_STATE_VIOLATION,
+                                suite + " pushChunk rejected after failed commit",
+                                () -> trunc.pushChunk(c1));
+                    }
+
+                    // 4. Mid-stream tamper poisons opener and rejects finishAndCommit
+                    try (AtomicStreamOpener poisoned = ctai.atomicStreamOpenerNewExpanded(suite, prodPol, dk, ctx)) {
+                        assertTrue(!poisoned.pushChunk(c0), suite + " poison test c0");
+                        byte[] badC1 = c1.clone();
+                        badC1[badC1.length - 1] ^= 0x01;
+                        assertCtaiStatus(
+                                CtaiException.ERR_AUTHENTICATION_FAILED,
+                                suite + " tampered chunk fails auth and poisons opener",
+                                () -> poisoned.pushChunk(badC1));
+                        assertCtaiStatus(
+                                CtaiException.ERR_STREAM_STATE_VIOLATION,
+                                suite + " finishAndCommit fails on poisoned opener",
+                                poisoned::finishAndCommit);
+                    }
+
+                    // 5. maxOutputBytes cap violation poisons opener with ERR_STREAM_STATE_VIOLATION
+                    try (AtomicStreamOpener capped = AtomicStreamOpener.openExpanded(
+                            suite, prodPol, dk, ctx, part0.length + 1L)) {
+                        assertTrue(!capped.pushChunk(c0), suite + " capped stream fits c0");
+                        assertCtaiStatus(
+                                CtaiException.ERR_STREAM_STATE_VIOLATION,
+                                suite + " exceeding maxOutputBytes rejected",
+                                () -> capped.pushChunk(c1));
+                        assertCtaiStatus(
+                                CtaiException.ERR_STREAM_STATE_VIOLATION,
+                                suite + " finishAndCommit fails after cap violation",
+                                capped::finishAndCommit);
+                    }
+
+                    // 6. Tenant swap rejected on chunk 0
+                    try (AtomicStreamOpener wrongCtx = AtomicStreamOpener.openExpanded(suite, prodPol, dk, wrongTenantCtx)) {
+                        assertCtaiStatus(
+                                CtaiException.ERR_AUTHENTICATION_FAILED,
+                                suite + " atomic stream rejects tenant-swapped context",
+                                () -> wrongCtx.pushChunk(c0));
+                    }
+
+                    // 7. Non-canonical raw AAD, requireSenderSignature=true, and negative maxOutputBytes rejected
+                    assertCtaiStatus(
+                            CtaiException.ERR_MALFORMED_HEADER,
+                            suite + " atomicStreamOpenerNewExpanded rejects raw non-canonical AAD",
+                            () -> ctai.atomicStreamOpenerNewExpanded(suite, prodPol, dk, rawAad, 0L));
+                    assertCtaiStatus(
+                            CtaiException.ERR_POLICY_VIOLATION,
+                            suite + " atomicStreamOpenerNewExpanded rejects requireSenderSignature=true",
+                            () -> AtomicStreamOpener.openExpanded(suite, prodPol.withRequireSenderSignature(true), dk, ctx));
+                    assertThrows(IllegalArgumentException.class, suite + " negative maxOutputBytes rejected",
+                            () -> AtomicStreamOpener.openExpanded(suite, prodPol, dk, ctx, -1L));
+                }
+            }
+        }
+
+        // 8. Cleaner GC-collectibility for unclosed AtomicStreamOpener
+        try (KemKeypair recipient = ctai.kemKeygen(Suite.INTEROP_XWING, 2);
+             ExpandedKemKey dk = ctai.expandKemKey(Suite.INTEROP_XWING, recipient)) {
+            WeakReference<AtomicStreamOpener> ref = createUnclosedAtomicOpenerRef(
+                    Suite.INTEROP_XWING, Policy.PRODUCTION_V1_COMPACT, dk, ctx);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (System.nanoTime() < deadline) {
+                System.gc();
+                if (ref.get() == null) {
+                    break;
+                }
+                try {
+                    Thread.sleep(20);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            assertTrue(ref.get() == null, "Unclosed AtomicStreamOpener must be GC-collectible");
+        }
+    }
+
+    private static WeakReference<AtomicStreamOpener> createUnclosedAtomicOpenerRef(
+            Suite suite,
+            Policy pol,
+            ExpandedKemKey dk,
+            ExpectedContext ctx) {
+        AtomicStreamOpener opener = AtomicStreamOpener.openExpanded(suite, pol, dk, ctx);
+        return new WeakReference<>(opener);
+    }
+
+    private static void testVerifySignedFaultHardened(Ctqc ctai) {
+        record FaultCase(Suite suite, Policy prodPolicy, Policy disallowedPolicy) {
+        }
+
+        byte[] message = "fault-hardened-dual-pqc-manifest".getBytes(StandardCharsets.UTF_8);
+        byte[] aad = standardObjectContext("tenant-release", "manifest-2026").toCanonicalAad();
+        byte[] badAad = "tampered-aad".getBytes(StandardCharsets.UTF_8);
+
+        for (FaultCase fc : List.of(
+                new FaultCase(Suite.SOVEREIGN_MAX_FRODO, Policy.PRODUCTION_V1_SOVEREIGN, Policy.PRODUCTION_V1_COMPACT),
+                new FaultCase(Suite.INTEROP_XWING, Policy.PRODUCTION_V1_COMPACT, Policy.PRODUCTION_V1_SOVEREIGN))) {
+
+            Suite suite = fc.suite();
+            Policy prodPol = fc.prodPolicy();
+
+            try (SigKeypair signer = ctai.sigKeygen(suite, 2);
+                 SigKeypair impostor = ctai.sigKeygen(suite, 2)) {
+
+                // 1. Attached 0x03 Signed
+                byte[] attached = ctai.sign(suite, prodPol, signer, message, aad, false);
+                byte[] recovered = ctai.verifySignedFaultHardened(suite, prodPol, signer.vk(), attached, aad);
+                assertArrayEquals(message, recovered, suite + " fault-hardened attached verify");
+                byte[] recoveredAny = ctai.verifySignedFaultHardened(
+                        suite, Policy.PRODUCTION_V1_ANY, signer.vk(), attached, null, aad);
+                assertArrayEquals(message, recoveredAny, suite + " fault-hardened attached verify (explicit null detached)");
+
+                // Tampered attached envelope rejected
+                byte[] tamperedAttached = attached.clone();
+                tamperedAttached[tamperedAttached.length - 1] ^= 0x01;
+                assertCtaiStatus(
+                        CtaiException.ERR_AUTHENTICATION_FAILED,
+                        suite + " fault-hardened rejects tampered attached signature",
+                        () -> ctai.verifySignedFaultHardened(suite, prodPol, signer.vk(), tamperedAttached, aad));
+
+                // Tampered AAD rejected
+                assertCtaiStatus(
+                        CtaiException.ERR_AUTHENTICATION_FAILED,
+                        suite + " fault-hardened rejects tampered AAD",
+                        () -> ctai.verifySignedFaultHardened(suite, prodPol, signer.vk(), attached, badAad));
+
+                // Wrong sender VK rejected
+                assertCtaiStatus(
+                        CtaiException.ERR_AUTHENTICATION_FAILED,
+                        suite + " fault-hardened rejects wrong sender VK",
+                        () -> ctai.verifySignedFaultHardened(suite, prodPol, impostor.vk(), attached, aad));
+
+                // Disallowed suite policy rejected
+                assertCtaiStatus(
+                        CtaiException.ERR_POLICY_VIOLATION,
+                        suite + " fault-hardened rejects disallowed policy",
+                        () -> ctai.verifySignedFaultHardened(suite, fc.disallowedPolicy(), signer.vk(), attached, aad));
+
+                // 2. Detached 0x03 Signed (including 0-byte detached payload)
+                byte[] detached = ctai.sign(suite, prodPol, signer, message, aad, true);
+                byte[] detOut = ctai.verifySignedFaultHardened(suite, prodPol, signer.vk(), detached, message, aad);
+                assertEquals(0, detOut.length, suite + " fault-hardened detached verify returns empty byte[]");
+
+                byte[] tamperedMsg = message.clone();
+                tamperedMsg[0] ^= 0x01;
+                assertCtaiStatus(
+                        CtaiException.ERR_AUTHENTICATION_FAILED,
+                        suite + " fault-hardened rejects tampered detached payload",
+                        () -> ctai.verifySignedFaultHardened(suite, prodPol, signer.vk(), detached, tamperedMsg, aad));
+
+                assertCtaiStatus(
+                        CtaiException.ERR_MALFORMED_HEADER,
+                        suite + " fault-hardened rejects detached envelope with null payload",
+                        () -> ctai.verifySignedFaultHardened(suite, prodPol, signer.vk(), detached, null, aad));
+
+                byte[] emptyDetached = ctai.sign(suite, prodPol, signer, new byte[0], null, true);
+                byte[] emptyDetOut = ctai.verifySignedFaultHardened(
+                        suite, prodPol, signer.vk(), emptyDetached, new byte[0], null);
+                assertEquals(0, emptyDetOut.length, suite + " fault-hardened 0-byte detached payload verifies");
+            }
         }
     }
 

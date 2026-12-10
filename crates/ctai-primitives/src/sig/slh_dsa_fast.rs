@@ -1328,6 +1328,46 @@ impl FastSlhSigningKey {
         &self.vk_bytes
     }
 
+    /// Recomputes a fresh `SHA3-256` integrity digest over all live DRAM signing key state
+    /// (`SK.seed || SK.prf || PK.seed || PK.root || vk_bytes || cached top XMSS trees`) to
+    /// detect Rowhammer / DRAM bit-flips (`SLasH-DSA arXiv:2509.13048`).
+    pub(crate) fn compute_integrity_digest(&self) -> [u8; 32] {
+        let mut total = 24 + 32 * 4 + 64 + self.cache.top_tree.len() * N;
+        for tr in &self.cache.second_layer_trees {
+            total = total.saturating_add(tr.len() * N);
+        }
+        let mut buf = Zeroizing::new(Vec::with_capacity(total));
+        buf.extend_from_slice(b"CTAI-SLH-FAST-KEY-v1");
+        buf.push(self.params.d as u8);
+        buf.push(self.params.h_prime as u8);
+        buf.push(self.params.k as u8);
+        buf.push(self.params.a as u8);
+        buf.extend_from_slice(&self.sk_seed);
+        buf.extend_from_slice(&self.sk_prf);
+        buf.extend_from_slice(&self.pk_seed);
+        buf.extend_from_slice(&self.pk_root);
+        buf.extend_from_slice(&self.vk_bytes);
+        for node in &self.cache.top_tree {
+            buf.extend_from_slice(node);
+        }
+        for tr in &self.cache.second_layer_trees {
+            for node in tr {
+                buf.extend_from_slice(node);
+            }
+        }
+        crate::hash::sha3_256(&buf)
+    }
+
+    /// Test-only helper simulating a single-bit DRAM / Rowhammer flip inside the cached top XMSS tree.
+    #[cfg(any(test, feature = "deterministic-testing"))]
+    pub(crate) fn flip_cache_bit_for_test(&mut self, node_idx: usize, bit_mask: u8) {
+        if let Some(node) = self.cache.top_tree.get_mut(node_idx)
+            && let Some(first) = node.first_mut()
+        {
+            *first ^= bit_mask;
+        }
+    }
+
     /// Computes a FIPS 205 pure `SLH-DSA-SHAKE-256{s,f}` signature with native `ctx` (`<= 255 B`).
     pub(crate) fn sign_with_context_unverified(
         &self,

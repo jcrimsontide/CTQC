@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ctai_combiners::{
@@ -10,14 +11,17 @@ use ctai_combiners::{
     parse_verifying_key, sig_keygen_from_seed,
 };
 use ctai_envelope::{
-    EnvelopeSuite, MAX_MERKLE_BATCH_ITEMS, MAX_SESSION_KEY_PHASE_FRAMES, MAX_STREAM_CHUNK_BYTES,
-    MIN_SESSION_KEY_PHASE_FRAMES, MerkleBatchResult, MerkleInclusionProof, PendingPqRekey,
-    PendingSessionInitiator, RecipientMode, SESSION_DATA_HEADER_BYTES, SESSION_ID_BYTES,
-    SessionChannel, VerifiedMerkleRoot, open_envelope, open_envelope_expanded,
+    EnvelopeSuite, ExpectedContext, MAX_MERKLE_BATCH_ITEMS, MAX_SESSION_KEY_PHASE_FRAMES,
+    MAX_STREAM_CHUNK_BYTES, MIN_SESSION_KEY_PHASE_FRAMES, MerkleBatchResult, MerkleInclusionProof,
+    PendingPqRekey, PendingSessionInitiator, RecipientMode, RequiredContextSchema,
+    SESSION_DATA_HEADER_BYTES, SESSION_ID_BYTES, SessionChannel, SteNonRepudiationReceipt,
+    VerifiedMerkleRoot, open_authenticated_object_expanded,
+    open_authenticated_object_expanded_with_receipt, open_envelope, open_envelope_expanded,
     open_envelope_expanded_serial, open_multi_recipient, open_multi_recipient_expanded,
-    seal_envelope, seal_envelope_prepared, seal_multi_recipient, seal_multi_recipient_prepared,
-    sign_envelope, sign_envelope_prepared, sign_merkle_batch_prepared, verify_merkle_batch_header,
-    verify_merkle_item_proof, verify_signed_envelope, wire,
+    seal_authenticated_object_prepared, seal_envelope, seal_envelope_prepared,
+    seal_multi_recipient, seal_multi_recipient_prepared, sign_envelope, sign_envelope_prepared,
+    sign_merkle_batch_prepared, verify_merkle_batch_header, verify_merkle_item_proof,
+    verify_signed_envelope, verify_signed_envelope_fault_hardened, verify_ste_receipt, wire,
 };
 use ctai_primitives::drbg::{CtaiDrbg, CtaiFastDrbg, CtaiRng, OsEntropy};
 use ctai_primitives::{
@@ -31,6 +35,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::keys::{ExpandedKemState, ExpandedKemVariant, PreparedSigState, PreparedSigVariant};
 use crate::stream::{OpenerState, SealerState, StreamSuiteExt};
 use crate::types::{
+    CTAI_CTX_SCHEMA_CUSTOM, CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1, CTAI_CTX_SCHEMA_STANDARD_RPC_V1,
     CTAI_ERR_BUFFER_TOO_SMALL, CTAI_ERR_INVALID_ARGUMENT, CTAI_ERR_KEY_EPOCH_EXPIRED,
     CTAI_ERR_MALFORMED_HEADER, CTAI_ERR_POLICY_VIOLATION, CTAI_ERR_STREAM_STATE_VIOLATION,
     CTAI_MAX_MERKLE_BATCH_LEAVES, CTAI_OK, CTAI_SESSION_KEY_PHASE_MAX, CTAI_SESSION_KEY_PHASE_MIN,
@@ -1014,7 +1019,7 @@ impl_session_merkle_suite_ext!(CtaiSovereignTurboMrae, TurboMrae);
 impl_session_merkle_suite_ext!(CtaiSovereignTurboSwMrae, TurboSwMrae);
 impl_session_merkle_suite_ext!(CtaiSovereignStreamAegis, StreamAegis);
 
-fn expanded_kem_suite_id(key: &ExpandedKemState) -> u16 {
+pub(crate) fn expanded_kem_suite_id(key: &ExpandedKemState) -> u16 {
     match &key.variant {
         ExpandedKemVariant::Hqc(_) => CTAI_SUITE_SOVEREIGN_MAX_HQC,
         ExpandedKemVariant::Frodo(_) => CTAI_SUITE_SOVEREIGN_MAX_FRODO,
@@ -1777,6 +1782,433 @@ impl MerkleVerifiedRootState {
     }
 }
 
+/* --------------------------------------------------------------------------
+ * M2 Misuse-Resistant Application Layer Dispatch
+ * -------------------------------------------------------------------------- */
+
+/// Division-free base-10 ASCII `i64` parser (preserves Gate 3 zero-division invariant).
+fn parse_ascii_decimal_i64(bytes: &[u8]) -> Option<i64> {
+    let (neg, digits) = match bytes.first() {
+        Some(b'-') => (true, bytes.get(1..)?),
+        Some(b'+') => (false, bytes.get(1..)?),
+        Some(_) => (false, bytes),
+        None => return None,
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut acc: i64 = 0;
+    for &b in digits {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        let digit = i64::from(b - b'0');
+        acc = acc.checked_mul(10)?;
+        acc = if neg {
+            acc.checked_sub(digit)?
+        } else {
+            acc.checked_add(digit)?
+        };
+    }
+    Some(acc)
+}
+
+fn parse_unix_timestamp_entry(val: &[u8]) -> Option<i64> {
+    if let Some(ts) = parse_ascii_decimal_i64(val) {
+        return Some(ts);
+    }
+    if let Ok(arr) = <[u8; 8]>::try_from(val) {
+        return Some(i64::from_be_bytes(arr));
+    }
+    None
+}
+
+pub(crate) fn encode_canonical_context_impl(
+    schema_kind: u16,
+    schema_version: u16,
+    entries: &[(&[u8], &[u8])],
+) -> Result<Vec<u8>, i32> {
+    if entries.is_empty() || entries.len() > usize::from(u16::MAX) {
+        return Err(CTAI_ERR_INVALID_ARGUMENT);
+    }
+    let schema = match schema_kind {
+        CTAI_CTX_SCHEMA_CUSTOM => {
+            if schema_version == 0 {
+                return Err(CTAI_ERR_INVALID_ARGUMENT);
+            }
+            RequiredContextSchema::new(schema_version, &[], false)
+        }
+        CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1 => {
+            if schema_version != 1 {
+                return Err(CTAI_ERR_INVALID_ARGUMENT);
+            }
+            RequiredContextSchema::standard_object_v1()
+        }
+        CTAI_CTX_SCHEMA_STANDARD_RPC_V1 => {
+            if schema_version != 1 {
+                return Err(CTAI_ERR_INVALID_ARGUMENT);
+            }
+            RequiredContextSchema::standard_rpc_v1()
+        }
+        _ => return Err(CTAI_ERR_INVALID_ARGUMENT),
+    };
+
+    let mut builder = ExpectedContext::builder(&schema);
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for &(key_bytes, val_bytes) in entries {
+        if key_bytes.is_empty() || val_bytes.is_empty() {
+            return Err(CTAI_ERR_POLICY_VIOLATION);
+        }
+        let key_str = core::str::from_utf8(key_bytes).map_err(|_| CTAI_ERR_INVALID_ARGUMENT)?;
+        if !seen.insert(key_str) {
+            return Err(CTAI_ERR_INVALID_ARGUMENT);
+        }
+        builder = builder.set(key_str, val_bytes);
+        if key_str == "expires_at_unix"
+            && let Some(ts) = parse_unix_timestamp_entry(val_bytes)
+        {
+            builder = builder.expires_at_unix_s(ts);
+        }
+        if key_str == "not_before_unix"
+            && let Some(ts) = parse_unix_timestamp_entry(val_bytes)
+        {
+            builder = builder.not_before_unix_s(ts);
+        }
+    }
+
+    let ctx = builder.build().map_err(status_from_error)?;
+    ctx.to_canonical_aad().map_err(status_from_error)
+}
+
+fn seal_authenticated_object_prepared_typed<S: EnvelopeSuite>(
+    sk: &PreparedSigningKey<S>,
+    policy: &MinimumPolicy,
+    recipient_ek: &[u8],
+    plaintext: &[u8],
+    expected_ctx: &ExpectedContext,
+) -> Result<Vec<u8>, i32> {
+    let ek = parse_encapsulation_key::<S>(recipient_ek).map_err(status_from_error)?;
+    with_v1_drbg(|rng| {
+        seal_authenticated_object_prepared(rng, &ek, sk, plaintext, expected_ctx, policy)
+            .map_err(status_from_error)
+    })
+}
+
+pub(crate) fn dispatch_seal_authenticated_object_prepared(
+    suite_id: u16,
+    policy: &MinimumPolicy,
+    recipient_ek: &[u8],
+    sender_key: &PreparedSigState,
+    plaintext: &[u8],
+    canonical_ctx_aad: &[u8],
+) -> Result<Vec<u8>, i32> {
+    if prepared_sig_suite_id(sender_key) != suite_id {
+        return Err(CTAI_ERR_INVALID_ARGUMENT);
+    }
+    let expected_ctx =
+        ExpectedContext::from_canonical_aad(canonical_ctx_aad).map_err(status_from_error)?;
+    match &sender_key.variant {
+        PreparedSigVariant::Hqc(sk) => seal_authenticated_object_prepared_typed(
+            sk,
+            policy,
+            recipient_ek,
+            plaintext,
+            &expected_ctx,
+        ),
+        PreparedSigVariant::Frodo(sk) => seal_authenticated_object_prepared_typed(
+            sk,
+            policy,
+            recipient_ek,
+            plaintext,
+            &expected_ctx,
+        ),
+        PreparedSigVariant::Balanced(sk) => seal_authenticated_object_prepared_typed(
+            sk,
+            policy,
+            recipient_ek,
+            plaintext,
+            &expected_ctx,
+        ),
+        PreparedSigVariant::XWing(sk) => seal_authenticated_object_prepared_typed(
+            sk,
+            policy,
+            recipient_ek,
+            plaintext,
+            &expected_ctx,
+        ),
+        PreparedSigVariant::Cnsa2(sk) => seal_authenticated_object_prepared_typed(
+            sk,
+            policy,
+            recipient_ek,
+            plaintext,
+            &expected_ctx,
+        ),
+        PreparedSigVariant::TurboMrae(sk) => seal_authenticated_object_prepared_typed(
+            sk,
+            policy,
+            recipient_ek,
+            plaintext,
+            &expected_ctx,
+        ),
+        PreparedSigVariant::TurboSwMrae(sk) => seal_authenticated_object_prepared_typed(
+            sk,
+            policy,
+            recipient_ek,
+            plaintext,
+            &expected_ctx,
+        ),
+        PreparedSigVariant::StreamAegis(sk) => seal_authenticated_object_prepared_typed(
+            sk,
+            policy,
+            recipient_ek,
+            plaintext,
+            &expected_ctx,
+        ),
+    }
+}
+
+fn open_authenticated_object_expanded_typed<S: EnvelopeSuite>(
+    dk: &ExpandedDecapsulationKey<S>,
+    policy: &MinimumPolicy,
+    expected_sender_vk: &[u8],
+    envelope: &[u8],
+    expected_ctx: &ExpectedContext,
+) -> Result<Zeroizing<Vec<u8>>, i32> {
+    let vk = parse_verifying_key::<S>(expected_sender_vk).map_err(status_from_error)?;
+    open_authenticated_object_expanded(dk, &vk, envelope, expected_ctx, policy)
+        .map_err(status_from_error)
+}
+
+pub(crate) fn dispatch_open_authenticated_object_expanded(
+    suite_id: u16,
+    policy: &MinimumPolicy,
+    recipient_dk: &ExpandedKemState,
+    expected_sender_vk: &[u8],
+    envelope: &[u8],
+    canonical_ctx_aad: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, i32> {
+    if expanded_kem_suite_id(recipient_dk) != suite_id {
+        return Err(CTAI_ERR_INVALID_ARGUMENT);
+    }
+    let expected_ctx =
+        ExpectedContext::from_canonical_aad(canonical_ctx_aad).map_err(status_from_error)?;
+    match &recipient_dk.variant {
+        ExpandedKemVariant::Hqc(dk) => open_authenticated_object_expanded_typed(
+            dk,
+            policy,
+            expected_sender_vk,
+            envelope,
+            &expected_ctx,
+        ),
+        ExpandedKemVariant::Frodo(dk) => open_authenticated_object_expanded_typed(
+            dk,
+            policy,
+            expected_sender_vk,
+            envelope,
+            &expected_ctx,
+        ),
+        ExpandedKemVariant::Balanced(dk) => open_authenticated_object_expanded_typed(
+            dk,
+            policy,
+            expected_sender_vk,
+            envelope,
+            &expected_ctx,
+        ),
+        ExpandedKemVariant::XWing(dk) => open_authenticated_object_expanded_typed(
+            dk,
+            policy,
+            expected_sender_vk,
+            envelope,
+            &expected_ctx,
+        ),
+        ExpandedKemVariant::Cnsa2(dk) => open_authenticated_object_expanded_typed(
+            dk,
+            policy,
+            expected_sender_vk,
+            envelope,
+            &expected_ctx,
+        ),
+        ExpandedKemVariant::TurboMrae(dk) => open_authenticated_object_expanded_typed(
+            dk,
+            policy,
+            expected_sender_vk,
+            envelope,
+            &expected_ctx,
+        ),
+        ExpandedKemVariant::TurboSwMrae(dk) => open_authenticated_object_expanded_typed(
+            dk,
+            policy,
+            expected_sender_vk,
+            envelope,
+            &expected_ctx,
+        ),
+        ExpandedKemVariant::StreamAegis(dk) => open_authenticated_object_expanded_typed(
+            dk,
+            policy,
+            expected_sender_vk,
+            envelope,
+            &expected_ctx,
+        ),
+    }
+}
+
+fn open_authenticated_object_expanded_with_receipt_typed<S: EnvelopeSuite>(
+    dk: &ExpandedDecapsulationKey<S>,
+    policy: &MinimumPolicy,
+    expected_sender_vk: &[u8],
+    envelope: &[u8],
+    expected_ctx: &ExpectedContext,
+) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>), i32> {
+    let vk = parse_verifying_key::<S>(expected_sender_vk).map_err(status_from_error)?;
+    let (pt, receipt) =
+        open_authenticated_object_expanded_with_receipt(dk, &vk, envelope, expected_ctx, policy)
+            .map_err(status_from_error)?;
+    let receipt_bytes = receipt.to_bytes().map_err(status_from_error)?;
+    Ok((pt, receipt_bytes))
+}
+
+pub(crate) fn dispatch_open_authenticated_object_expanded_with_receipt(
+    suite_id: u16,
+    policy: &MinimumPolicy,
+    recipient_dk: &ExpandedKemState,
+    expected_sender_vk: &[u8],
+    envelope: &[u8],
+    canonical_ctx_aad: &[u8],
+) -> Result<(Zeroizing<Vec<u8>>, Vec<u8>), i32> {
+    if expanded_kem_suite_id(recipient_dk) != suite_id {
+        return Err(CTAI_ERR_INVALID_ARGUMENT);
+    }
+    let expected_ctx =
+        ExpectedContext::from_canonical_aad(canonical_ctx_aad).map_err(status_from_error)?;
+    match &recipient_dk.variant {
+        ExpandedKemVariant::Hqc(dk) => open_authenticated_object_expanded_with_receipt_typed(
+            dk,
+            policy,
+            expected_sender_vk,
+            envelope,
+            &expected_ctx,
+        ),
+        ExpandedKemVariant::Frodo(dk) => open_authenticated_object_expanded_with_receipt_typed(
+            dk,
+            policy,
+            expected_sender_vk,
+            envelope,
+            &expected_ctx,
+        ),
+        ExpandedKemVariant::Balanced(dk) => open_authenticated_object_expanded_with_receipt_typed(
+            dk,
+            policy,
+            expected_sender_vk,
+            envelope,
+            &expected_ctx,
+        ),
+        ExpandedKemVariant::XWing(dk) => open_authenticated_object_expanded_with_receipt_typed(
+            dk,
+            policy,
+            expected_sender_vk,
+            envelope,
+            &expected_ctx,
+        ),
+        ExpandedKemVariant::Cnsa2(dk) => open_authenticated_object_expanded_with_receipt_typed(
+            dk,
+            policy,
+            expected_sender_vk,
+            envelope,
+            &expected_ctx,
+        ),
+        ExpandedKemVariant::TurboMrae(dk) => open_authenticated_object_expanded_with_receipt_typed(
+            dk,
+            policy,
+            expected_sender_vk,
+            envelope,
+            &expected_ctx,
+        ),
+        ExpandedKemVariant::TurboSwMrae(dk) => {
+            open_authenticated_object_expanded_with_receipt_typed(
+                dk,
+                policy,
+                expected_sender_vk,
+                envelope,
+                &expected_ctx,
+            )
+        }
+        ExpandedKemVariant::StreamAegis(dk) => {
+            open_authenticated_object_expanded_with_receipt_typed(
+                dk,
+                policy,
+                expected_sender_vk,
+                envelope,
+                &expected_ctx,
+            )
+        }
+    }
+}
+
+fn verify_ste_receipt_typed<S: EnvelopeSuite>(
+    policy: &MinimumPolicy,
+    sender_vk: &[u8],
+    plaintext: &[u8],
+    expected_ctx: &ExpectedContext,
+    receipt_wire: &[u8],
+) -> Result<(), i32> {
+    let vk = parse_verifying_key::<S>(sender_vk).map_err(status_from_error)?;
+    let receipt =
+        SteNonRepudiationReceipt::<S>::from_bytes(receipt_wire).map_err(status_from_error)?;
+    verify_ste_receipt(&receipt, &vk, plaintext, expected_ctx, policy).map_err(status_from_error)
+}
+
+pub(crate) fn dispatch_verify_ste_receipt(
+    suite_id: u16,
+    policy: &MinimumPolicy,
+    sender_vk: &[u8],
+    plaintext: &[u8],
+    canonical_ctx_aad: &[u8],
+    receipt_wire: &[u8],
+) -> Result<(), i32> {
+    let expected_ctx =
+        ExpectedContext::from_canonical_aad(canonical_ctx_aad).map_err(status_from_error)?;
+    dispatch_suite!(
+        suite_id,
+        verify_ste_receipt_typed,
+        policy,
+        sender_vk,
+        plaintext,
+        &expected_ctx,
+        receipt_wire,
+    )
+}
+
+fn verify_fault_hardened_typed<S: EnvelopeSuite>(
+    policy: &MinimumPolicy,
+    sender_vk: &[u8],
+    envelope: &[u8],
+    detached_payload_opt: Option<&[u8]>,
+    aad: &[u8],
+) -> Result<Vec<u8>, i32> {
+    let vk = parse_verifying_key::<S>(sender_vk).map_err(status_from_error)?;
+    verify_signed_envelope_fault_hardened(&vk, envelope, detached_payload_opt, aad, policy)
+        .map_err(status_from_error)
+}
+
+pub(crate) fn dispatch_verify_fault_hardened(
+    suite_id: u16,
+    policy: &MinimumPolicy,
+    sender_vk: &[u8],
+    envelope: &[u8],
+    detached_payload_opt: Option<&[u8]>,
+    aad: &[u8],
+) -> Result<Vec<u8>, i32> {
+    dispatch_suite!(
+        suite_id,
+        verify_fault_hardened_typed,
+        policy,
+        sender_vk,
+        envelope,
+        detached_payload_opt,
+        aad,
+    )
+}
+
 #[cfg(test)]
 mod zeroize_tests {
     use super::*;
@@ -1789,6 +2221,7 @@ mod zeroize_tests {
         assert_zeroize_on_drop::<SessionChannelState>();
         assert_zeroize_on_drop::<SessionPendingRekeyState>();
         assert_zeroize_on_drop::<MerkleBatchState>();
+        assert_zeroize_on_drop::<crate::stream::AtomicStreamOpenerState>();
     }
 
     #[test]
