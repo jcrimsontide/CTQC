@@ -34,7 +34,7 @@
 >
 > All 8 cryptographic suites (`0x0101`–`0x0301`), canonical wire envelopes (`0x01`–`0x04`, `0x05 SessionChannel`, `0x07 MerkleBatchSigned`), C/Python/JS-WASM/Java 22–25 SDKs, Gate 3 zero-division & `--forbid-hw-simd` disassembly checks, 21-digest scalar-vs-SIMD differential equivalence tests, deterministic CI fuzz regression tests, fault/abuse suites, and `cargo-deny` pass in CI today. Live verification runs additionally pass **`16/16` + `7/7` non-vacuity ProVerif 2.05** proofs on `0x01`–`0x04`, **`20/20` + `9/9` non-vacuity ProVerif 2.05** proofs on `0x05 SessionChannel` (`0x0102`), **`17/17` local `dudect`** classes (`max |t| = 2.240 < 4.5`), and **live Linux Docker Valgrind TIMECOP** across both default and `portable-scalar` builds (`0` CTQC secret-dependent branches).
 >
-> For production evaluation, start with the narrow, audit-first **[`docs/v1-production-profile.md`](docs/v1-production-profile.md)** (`0x01`–`0x04` over `0x0102` and `0x0201` with full 5-language parity); `0x05`, `0x07`, `0x0112`–`0x0114`, and pre-FIPS-207 `0x0101`/`0x0103` remain on the v0.3 high-frequency / opt-in track. Independent third-party audit of all Tier-2 crates and modules is required before `v1.0` and tracked in [`docs/tier2-audit-checklist.md`](docs/tier2-audit-checklist.md). See [`SECURITY.md`](SECURITY.md) for disclosure.
+> For production evaluation, start with the narrow, audit-first **[`docs/v1-production-profile.md`](docs/v1-production-profile.md)** (`ctqc.prod.v1`: `0x01`–`0x04` over `0x0102` and `0x0201` with full 5-language parity, code-enforced `PRODUCTION_V1_*` allowlist presets, `CtaiDrbg`, Shared-Failure analysis, and Per-SDK Memory Ownership contract) and the machine-generated **[`docs/release-inventory-v1.md`](docs/release-inventory-v1.md)** ([JSON](docs/release-inventory-v1.json)); `0x05`, `0x07`, `0x0112`–`0x0114`, and pre-FIPS-207 `0x0101`/`0x0103` remain on the v0.3 high-frequency / opt-in track. Independent third-party audit of all Tier-2 crates and modules is required before `v1.0` and tracked in [`docs/tier2-audit-checklist.md`](docs/tier2-audit-checklist.md). See [`SECURITY.md`](SECURITY.md) for disclosure.
 
 ---
 
@@ -283,7 +283,8 @@ Every SDK calls the **same Rust cryptographic core** with **100% byte-for-byte w
 
 | Capability | Rust Core | C99 / C++17 (`ctai-ffi`) | Python 3.9+ (`ctqc`) | JS / TS (`ctai-wasm`) | Java 22–25 (FFM) |
 |---|---|---|---|---|---|
-| **All 8 Suites (`0x0101`–`0x0301`) & 6 Policy Presets** | Yes | Yes | Yes | Yes | Yes |
+| **All 8 Suites (`0x0101`–`0x0301`) & 9 Policy Presets** | Yes | Yes | Yes | Yes | Yes |
+| **Code-Enforced `ctqc.prod.v1` Allowlist** *(`0x0102`/`0x0201` & `0x01`–`0x04` only; rejects `0x05`/`0x07`)* | `MinimumPolicy::production_v1_{sovereign,compact,any}` + `AuditedV1Suite` | `CTAI_POLICY_PRODUCTION_V1_{SOVEREIGN,COMPACT,ANY}` | `Policy.production_v1_{sovereign,compact,any}` | `Policy.PRODUCTION_V1_{SOVEREIGN,COMPACT,ANY}` | `Policy.PRODUCTION_V1_{SOVEREIGN,COMPACT,ANY}` |
 | **`0x01 SingleRecip`** *(Unsigned & Signed `StE`)* | Yes | Yes | Yes | Yes | Yes |
 | **`0x02 MultiRecip`** *(`RoutingHint` & `Anonymous`)* | Yes | Yes | Yes | Yes | Yes |
 | **`0x03 Signed`** *(Attached & Detached)* | Yes | Yes | Yes | Yes | Yes |
@@ -294,6 +295,8 @@ Every SDK calls the **same Rust cryptographic core** with **100% byte-for-byte w
 | **`0x05 SessionChannel`** *(1-RTT handshake, ratchets, PQ PCS rekey)* | **Yes** *(incl. `*_into`)* | **Yes** *(incl. `*_into`)* | **Yes** *(incl. `ExclusiveOutBuffer` `*_into`)* | **Yes** *(reusable 64 KiB scratch `*Into`)* | **Yes** *(scratch-backed `*Into`)* |
 | **`0x07 MerkleBatchSigned`** *(blinded RFC 9162 batches & proofs)* | **Yes** | **Yes** | **Yes** | **Yes** | **Yes** |
 | **Bare-Metal `#![no_std]` + `alloc` Core** | **Yes** | N/A | N/A | N/A | N/A |
+
+*See [`docs/v1-production-profile.md`](docs/v1-production-profile.md) (§1.3 Code-Enforced Allowlists, §2.3 Shared-Failure Analysis, and §3.5 Per-SDK Memory Ownership & Secret Lifecycle Contract) and [`docs/release-inventory-v1.md`](docs/release-inventory-v1.md) for exact CTQC-owned vs. caller/GC-managed buffers, `GuardedSecretBox<T>`, WASM `memory.grow()` guidance, and `CtaiDrbg` vs. `CtaiFastDrbg` routing across all 5 languages.*
 
 Build the shared library and WebAssembly module once:
 
@@ -518,8 +521,8 @@ CTQC/
 │   └── java/              # Pure Java 22–25 FFM SDK + Maven pom.xml (ai.crimsontide:ctqc)
 ├── formal/                # ProVerif 2.05 protocol models (ctai_envelope_v1.pv 16/16 + sanity 7/7; ctai_session_v1.pv 20/20 + 9/9)
 ├── fuzz/                  # Standalone cargo-fuzz / libFuzzer workspace (4 targets across envelopes, keys/TLV, 0x05, 0x07)
-├── ci/                    # Gate 3 div/--forbid-hw-simd scanner & Gate 5 Docker TIMECOP/BINSEC harnesses
-└── docs/                  # v1.0 Production Profile, ADRs, benchmarks & Tier-2 external audit checklist
+├── ci/                    # Gate 3 div/--forbid-hw-simd scanner, release inventory generator & Gate 5 Docker TIMECOP/BINSEC harnesses
+└── docs/                  # v1.0 Production Profile, machine-generated release inventory, ADRs, benchmarks & Tier-2 audit checklist
 ```
 
 ---
@@ -528,7 +531,8 @@ CTQC/
 
 | Document | Purpose |
 |---|---|
-| [`docs/v1-production-profile.md`](docs/v1-production-profile.md) | Narrow, audit-first v1.0 Production Profile (`0x01`–`0x04` over `0x0102` & `0x0201`, operational contracts & audit exit criteria) |
+| [`docs/v1-production-profile.md`](docs/v1-production-profile.md) | Narrow, audit-first v1.0 Production Profile (`ctqc.prod.v1`: code-enforced `PRODUCTION_V1_*` allowlists, Shared-Failure analysis, Per-SDK Memory Ownership contract & audit exit criteria) |
+| [`docs/release-inventory-v1.md`](docs/release-inventory-v1.md) | Machine-generated v1.0 release component, RNG, formal proof SHA-256, 5-language entrypoint & pinned `Cargo.lock` dependency inventory ([JSON](docs/release-inventory-v1.json); CI-verified) |
 | [`SPEC.md`](SPEC.md) | Complete wire-format, combiner, AEAD, DRBG, security-contract, and API specification |
 | [`CAPABILITY-MAP.md`](CAPABILITY-MAP.md) | Crate-by-crate architecture and capability boundaries |
 | [`docs/decisions/`](docs/decisions/) | Architecture Decision Records (`ADR-001` through `ADR-005`) |

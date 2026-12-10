@@ -46,6 +46,9 @@ from ._ffi import (
     CTAI_OK,
     CTAI_POLICY_CNSA2_STRICT_OPT_IN,
     CTAI_POLICY_INTEROP_XWING,
+    CTAI_POLICY_PRODUCTION_V1_ANY,
+    CTAI_POLICY_PRODUCTION_V1_COMPACT,
+    CTAI_POLICY_PRODUCTION_V1_SOVEREIGN,
     CTAI_POLICY_SOVEREIGN_BALANCED_NON_MRAE,
     CTAI_POLICY_SOVEREIGN_MAX,
     CTAI_POLICY_SOVEREIGN_MAX_NON_LATTICE,
@@ -101,6 +104,9 @@ MAX_MERKLE_AGGREGATE_BYTES: int = CTAI_MAX_MERKLE_AGGREGATE_BYTES
 FLAG_NONE: int = 0x0000
 FLAG_ATTACHED_SIG: int = CTAI_FLAG_ATTACHED_SIG
 FLAG_DETACHED_SIG: int = CTAI_FLAG_DETACHED_SIG
+POLICY_PRODUCTION_V1_SOVEREIGN: int = CTAI_POLICY_PRODUCTION_V1_SOVEREIGN
+POLICY_PRODUCTION_V1_COMPACT: int = CTAI_POLICY_PRODUCTION_V1_COMPACT
+POLICY_PRODUCTION_V1_ANY: int = CTAI_POLICY_PRODUCTION_V1_ANY
 _MAX_RECIPIENTS: int = 64
 _MAX_BATCH_COUNT: int = 65_536
 
@@ -128,6 +134,9 @@ class PolicyPreset(IntEnum):
     CNSA2_STRICT_OPT_IN = CTAI_POLICY_CNSA2_STRICT_OPT_IN
     SOVEREIGN_BALANCED_NON_MRAE = CTAI_POLICY_SOVEREIGN_BALANCED_NON_MRAE
     SOVEREIGN_STREAM_HFT = CTAI_POLICY_SOVEREIGN_STREAM_HFT
+    PRODUCTION_V1_SOVEREIGN = CTAI_POLICY_PRODUCTION_V1_SOVEREIGN
+    PRODUCTION_V1_COMPACT = CTAI_POLICY_PRODUCTION_V1_COMPACT
+    PRODUCTION_V1_ANY = CTAI_POLICY_PRODUCTION_V1_ANY
 
 
 class RecipientMode(IntEnum):
@@ -356,6 +365,45 @@ class Policy:
         """Explicit non-MRAE HFT streaming policy: permits ``0x0114`` plus sovereign MRAE suites."""
         return cls(
             preset=PolicyPreset.SOVEREIGN_STREAM_HFT,
+            min_key_epoch=min_key_epoch,
+            require_sender_signature=require_sender_signature,
+        )
+
+    @classmethod
+    def production_v1_sovereign(
+        cls,
+        min_key_epoch: int = 1,
+        require_sender_signature: bool = False,
+    ) -> Policy:
+        """Strict ``ctqc.prod.v1`` sovereign allowlist: accepts ONLY ``0x0102`` over ``0x01``–``0x04``."""
+        return cls(
+            preset=PolicyPreset.PRODUCTION_V1_SOVEREIGN,
+            min_key_epoch=min_key_epoch,
+            require_sender_signature=require_sender_signature,
+        )
+
+    @classmethod
+    def production_v1_compact(
+        cls,
+        min_key_epoch: int = 1,
+        require_sender_signature: bool = False,
+    ) -> Policy:
+        """Strict ``ctqc.prod.v1`` compact allowlist: accepts ONLY ``0x0201`` over ``0x01``–``0x04``."""
+        return cls(
+            preset=PolicyPreset.PRODUCTION_V1_COMPACT,
+            min_key_epoch=min_key_epoch,
+            require_sender_signature=require_sender_signature,
+        )
+
+    @classmethod
+    def production_v1_any(
+        cls,
+        min_key_epoch: int = 1,
+        require_sender_signature: bool = False,
+    ) -> Policy:
+        """Strict ``ctqc.prod.v1`` allowlist: accepts ONLY ``{0x0102, 0x0201}`` over ``0x01``–``0x04``."""
+        return cls(
+            preset=PolicyPreset.PRODUCTION_V1_ANY,
             min_key_epoch=min_key_epoch,
             require_sender_signature=require_sender_signature,
         )
@@ -2843,6 +2891,9 @@ __all__ = [
     "MalformedHeaderError",
     "MerkleBatch",
     "NullPointerError",
+    "POLICY_PRODUCTION_V1_ANY",
+    "POLICY_PRODUCTION_V1_COMPACT",
+    "POLICY_PRODUCTION_V1_SOVEREIGN",
     "Policy",
     "PolicyPreset",
     "PolicyViolationError",

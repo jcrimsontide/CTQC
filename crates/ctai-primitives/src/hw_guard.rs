@@ -1,9 +1,10 @@
 //! Hardware & OS side-channel/memory guards (`SPEC.md` §3, `ADR-004`).
 //!
 //! This is the **sole module** in `ctai-primitives` permitted to invoke narrow OS FFI
-//! (`VirtualLock`/`VirtualUnlock` on Windows, `mlock`/`munlock`/`pthread_atfork` on Unix)
-//! and runtime-guarded ARMv8.4 `FEAT_DIT` (`PSTATE.DIT`) instructions. Every `unsafe`
-//! block carries an explicit `// SAFETY:` justification.
+//! (`VirtualAlloc`/`VirtualProtect`/`VirtualQuery`/`VirtualLock`/`VirtualUnlock`/`VirtualFree`
+//! on Windows; `mmap`/`mprotect`/`madvise`/`minherit`/`mlock`/`munlock`/`munmap`/`prctl`/
+//! `setrlimit`/`pthread_atfork` on Unix) and runtime-guarded ARMv8.4 `FEAT_DIT` (`PSTATE.DIT`)
+//! instructions. Every `unsafe` block carries an explicit `// SAFETY:` justification.
 
 use zeroize::Zeroize;
 
@@ -18,7 +19,18 @@ pub enum MemoryLockPolicy {
     Strict,
 }
 
-/// RAII guard that locks a secret byte slice against OS swap-to-disk and zeroizes it on drop.
+/// Legacy RAII guard that locks a borrowed byte slice against OS swap-to-disk and zeroizes it on drop.
+///
+/// # Warning: POSIX Page-Granularity Non-Refcounting
+/// POSIX `mlock(2)` and `munlock(2)` operate on whole OS virtual memory pages and are **not**
+/// reference-counted. When two borrowed buffers (stack variables or heap allocations) share an OS
+/// page, dropping the first `MemoryLockGuard` invokes `munlock` on that entire page, silently
+/// unlocking sibling secrets still in use. Furthermore, borrowed stack/heap slices cannot safely
+/// receive `PROT_NONE` guard pages or `MADV_WIPEONFORK` / `MADV_DONTDUMP`.
+///
+/// Prefer `GuardedSecretBox<T>` (available under `feature = "std"`) for dedicated page-aligned,
+/// sibling-isolated secret storage with leading/trailing guard pages, canaries, dump/fork
+/// protection, and independent per-allocation lock lifecycles.
 pub struct MemoryLockGuard<'a> {
     buf: &'a mut [u8],
     locked: bool,
@@ -66,6 +78,254 @@ impl Drop for MemoryLockGuard<'_> {
         if self.locked && !self.buf.is_empty() {
             os_unlock_memory(self.buf.as_ptr(), self.buf.len());
         }
+    }
+}
+
+#[cfg(feature = "std")]
+const GUARDED_CANARY_BYTES: usize = 16;
+
+#[cfg(feature = "std")]
+struct GuardedRegion {
+    base: *mut u8,
+    total_len: usize,
+    data_offset: usize,
+    data_len: usize,
+    is_locked: bool,
+}
+
+#[cfg(feature = "std")]
+impl Drop for GuardedRegion {
+    fn drop(&mut self) {
+        #[allow(unsafe_code)]
+        // SAFETY: `self.base + self.data_offset` points to the live RW data page range of length
+        // `self.data_len` allocated by `os_alloc_guarded_region` and mapped until `os_free_guarded_region`.
+        let data_ptr = unsafe { self.base.add(self.data_offset) };
+        volatile_zeroize_region(data_ptr, self.data_len);
+        if self.is_locked {
+            os_unlock_memory(data_ptr, self.data_len);
+        }
+        os_free_guarded_region(self.base, self.total_len);
+    }
+}
+
+/// Page-aligned, sibling-isolated secret container backed by dedicated OS virtual memory
+/// (`feature = "std"`).
+///
+/// Memory layout:
+/// `[1 leading PROT_NONE / PAGE_NOACCESS guard page]`
+/// `[N secret data pages (RW), right-aligned payload preceded by a 16-byte random canary]`
+/// `[1 trailing PROT_NONE / PAGE_NOACCESS guard page]`
+///
+/// Because every `GuardedSecretBox<T>` owns its own OS pages, dropping one instance can never
+/// `munlock` a sibling secret (solving POSIX non-refcounted `mlock` page collisions). On Unix,
+/// data pages additionally request dump/fork exclusion (`MADV_DONTDUMP`, `MADV_WIPEONFORK` on
+/// Linux/Android; `MADV_NOCORE` / `minherit(INHERIT_ZERO | MAP_INHERIT_ZERO)` on BSD;
+/// `MADV_ZERO_WIRED_PAGES` on Apple). If OS `mlock` / `VirtualLock` is denied by process quota,
+/// allocation still succeeds cleanly with `is_memory_locked() == false` while preserving guard
+/// pages, dump/fork advice, canary checks, and full volatile page wipe on drop.
+///
+/// Deliberately omits `Clone` and `Debug` to prevent accidental secret duplication or logging.
+#[cfg(feature = "std")]
+pub struct GuardedSecretBox<T: Zeroize> {
+    region: GuardedRegion,
+    payload_ptr: core::ptr::NonNull<T>,
+    canary_ptr: core::ptr::NonNull<[u8; GUARDED_CANARY_BYTES]>,
+    canary: [u8; GUARDED_CANARY_BYTES],
+    _marker: core::marker::PhantomData<T>,
+}
+
+#[cfg(feature = "std")]
+#[allow(unsafe_code)]
+// SAFETY: `GuardedSecretBox<T>` uniquely owns the `T` inside its dedicated private OS mapping.
+unsafe impl<T: Zeroize + Send> Send for GuardedSecretBox<T> {}
+
+#[cfg(feature = "std")]
+#[allow(unsafe_code)]
+// SAFETY: Shared references `&GuardedSecretBox<T>` expose only `&T` through `Deref`.
+unsafe impl<T: Zeroize + Sync> Sync for GuardedSecretBox<T> {}
+
+#[cfg(feature = "std")]
+impl<T: Zeroize> zeroize::ZeroizeOnDrop for GuardedSecretBox<T> {}
+
+#[cfg(feature = "std")]
+impl<T: Zeroize> GuardedSecretBox<T> {
+    /// Allocates a dedicated guarded, page-aligned OS memory region holding `val`.
+    ///
+    /// Fails closed (and zeroizes `val`) if `align_of::<T>()` exceeds the OS page size,
+    /// allocation sizing overflows, OS entropy fails, or OS mapping/guard-page setup fails.
+    /// If only `mlock`/`VirtualLock` fails due to low quota, allocation succeeds cleanly with
+    /// [`Self::is_memory_locked`] returning `false`.
+    pub fn try_new(mut val: T) -> Result<Self, CtaiError> {
+        let page_size = os_page_size();
+        let align = core::mem::align_of::<T>();
+        if !page_size.is_power_of_two()
+            || page_size < 4096
+            || !align.is_power_of_two()
+            || align > page_size
+        {
+            val.zeroize();
+            return Err(CtaiError::InvalidKeyLength);
+        }
+
+        let size = core::mem::size_of::<T>();
+        let slot_size = if size == 0 { align } else { size };
+        let Some(required) = GUARDED_CANARY_BYTES.checked_add(slot_size) else {
+            val.zeroize();
+            return Err(CtaiError::InvalidKeyLength);
+        };
+        let page_mask = page_size - 1;
+        let Some(data_len) = required.checked_add(page_mask).map(|v| v & !page_mask) else {
+            val.zeroize();
+            return Err(CtaiError::InvalidKeyLength);
+        };
+        let Some(total_len) = data_len
+            .checked_add(page_size)
+            .and_then(|v| v.checked_add(page_size))
+        else {
+            val.zeroize();
+            return Err(CtaiError::InvalidKeyLength);
+        };
+
+        // Right-align payload flush against the trailing guard page with zero hardware divisions.
+        // Because `size_of::<T>()` (and `slot_size`) and `data_len` are both multiples of `align`,
+        // `payload_offset` is strictly aligned to `align` and `>= GUARDED_CANARY_BYTES`.
+        let payload_offset = (data_len - slot_size) & !(align - 1);
+        let canary_offset = payload_offset - GUARDED_CANARY_BYTES;
+
+        let mut canary = [0u8; GUARDED_CANARY_BYTES];
+        if getrandom::fill(&mut canary).is_err() {
+            val.zeroize();
+            return Err(CtaiError::EntropyFailure);
+        }
+
+        let region = match os_alloc_guarded_region(page_size, data_len, total_len) {
+            Ok(r) => r,
+            Err(err) => {
+                canary.zeroize();
+                val.zeroize();
+                return Err(err);
+            }
+        };
+
+        #[allow(unsafe_code)]
+        // SAFETY: `region.base + region.data_offset` is a page-aligned RW region of `data_len`
+        // bytes (`canary_offset + 16 == payload_offset`, `payload_offset + size <= data_len`).
+        // Alignment is guaranteed because `page_size >= align` and both are powers of two.
+        let (canary_ptr, payload_ptr) = unsafe {
+            let data_base = region.base.add(region.data_offset);
+            let raw_canary = data_base
+                .add(canary_offset)
+                .cast::<[u8; GUARDED_CANARY_BYTES]>();
+            let raw_payload = data_base.add(payload_offset).cast::<T>();
+            core::ptr::write(raw_canary, canary);
+            core::ptr::write(raw_payload, val);
+            (
+                core::ptr::NonNull::new_unchecked(raw_canary),
+                core::ptr::NonNull::new_unchecked(raw_payload),
+            )
+        };
+
+        Ok(Self {
+            region,
+            payload_ptr,
+            canary_ptr,
+            canary,
+            _marker: core::marker::PhantomData,
+        })
+    }
+
+    /// Returns `true` if the backing secret data pages are locked in RAM (`mlock` / `VirtualLock`).
+    #[inline]
+    pub const fn is_memory_locked(&self) -> bool {
+        self.region.is_locked
+    }
+
+    /// Verifies in constant time that the 16-byte pre-payload canary has not been overwritten.
+    #[inline]
+    pub fn canary_intact(&self) -> bool {
+        #[allow(unsafe_code)]
+        // SAFETY: `canary_ptr` points to a valid initialized 16-byte canary inside `self.region`,
+        // which remains readable and mapped for the entire lifetime of `self`.
+        let observed = unsafe { self.canary_ptr.as_ref() };
+        crate::ct_eq(observed, &self.canary)
+    }
+}
+
+#[cfg(feature = "std")]
+impl<T: Zeroize> core::ops::Deref for GuardedSecretBox<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        #[allow(unsafe_code)]
+        // SAFETY: `payload_ptr` points to an initialized, properly aligned `T` owned by `self`.
+        unsafe {
+            self.payload_ptr.as_ref()
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl<T: Zeroize> core::ops::DerefMut for GuardedSecretBox<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        #[allow(unsafe_code)]
+        // SAFETY: `&mut self` grants exclusive access to the initialized `T` owned by `self`.
+        unsafe {
+            self.payload_ptr.as_mut()
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl<T: Zeroize> Drop for GuardedSecretBox<T> {
+    fn drop(&mut self) {
+        let _canary_ok = self.canary_intact();
+        #[allow(unsafe_code)]
+        // SAFETY: `payload_ptr` holds the uniquely owned initialized `T`. Zeroizing leaves `T`
+        // valid for `drop_in_place`; `self.region` drops immediately afterward to volatile-wipe
+        // every byte of the data page range, unlock if locked, and unmap/free the OS pages.
+        unsafe {
+            (*self.payload_ptr.as_ptr()).zeroize();
+            core::ptr::drop_in_place(self.payload_ptr.as_ptr());
+        }
+        self.canary.zeroize();
+    }
+}
+
+/// Best-effort process-level core-dump suppression (`PR_SET_DUMPABLE = 0` on Linux/Android and
+/// `RLIMIT_CORE = 0` on Unix).
+///
+/// Returns `true` when the OS confirmed core-dump suppression; returns `false` on Windows
+/// (where dump exclusion is handled via `VirtualLock` and OS policy) or if denied by the OS.
+#[cfg(feature = "std")]
+pub fn set_process_undumpable() -> bool {
+    #[cfg(unix)]
+    {
+        let rlim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        #[allow(unsafe_code)]
+        // SAFETY: `rlim` is a valid initialized `libc::rlimit` passed to `setrlimit(RLIMIT_CORE)`.
+        let rlimit_ok = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &rlim) } == 0;
+
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            #[allow(unsafe_code)]
+            // SAFETY: `prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)` takes scalar flags and disables core
+            // dumps / ptrace attachment for the current process.
+            let prctl_ok = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } == 0;
+            prctl_ok && rlimit_ok
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            rlimit_ok
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        false
     }
 }
 
@@ -171,6 +431,249 @@ fn os_lock_memory(_ptr: *const u8, _len: usize) -> bool {
 #[cfg(not(all(feature = "std", any(windows, unix))))]
 fn os_unlock_memory(_ptr: *const u8, _len: usize) {}
 
+#[cfg(feature = "std")]
+#[allow(unsafe_code)]
+fn volatile_zeroize_region(ptr: *mut u8, len: usize) {
+    // SAFETY: Caller guarantees `ptr..ptr + len` is a valid writable byte range.
+    for offset in 0..len {
+        unsafe {
+            core::ptr::write_volatile(ptr.add(offset), 0u8);
+        }
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(all(feature = "std", windows))]
+#[allow(unsafe_code)]
+fn os_page_size() -> usize {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READWRITE,
+        VirtualAlloc, VirtualFree, VirtualQuery,
+    };
+
+    static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        // SAFETY: Committing 1 byte commits one OS virtual page; `VirtualQuery` reports its
+        // exact page size in `RegionSize`, and `VirtualFree` immediately releases the probe.
+        let probe = unsafe {
+            VirtualAlloc(
+                core::ptr::null(),
+                1,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            )
+        };
+        if probe.is_null() {
+            return 4096;
+        }
+        let mut mbi = MEMORY_BASIC_INFORMATION::default();
+        let queried = unsafe {
+            VirtualQuery(
+                probe,
+                &mut mbi,
+                core::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        let _ = unsafe { VirtualFree(probe, 0, MEM_RELEASE) };
+        if queried != 0 && mbi.RegionSize.is_power_of_two() && mbi.RegionSize >= 4096 {
+            mbi.RegionSize
+        } else {
+            4096
+        }
+    })
+}
+
+#[cfg(all(feature = "std", windows))]
+#[allow(unsafe_code)]
+fn os_alloc_guarded_region(
+    page_size: usize,
+    data_len: usize,
+    total_len: usize,
+) -> Result<GuardedRegion, CtaiError> {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_PROTECTION_FLAGS, PAGE_READWRITE,
+        VirtualAlloc, VirtualFree, VirtualLock, VirtualProtect,
+    };
+
+    // SAFETY: Requests a fresh anonymous page-aligned RW allocation of `total_len` bytes.
+    let raw = unsafe {
+        VirtualAlloc(
+            core::ptr::null(),
+            total_len,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_READWRITE,
+        )
+    };
+    if raw.is_null() {
+        return Err(CtaiError::PolicyViolation);
+    }
+    let base = raw.cast::<u8>();
+
+    let mut old_protect: PAGE_PROTECTION_FLAGS = 0;
+    // SAFETY: Leading guard page `[base .. base + page_size)` lies strictly within `total_len`.
+    let lead_ok =
+        unsafe { VirtualProtect(base.cast(), page_size, PAGE_NOACCESS, &mut old_protect) };
+    if lead_ok == 0 {
+        // SAFETY: `base` came from `VirtualAlloc`; `MEM_RELEASE` requires `dwSize == 0`.
+        let _ = unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) };
+        return Err(CtaiError::PolicyViolation);
+    }
+
+    // SAFETY: `page_size + data_len + page_size == total_len`, so `trailing` is the final page.
+    let trailing = unsafe { base.add(page_size + data_len) };
+    // SAFETY: Trailing guard page `[trailing .. trailing + page_size)` lies within `total_len`.
+    let trail_ok =
+        unsafe { VirtualProtect(trailing.cast(), page_size, PAGE_NOACCESS, &mut old_protect) };
+    if trail_ok == 0 {
+        // SAFETY: `base` came from `VirtualAlloc`; `MEM_RELEASE` requires `dwSize == 0`.
+        let _ = unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) };
+        return Err(CtaiError::PolicyViolation);
+    }
+
+    // SAFETY: `[data_ptr .. data_ptr + data_len)` is the live RW data page range.
+    let data_ptr = unsafe { base.add(page_size) };
+    // SAFETY: Best-effort lock on committed RW pages; failure leaves `is_locked == false`.
+    let is_locked = unsafe { VirtualLock(data_ptr.cast(), data_len) } != 0;
+
+    Ok(GuardedRegion {
+        base,
+        total_len,
+        data_offset: page_size,
+        data_len,
+        is_locked,
+    })
+}
+
+#[cfg(all(feature = "std", windows))]
+#[allow(unsafe_code)]
+fn os_free_guarded_region(base: *mut u8, _total_len: usize) {
+    // SAFETY: `base` was allocated via `VirtualAlloc` and is released once on drop (`dwSize == 0`).
+    let _ = unsafe {
+        windows_sys::Win32::System::Memory::VirtualFree(
+            base.cast(),
+            0,
+            windows_sys::Win32::System::Memory::MEM_RELEASE,
+        )
+    };
+}
+
+#[cfg(all(feature = "std", unix))]
+#[allow(unsafe_code)]
+fn os_page_size() -> usize {
+    // SAFETY: `sysconf(_SC_PAGESIZE)` is a standard thread-safe POSIX query.
+    let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if raw > 0 {
+        let ps = raw as usize;
+        if ps.is_power_of_two() && ps >= 4096 {
+            return ps;
+        }
+    }
+    4096
+}
+
+#[cfg(all(feature = "std", unix))]
+#[allow(unsafe_code)]
+fn os_alloc_guarded_region(
+    page_size: usize,
+    data_len: usize,
+    total_len: usize,
+) -> Result<GuardedRegion, CtaiError> {
+    // SAFETY: Requests a fresh anonymous private page-aligned RW mapping of `total_len` bytes.
+    let raw = unsafe {
+        libc::mmap(
+            core::ptr::null_mut(),
+            total_len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANON,
+            -1,
+            0,
+        )
+    };
+    if raw == libc::MAP_FAILED || raw.is_null() {
+        return Err(CtaiError::PolicyViolation);
+    }
+    let base = raw.cast::<u8>();
+
+    // SAFETY: Leading guard page `[base .. base + page_size)` is page-aligned within `total_len`.
+    if unsafe { libc::mprotect(base.cast(), page_size, libc::PROT_NONE) } != 0 {
+        // SAFETY: `base` and `total_len` match the exact `mmap` allocation.
+        let _ = unsafe { libc::munmap(base.cast(), total_len) };
+        return Err(CtaiError::PolicyViolation);
+    }
+
+    // SAFETY: `page_size + data_len + page_size == total_len`, so `trailing` is the final page.
+    let trailing = unsafe { base.add(page_size + data_len) };
+    // SAFETY: Trailing guard page `[trailing .. trailing + page_size)` is page-aligned.
+    if unsafe { libc::mprotect(trailing.cast(), page_size, libc::PROT_NONE) } != 0 {
+        // SAFETY: `base` and `total_len` match the exact `mmap` allocation.
+        let _ = unsafe { libc::munmap(base.cast(), total_len) };
+        return Err(CtaiError::PolicyViolation);
+    }
+
+    // SAFETY: `[data_ptr .. data_ptr + data_len)` is the dedicated page-aligned RW data region.
+    let data_ptr = unsafe { base.add(page_size) };
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        // SAFETY: Dedicated page-aligned `mmap` data pages safely accept `MADV_DONTDUMP` and
+        // `MADV_WIPEONFORK` without affecting any unrelated stack or heap allocations.
+        let _ = unsafe { libc::madvise(data_ptr.cast(), data_len, libc::MADV_DONTDUMP) };
+        let _ = unsafe { libc::madvise(data_ptr.cast(), data_len, libc::MADV_WIPEONFORK) };
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        // SAFETY: Dedicated page-aligned `mmap` data pages safely accept `MADV_NOCORE` and `INHERIT_ZERO`.
+        let _ = unsafe { libc::madvise(data_ptr.cast(), data_len, libc::MADV_NOCORE) };
+        let _ = unsafe { libc::minherit(data_ptr.cast(), data_len, libc::INHERIT_ZERO) };
+    }
+    #[cfg(any(target_os = "openbsd", target_os = "netbsd"))]
+    {
+        // SAFETY: Dedicated page-aligned `mmap` data pages safely accept `MAP_INHERIT_ZERO`.
+        let _ = unsafe { libc::minherit(data_ptr.cast(), data_len, libc::MAP_INHERIT_ZERO) };
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        // SAFETY: Dedicated page-aligned `mmap` data pages safely accept `MADV_ZERO_WIRED_PAGES`.
+        let _ = unsafe { libc::madvise(data_ptr.cast(), data_len, libc::MADV_ZERO_WIRED_PAGES) };
+    }
+
+    // SAFETY: Best-effort `mlock` on dedicated data pages; low `RLIMIT_MEMLOCK` falls back cleanly.
+    let is_locked = unsafe { libc::mlock(data_ptr.cast(), data_len) } == 0;
+
+    Ok(GuardedRegion {
+        base,
+        total_len,
+        data_offset: page_size,
+        data_len,
+        is_locked,
+    })
+}
+
+#[cfg(all(feature = "std", unix))]
+#[allow(unsafe_code)]
+fn os_free_guarded_region(base: *mut u8, total_len: usize) {
+    // SAFETY: `base` and `total_len` match the exact `mmap` allocation and are unmapped once.
+    let _ = unsafe { libc::munmap(base.cast(), total_len) };
+}
+
+#[cfg(all(feature = "std", not(any(windows, unix))))]
+fn os_page_size() -> usize {
+    4096
+}
+
+#[cfg(all(feature = "std", not(any(windows, unix))))]
+fn os_alloc_guarded_region(
+    _page_size: usize,
+    _data_len: usize,
+    _total_len: usize,
+) -> Result<GuardedRegion, CtaiError> {
+    Err(CtaiError::PolicyViolation)
+}
+
+#[cfg(all(feature = "std", not(any(windows, unix))))]
+fn os_free_guarded_region(_base: *mut u8, _total_len: usize) {}
+
 #[cfg(all(feature = "std", unix))]
 fn unix_fork_generation() -> u64 {
     use core::sync::atomic::{AtomicU64, Ordering};
@@ -243,5 +746,125 @@ fn aarch64_restore_dit(prev: u64) {
             prev = in(reg) prev,
             options(nostack, preserves_flags)
         );
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use zeroize::{Zeroize, ZeroizeOnDrop};
+
+    use super::*;
+
+    fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+
+    #[derive(Zeroize)]
+    struct MultiPageSecret([u64; 1024]);
+
+    #[test]
+    fn guarded_secret_box_roundtrip_mutation_canary_and_zeroize_on_drop() -> Result<(), CtaiError> {
+        assert_zeroize_on_drop::<GuardedSecretBox<[u8; 64]>>();
+
+        let mut secret = GuardedSecretBox::<[u8; 64]>::try_new([0x42u8; 64])?;
+        assert_eq!(*secret, [0x42u8; 64]);
+        assert!(secret.canary_intact());
+        let _locked = secret.is_memory_locked();
+
+        secret.fill(0xA5);
+        if let Some(first) = secret.first_mut() {
+            *first = 0x19;
+        }
+        assert_eq!(secret.first().copied(), Some(0x19));
+        assert_eq!(secret.last().copied(), Some(0xA5));
+        assert!(secret.canary_intact());
+
+        drop(secret);
+        Ok(())
+    }
+
+    #[test]
+    fn guarded_secret_box_distinct_os_pages_isolate_sibling_unlocks() -> Result<(), CtaiError> {
+        let box_a = GuardedSecretBox::<[u8; 64]>::try_new([0x11u8; 64])?;
+        let box_b = GuardedSecretBox::<[u8; 64]>::try_new([0x22u8; 64])?;
+
+        let page_size = os_page_size();
+        assert!(page_size.is_power_of_two());
+        assert!(page_size >= 4096);
+
+        let ptr_a = (&*box_a as *const [u8; 64]) as usize;
+        let ptr_b = (&*box_b as *const [u8; 64]) as usize;
+        assert_ne!(ptr_a / page_size, ptr_b / page_size);
+        assert_ne!(ptr_a & !(page_size - 1), ptr_b & !(page_size - 1));
+
+        let b_locked_before = box_b.is_memory_locked();
+        assert!(box_a.canary_intact());
+        assert!(box_b.canary_intact());
+
+        drop(box_a);
+
+        // Dropping Box A MUST NEVER unlock or disturb Box B
+        assert!(box_b.canary_intact());
+        assert_eq!(*box_b, [0x22u8; 64]);
+        assert_eq!(box_b.is_memory_locked(), b_locked_before);
+
+        drop(box_b);
+        Ok(())
+    }
+
+    #[test]
+    fn guarded_secret_box_supports_aligned_and_multi_page_types() -> Result<(), CtaiError> {
+        let mut payload = MultiPageSecret([0x55AA_33CC_7788_9900u64; 1024]);
+        let mut boxed = GuardedSecretBox::try_new(MultiPageSecret(payload.0))?;
+        payload.zeroize();
+
+        let page_size = os_page_size();
+        let addr = (&*boxed as *const MultiPageSecret) as usize;
+        assert_eq!(addr & (core::mem::align_of::<MultiPageSecret>() - 1), 0);
+        // Right-aligned flush against trailing guard page
+        assert_eq!(
+            (addr + core::mem::size_of::<MultiPageSecret>()) & (page_size - 1),
+            0
+        );
+        assert!(boxed.canary_intact());
+        assert_eq!(boxed.0.first().copied(), Some(0x55AA_33CC_7788_9900u64));
+        if let Some(last) = boxed.0.last_mut() {
+            *last = 0xDEAD_BEEF_CAFE_BABEu64;
+        }
+        assert_eq!(boxed.0.last().copied(), Some(0xDEAD_BEEF_CAFE_BABEu64));
+        assert!(boxed.canary_intact());
+
+        drop(boxed);
+        Ok(())
+    }
+
+    #[test]
+    fn set_process_undumpable_returns_expected_platform_status() {
+        let status = set_process_undumpable();
+        #[cfg(windows)]
+        assert!(!status);
+        #[cfg(not(windows))]
+        let _ = status;
+    }
+
+    #[test]
+    fn guarded_secret_box_detects_pre_payload_canary_tamper_and_handles_zst()
+    -> Result<(), CtaiError> {
+        #[derive(Zeroize)]
+        struct EmptySecret;
+
+        let zst_box = GuardedSecretBox::try_new(EmptySecret)?;
+        assert!(zst_box.canary_intact());
+        drop(zst_box);
+
+        let secret = GuardedSecretBox::<[u8; 64]>::try_new([0x33u8; 64])?;
+        assert!(secret.canary_intact());
+        #[allow(unsafe_code)]
+        // SAFETY: `canary_ptr` points to the live 16-byte RW canary inside `secret.region`.
+        unsafe {
+            let canary_byte = secret.canary_ptr.as_ptr().cast::<u8>();
+            *canary_byte ^= 0x01;
+        }
+        assert!(!secret.canary_intact());
+        drop(secret);
+        Ok(())
     }
 }

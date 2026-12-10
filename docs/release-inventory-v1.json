@@ -1,0 +1,1582 @@
+{
+  "schema_version": "1.0.0",
+  "generator": "ci/generate_release_inventory.py",
+  "profile_id": "ctqc.prod.v1",
+  "workspace": {
+    "version": "0.2.0-alpha.1",
+    "edition": "2024",
+    "rust_version": "1.100.1",
+    "license": "Apache-2.0 OR MIT",
+    "repository": "https://github.com/jcrimsontide/CTQC",
+    "cargo_lock_lf_sha256": "96bd3f5e9a9c01a047f83f83496717ca40cd0b5bf8cc661d58bee97d5ff015e5",
+    "cargo_lock_version": 4
+  },
+  "rng_mapping": {
+    "ctqc.prod.v1": {
+      "rng": "CtaiDrbg",
+      "classification": "per-draw dual-PRNG",
+      "module": "crates/ctai-primitives/src/drbg.rs",
+      "construction": "Keccak1600-SpongePRNG (r=136 B, c=64 B, post-draw forget()) XOR ChaCha20-FastKeyErasure (SHA-512 decoupled reseed)",
+      "entropy_cadence": "32 B fresh OS/host entropy mixed on every fill_bytes call + current_fork_epoch() check + 1 MiB automatic reseed",
+      "scope_operations": [
+        "0x01 SingleRecip (Unsigned)",
+        "0x01 SingleRecip (Signed StE)",
+        "0x02 MultiRecip (RoutingHint & Anonymous)",
+        "0x03 Signed (Attached & Detached)",
+        "0x04 StreamChunk (StreamSealer / StreamOpener)"
+      ],
+      "scope_suites": [
+        "0x0102",
+        "0x0201"
+      ],
+      "sdks": [
+        "Rust",
+        "C99 / C++17 (ctai-ffi)",
+        "Python 3.9+ (ctqc)",
+        "JavaScript / TypeScript (ctai-wasm)",
+        "Java 22-25 (FFM)"
+      ]
+    },
+    "v0.3-track": {
+      "rng": "CtaiFastDrbg",
+      "classification": "4 KiB buffered dual-PRNG",
+      "module": "crates/ctai-primitives/src/drbg.rs",
+      "construction": "Keccak1600-SpongePRNG XOR ChaCha20-FastKeyErasure with 4 KiB forward-secure inline buffer (zeroized on draw, reseed, and Drop)",
+      "entropy_cadence": "32 B fresh OS/host entropy per 4 KiB refill and direct >= 4 KiB draws + current_fork_epoch() check + 1 MiB automatic reseed",
+      "scope_operations": [
+        "0x05 SessionChannel",
+        "0x07 MerkleBatchSigned"
+      ],
+      "scope_suites": [
+        "0x0112",
+        "0x0113",
+        "0x0114"
+      ],
+      "sdks": [
+        "Rust",
+        "C99 / C++17 (ctai-ffi)",
+        "Python 3.9+ (ctqc)",
+        "JavaScript / TypeScript (ctai-wasm)",
+        "Java 22-25 (FFM)"
+      ]
+    },
+    "cnsa2-opt-in": {
+      "rng": "CnsaCtrDrbg",
+      "classification": "SP 800-90A CTR_DRBG(AES-256)",
+      "module": "crates/ctai-primitives/src/cnsa_drbg.rs",
+      "construction": "NIST SP 800-90A CTR_DRBG(AES-256) with derivation function and per-call prediction-resistance reseed from SP 800-90B OS entropy",
+      "entropy_cadence": "Per-call prediction-resistance OS entropy reseed",
+      "scope_operations": [
+        "Opt-in 0x0301 CNSA-2.0-Strict paths (0x02 MultiRecip forbidden)"
+      ],
+      "scope_suites": [
+        "0x0301"
+      ],
+      "sdks": [
+        "Rust",
+        "C99 / C++17 (ctai-ffi)",
+        "Python 3.9+ (ctqc)",
+        "JavaScript / TypeScript (ctai-wasm)",
+        "Java 22-25 (FFM)"
+      ]
+    }
+  },
+  "shared_core_components": [
+    {
+      "component": "ctai-aead::AeadSession",
+      "module": "crates/ctai-aead/src/session.rs",
+      "profile_scope": "ctqc.prod.v1",
+      "in_v1_audit_scope": true,
+      "role": "Pre-keyed AEAD + Bellare–Hoang §7 RtC-384 CMT-4 dispatch engine invoked by single.rs (0x01), multi.rs (0x02), and stream.rs (0x04) on every ctqc.prod.v1 operation (also shared by v0.3 0x05).",
+      "secret_containers": [
+        "ZeroizeOnDrop",
+        "Zeroizing<T>",
+        "Kmac256KeyedState"
+      ]
+    },
+    {
+      "component": "ctai-primitives::drbg::CtaiDrbg",
+      "module": "crates/ctai-primitives/src/drbg.rs",
+      "profile_scope": "ctqc.prod.v1",
+      "in_v1_audit_scope": true,
+      "role": "Per-draw fork-safe dual-PRNG used for all ctqc.prod.v1 operations (0x01-0x04 over 0x0102 and 0x0201) across Rust, ctai-ffi, and ctai-wasm.",
+      "secret_containers": [
+        "ZeroizeOnDrop",
+        "Zeroizing<T>"
+      ]
+    },
+    {
+      "component": "ctai-primitives::hw_guard::{GuardedSecretBox, DitGuard}",
+      "module": "crates/ctai-primitives/src/hw_guard.rs",
+      "profile_scope": "ctqc.prod.v1",
+      "in_v1_audit_scope": true,
+      "role": "Page-aligned mmap/VirtualAlloc guarded secret allocations (PROT_NONE guard pages, mlock/VirtualLock, MADV_DONTDUMP, MADV_WIPEONFORK) and runtime-checked AArch64 FEAT_DIT (PSTATE.DIT) RAII guard.",
+      "secret_containers": [
+        "GuardedSecretBox<T>",
+        "MemoryLockGuard<'a>",
+        "ZeroizeOnDrop"
+      ]
+    },
+    {
+      "component": "ctai-primitives::suite::{AuditedV1Suite, MinimumPolicy::production_v1_*}",
+      "module": "crates/ctai-primitives/src/suite.rs",
+      "profile_scope": "ctqc.prod.v1",
+      "in_v1_audit_scope": true,
+      "role": "Compile-time sealed AuditedV1Suite marker ({0x0102, 0x0201}), code-enforced production_v1_{sovereign,compact,any} allowlist presets (rejecting non-v1 suites and 0x05/0x07), and explicit audit tokens (ExperimentalSuiteAccess, RawSeedExportAccess, ArchiveReadCapability).",
+      "secret_containers": [
+        "ZeroizeOnDrop"
+      ]
+    },
+    {
+      "component": "ctai-primitives::drbg::CtaiFastDrbg",
+      "module": "crates/ctai-primitives/src/drbg.rs",
+      "profile_scope": "v0.3-track",
+      "in_v1_audit_scope": false,
+      "role": "4 KiB forward-secure buffered dual-PRNG isolated strictly to v0.3-track high-frequency workloads (0x05, 0x07, 0x0112-0x0114).",
+      "secret_containers": [
+        "ZeroizeOnDrop"
+      ]
+    },
+    {
+      "component": "ctai-envelope::session::SessionChannel",
+      "module": "crates/ctai-envelope/src/session.rs",
+      "profile_scope": "v0.3-track",
+      "in_v1_audit_scope": false,
+      "role": "Stateful 1-RTT PQ KEM bidirectional session protocol with directional key-phase ratchets and async PQ PCS rekey (5-language SDK parity; distinct from ctai-aead::AeadSession).",
+      "secret_containers": [
+        "ZeroizeOnDrop",
+        "Zeroizing<T>"
+      ]
+    },
+    {
+      "component": "ctai-envelope::merkle_batch",
+      "module": "crates/ctai-envelope/src/merkle_batch.rs",
+      "profile_scope": "v0.3-track",
+      "in_v1_audit_scope": false,
+      "role": "Blinded RFC 9162 Merkle-batched Dual-PQC signature envelope (5-language SDK parity; outside initial ctqc.prod.v1 audit scope).",
+      "secret_containers": [
+        "ZeroizeOnDrop",
+        "Zeroizing<T>"
+      ]
+    }
+  ],
+  "suites": [
+    {
+      "suite_id": "0x0102",
+      "rust_type": "CtaiSovereignMaxFrodo (DefaultSovereignSuite)",
+      "name": "CTAI-Sovereign-Max-Frodo",
+      "profile_scope": "ctqc.prod.v1",
+      "audited_v1_marker": true,
+      "production_policy_presets": [
+        "production_v1_sovereign",
+        "production_v1_any"
+      ],
+      "kem": [
+        "X448",
+        "ML-KEM-1024",
+        "FrodoKEM-1344-SHAKE"
+      ],
+      "signature": [
+        "ML-DSA-87",
+        "SLH-DSA-SHAKE-256f"
+      ],
+      "aead": "XChaCha20-SIV + KMAC256 RtC-384 (MRAE, 384-bit CMT-4, 100% SW-CT)",
+      "nist_category": 5,
+      "pq_kem_family_count": 1,
+      "has_unstructured_or_non_lattice_pq": true,
+      "pq_sig_family_count": 2,
+      "rng": "CtaiDrbg (per-draw dual-PRNG)"
+    },
+    {
+      "suite_id": "0x0201",
+      "rust_type": "CtaiInteropXWing",
+      "name": "CTAI-Interop-XWing",
+      "profile_scope": "ctqc.prod.v1",
+      "audited_v1_marker": true,
+      "production_policy_presets": [
+        "production_v1_compact",
+        "production_v1_any"
+      ],
+      "kem": [
+        "X-Wing (X25519 + ML-KEM-768, draft-connolly-cfrg-xwing-kem-11)"
+      ],
+      "signature": [
+        "RFC 10073 ML-DSA-65 + Ed25519"
+      ],
+      "aead": "AES-256-GCM-SIV + KMAC256 RtC-384 (MRAE, 384-bit CMT-4)",
+      "nist_category": 3,
+      "pq_kem_family_count": 1,
+      "has_unstructured_or_non_lattice_pq": false,
+      "pq_sig_family_count": 1,
+      "rng": "CtaiDrbg (per-draw dual-PRNG)"
+    },
+    {
+      "suite_id": "0x0112",
+      "rust_type": "CtaiSovereignTurboMrae",
+      "name": "CTAI-Sovereign-Turbo-MRAE",
+      "profile_scope": "v0.3-track",
+      "audited_v1_marker": false,
+      "production_policy_presets": [],
+      "kem": [
+        "X448",
+        "ML-KEM-1024",
+        "FrodoKEM-1344-SHAKE"
+      ],
+      "signature": [
+        "ML-DSA-87",
+        "SLH-DSA-SHAKE-256f"
+      ],
+      "aead": "AES-256-GCM-SIV + TurboSHAKE256 RtC-384 (MRAE, 384-bit CMT-4)",
+      "nist_category": 5,
+      "pq_kem_family_count": 1,
+      "has_unstructured_or_non_lattice_pq": true,
+      "pq_sig_family_count": 2,
+      "rng": "CtaiFastDrbg (4 KiB buffered dual-PRNG)"
+    },
+    {
+      "suite_id": "0x0113",
+      "rust_type": "CtaiSovereignTurboSwMrae",
+      "name": "CTAI-Sovereign-Turbo-SW-MRAE",
+      "profile_scope": "v0.3-track",
+      "audited_v1_marker": false,
+      "production_policy_presets": [],
+      "kem": [
+        "X448",
+        "ML-KEM-1024",
+        "FrodoKEM-1344-SHAKE"
+      ],
+      "signature": [
+        "ML-DSA-87",
+        "SLH-DSA-SHAKE-256f"
+      ],
+      "aead": "XChaCha20-TurboSIV + TurboSHAKE256 RtC-384 (MRAE, 384-bit CMT-4, SW-CT)",
+      "nist_category": 5,
+      "pq_kem_family_count": 1,
+      "has_unstructured_or_non_lattice_pq": true,
+      "pq_sig_family_count": 2,
+      "rng": "CtaiFastDrbg (4 KiB buffered dual-PRNG)"
+    },
+    {
+      "suite_id": "0x0114",
+      "rust_type": "CtaiSovereignStreamAegis",
+      "name": "CTAI-Sovereign-Stream-AEGIS",
+      "profile_scope": "v0.3-track",
+      "audited_v1_marker": false,
+      "production_policy_presets": [],
+      "kem": [
+        "X448",
+        "ML-KEM-1024",
+        "FrodoKEM-1344-SHAKE"
+      ],
+      "signature": [
+        "ML-DSA-87",
+        "SLH-DSA-SHAKE-256f"
+      ],
+      "aead": "RFC 10032 AEGIS-256 + TurboSHAKE256 CTX-384 (Non-MRAE, 384-bit CMT-4)",
+      "nist_category": 5,
+      "pq_kem_family_count": 1,
+      "has_unstructured_or_non_lattice_pq": true,
+      "pq_sig_family_count": 2,
+      "rng": "CtaiFastDrbg (4 KiB buffered dual-PRNG)"
+    },
+    {
+      "suite_id": "0x0101",
+      "rust_type": "CtaiSovereignMaxHqc",
+      "name": "CTAI-Sovereign-Max-HQC",
+      "profile_scope": "experimental-pre-fips-207",
+      "audited_v1_marker": false,
+      "production_policy_presets": [],
+      "kem": [
+        "X448",
+        "ML-KEM-1024",
+        "HQC-256 (pre-FIPS-207)"
+      ],
+      "signature": [
+        "ML-DSA-87",
+        "SLH-DSA-SHAKE-256s"
+      ],
+      "aead": "AES-256-GCM-SIV + KMAC256 RtC-384 (MRAE, 384-bit CMT-4)",
+      "nist_category": 5,
+      "pq_kem_family_count": 2,
+      "has_unstructured_or_non_lattice_pq": true,
+      "pq_sig_family_count": 2,
+      "rng": "CtaiDrbg (per-draw dual-PRNG)"
+    },
+    {
+      "suite_id": "0x0103",
+      "rust_type": "CtaiSovereignBalanced",
+      "name": "CTAI-Sovereign-Balanced",
+      "profile_scope": "experimental-pre-fips-207",
+      "audited_v1_marker": false,
+      "production_policy_presets": [],
+      "kem": [
+        "X25519",
+        "ML-KEM-1024",
+        "HQC-256 (pre-FIPS-207)"
+      ],
+      "signature": [
+        "ML-DSA-87",
+        "Ed25519 (CTAI-SIG-COMB-v1)"
+      ],
+      "aead": "XChaCha20-Poly1305 + KMAC256 RtC-384 (Non-MRAE, 384-bit CMT-4)",
+      "nist_category": 5,
+      "pq_kem_family_count": 2,
+      "has_unstructured_or_non_lattice_pq": true,
+      "pq_sig_family_count": 1,
+      "rng": "CtaiDrbg (per-draw dual-PRNG)"
+    },
+    {
+      "suite_id": "0x0301",
+      "rust_type": "Cnsa2Strict",
+      "name": "CNSA-2.0-Strict",
+      "profile_scope": "opt-in-compliance",
+      "audited_v1_marker": false,
+      "production_policy_presets": [],
+      "kem": [
+        "ML-KEM-1024 (raw FIPS 203)"
+      ],
+      "signature": [
+        "ML-DSA-87 (raw FIPS 204)"
+      ],
+      "aead": "AES-256-GCM (Non-MRAE, Non-CMT-4; 0x02 MultiRecip forbidden)",
+      "nist_category": 5,
+      "pq_kem_family_count": 1,
+      "has_unstructured_or_non_lattice_pq": false,
+      "pq_sig_family_count": 1,
+      "rng": "CnsaCtrDrbg (SP 800-90A CTR_DRBG AES-256)"
+    },
+    {
+      "suite_id": "0x0F01",
+      "rust_type": "CtaiArchiveMcElieceHybrid",
+      "name": "CTAI-Archive-McEliece-Hybrid",
+      "profile_scope": "feature-gated-archive",
+      "audited_v1_marker": false,
+      "production_policy_presets": [],
+      "kem": [
+        "X448",
+        "ML-KEM-1024",
+        "Classic-McEliece-8192128f (stub)"
+      ],
+      "signature": [
+        "ML-DSA-87",
+        "SLH-DSA-SHAKE-256s"
+      ],
+      "aead": "AES-256-GCM-SIV + KMAC256 RtC-512 (MRAE, 512-bit CMT-4)",
+      "nist_category": 5,
+      "pq_kem_family_count": 2,
+      "has_unstructured_or_non_lattice_pq": true,
+      "pq_sig_family_count": 2,
+      "rng": "CtaiDrbg (per-draw dual-PRNG)"
+    }
+  ],
+  "operations": [
+    {
+      "id": "0x01_single_unsigned",
+      "envelope_type": "0x01",
+      "operation": "SingleRecip (Unsigned)",
+      "profile_scope": "ctqc.prod.v1",
+      "source_module": "crates/ctai-envelope/src/single.rs",
+      "allowed_suites": [
+        "0x0102",
+        "0x0201"
+      ],
+      "algorithms": {
+        "0x0102": "X448 + ML-KEM-1024 + FrodoKEM-1344-SHAKE (CTAI-KEM-COMB-v1) | XChaCha20-SIV + KMAC256 RtC-384",
+        "0x0201": "X-Wing (X25519 + ML-KEM-768) | AES-256-GCM-SIV + KMAC256 RtC-384"
+      },
+      "randomness_source": "CtaiDrbg (per-draw dual-PRNG)",
+      "aead_engine": "ctai-aead::AeadSession (crates/ctai-aead/src/session.rs)",
+      "secret_containers": [
+        "ZeroizeOnDrop",
+        "Zeroizing<Vec<u8>>",
+        "GuardedSecretBox<T>",
+        "ExpandedDecapsulationKey<S>"
+      ],
+      "formal_proof": {
+        "model": "formal/ctai_envelope_v1.pv",
+        "sha256": "79463cdce082c7f98bebddb33c730ef92854f510cf20612cd85a1cc342cb541c",
+        "lines": 882,
+        "queries": "16/16 security queries true (0 warnings, 0 errors)",
+        "non_vacuity_witness": {
+          "model": "formal/ctai_envelope_v1_sanity.pv",
+          "sha256": "0c3eb8b66bf9279d8eee513e32ed41d9100528d8f65312576158ca72f3f7dc84",
+          "lines": 829,
+          "queries": "7/7 non-vacuity reachability witnesses false (reachable)"
+        }
+      },
+      "sdk_entrypoints": {
+        "rust": [
+          "ctai_envelope::seal_envelope",
+          "ctai_envelope::open_envelope",
+          "ctai_envelope::open_envelope_expanded",
+          "ctai_envelope::open_envelope_expanded_serial"
+        ],
+        "c99_ffi": [
+          "ctai_seal",
+          "ctai_open",
+          "ctai_open_expanded",
+          "ctai_open_batch_expanded"
+        ],
+        "python": [
+          "ctqc.seal",
+          "ctqc.open_envelope",
+          "ctqc.open_expanded",
+          "ctqc.open_batch_expanded"
+        ],
+        "js_wasm": [
+          "client.seal",
+          "client.open",
+          "client.openExpanded"
+        ],
+        "java_ffm": [
+          "Ctqc.seal",
+          "Ctqc.open",
+          "Ctqc.openExpanded",
+          "Ctqc.openBatchExpanded"
+        ]
+      }
+    },
+    {
+      "id": "0x01_single_signed_ste",
+      "envelope_type": "0x01",
+      "operation": "SingleRecip (Signed StE, CTAI-STE-v2)",
+      "profile_scope": "ctqc.prod.v1",
+      "source_module": "crates/ctai-envelope/src/single.rs",
+      "allowed_suites": [
+        "0x0102",
+        "0x0201"
+      ],
+      "algorithms": {
+        "0x0102": "X448 + ML-KEM-1024 + FrodoKEM-1344-SHAKE (CTAI-KEM-COMB-v1) | ML-DSA-87 + SLH-DSA-SHAKE-256f (CTAI-SIG-COMB-v1, verify-after-sign) | XChaCha20-SIV + KMAC256 RtC-384",
+        "0x0201": "X-Wing (X25519 + ML-KEM-768) | RFC 10073 ML-DSA-65 + Ed25519 (verify-after-sign) | AES-256-GCM-SIV + KMAC256 RtC-384"
+      },
+      "randomness_source": "CtaiDrbg (per-draw dual-PRNG)",
+      "aead_engine": "ctai-aead::AeadSession (crates/ctai-aead/src/session.rs)",
+      "secret_containers": [
+        "ZeroizeOnDrop",
+        "Zeroizing<Vec<u8>>",
+        "GuardedSecretBox<T>",
+        "ExpandedDecapsulationKey<S>",
+        "PreparedSigningKey<S>"
+      ],
+      "formal_proof": {
+        "model": "formal/ctai_envelope_v1.pv",
+        "sha256": "79463cdce082c7f98bebddb33c730ef92854f510cf20612cd85a1cc342cb541c",
+        "lines": 882,
+        "queries": "16/16 security queries true (0 warnings, 0 errors)",
+        "non_vacuity_witness": {
+          "model": "formal/ctai_envelope_v1_sanity.pv",
+          "sha256": "0c3eb8b66bf9279d8eee513e32ed41d9100528d8f65312576158ca72f3f7dc84",
+          "lines": 829,
+          "queries": "7/7 non-vacuity reachability witnesses false (reachable)"
+        }
+      },
+      "sdk_entrypoints": {
+        "rust": [
+          "ctai_envelope::seal_envelope",
+          "ctai_envelope::seal_envelope_prepared",
+          "ctai_envelope::open_envelope",
+          "ctai_envelope::open_envelope_expanded"
+        ],
+        "c99_ffi": [
+          "ctai_seal",
+          "ctai_seal_prepared",
+          "ctai_open",
+          "ctai_open_expanded",
+          "ctai_open_batch_expanded"
+        ],
+        "python": [
+          "ctqc.seal",
+          "ctqc.seal_prepared",
+          "ctqc.open_envelope",
+          "ctqc.open_expanded",
+          "ctqc.open_batch_expanded"
+        ],
+        "js_wasm": [
+          "client.seal",
+          "client.sealPrepared",
+          "client.open",
+          "client.openExpanded"
+        ],
+        "java_ffm": [
+          "Ctqc.seal",
+          "Ctqc.sealPrepared",
+          "Ctqc.open",
+          "Ctqc.openExpanded",
+          "Ctqc.openBatchExpanded"
+        ]
+      }
+    },
+    {
+      "id": "0x02_multi_recip",
+      "envelope_type": "0x02",
+      "operation": "MultiRecip (RoutingHint & Anonymous)",
+      "profile_scope": "ctqc.prod.v1",
+      "source_module": "crates/ctai-envelope/src/multi.rs",
+      "allowed_suites": [
+        "0x0102",
+        "0x0201"
+      ],
+      "algorithms": {
+        "0x0102": "Per-slot X448 + ML-KEM-1024 + FrodoKEM-1344-SHAKE + unified 56 B XChaCha20-SIV DEK wrap | optional StE ML-DSA-87 + SLH-DSA-SHAKE-256f (CTAI-RECIPSET-v1) | XChaCha20-SIV + KMAC256 RtC-384",
+        "0x0201": "Per-slot X-Wing + unified 56 B XChaCha20-SIV DEK wrap | optional StE RFC 10073 ML-DSA-65 + Ed25519 (CTAI-RECIPSET-v1) | AES-256-GCM-SIV + KMAC256 RtC-384"
+      },
+      "randomness_source": "CtaiDrbg (per-draw dual-PRNG)",
+      "aead_engine": "ctai-aead::AeadSession (crates/ctai-aead/src/session.rs) + branchless unwrap_dek_ct",
+      "secret_containers": [
+        "ZeroizeOnDrop",
+        "Zeroizing<Vec<u8>>",
+        "GuardedSecretBox<T>",
+        "ExpandedDecapsulationKey<S>",
+        "PreparedSigningKey<S>"
+      ],
+      "formal_proof": {
+        "model": "formal/ctai_envelope_v1.pv",
+        "sha256": "79463cdce082c7f98bebddb33c730ef92854f510cf20612cd85a1cc342cb541c",
+        "lines": 882,
+        "queries": "16/16 security queries true (0 warnings, 0 errors)",
+        "non_vacuity_witness": {
+          "model": "formal/ctai_envelope_v1_sanity.pv",
+          "sha256": "0c3eb8b66bf9279d8eee513e32ed41d9100528d8f65312576158ca72f3f7dc84",
+          "lines": 829,
+          "queries": "7/7 non-vacuity reachability witnesses false (reachable)"
+        }
+      },
+      "sdk_entrypoints": {
+        "rust": [
+          "ctai_envelope::seal_multi_recipient",
+          "ctai_envelope::seal_multi_recipient_prepared",
+          "ctai_envelope::open_multi_recipient",
+          "ctai_envelope::open_multi_recipient_expanded"
+        ],
+        "c99_ffi": [
+          "ctai_multi_seal",
+          "ctai_multi_seal_prepared",
+          "ctai_multi_open",
+          "ctai_multi_open_expanded"
+        ],
+        "python": [
+          "ctqc.multi_seal",
+          "ctqc.multi_seal_prepared",
+          "ctqc.multi_open",
+          "ctqc.multi_open_expanded"
+        ],
+        "js_wasm": [
+          "client.multiSeal",
+          "client.multiSealPrepared",
+          "client.multiOpen",
+          "client.multiOpenExpanded"
+        ],
+        "java_ffm": [
+          "Ctqc.multiSeal",
+          "Ctqc.multiSealPrepared",
+          "Ctqc.multiOpen",
+          "Ctqc.multiOpenExpanded"
+        ]
+      }
+    },
+    {
+      "id": "0x03_signed",
+      "envelope_type": "0x03",
+      "operation": "Signed (Attached & Detached)",
+      "profile_scope": "ctqc.prod.v1",
+      "source_module": "crates/ctai-envelope/src/signed.rs",
+      "allowed_suites": [
+        "0x0102",
+        "0x0201"
+      ],
+      "algorithms": {
+        "0x0102": "ML-DSA-87 + SLH-DSA-SHAKE-256f (CTAI-SIG-COMB-v1, SigDomain::SignedEnvelope, verify-after-sign)",
+        "0x0201": "RFC 10073 ML-DSA-65 + Ed25519 (CTAI-R10073-v1 ctx, verify-after-sign)"
+      },
+      "randomness_source": "CtaiDrbg (per-draw dual-PRNG)",
+      "aead_engine": "None (signature-only envelope)",
+      "secret_containers": [
+        "ZeroizeOnDrop",
+        "Zeroizing<Vec<u8>>",
+        "GuardedSecretBox<T>",
+        "PreparedSigningKey<S>"
+      ],
+      "formal_proof": null,
+      "formal_proof_note": "Signature-only container; verified via KAT, fault-injection, abuse, differential, and fuzz suites.",
+      "sdk_entrypoints": {
+        "rust": [
+          "ctai_envelope::sign_envelope",
+          "ctai_envelope::sign_envelope_prepared",
+          "ctai_envelope::verify_signed_envelope"
+        ],
+        "c99_ffi": [
+          "ctai_sign",
+          "ctai_sign_prepared",
+          "ctai_verify",
+          "ctai_verify_batch"
+        ],
+        "python": [
+          "ctqc.sign",
+          "ctqc.sign_prepared",
+          "ctqc.verify",
+          "ctqc.verify_batch"
+        ],
+        "js_wasm": [
+          "client.sign",
+          "client.signPrepared",
+          "client.verify"
+        ],
+        "java_ffm": [
+          "Ctqc.sign",
+          "Ctqc.signPrepared",
+          "Ctqc.verify",
+          "Ctqc.verifyBatch"
+        ]
+      }
+    },
+    {
+      "id": "0x04_stream_chunk",
+      "envelope_type": "0x04",
+      "operation": "StreamChunk (StreamSealer / StreamOpener + mandatory finish())",
+      "profile_scope": "ctqc.prod.v1",
+      "source_module": "crates/ctai-envelope/src/stream.rs",
+      "allowed_suites": [
+        "0x0102",
+        "0x0201"
+      ],
+      "algorithms": {
+        "0x0102": "Chunk-0 X448 + ML-KEM-1024 + FrodoKEM-1344-SHAKE | per-chunk XChaCha20-SIV + KMAC256 RtC-384",
+        "0x0201": "Chunk-0 X-Wing (X25519 + ML-KEM-768) | per-chunk AES-256-GCM-SIV + KMAC256 RtC-384"
+      },
+      "randomness_source": "CtaiDrbg (per-draw dual-PRNG)",
+      "aead_engine": "ctai-aead::AeadSession (crates/ctai-aead/src/session.rs)",
+      "secret_containers": [
+        "ZeroizeOnDrop",
+        "Zeroizing<Vec<u8>>",
+        "GuardedSecretBox<T>",
+        "ExpandedDecapsulationKey<S>",
+        "StreamSealer<S>",
+        "StreamOpener<'a, S>"
+      ],
+      "formal_proof": {
+        "model": "formal/ctai_envelope_v1.pv",
+        "sha256": "79463cdce082c7f98bebddb33c730ef92854f510cf20612cd85a1cc342cb541c",
+        "lines": 882,
+        "queries": "16/16 security queries true (0 warnings, 0 errors)",
+        "non_vacuity_witness": {
+          "model": "formal/ctai_envelope_v1_sanity.pv",
+          "sha256": "0c3eb8b66bf9279d8eee513e32ed41d9100528d8f65312576158ca72f3f7dc84",
+          "lines": 829,
+          "queries": "7/7 non-vacuity reachability witnesses false (reachable)"
+        }
+      },
+      "sdk_entrypoints": {
+        "rust": [
+          "ctai_envelope::StreamSealer::{new, seal_chunk, seal_chunk_into}",
+          "ctai_envelope::StreamOpener::{new, new_expanded, open_chunk, open_chunk_into, finish}"
+        ],
+        "c99_ffi": [
+          "ctai_stream_sealer_new",
+          "ctai_stream_sealer_seal_chunk",
+          "ctai_stream_sealer_seal_chunk_into",
+          "ctai_stream_opener_new",
+          "ctai_stream_opener_new_expanded",
+          "ctai_stream_opener_open_chunk",
+          "ctai_stream_opener_open_chunk_into",
+          "ctai_stream_opener_finish"
+        ],
+        "python": [
+          "ctqc.StreamSealer.{seal_chunk, seal_chunk_into}",
+          "ctqc.StreamOpener.{open_chunk, open_chunk_into, finish}"
+        ],
+        "js_wasm": [
+          "client.createStreamSealer -> StreamSealer.sealChunk",
+          "client.createStreamOpener / client.streamOpenerNewExpanded -> StreamOpener.{openChunk, finish}"
+        ],
+        "java_ffm": [
+          "Ctqc.createStreamSealer -> StreamSealer.{sealChunk, sealChunkInto}",
+          "Ctqc.createStreamOpener / Ctqc.streamOpenerNewExpanded -> StreamOpener.{openChunk, openChunkInto, finish}"
+        ]
+      }
+    },
+    {
+      "id": "0x05_session_channel",
+      "envelope_type": "0x05",
+      "operation": "SessionChannel (1-RTT Handshake, Key-Phase Ratchets, Async PQ PCS Rekey)",
+      "profile_scope": "v0.3-track",
+      "source_module": "crates/ctai-envelope/src/session.rs",
+      "allowed_suites": [
+        "0x0102",
+        "0x0112",
+        "0x0113",
+        "0x0114",
+        "0x0201",
+        "0x0101",
+        "0x0103",
+        "0x0301"
+      ],
+      "algorithms": {
+        "handshake_and_rekey": "Triple-Hedge / suite KEM + KMAC256 (CTAI-SESS-INIT-v2 / CTAI-SESS-PCS-v2)",
+        "data_frames": "Directional KMAC256 chain ratchets (CTAI-SESS-PHASE-v2) + suite AeadSession (0x0112/0x0113/0x0114/0x0102) + RFC 6479 replay window"
+      },
+      "randomness_source": "CtaiFastDrbg (4 KiB buffered dual-PRNG)",
+      "aead_engine": "ctai-aead::AeadSession (crates/ctai-aead/src/session.rs)",
+      "secret_containers": [
+        "ZeroizeOnDrop",
+        "Zeroizing<T>",
+        "PendingSessionInitiator<S>",
+        "SessionChannel<S>",
+        "PendingPqRekey<S>"
+      ],
+      "formal_proof": {
+        "model": "formal/ctai_session_v1.pv",
+        "sha256": "8fa09b523da336c871798d72c41238a881e671f736a675804d3c88977514af4b",
+        "lines": 1038,
+        "queries": "20/20 security queries true + 9/9 non-vacuity checks false (reachable)"
+      },
+      "sdk_entrypoints": {
+        "rust": [
+          "ctai_envelope::SessionChannel::{initiate, accept_expanded, seal_frame_into, open_frame_into, initiate_pq_rekey, apply_pq_rekey_expanded, activate_pq_rekey, cancel_pending_pq_rekey}",
+          "ctai_envelope::PendingSessionInitiator::finish"
+        ],
+        "c99_ffi": [
+          "ctai_session_initiate",
+          "ctai_session_accept_expanded",
+          "ctai_session_finish_initiator",
+          "ctai_session_seal_frame_into",
+          "ctai_session_open_frame_into",
+          "ctai_session_initiate_pq_rekey",
+          "ctai_session_apply_pq_rekey_expanded",
+          "ctai_session_activate_pq_rekey",
+          "ctai_session_cancel_pending_pq_rekey"
+        ],
+        "python": [
+          "ctqc.session_initiate / SessionPending.finish",
+          "ctqc.session_accept_expanded",
+          "SessionChannel.{seal_frame, seal_frame_into, open_frame, open_frame_into, initiate_pq_rekey, apply_pq_rekey_expanded, activate_pq_rekey, cancel_pending_pq_rekey}"
+        ],
+        "js_wasm": [
+          "client.sessionInitiate -> SessionPending.finish",
+          "client.sessionAcceptExpanded",
+          "SessionChannel.{sealFrame, sealFrameInto, openFrame, openFrameInto, initiatePqRekey, applyPqRekeyExpanded, activatePqRekey, cancelPendingPqRekey}"
+        ],
+        "java_ffm": [
+          "Ctqc.sessionInitiate -> SessionPending.finish",
+          "Ctqc.sessionAcceptExpanded",
+          "SessionChannel.{sealFrame, sealFrameInto, openFrame, openFrameInto, initiatePqRekey, applyPqRekeyExpanded, activatePqRekey, cancelPendingPqRekey}"
+        ]
+      }
+    },
+    {
+      "id": "0x07_merkle_batch_signed",
+      "envelope_type": "0x07",
+      "operation": "MerkleBatchSigned (Blinded RFC 9162 Merkle-Batched Signatures)",
+      "profile_scope": "v0.3-track",
+      "source_module": "crates/ctai-envelope/src/merkle_batch.rs",
+      "allowed_suites": [
+        "0x0102",
+        "0x0112",
+        "0x0113",
+        "0x0114",
+        "0x0201",
+        "0x0101",
+        "0x0103",
+        "0x0301"
+      ],
+      "algorithms": {
+        "tree": "Blinded RFC 9162 Merkle tree over 512-bit TurboSHAKE256 digests (32 B per-leaf blind, 1..=65,536 leaves)",
+        "root_signature": "Suite composite signature under SigDomain::MerkleBatch (CTAI-MERKLE-ROOT-v1, verify-after-sign)"
+      },
+      "randomness_source": "CtaiFastDrbg (4 KiB buffered dual-PRNG)",
+      "aead_engine": "None (signature-only batch container)",
+      "secret_containers": [
+        "ZeroizeOnDrop",
+        "Zeroizing<T>",
+        "PreparedSigningKey<S>",
+        "MerkleBatchResult"
+      ],
+      "formal_proof": null,
+      "formal_proof_note": "Outside ProVerif scope; covered by differential backend equivalence and fuzz regression suites.",
+      "sdk_entrypoints": {
+        "rust": [
+          "ctai_envelope::sign_merkle_batch",
+          "ctai_envelope::sign_merkle_batch_prepared",
+          "ctai_envelope::verify_merkle_batch_header",
+          "ctai_envelope::verify_merkle_item_proof"
+        ],
+        "c99_ffi": [
+          "ctai_merkle_sign_batch_prepared",
+          "ctai_merkle_batch_header",
+          "ctai_merkle_batch_extract_proof",
+          "ctai_merkle_verify_header",
+          "ctai_merkle_verify_item_proof"
+        ],
+        "python": [
+          "ctqc.merkle_sign_batch_prepared",
+          "MerkleBatch.{header_wire, extract_proof}",
+          "ctqc.merkle_verify_header -> VerifiedMerkleRoot.verify_item_proof"
+        ],
+        "js_wasm": [
+          "client.merkleSignBatchPrepared -> MerkleBatch.{headerWire, extractProof}",
+          "client.merkleVerifyHeader -> VerifiedMerkleRoot.verifyItemProof"
+        ],
+        "java_ffm": [
+          "Ctqc.merkleSignBatchPrepared -> MerkleBatch.{headerWire, extractProof}",
+          "Ctqc.merkleVerifyHeader -> VerifiedMerkleRoot.verifyItemProof"
+        ]
+      }
+    }
+  ],
+  "formal_models": [
+    {
+      "id": "envelope_v1",
+      "path": "formal/ctai_envelope_v1.pv",
+      "profile_scope": "ctqc.prod.v1",
+      "tool": "ProVerif 2.05",
+      "queries_summary": "16/16 security queries true (0 warnings, 0 errors)",
+      "covers_operations": [
+        "0x01_single_unsigned",
+        "0x01_single_signed_ste",
+        "0x02_multi_recip",
+        "0x04_stream_chunk"
+      ],
+      "modeled_suites": [
+        "0x0101",
+        "0x0102"
+      ],
+      "lines": 882,
+      "sha256": "79463cdce082c7f98bebddb33c730ef92854f510cf20612cd85a1cc342cb541c"
+    },
+    {
+      "id": "envelope_v1_sanity",
+      "path": "formal/ctai_envelope_v1_sanity.pv",
+      "profile_scope": "ctqc.prod.v1",
+      "tool": "ProVerif 2.05",
+      "queries_summary": "7/7 non-vacuity reachability witnesses false (reachable)",
+      "covers_operations": [
+        "0x01_single_unsigned",
+        "0x01_single_signed_ste",
+        "0x02_multi_recip",
+        "0x04_stream_chunk"
+      ],
+      "modeled_suites": [
+        "0x0101",
+        "0x0102"
+      ],
+      "lines": 829,
+      "sha256": "0c3eb8b66bf9279d8eee513e32ed41d9100528d8f65312576158ca72f3f7dc84"
+    },
+    {
+      "id": "session_v1",
+      "path": "formal/ctai_session_v1.pv",
+      "profile_scope": "v0.3-track",
+      "tool": "ProVerif 2.05",
+      "queries_summary": "20/20 security queries true + 9/9 non-vacuity checks false (reachable)",
+      "covers_operations": [
+        "0x05_session_channel"
+      ],
+      "modeled_suites": [
+        "0x0102"
+      ],
+      "lines": 1038,
+      "sha256": "8fa09b523da336c871798d72c41238a881e671f736a675804d3c88977514af4b"
+    }
+  ],
+  "release_crates": [
+    {
+      "name": "ctai-primitives",
+      "version": "0.2.0-alpha.1",
+      "manifest_path": "crates/ctai-primitives/Cargo.toml",
+      "edition": "2024",
+      "rust_version": "1.100.1",
+      "license": "Apache-2.0 OR MIT",
+      "description": "CTQC Stage 1 #![no_std] cryptographic core contracts, suites, key types, and primitive adapters",
+      "crate_types": [
+        "rlib"
+      ],
+      "features": [
+        "default",
+        "deterministic-testing",
+        "legacy-mceliece-hybrid-only",
+        "portable-scalar",
+        "std"
+      ],
+      "runtime_dependencies": [
+        {
+          "name": "aes",
+          "version": "0.9.4",
+          "workspace_internal": false,
+          "optional": false,
+          "source": "registry+https://github.com/rust-lang/crates.io-index",
+          "checksum": "fc0fc36d7440d015b45468ba08a21e80e056ebbd014c611c6298bb7503e04bd1"
+        },
+        {
+          "name": "chacha20",
+          "version": "0.10.2",
+          "workspace_internal": false,
+          "optional": false,
+          "source": "registry+https://github.com/rust-lang/crates.io-index",
+          "checksum": "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
+        },
+        {
+          "name": "ed25519-dalek",
+          "version": "3.0.0",
+          "workspace_internal": false,
+          "optional": false,
+          "source": "registry+https://github.com/rust-lang/crates.io-index",
+          "checksum": "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
+        },
+        {
+          "name": "getrandom",
+          "version": "0.4.4",
+          "workspace_internal": false,
+          "optional": true,
+          "source": "registry+https://github.com/rust-lang/crates.io-index",
+          "checksum": "5f75376cdd048a779756122d303fbc591883b726d51683b0d6f681990d188f3f"
+        },
+        {
+          "name": "hkdf",
+          "version": "0.13.0",
+          "workspace_internal": false,
+          "optional": false,
+          "source": "registry+https://github.com/rust-lang/crates.io-index",
+          "checksum": "4aaa26c720c68b866f2c96ef5c1264b3e6f473fe5d4ce61cd44bbe913e553018"
+        },
+        {
+          "name": "hqc-kem",
+          "version": "0.1.0-rc.0",
+          "workspace_internal": false,
+          "optional": false,
+          "source": "registry+https://github.com/rust-lang/crates.io-index",
+          "checksum": "a17f8c7ca9e20957a346a39a110c8f05a4c9fdb9ce2bb15d08a1a72ecec44710"
+        },
+        {
+          "name": "keccak",
+          "version": "0.2.2",
+          "workspace_internal": false,
+          "optional": false,
+          "source": "registry+https://github.com/rust-lang/crates.io-index",
+          "checksum": "d8f198d1db720e4940b5a493201d199d9f24f568f8f746bd13706243a2f71598"
+        },
+        {
+          "name": "libc",
+          "version": "0.2.191",
+          "workspace_internal": false,
+          "optional": true,
+          "source": "registry+https://github.com/rust-lang/crates.io-index",
+          "target": "cfg(unix)",
+          "checksum": "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+        },
+        {
+          "name": "libcrux-kmac",
+          "version": "0.0.3",
+          "workspace_internal": false,
+          "optional": false,
+          "source": "registry+https://github.com/rust-lang/crates.io-index",
+          "checksum": "dcb358d828df1f46a35bfee4f03d8b8c88e02d79954a974d9e28d789c08bddaf"
+        },
+        {
+          "name": "libcrux-ml-dsa",
+          "version": "0.0.12",
+          "workspace_internal": false,
+          "optional": false,
+          "source": "registry+https://github.com/rust-lang/crates.io-index",
+          "checksum": "dd80cac96e7f4a231afcb3369332c3f0718dfba76cf03312506f4388c9de91fa"
+        },
+        {
+          "name": "libcrux-ml-kem",
+          "version": "0.0.12",
+          "workspace_internal": false,
+          "optional": false,
+          "source": "registry+https://github.com/rust-lang/crates.io-index",
+          "checksum": "2ed5284aca0564023fd37205b1becb103bfcd37ef6f6a220192d1b075a8e19b3"
+        },
+        {
+          "name": "libcrux-sha3",
+          "version": "0.0.12",
+          "workspace_internal": false,
+          "optional": false,
+          "source": "registry+https://github.com/rust-lang/crates.io-index",
+          "checksum": "90b0cf80f6519037036d7a6ccfb9e0e38364584f185c03ee53a09f593578fa32"
+        },
+        {
+          "name": "sha2",
+          "version": "0.11.3",
+          "workspace_internal": false,
+          "optional": false,
+          "source": "registry+https://github.com/rust-lang/crates.io-index",
+          "checksum": "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
+        },
+        {
+          "name": "subtle",
+          "version": "2.6.1",
+          "workspace_internal": false,
+          "optional": false,
+          "source": "registry+https://github.com/rust-lang/crates.io-index",
+          "checksum": "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
+        },
+        {
+          "name": "windows-sys",
+          "version": "0.101.0",
+          "workspace_internal": false,
+          "optional": true,
+          "source": "registry+https://github.com/rust-lang/crates.io-index",
+          "target": "cfg(windows)",
+          "checksum": "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
+        },
+        {
+          "name": "x25519-dalek",
+          "version": "3.0.0",
+          "workspace_internal": false,
+          "optional": false,
+          "source": "registry+https://github.com/rust-lang/crates.io-index",
+          "checksum": "e7e8131a03190127fb2263afc72b322ecadae46b6ff8c6f399ff5d02f5559af6"
+        },
+        {
+          "name": "x448",
+          "version": "0.14.0-pre.12",
+          "workspace_internal": false,
+          "optional": false,
+          "source": "registry+https://github.com/rust-lang/crates.io-index",
+          "checksum": "1c166d06b9fa4328c890d46bda797269fb6aeca96393aeaad0e74b4b11550e06"
+        },
+        {
+          "name": "zeroize",
+          "version": "1.9.2",
+          "workspace_internal": false,
+          "optional": false,
+          "source": "registry+https://github.com/rust-lang/crates.io-index",
+          "checksum": "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+        }
+      ],
+      "dev_dependencies": [
+        {
+          "name": "slh-dsa",
+          "version": "0.2.0",
+          "workspace_internal": false,
+          "optional": false,
+          "source": "registry+https://github.com/rust-lang/crates.io-index",
+          "checksum": "0dd7976c8380341ee0de5d3f492465e8dd7d4f8a8d77819676346de9143313a8"
+        }
+      ]
+    },
+    {
+      "name": "ctai-combiners",
+      "version": "0.2.0-alpha.1",
+      "manifest_path": "crates/ctai-combiners/Cargo.toml",
+      "edition": "2024",
+      "rust_version": "1.100.1",
+      "license": "Apache-2.0 OR MIT",
+      "description": "CTQC Stage 2 #![no_std] hybrid KEM combiners (CTAI-KEM-COMB-v1, X-Wing) and composite signatures (CTAI-SIG-COMB-v1, RFC 10073)",
+      "crate_types": [
+        "rlib"
+      ],
+      "features": [
+        "default",
+        "portable-scalar",
+        "std"
+      ],
+      "runtime_dependencies": [
+        {
+          "name": "subtle",
+          "version": "2.6.1",
+          "workspace_internal": false,
+          "optional": false,
+          "source": "registry+https://github.com/rust-lang/crates.io-index",
+          "checksum": "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
+        },
+        {
+          "name": "zeroize",
+          "version": "1.9.2",
+          "workspace_internal": false,
+          "optional": false,
+          "source": "registry+https://github.com/rust-lang/crates.io-index",
+          "checksum": "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+        },
+        {
+          "name": "ctai-primitives",
+          "version": "0.2.0-alpha.1",
+          "workspace_internal": true,
+          "optional": false,
+          "source": "workspace"
+        }
+      ],
+      "dev_dependencies": [
+        {
+          "name": "ctai-primitives",
+          "version": "0.2.0-alpha.1",
+          "workspace_internal": true,
+          "optional": false,
+          "source": "workspace"
+        }
+      ]
+    },
+    {
+      "name": "ctai-aead",
+      "version": "0.2.0-alpha.1",
+      "manifest_path": "crates/ctai-aead/Cargo.toml",
+      "edition": "2024",
+      "rust_version": "1.100.1",
+      "license": "Apache-2.0 OR MIT",
+      "description": "Bellare-Hoang RtC CMT-4 MRAE-preserving AEAD (AES-256-GCM-SIV, XChaCha20-SIV, XChaCha20-Poly1305) and CNSA-2.0-Strict AES-256-GCM for CTQC",
+      "crate_types": [
+        "rlib"
+      ],
+      "features": [
+        "default",
+        "legacy-mceliece-hybrid-only",
+        "portable-scalar",
+        "std"
+      ],
+      "runtime_dependencies": [
+        {
+          "name": "aes",
+          "version": "0.9.4",
+          "workspace_internal": false,
+          "optional": false,
+          "source": "registry+https://github.com/rust-lang/crates.io-index",
+          "checksum": "fc0fc36d7440d015b45468ba08a21e80e056ebbd014c611c6298bb7503e04bd1"
+        },
+        {
+          "name": "aes-gcm",
+          "version": "0.11.1",
+          "workspace_internal": false,
+          "optional": false,
+          "source": "registry+https://github.com/rust-lang/crates.io-index",
+          "checksum": "7f2b8006a0c83f52b62ba44a97b58bf76fe2f70a329e588f67f89691d93d498f"
+        },
+        {
+          "name": "aes-gcm-siv",
+          "version": "0.12.1",
+          "workspace_internal": false,
+          "optional": false,
+          "source": "registry+https://github.com/rust-lang/crates.io-index",
+          "checksum": "4c32325128cb24de2a2d14d92da7569dae7073f9e47334521d494747fa94d902"
+        },
+        {
+          "name": "chacha20",
+          "version": "0.10.2",
+          "workspace_internal": false,
+          "optional": false,
+          "source": "registry+https://github.com/rust-lang/crates.io-index",
+          "checksum": "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
+        },
+        {
+          "name": "chacha20poly1305",
+          "version": "0.11.0",
+          "workspace_internal": false,
+          "optional": false,
+          "source": "registry+https://github.com/rust-lang/crates.io-index",
+          "checksum": "9b89e1c441e926b9c82a8d023f6e1b7ae0adcfaa7d621814e4d60789bac751cb"
+        },
+        {
+          "name": "subtle",
+          "version": "2.6.1",
+          "workspace_internal": false,
+          "optional": false,
+          "source": "registry+https://github.com/rust-lang/crates.io-index",
+          "checksum": "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
+        },
+        {
+          "name": "zeroize",
+          "version": "1.9.2",
+          "workspace_internal": false,
+          "optional": false,
+          "source": "registry+https://github.com/rust-lang/crates.io-index",
+          "checksum": "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+        },
+        {
+          "name": "ctai-primitives",
+          "version": "0.2.0-alpha.1",
+          "workspace_internal": true,
+          "optional": false,
+          "source": "workspace"
+        }
+      ],
+      "dev_dependencies": []
+    },
+    {
+      "name": "ctai-envelope",
+      "version": "0.2.0-alpha.1",
+      "manifest_path": "crates/ctai-envelope/Cargo.toml",
+      "edition": "2024",
+      "rust_version": "1.100.1",
+      "license": "Apache-2.0 OR MIT",
+      "description": "Frozen canonical CTAI-PQ-ENV v1 wire envelope (SingleRecip, MultiRecip, Signed, StreamChunk) and misuse-resistant high-level API for CTQC",
+      "crate_types": [
+        "rlib"
+      ],
+      "features": [
+        "default",
+        "legacy-mceliece-hybrid-only",
+        "portable-scalar",
+        "std"
+      ],
+      "runtime_dependencies": [
+        {
+          "name": "subtle",
+          "version": "2.6.1",
+          "workspace_internal": false,
+          "optional": false,
+          "source": "registry+https://github.com/rust-lang/crates.io-index",
+          "checksum": "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
+        },
+        {
+          "name": "zeroize",
+          "version": "1.9.2",
+          "workspace_internal": false,
+          "optional": false,
+          "source": "registry+https://github.com/rust-lang/crates.io-index",
+          "checksum": "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+        },
+        {
+          "name": "ctai-aead",
+          "version": "0.2.0-alpha.1",
+          "workspace_internal": true,
+          "optional": false,
+          "source": "workspace"
+        },
+        {
+          "name": "ctai-combiners",
+          "version": "0.2.0-alpha.1",
+          "workspace_internal": true,
+          "optional": false,
+          "source": "workspace"
+        },
+        {
+          "name": "ctai-primitives",
+          "version": "0.2.0-alpha.1",
+          "workspace_internal": true,
+          "optional": false,
+          "source": "workspace"
+        }
+      ],
+      "dev_dependencies": []
+    },
+    {
+      "name": "ctai-ffi",
+      "version": "0.2.0-alpha.1",
+      "manifest_path": "crates/ctai-ffi/Cargo.toml",
+      "edition": "2024",
+      "rust_version": "1.100.1",
+      "license": "Apache-2.0 OR MIT",
+      "description": "Stable C ABI shared/static library for CTQC (C, C++, Python, Java FFM, Go, C#)",
+      "crate_types": [
+        "cdylib",
+        "staticlib",
+        "rlib"
+      ],
+      "features": [
+        "portable-scalar"
+      ],
+      "runtime_dependencies": [
+        {
+          "name": "zeroize",
+          "version": "1.9.2",
+          "workspace_internal": false,
+          "optional": false,
+          "source": "registry+https://github.com/rust-lang/crates.io-index",
+          "checksum": "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+        },
+        {
+          "name": "ctai-combiners",
+          "version": "0.2.0-alpha.1",
+          "workspace_internal": true,
+          "optional": false,
+          "source": "workspace"
+        },
+        {
+          "name": "ctai-envelope",
+          "version": "0.2.0-alpha.1",
+          "workspace_internal": true,
+          "optional": false,
+          "source": "workspace"
+        },
+        {
+          "name": "ctai-primitives",
+          "version": "0.2.0-alpha.1",
+          "workspace_internal": true,
+          "optional": false,
+          "source": "workspace"
+        }
+      ],
+      "dev_dependencies": []
+    },
+    {
+      "name": "ctai-wasm",
+      "version": "0.2.0-alpha.1",
+      "manifest_path": "crates/ctai-wasm/Cargo.toml",
+      "edition": "2024",
+      "rust_version": "1.100.1",
+      "license": "Apache-2.0 OR MIT",
+      "description": "Zero-tool-dependency WebAssembly (wasm32-unknown-unknown) module for Node.js and Browsers backed by CTQC",
+      "crate_types": [
+        "cdylib",
+        "rlib"
+      ],
+      "features": [
+        "portable-scalar"
+      ],
+      "runtime_dependencies": [
+        {
+          "name": "zeroize",
+          "version": "1.9.2",
+          "workspace_internal": false,
+          "optional": false,
+          "source": "registry+https://github.com/rust-lang/crates.io-index",
+          "checksum": "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+        },
+        {
+          "name": "ctai-combiners",
+          "version": "0.2.0-alpha.1",
+          "workspace_internal": true,
+          "optional": false,
+          "source": "workspace"
+        },
+        {
+          "name": "ctai-envelope",
+          "version": "0.2.0-alpha.1",
+          "workspace_internal": true,
+          "optional": false,
+          "source": "workspace"
+        },
+        {
+          "name": "ctai-primitives",
+          "version": "0.2.0-alpha.1",
+          "workspace_internal": true,
+          "optional": false,
+          "source": "workspace"
+        }
+      ],
+      "dev_dependencies": []
+    }
+  ],
+  "pinned_third_party_crates": [
+    {
+      "name": "aes",
+      "version": "0.9.4",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "fc0fc36d7440d015b45468ba08a21e80e056ebbd014c611c6298bb7503e04bd1",
+      "usage": "runtime",
+      "used_by": [
+        "ctai-primitives",
+        "ctai-aead"
+      ]
+    },
+    {
+      "name": "aes-gcm",
+      "version": "0.11.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "7f2b8006a0c83f52b62ba44a97b58bf76fe2f70a329e588f67f89691d93d498f",
+      "usage": "runtime",
+      "used_by": [
+        "ctai-aead"
+      ]
+    },
+    {
+      "name": "aes-gcm-siv",
+      "version": "0.12.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "4c32325128cb24de2a2d14d92da7569dae7073f9e47334521d494747fa94d902",
+      "usage": "runtime",
+      "used_by": [
+        "ctai-aead"
+      ]
+    },
+    {
+      "name": "chacha20",
+      "version": "0.10.2",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06",
+      "usage": "runtime",
+      "used_by": [
+        "ctai-primitives",
+        "ctai-aead"
+      ]
+    },
+    {
+      "name": "chacha20poly1305",
+      "version": "0.11.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "9b89e1c441e926b9c82a8d023f6e1b7ae0adcfaa7d621814e4d60789bac751cb",
+      "usage": "runtime",
+      "used_by": [
+        "ctai-aead"
+      ]
+    },
+    {
+      "name": "ed25519-dalek",
+      "version": "3.0.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de",
+      "usage": "runtime",
+      "used_by": [
+        "ctai-primitives"
+      ]
+    },
+    {
+      "name": "getrandom",
+      "version": "0.4.4",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "5f75376cdd048a779756122d303fbc591883b726d51683b0d6f681990d188f3f",
+      "usage": "runtime",
+      "used_by": [
+        "ctai-primitives"
+      ]
+    },
+    {
+      "name": "hkdf",
+      "version": "0.13.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "4aaa26c720c68b866f2c96ef5c1264b3e6f473fe5d4ce61cd44bbe913e553018",
+      "usage": "runtime",
+      "used_by": [
+        "ctai-primitives"
+      ]
+    },
+    {
+      "name": "hqc-kem",
+      "version": "0.1.0-rc.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "a17f8c7ca9e20957a346a39a110c8f05a4c9fdb9ce2bb15d08a1a72ecec44710",
+      "usage": "runtime",
+      "used_by": [
+        "ctai-primitives"
+      ]
+    },
+    {
+      "name": "keccak",
+      "version": "0.2.2",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "d8f198d1db720e4940b5a493201d199d9f24f568f8f746bd13706243a2f71598",
+      "usage": "runtime",
+      "used_by": [
+        "ctai-primitives"
+      ]
+    },
+    {
+      "name": "libc",
+      "version": "0.2.191",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a",
+      "usage": "runtime",
+      "used_by": [
+        "ctai-primitives"
+      ]
+    },
+    {
+      "name": "libcrux-kmac",
+      "version": "0.0.3",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "dcb358d828df1f46a35bfee4f03d8b8c88e02d79954a974d9e28d789c08bddaf",
+      "usage": "runtime",
+      "used_by": [
+        "ctai-primitives"
+      ]
+    },
+    {
+      "name": "libcrux-ml-dsa",
+      "version": "0.0.12",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "dd80cac96e7f4a231afcb3369332c3f0718dfba76cf03312506f4388c9de91fa",
+      "usage": "runtime",
+      "used_by": [
+        "ctai-primitives"
+      ]
+    },
+    {
+      "name": "libcrux-ml-kem",
+      "version": "0.0.12",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "2ed5284aca0564023fd37205b1becb103bfcd37ef6f6a220192d1b075a8e19b3",
+      "usage": "runtime",
+      "used_by": [
+        "ctai-primitives"
+      ]
+    },
+    {
+      "name": "libcrux-sha3",
+      "version": "0.0.12",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "90b0cf80f6519037036d7a6ccfb9e0e38364584f185c03ee53a09f593578fa32",
+      "usage": "runtime",
+      "used_by": [
+        "ctai-primitives"
+      ]
+    },
+    {
+      "name": "sha2",
+      "version": "0.11.3",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c",
+      "usage": "runtime",
+      "used_by": [
+        "ctai-primitives"
+      ]
+    },
+    {
+      "name": "subtle",
+      "version": "2.6.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292",
+      "usage": "runtime",
+      "used_by": [
+        "ctai-primitives",
+        "ctai-combiners",
+        "ctai-aead",
+        "ctai-envelope"
+      ]
+    },
+    {
+      "name": "windows-sys",
+      "version": "0.101.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c",
+      "usage": "runtime",
+      "used_by": [
+        "ctai-primitives"
+      ]
+    },
+    {
+      "name": "x25519-dalek",
+      "version": "3.0.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "e7e8131a03190127fb2263afc72b322ecadae46b6ff8c6f399ff5d02f5559af6",
+      "usage": "runtime",
+      "used_by": [
+        "ctai-primitives"
+      ]
+    },
+    {
+      "name": "x448",
+      "version": "0.14.0-pre.12",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "1c166d06b9fa4328c890d46bda797269fb6aeca96393aeaad0e74b4b11550e06",
+      "usage": "runtime",
+      "used_by": [
+        "ctai-primitives"
+      ]
+    },
+    {
+      "name": "zeroize",
+      "version": "1.9.2",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa",
+      "usage": "runtime",
+      "used_by": [
+        "ctai-primitives",
+        "ctai-combiners",
+        "ctai-aead",
+        "ctai-envelope",
+        "ctai-ffi",
+        "ctai-wasm"
+      ]
+    },
+    {
+      "name": "slh-dsa",
+      "version": "0.2.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "0dd7976c8380341ee0de5d3f492465e8dd7d4f8a8d77819676346de9143313a8",
+      "usage": "dev-only",
+      "used_by": [
+        "ctai-primitives (dev)"
+      ]
+    }
+  ]
+}

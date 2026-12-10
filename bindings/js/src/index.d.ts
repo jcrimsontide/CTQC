@@ -24,6 +24,9 @@ export declare const Policy: Readonly<{
   readonly CNSA2_STRICT_OPT_IN: 3;
   readonly SOVEREIGN_BALANCED_NON_MRAE: 4;
   readonly SOVEREIGN_STREAM_HFT: 5;
+  readonly PRODUCTION_V1_SOVEREIGN: 6;
+  readonly PRODUCTION_V1_COMPACT: 7;
+  readonly PRODUCTION_V1_ANY: 8;
 }>;
 
 export type PolicyPreset = (typeof Policy)[keyof typeof Policy];

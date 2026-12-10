@@ -1,7 +1,9 @@
 //! WebAssembly (`wasm32-unknown-unknown`) edge crate for CTQC (`ctai-wasm`).
 //!
 //! Provides a zero-external-tooling C/WASM linear-memory ABI with full parity to `ctai-envelope`:
-//! - Entropy bridge (`env.ctai_get_random`) feeding fork-safe dual-PRNG `CtaiFastDrbg`
+//! - Entropy bridge (`env.ctai_get_random`) feeding fork-safe per-draw dual-PRNG `CtaiDrbg`
+//!   for all v1.0 operations (`0x01`–`0x04` and key generation) and buffered `CtaiFastDrbg`
+//!   exclusively for v0.3 high-frequency operations (`0x05` / `0x07`)
 //! - Cryptographically zeroizing heap deallocation (`ctai_wasm_dealloc_zeroize` / `ctai_wasm_free_buf`)
 //! - Reusable 64 KiB scratch buffer and zero-allocation streaming (`*_into`) exports
 //! - Cached expanded KEM and prepared signing key handles for amortized decapsulation/signing
@@ -38,7 +40,7 @@ use ctai_envelope::{
     sign_merkle_batch_prepared, verify_merkle_batch_header, verify_merkle_item_proof,
     verify_signed_envelope,
 };
-use ctai_primitives::drbg::{CtaiFastDrbg, CtaiRng, EntropySource};
+use ctai_primitives::drbg::{CtaiDrbg, CtaiFastDrbg, CtaiRng, EntropySource};
 use ctai_primitives::{
     Cnsa2Strict, CtaiError, CtaiInteropXWing, CtaiSovereignBalanced, CtaiSovereignMaxFrodo,
     CtaiSovereignMaxHqc, CtaiSovereignStreamAegis, CtaiSovereignTurboMrae,
@@ -145,13 +147,28 @@ impl EntropySource for WasmEntropy {
 }
 
 thread_local! {
-    static WASM_DRBG: RefCell<Option<CtaiFastDrbg<WasmEntropy>>> = const { RefCell::new(None) };
+    static WASM_V1_DRBG: RefCell<Option<CtaiDrbg<WasmEntropy>>> = const { RefCell::new(None) };
+    static WASM_FAST_DRBG: RefCell<Option<CtaiFastDrbg<WasmEntropy>>> =
+        const { RefCell::new(None) };
 }
 
-fn with_wasm_rng<T>(
+fn with_v1_drbg<T>(f: impl FnOnce(&mut CtaiDrbg<WasmEntropy>) -> Result<T, i32>) -> Result<T, i32> {
+    WASM_V1_DRBG.with(|cell| {
+        let mut guard = cell
+            .try_borrow_mut()
+            .map_err(|_| CTAI_ERR_INVALID_ARGUMENT)?;
+        if guard.is_none() {
+            *guard = Some(CtaiDrbg::new_from_entropy(WasmEntropy).map_err(error_to_code)?);
+        }
+        let rng = guard.as_mut().ok_or(CTAI_ERR_INVALID_ARGUMENT)?;
+        f(rng)
+    })
+}
+
+fn with_fast_drbg<T>(
     f: impl FnOnce(&mut CtaiFastDrbg<WasmEntropy>) -> Result<T, i32>,
 ) -> Result<T, i32> {
-    WASM_DRBG.with(|cell| {
+    WASM_FAST_DRBG.with(|cell| {
         let mut guard = cell
             .try_borrow_mut()
             .map_err(|_| CTAI_ERR_INVALID_ARGUMENT)?;
@@ -231,6 +248,9 @@ fn build_policy(preset: u32, min_epoch: u32, req_sig: u8) -> Result<MinimumPolic
             ..MinimumPolicy::sovereign_max(min_epoch)
         },
         5 => MinimumPolicy::sovereign_stream_hft(min_epoch),
+        6 => MinimumPolicy::production_v1_sovereign(min_epoch),
+        7 => MinimumPolicy::production_v1_compact(min_epoch),
+        8 => MinimumPolicy::production_v1_any(min_epoch),
         _ => return Err(CTAI_ERR_INVALID_ARGUMENT),
     };
     pol.require_sender_signature = req_sig != 0;
@@ -536,7 +556,7 @@ fn kem_keygen_impl<S: EnvelopeSuite>(
     }
     require_out_slots(out_ek_ptr_slot, out_ek_len_slot)?;
 
-    let seed = with_wasm_rng(|rng| {
+    let seed = with_v1_drbg(|rng| {
         let mut s = Zeroizing::new([0u8; SEED_BYTES]);
         rng.fill_bytes(&mut *s).map_err(error_to_code)?;
         Ok(s)
@@ -562,7 +582,7 @@ fn sig_keygen_impl<S: EnvelopeSuite>(
     }
     require_out_slots(out_vk_ptr_slot, out_vk_len_slot)?;
 
-    let seed = with_wasm_rng(|rng| {
+    let seed = with_v1_drbg(|rng| {
         let mut s = Zeroizing::new([0u8; SEED_BYTES]);
         rng.fill_bytes(&mut *s).map_err(error_to_code)?;
         Ok(s)
@@ -592,7 +612,7 @@ fn seal_impl<S: EnvelopeSuite>(
     let recip_ek = parse_encapsulation_key::<S>(recip_ek_bytes).map_err(error_to_code)?;
     let sender_sk = sender_seed.map(|s| SigningSeed::<S>::from_seed(*s, sender_epoch));
 
-    let env = with_wasm_rng(|rng| {
+    let env = with_v1_drbg(|rng| {
         seal_envelope(rng, &recip_ek, sender_sk.as_ref(), pt, aad, policy).map_err(error_to_code)
     })?;
     write_out_vec(env, out_ptr_slot, out_len_slot)
@@ -673,7 +693,7 @@ fn multi_seal_impl<S: EnvelopeSuite>(
     let ek_refs: Vec<&EncapsulationKey<S>> = eks.iter().collect();
     let sender_sk = sender_seed.map(|s| SigningSeed::<S>::from_seed(*s, sender_epoch));
 
-    let env = with_wasm_rng(|rng| {
+    let env = with_v1_drbg(|rng| {
         seal_multi_recipient(rng, &ek_refs, mode, sender_sk.as_ref(), pt, aad, policy)
             .map_err(error_to_code)
     })?;
@@ -716,7 +736,7 @@ fn sign_impl<S: EnvelopeSuite>(
 ) -> Result<(), i32> {
     require_out_slots(out_ptr_slot, out_len_slot)?;
     let sender_sk = SigningSeed::<S>::from_seed(*sender_seed, sender_epoch);
-    let env = with_wasm_rng(|rng| {
+    let env = with_v1_drbg(|rng| {
         sign_envelope(rng, &sender_sk, msg, aad, detached, policy).map_err(error_to_code)
     })?;
     write_out_vec(env, out_ptr_slot, out_len_slot)
@@ -1012,7 +1032,7 @@ fn seal_prepared_typed<S: EnvelopeSuite>(
     aad: &[u8],
 ) -> Result<Vec<u8>, i32> {
     let recip_ek = parse_encapsulation_key::<S>(recip_ek_bytes).map_err(error_to_code)?;
-    with_wasm_rng(|rng| {
+    with_v1_drbg(|rng| {
         seal_envelope_prepared(rng, &recip_ek, Some(sk), pt, aad, policy).map_err(error_to_code)
     })
 }
@@ -1050,7 +1070,7 @@ fn multi_seal_prepared_typed<S: EnvelopeSuite>(
 ) -> Result<Vec<u8>, i32> {
     let eks = unpack_recipient_eks::<S>(recip_eks_packed)?;
     let ek_refs: Vec<&EncapsulationKey<S>> = eks.iter().collect();
-    with_wasm_rng(|rng| {
+    with_v1_drbg(|rng| {
         seal_multi_recipient_prepared(rng, &ek_refs, mode, Some(sk), pt, aad, policy)
             .map_err(error_to_code)
     })
@@ -1099,7 +1119,7 @@ fn sign_prepared_typed<S: EnvelopeSuite>(
     aad: &[u8],
     detached: bool,
 ) -> Result<Vec<u8>, i32> {
-    with_wasm_rng(|rng| {
+    with_v1_drbg(|rng| {
         sign_envelope_prepared(rng, sk, msg, aad, detached, policy).map_err(error_to_code)
     })
 }
@@ -1146,7 +1166,7 @@ trait OpenerOps: Send {
 
 struct OwnedStreamSealer<S: EnvelopeSuite> {
     sealer: StreamSealer<S>,
-    rng: CtaiFastDrbg<WasmEntropy>,
+    rng: CtaiDrbg<WasmEntropy>,
 }
 
 impl<S: EnvelopeSuite + Send> SealerOps for OwnedStreamSealer<S> {
@@ -1856,7 +1876,7 @@ fn stream_sealer_new_impl<S: EnvelopeSuite + Send>(
         return Err(CTAI_ERR_POLICY_VIOLATION);
     }
     let recip_ek = parse_encapsulation_key::<S>(recip_ek_bytes).map_err(error_to_code)?;
-    let mut rng = CtaiFastDrbg::new_from_entropy(WasmEntropy).map_err(error_to_code)?;
+    let mut rng = CtaiDrbg::new_from_entropy(WasmEntropy).map_err(error_to_code)?;
     let sealer = StreamSealer::new(&mut rng, &recip_ek, aad, policy).map_err(error_to_code)?;
     Ok(Box::new(OwnedStreamSealer { sealer, rng }))
 }
@@ -2155,7 +2175,7 @@ fn initiate_pq_rekey_typed<S: EnvelopeSuite>(
     policy: &MinimumPolicy,
 ) -> Result<(PendingPqRekey<S>, Vec<u8>), i32> {
     let peer_ek = parse_encapsulation_key::<S>(peer_ek_bytes).map_err(error_to_code)?;
-    with_wasm_rng(|rng| {
+    with_fast_drbg(|rng| {
         ch.initiate_pq_rekey(rng, &peer_ek, policy)
             .map_err(error_to_code)
     })
@@ -2418,7 +2438,7 @@ fn session_initiate_typed<S: EnvelopeSuite>(
 ) -> Result<(PendingSessionInitiator<S>, Vec<u8>, u32), i32> {
     let ek = parse_encapsulation_key::<S>(responder_ek_bytes).map_err(error_to_code)?;
     let key_epoch = ek.key_epoch();
-    let (pending, hello) = with_wasm_rng(|rng| {
+    let (pending, hello) = with_fast_drbg(|rng| {
         SessionChannel::<S>::initiate(rng, &ek, aad, policy).map_err(error_to_code)
     })?;
     Ok((pending, hello, key_epoch))
@@ -2494,7 +2514,7 @@ fn session_accept_expanded_typed<S: EnvelopeSuite>(
     aad: &[u8],
     policy: &MinimumPolicy,
 ) -> Result<(SessionChannel<S>, Vec<u8>), i32> {
-    with_wasm_rng(|rng| {
+    with_fast_drbg(|rng| {
         SessionChannel::<S>::accept_expanded(rng, dk, client_hello, aad, policy)
             .map_err(error_to_code)
     })
@@ -2559,7 +2579,7 @@ fn merkle_sign_prepared_typed<S: EnvelopeSuite>(
     aad: &[u8],
     policy: &MinimumPolicy,
 ) -> Result<MerkleBatchResult<S>, i32> {
-    with_wasm_rng(|rng| {
+    with_fast_drbg(|rng| {
         sign_merkle_batch_prepared(rng, sk, msgs, aad, policy).map_err(error_to_code)
     })
 }
@@ -8295,5 +8315,1289 @@ mod tests {
                 CTAI_ERR_INVALID_ARGUMENT
             );
         }
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn wasm_abi_production_v1_allowlist_presets() {
+        const PROD_V1_SOVEREIGN: u32 = 6;
+        const PROD_V1_COMPACT: u32 = 7;
+        const PROD_V1_ANY: u32 = 8;
+
+        struct SuiteFixture {
+            suite_id: u16,
+            kem_seed: [u8; 64],
+            ek: Vec<u8>,
+            sig_seed: [u8; 64],
+            vk: Vec<u8>,
+            sealed_env: Vec<u8>,
+            signed_env: Vec<u8>,
+        }
+
+        let suite_specs: &[(u16, u32)] = &[
+            (0x0101, 1),
+            (0x0102, 0),
+            (0x0103, 4),
+            (0x0112, 0),
+            (0x0113, 0),
+            (0x0114, 5),
+            (0x0201, 2),
+            (0x0301, 3),
+        ];
+
+        let pt = b"prod-v1-allowlist-payload";
+        let aad = b"prod-v1-allowlist-aad";
+        let mut fixtures = Vec::with_capacity(suite_specs.len());
+
+        for &(suite_id, general_preset) in suite_specs {
+            let mut kem_seed = [0u8; 64];
+            let mut ek_ptr = 0usize;
+            let mut ek_len = 0usize;
+            // SAFETY: Valid stack buffers and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_kem_keygen(
+                        suite_id,
+                        2,
+                        kem_seed.as_mut_ptr(),
+                        &mut ek_ptr,
+                        &mut ek_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_kem_keygen`.
+            let ek = unsafe { take_buf(ek_ptr, ek_len) };
+
+            let mut sig_seed = [0u8; 64];
+            let mut vk_ptr = 0usize;
+            let mut vk_len = 0usize;
+            // SAFETY: Valid stack buffers and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_sig_keygen(
+                        suite_id,
+                        2,
+                        sig_seed.as_mut_ptr(),
+                        &mut vk_ptr,
+                        &mut vk_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_sig_keygen`.
+            let vk = unsafe { take_buf(vk_ptr, vk_len) };
+
+            // Produce baseline 0x01 and 0x03 envelopes under each suite's permissive preset
+            // so we can verify rejected suites fail on BOTH seal/sign AND open/verify.
+            let mut env_ptr = 0usize;
+            let mut env_len = 0usize;
+            // SAFETY: Valid input slices and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_seal(
+                        suite_id,
+                        general_preset,
+                        2,
+                        0,
+                        ek.as_ptr(),
+                        ek.len(),
+                        core::ptr::null(),
+                        0,
+                        pt.as_ptr(),
+                        pt.len(),
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut env_ptr,
+                        &mut env_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_seal`.
+            let sealed_env = unsafe { take_buf(env_ptr, env_len) };
+
+            let mut sig_ptr = 0usize;
+            let mut sig_len = 0usize;
+            // SAFETY: Valid input slices and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_sign(
+                        suite_id,
+                        general_preset,
+                        2,
+                        sig_seed.as_ptr(),
+                        2,
+                        pt.as_ptr(),
+                        pt.len(),
+                        aad.as_ptr(),
+                        aad.len(),
+                        0,
+                        &mut sig_ptr,
+                        &mut sig_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_sign`.
+            let signed_env = unsafe { take_buf(sig_ptr, sig_len) };
+
+            fixtures.push(SuiteFixture {
+                suite_id,
+                kem_seed,
+                ek,
+                sig_seed,
+                vk,
+                sealed_env,
+                signed_env,
+            });
+        }
+
+        // Preset 9 remains an invalid policy preset.
+        if let Some(f0102) = fixtures.iter().find(|f| f.suite_id == 0x0102) {
+            let mut p = 0usize;
+            let mut l = 0usize;
+            // SAFETY: Valid slices and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_seal(
+                        0x0102,
+                        9,
+                        2,
+                        0,
+                        f0102.ek.as_ptr(),
+                        f0102.ek.len(),
+                        core::ptr::null(),
+                        0,
+                        pt.as_ptr(),
+                        pt.len(),
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut p,
+                        &mut l,
+                    )
+                },
+                CTAI_ERR_INVALID_ARGUMENT
+            );
+        }
+
+        // Helper verifying full 0x01-0x04 roundtrip for an accepted (preset, suite) pair.
+        let verify_v1_accepts_core_ops = |preset: u32, fx: &SuiteFixture| {
+            let suite_id = fx.suite_id;
+            // 0x01 SingleRecip (signed StE)
+            let mut env_ptr = 0usize;
+            let mut env_len = 0usize;
+            // SAFETY: Valid input slices and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_seal(
+                        suite_id,
+                        preset,
+                        2,
+                        1,
+                        fx.ek.as_ptr(),
+                        fx.ek.len(),
+                        fx.sig_seed.as_ptr(),
+                        2,
+                        pt.as_ptr(),
+                        pt.len(),
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut env_ptr,
+                        &mut env_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_seal`.
+            let env = unsafe { take_buf(env_ptr, env_len) };
+
+            let mut out_ptr = 0usize;
+            let mut out_len = 0usize;
+            // SAFETY: Valid input slices and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_open(
+                        suite_id,
+                        preset,
+                        2,
+                        1,
+                        fx.kem_seed.as_ptr(),
+                        2,
+                        fx.vk.as_ptr(),
+                        fx.vk.len(),
+                        env.as_ptr(),
+                        env.len(),
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut out_ptr,
+                        &mut out_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_open`.
+            assert_eq!(unsafe { take_buf(out_ptr, out_len) }, pt);
+
+            // 0x02 MultiRecip
+            let packed = pack_eks(&[&fx.ek]);
+            let mut m_ptr = 0usize;
+            let mut m_len = 0usize;
+            // SAFETY: Valid input slices and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_multi_seal(
+                        suite_id,
+                        preset,
+                        2,
+                        1,
+                        packed.as_ptr(),
+                        packed.len(),
+                        0,
+                        fx.sig_seed.as_ptr(),
+                        2,
+                        pt.as_ptr(),
+                        pt.len(),
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut m_ptr,
+                        &mut m_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_multi_seal`.
+            let multi_env = unsafe { take_buf(m_ptr, m_len) };
+
+            let mut mo_ptr = 0usize;
+            let mut mo_len = 0usize;
+            // SAFETY: Valid input slices and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_multi_open(
+                        suite_id,
+                        preset,
+                        2,
+                        1,
+                        fx.kem_seed.as_ptr(),
+                        2,
+                        fx.vk.as_ptr(),
+                        fx.vk.len(),
+                        multi_env.as_ptr(),
+                        multi_env.len(),
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut mo_ptr,
+                        &mut mo_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_multi_open`.
+            assert_eq!(unsafe { take_buf(mo_ptr, mo_len) }, pt);
+
+            // 0x03 Signed
+            let mut s_ptr = 0usize;
+            let mut s_len = 0usize;
+            // SAFETY: Valid input slices and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_sign(
+                        suite_id,
+                        preset,
+                        2,
+                        fx.sig_seed.as_ptr(),
+                        2,
+                        pt.as_ptr(),
+                        pt.len(),
+                        aad.as_ptr(),
+                        aad.len(),
+                        0,
+                        &mut s_ptr,
+                        &mut s_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_sign`.
+            let signed = unsafe { take_buf(s_ptr, s_len) };
+
+            let mut v_ptr = 0usize;
+            let mut v_len = 0usize;
+            // SAFETY: Valid input slices and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_verify(
+                        suite_id,
+                        preset,
+                        2,
+                        fx.vk.as_ptr(),
+                        fx.vk.len(),
+                        signed.as_ptr(),
+                        signed.len(),
+                        core::ptr::null(),
+                        0,
+                        0,
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut v_ptr,
+                        &mut v_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_verify`.
+            assert_eq!(unsafe { take_buf(v_ptr, v_len) }, pt);
+
+            // 0x04 StreamChunk
+            let mut st = CTAI_ERR_INTERNAL_PANIC;
+            // SAFETY: Valid input slices and status output slot.
+            let sealer_h = unsafe {
+                ctai_wasm_stream_sealer_new(
+                    suite_id,
+                    preset,
+                    2,
+                    0,
+                    fx.ek.as_ptr(),
+                    fx.ek.len(),
+                    aad.as_ptr(),
+                    aad.len(),
+                    &mut st,
+                )
+            };
+            assert_eq!(st, CTAI_OK);
+            assert_ne!(sealer_h, 0);
+            let mut chunk_ptr = 0usize;
+            let mut chunk_len = 0usize;
+            // SAFETY: Valid handle, slice, and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_stream_sealer_seal_chunk(
+                        sealer_h,
+                        pt.as_ptr(),
+                        pt.len(),
+                        1,
+                        &mut chunk_ptr,
+                        &mut chunk_len,
+                    )
+                },
+                CTAI_OK
+            );
+            ctai_wasm_stream_sealer_free(sealer_h);
+            // SAFETY: Buffer allocated by `ctai_wasm_stream_sealer_seal_chunk`.
+            let chunk = unsafe { take_buf(chunk_ptr, chunk_len) };
+
+            let mut op_st = CTAI_ERR_INTERNAL_PANIC;
+            // SAFETY: Valid input slices and status output slot.
+            let opener_h = unsafe {
+                ctai_wasm_stream_opener_new(
+                    suite_id,
+                    preset,
+                    2,
+                    0,
+                    fx.kem_seed.as_ptr(),
+                    2,
+                    aad.as_ptr(),
+                    aad.len(),
+                    &mut op_st,
+                )
+            };
+            assert_eq!(op_st, CTAI_OK);
+            assert_ne!(opener_h, 0);
+            let mut dec_ptr = 0usize;
+            let mut dec_len = 0usize;
+            // SAFETY: Valid handle, chunk slice, and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_stream_opener_open_chunk(
+                        opener_h,
+                        chunk.as_ptr(),
+                        chunk.len(),
+                        &mut dec_ptr,
+                        &mut dec_len,
+                    )
+                },
+                CTAI_OK
+            );
+            assert_eq!(ctai_wasm_stream_opener_finish(opener_h), CTAI_OK);
+            ctai_wasm_stream_opener_free(opener_h);
+            // SAFETY: Buffer allocated by `ctai_wasm_stream_opener_open_chunk`.
+            assert_eq!(unsafe { take_buf(dec_ptr, dec_len) }, pt);
+        };
+
+        // Helper verifying rejected suites fail closed with POLICY_VIOLATION across 0x01-0x04.
+        let verify_v1_rejects_suite = |preset: u32, fx: &SuiteFixture| {
+            let suite_id = fx.suite_id;
+            let mut p = 0usize;
+            let mut l = 0usize;
+
+            // SAFETY: Valid slices and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_seal(
+                        suite_id,
+                        preset,
+                        2,
+                        0,
+                        fx.ek.as_ptr(),
+                        fx.ek.len(),
+                        core::ptr::null(),
+                        0,
+                        pt.as_ptr(),
+                        pt.len(),
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut p,
+                        &mut l,
+                    )
+                },
+                CTAI_ERR_POLICY_VIOLATION
+            );
+            // SAFETY: Valid slices and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_open(
+                        suite_id,
+                        preset,
+                        2,
+                        0,
+                        fx.kem_seed.as_ptr(),
+                        2,
+                        core::ptr::null(),
+                        0,
+                        fx.sealed_env.as_ptr(),
+                        fx.sealed_env.len(),
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut p,
+                        &mut l,
+                    )
+                },
+                CTAI_ERR_POLICY_VIOLATION
+            );
+            let packed = pack_eks(&[&fx.ek]);
+            // SAFETY: Valid slices and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_multi_seal(
+                        suite_id,
+                        preset,
+                        2,
+                        0,
+                        packed.as_ptr(),
+                        packed.len(),
+                        0,
+                        core::ptr::null(),
+                        0,
+                        pt.as_ptr(),
+                        pt.len(),
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut p,
+                        &mut l,
+                    )
+                },
+                CTAI_ERR_POLICY_VIOLATION
+            );
+            // SAFETY: Valid slices and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_sign(
+                        suite_id,
+                        preset,
+                        2,
+                        fx.sig_seed.as_ptr(),
+                        2,
+                        pt.as_ptr(),
+                        pt.len(),
+                        aad.as_ptr(),
+                        aad.len(),
+                        0,
+                        &mut p,
+                        &mut l,
+                    )
+                },
+                CTAI_ERR_POLICY_VIOLATION
+            );
+            // SAFETY: Valid slices and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_verify(
+                        suite_id,
+                        preset,
+                        2,
+                        fx.vk.as_ptr(),
+                        fx.vk.len(),
+                        fx.signed_env.as_ptr(),
+                        fx.signed_env.len(),
+                        core::ptr::null(),
+                        0,
+                        0,
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut p,
+                        &mut l,
+                    )
+                },
+                CTAI_ERR_POLICY_VIOLATION
+            );
+            let mut st = CTAI_OK;
+            // SAFETY: Valid slices and status output slot.
+            let sealer_h = unsafe {
+                ctai_wasm_stream_sealer_new(
+                    suite_id,
+                    preset,
+                    2,
+                    0,
+                    fx.ek.as_ptr(),
+                    fx.ek.len(),
+                    aad.as_ptr(),
+                    aad.len(),
+                    &mut st,
+                )
+            };
+            assert_eq!(sealer_h, 0);
+            assert_eq!(st, CTAI_ERR_POLICY_VIOLATION);
+        };
+
+        // Helper verifying 0x05 SessionChannel and 0x07 MerkleBatchSigned are always rejected
+        // under PRODUCTION_V1_* presets even for in-scope suites (0x0102 / 0x0201).
+        let verify_v1_rejects_v03_ops = |preset: u32, fx: &SuiteFixture, general_preset: u32| {
+            let suite_id = fx.suite_id;
+            let mut dk_h = 0u32;
+            let mut sk_h = 0u32;
+            // SAFETY: Valid seeds and output slots.
+            assert_eq!(
+                unsafe { ctai_wasm_kem_key_expand(suite_id, fx.kem_seed.as_ptr(), 2, &mut dk_h) },
+                CTAI_OK
+            );
+            // SAFETY: Valid seed and output slot.
+            assert_eq!(
+                unsafe { ctai_wasm_sig_key_prepare(suite_id, fx.sig_seed.as_ptr(), 2, &mut sk_h) },
+                CTAI_OK
+            );
+
+            // 0x05 initiate rejected
+            let mut pend_h = 0u32;
+            let mut hello_ptr = 0usize;
+            let mut hello_len = 0usize;
+            // SAFETY: Valid slices and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_session_initiate(
+                        suite_id,
+                        preset,
+                        2,
+                        0,
+                        fx.ek.as_ptr(),
+                        fx.ek.len(),
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut pend_h,
+                        &mut hello_ptr,
+                        &mut hello_len,
+                    )
+                },
+                CTAI_ERR_POLICY_VIOLATION
+            );
+
+            // Create a valid 0x05 handshake & rekey wire under general_preset, then confirm
+            // accept_expanded, initiate_pq_rekey, and apply_pq_rekey_expanded reject preset.
+            // SAFETY: Valid slices and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_session_initiate(
+                        suite_id,
+                        general_preset,
+                        2,
+                        0,
+                        fx.ek.as_ptr(),
+                        fx.ek.len(),
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut pend_h,
+                        &mut hello_ptr,
+                        &mut hello_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_session_initiate`.
+            let client_hello = unsafe { take_buf(hello_ptr, hello_len) };
+
+            let mut ch_resp_bad = 0u32;
+            let mut sh_ptr = 0usize;
+            let mut sh_len = 0usize;
+            // SAFETY: Valid slices and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_session_accept_expanded(
+                        suite_id,
+                        preset,
+                        2,
+                        0,
+                        dk_h,
+                        client_hello.as_ptr(),
+                        client_hello.len(),
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut ch_resp_bad,
+                        &mut sh_ptr,
+                        &mut sh_len,
+                    )
+                },
+                CTAI_ERR_POLICY_VIOLATION
+            );
+
+            let mut ch_resp = 0u32;
+            // SAFETY: Valid slices and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_session_accept_expanded(
+                        suite_id,
+                        general_preset,
+                        2,
+                        0,
+                        dk_h,
+                        client_hello.as_ptr(),
+                        client_hello.len(),
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut ch_resp,
+                        &mut sh_ptr,
+                        &mut sh_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_session_accept_expanded`.
+            let server_hello = unsafe { take_buf(sh_ptr, sh_len) };
+            let mut ch_init = 0u32;
+            // SAFETY: Valid slice and output slot.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_session_finish_initiator(
+                        pend_h,
+                        server_hello.as_ptr(),
+                        server_hello.len(),
+                        &mut ch_init,
+                    )
+                },
+                CTAI_OK
+            );
+
+            let mut rk_h = 0u32;
+            let mut rk_ptr = 0usize;
+            let mut rk_len = 0usize;
+            // SAFETY: Valid slices and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_session_initiate_pq_rekey(
+                        ch_init,
+                        preset,
+                        2,
+                        0,
+                        fx.ek.as_ptr(),
+                        fx.ek.len(),
+                        &mut rk_h,
+                        &mut rk_ptr,
+                        &mut rk_len,
+                    )
+                },
+                CTAI_ERR_POLICY_VIOLATION
+            );
+            // SAFETY: Valid slices and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_session_initiate_pq_rekey(
+                        ch_init,
+                        general_preset,
+                        2,
+                        0,
+                        fx.ek.as_ptr(),
+                        fx.ek.len(),
+                        &mut rk_h,
+                        &mut rk_ptr,
+                        &mut rk_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_session_initiate_pq_rekey`.
+            let rekey_wire = unsafe { take_buf(rk_ptr, rk_len) };
+            // SAFETY: Valid slice.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_session_apply_pq_rekey_expanded(
+                        ch_resp,
+                        preset,
+                        2,
+                        0,
+                        dk_h,
+                        rekey_wire.as_ptr(),
+                        rekey_wire.len(),
+                    )
+                },
+                CTAI_ERR_POLICY_VIOLATION
+            );
+
+            assert_eq!(ctai_wasm_session_pending_rekey_free(rk_h), CTAI_OK);
+            assert_eq!(ctai_wasm_session_channel_free(ch_init), CTAI_OK);
+            assert_eq!(ctai_wasm_session_channel_free(ch_resp), CTAI_OK);
+
+            // 0x07 MerkleBatchSigned sign & verify_header rejected
+            let leaf = b"merkle-leaf-0";
+            let ptrs = [leaf.as_ptr() as usize];
+            let lens = [leaf.len()];
+            let mut batch_h = 0u32;
+            // SAFETY: Valid descriptor arrays and output slot.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_merkle_sign_batch_prepared(
+                        suite_id,
+                        preset,
+                        2,
+                        0,
+                        sk_h,
+                        ptrs.as_ptr(),
+                        lens.as_ptr(),
+                        1,
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut batch_h,
+                    )
+                },
+                CTAI_ERR_POLICY_VIOLATION
+            );
+
+            // Sign under general_preset and ensure verify_header rejects preset.
+            // SAFETY: Valid descriptor arrays and output slot.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_merkle_sign_batch_prepared(
+                        suite_id,
+                        general_preset,
+                        2,
+                        0,
+                        sk_h,
+                        ptrs.as_ptr(),
+                        lens.as_ptr(),
+                        1,
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut batch_h,
+                    )
+                },
+                CTAI_OK
+            );
+            let mut hdr_ptr = 0usize;
+            let mut hdr_len = 0usize;
+            // SAFETY: Valid output slots.
+            assert_eq!(
+                unsafe { ctai_wasm_merkle_batch_header(batch_h, &mut hdr_ptr, &mut hdr_len) },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_merkle_batch_header`.
+            let hdr_wire = unsafe { take_buf(hdr_ptr, hdr_len) };
+
+            let mut root_h = 0u32;
+            // SAFETY: Valid slices and output slot.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_merkle_verify_header(
+                        suite_id,
+                        preset,
+                        2,
+                        0,
+                        fx.vk.as_ptr(),
+                        fx.vk.len(),
+                        hdr_wire.as_ptr(),
+                        hdr_wire.len(),
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut root_h,
+                    )
+                },
+                CTAI_ERR_POLICY_VIOLATION
+            );
+
+            assert_eq!(ctai_wasm_merkle_batch_free(batch_h), CTAI_OK);
+            ctai_wasm_kem_key_free(dk_h);
+            ctai_wasm_sig_key_free(sk_h);
+        };
+
+        // 1. PRODUCTION_V1_SOVEREIGN (6): accepts ONLY 0x0102 on 0x01-0x04; rejects all others & 0x05/0x07
+        for fx in &fixtures {
+            if fx.suite_id == 0x0102 {
+                verify_v1_accepts_core_ops(PROD_V1_SOVEREIGN, fx);
+                verify_v1_rejects_v03_ops(PROD_V1_SOVEREIGN, fx, 0);
+            } else {
+                verify_v1_rejects_suite(PROD_V1_SOVEREIGN, fx);
+            }
+        }
+
+        // 2. PRODUCTION_V1_COMPACT (7): accepts ONLY 0x0201 on 0x01-0x04; rejects all others & 0x05/0x07
+        for fx in &fixtures {
+            if fx.suite_id == 0x0201 {
+                verify_v1_accepts_core_ops(PROD_V1_COMPACT, fx);
+                verify_v1_rejects_v03_ops(PROD_V1_COMPACT, fx, 2);
+            } else {
+                verify_v1_rejects_suite(PROD_V1_COMPACT, fx);
+            }
+        }
+
+        // 3. PRODUCTION_V1_ANY (8): accepts ONLY {0x0102, 0x0201} on 0x01-0x04; rejects all others & 0x05/0x07
+        for fx in &fixtures {
+            if fx.suite_id == 0x0102 {
+                verify_v1_accepts_core_ops(PROD_V1_ANY, fx);
+                verify_v1_rejects_v03_ops(PROD_V1_ANY, fx, 0);
+            } else if fx.suite_id == 0x0201 {
+                verify_v1_accepts_core_ops(PROD_V1_ANY, fx);
+                verify_v1_rejects_v03_ops(PROD_V1_ANY, fx, 2);
+            } else {
+                verify_v1_rejects_suite(PROD_V1_ANY, fx);
+            }
+        }
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn wasm_drbg_v1_vs_fast_isolation() {
+        // Compile-time type assertions: v1.0 uses CtaiDrbg, v0.3 uses CtaiFastDrbg,
+        // and OwnedStreamSealer embeds CtaiDrbg<WasmEntropy>.
+        fn assert_v1_drbg(_: &mut CtaiDrbg<WasmEntropy>) {}
+        fn assert_fast_drbg(_: &mut CtaiFastDrbg<WasmEntropy>) {}
+        fn _assert_owned_sealer_rng_type(s: &OwnedStreamSealer<CtaiSovereignMaxFrodo>) {
+            let _: &CtaiDrbg<WasmEntropy> = &s.rng;
+        }
+        let _ = _assert_owned_sealer_rng_type;
+
+        // Fresh thread 1: exercise every v1.0 RNG entrypoint and verify WASM_FAST_DRBG stays None.
+        let v1_thread = std::thread::spawn(|| {
+            assert!(WASM_V1_DRBG.with(|c| c.borrow().is_none()));
+            assert!(WASM_FAST_DRBG.with(|c| c.borrow().is_none()));
+
+            let suite_id = 0x0201u16;
+            let preset = 7u32; // PRODUCTION_V1_COMPACT
+            let pt = b"v1-drbg-isolation-payload";
+            let aad = b"v1-drbg-isolation-aad";
+
+            let mut kem_seed = [0u8; 64];
+            let mut ek_ptr = 0usize;
+            let mut ek_len = 0usize;
+            // SAFETY: Valid stack buffers and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_kem_keygen(
+                        suite_id,
+                        1,
+                        kem_seed.as_mut_ptr(),
+                        &mut ek_ptr,
+                        &mut ek_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_kem_keygen`.
+            let ek = unsafe { take_buf(ek_ptr, ek_len) };
+
+            let mut sig_seed = [0u8; 64];
+            let mut vk_ptr = 0usize;
+            let mut vk_len = 0usize;
+            // SAFETY: Valid stack buffers and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_sig_keygen(
+                        suite_id,
+                        1,
+                        sig_seed.as_mut_ptr(),
+                        &mut vk_ptr,
+                        &mut vk_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_sig_keygen`.
+            let _vk = unsafe { take_buf(vk_ptr, vk_len) };
+
+            let mut sk_h = 0u32;
+            // SAFETY: Valid seed and output slot.
+            assert_eq!(
+                unsafe { ctai_wasm_sig_key_prepare(suite_id, sig_seed.as_ptr(), 1, &mut sk_h) },
+                CTAI_OK
+            );
+
+            let mut out_ptr = 0usize;
+            let mut out_len = 0usize;
+            // SAFETY: Valid slices and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_seal(
+                        suite_id,
+                        preset,
+                        1,
+                        1,
+                        ek.as_ptr(),
+                        ek.len(),
+                        sig_seed.as_ptr(),
+                        1,
+                        pt.as_ptr(),
+                        pt.len(),
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut out_ptr,
+                        &mut out_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_seal`.
+            let _ = unsafe { take_buf(out_ptr, out_len) };
+
+            // SAFETY: Valid handle, slices, and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_seal_prepared(
+                        sk_h,
+                        preset,
+                        1,
+                        1,
+                        ek.as_ptr(),
+                        ek.len(),
+                        pt.as_ptr(),
+                        pt.len(),
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut out_ptr,
+                        &mut out_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_seal_prepared`.
+            let _ = unsafe { take_buf(out_ptr, out_len) };
+
+            let packed = pack_eks(&[&ek]);
+            // SAFETY: Valid slices and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_multi_seal(
+                        suite_id,
+                        preset,
+                        1,
+                        1,
+                        packed.as_ptr(),
+                        packed.len(),
+                        0,
+                        sig_seed.as_ptr(),
+                        1,
+                        pt.as_ptr(),
+                        pt.len(),
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut out_ptr,
+                        &mut out_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_multi_seal`.
+            let _ = unsafe { take_buf(out_ptr, out_len) };
+
+            // SAFETY: Valid handle, slices, and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_multi_seal_prepared(
+                        sk_h,
+                        preset,
+                        1,
+                        1,
+                        packed.as_ptr(),
+                        packed.len(),
+                        0,
+                        pt.as_ptr(),
+                        pt.len(),
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut out_ptr,
+                        &mut out_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_multi_seal_prepared`.
+            let _ = unsafe { take_buf(out_ptr, out_len) };
+
+            // SAFETY: Valid slices and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_sign(
+                        suite_id,
+                        preset,
+                        1,
+                        sig_seed.as_ptr(),
+                        1,
+                        pt.as_ptr(),
+                        pt.len(),
+                        aad.as_ptr(),
+                        aad.len(),
+                        0,
+                        &mut out_ptr,
+                        &mut out_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_sign`.
+            let _ = unsafe { take_buf(out_ptr, out_len) };
+
+            // SAFETY: Valid handle, slices, and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_sign_prepared(
+                        sk_h,
+                        preset,
+                        1,
+                        0,
+                        pt.as_ptr(),
+                        pt.len(),
+                        aad.as_ptr(),
+                        aad.len(),
+                        0,
+                        &mut out_ptr,
+                        &mut out_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_sign_prepared`.
+            let _ = unsafe { take_buf(out_ptr, out_len) };
+
+            let mut st = CTAI_ERR_INTERNAL_PANIC;
+            // SAFETY: Valid slices and output status slot.
+            let sealer_h = unsafe {
+                ctai_wasm_stream_sealer_new(
+                    suite_id,
+                    preset,
+                    1,
+                    0,
+                    ek.as_ptr(),
+                    ek.len(),
+                    aad.as_ptr(),
+                    aad.len(),
+                    &mut st,
+                )
+            };
+            assert_eq!(st, CTAI_OK);
+            assert_ne!(sealer_h, 0);
+            // SAFETY: Valid handle, slice, and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_stream_sealer_seal_chunk(
+                        sealer_h,
+                        pt.as_ptr(),
+                        pt.len(),
+                        1,
+                        &mut out_ptr,
+                        &mut out_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_stream_sealer_seal_chunk`.
+            let _ = unsafe { take_buf(out_ptr, out_len) };
+            ctai_wasm_stream_sealer_free(sealer_h);
+            ctai_wasm_sig_key_free(sk_h);
+
+            assert_eq!(
+                with_v1_drbg(|rng| {
+                    assert_v1_drbg(rng);
+                    Ok(())
+                }),
+                Ok(())
+            );
+            assert!(WASM_V1_DRBG.with(|c| c.borrow().is_some()));
+            assert!(WASM_FAST_DRBG.with(|c| c.borrow().is_none()));
+        });
+        assert!(v1_thread.join().is_ok());
+
+        // Prepare keys on main thread so thread 2 only executes v0.3 high-frequency RNG paths.
+        let suite_id = 0x0201u16;
+        let mut kem_seed = [0u8; 64];
+        let mut ek_ptr = 0usize;
+        let mut ek_len = 0usize;
+        // SAFETY: Valid stack buffers and output slots.
+        assert_eq!(
+            unsafe {
+                ctai_wasm_kem_keygen(suite_id, 1, kem_seed.as_mut_ptr(), &mut ek_ptr, &mut ek_len)
+            },
+            CTAI_OK
+        );
+        // SAFETY: Buffer allocated by `ctai_wasm_kem_keygen`.
+        let ek = unsafe { take_buf(ek_ptr, ek_len) };
+
+        let mut sig_seed = [0u8; 64];
+        let mut vk_ptr = 0usize;
+        let mut vk_len = 0usize;
+        // SAFETY: Valid stack buffers and output slots.
+        assert_eq!(
+            unsafe {
+                ctai_wasm_sig_keygen(suite_id, 1, sig_seed.as_mut_ptr(), &mut vk_ptr, &mut vk_len)
+            },
+            CTAI_OK
+        );
+        // SAFETY: Buffer allocated by `ctai_wasm_sig_keygen`.
+        let _vk = unsafe { take_buf(vk_ptr, vk_len) };
+
+        let mut dk_h = 0u32;
+        let mut sk_h = 0u32;
+        // SAFETY: Valid seeds and output slots.
+        assert_eq!(
+            unsafe { ctai_wasm_kem_key_expand(suite_id, kem_seed.as_ptr(), 1, &mut dk_h) },
+            CTAI_OK
+        );
+        // SAFETY: Valid seed and output slot.
+        assert_eq!(
+            unsafe { ctai_wasm_sig_key_prepare(suite_id, sig_seed.as_ptr(), 1, &mut sk_h) },
+            CTAI_OK
+        );
+
+        // Fresh thread 2: exercise every v0.3 high-frequency RNG entrypoint and verify WASM_V1_DRBG stays None.
+        let fast_thread = std::thread::spawn(move || {
+            assert!(WASM_V1_DRBG.with(|c| c.borrow().is_none()));
+            assert!(WASM_FAST_DRBG.with(|c| c.borrow().is_none()));
+
+            let aad = b"v03-fast-drbg-aad";
+            let mut pend_h = 0u32;
+            let mut ch_ptr = 0usize;
+            let mut ch_len = 0usize;
+            // SAFETY: Valid slices and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_session_initiate(
+                        suite_id,
+                        2,
+                        1,
+                        0,
+                        ek.as_ptr(),
+                        ek.len(),
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut pend_h,
+                        &mut ch_ptr,
+                        &mut ch_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_session_initiate`.
+            let client_hello = unsafe { take_buf(ch_ptr, ch_len) };
+
+            let mut resp_h = 0u32;
+            let mut sh_ptr = 0usize;
+            let mut sh_len = 0usize;
+            // SAFETY: Valid handle, slices, and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_session_accept_expanded(
+                        suite_id,
+                        2,
+                        1,
+                        0,
+                        dk_h,
+                        client_hello.as_ptr(),
+                        client_hello.len(),
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut resp_h,
+                        &mut sh_ptr,
+                        &mut sh_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_session_accept_expanded`.
+            let server_hello = unsafe { take_buf(sh_ptr, sh_len) };
+
+            let mut init_h = 0u32;
+            // SAFETY: Valid handle, slice, and output slot.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_session_finish_initiator(
+                        pend_h,
+                        server_hello.as_ptr(),
+                        server_hello.len(),
+                        &mut init_h,
+                    )
+                },
+                CTAI_OK
+            );
+
+            let mut rk_h = 0u32;
+            let mut rk_ptr = 0usize;
+            let mut rk_len = 0usize;
+            // SAFETY: Valid handle, slice, and output slots.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_session_initiate_pq_rekey(
+                        init_h,
+                        2,
+                        1,
+                        0,
+                        ek.as_ptr(),
+                        ek.len(),
+                        &mut rk_h,
+                        &mut rk_ptr,
+                        &mut rk_len,
+                    )
+                },
+                CTAI_OK
+            );
+            // SAFETY: Buffer allocated by `ctai_wasm_session_initiate_pq_rekey`.
+            let _ = unsafe { take_buf(rk_ptr, rk_len) };
+
+            let leaf = b"v03-merkle-leaf";
+            let ptrs = [leaf.as_ptr() as usize];
+            let lens = [leaf.len()];
+            let mut batch_h = 0u32;
+            // SAFETY: Valid handle, descriptor arrays, and output slot.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_merkle_sign_batch_prepared(
+                        suite_id,
+                        2,
+                        1,
+                        0,
+                        sk_h,
+                        ptrs.as_ptr(),
+                        lens.as_ptr(),
+                        1,
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut batch_h,
+                    )
+                },
+                CTAI_OK
+            );
+
+            assert_eq!(ctai_wasm_merkle_batch_free(batch_h), CTAI_OK);
+            assert_eq!(ctai_wasm_session_pending_rekey_free(rk_h), CTAI_OK);
+            assert_eq!(ctai_wasm_session_channel_free(init_h), CTAI_OK);
+            assert_eq!(ctai_wasm_session_channel_free(resp_h), CTAI_OK);
+
+            assert_eq!(
+                with_fast_drbg(|rng| {
+                    assert_fast_drbg(rng);
+                    Ok(())
+                }),
+                Ok(())
+            );
+            assert!(WASM_FAST_DRBG.with(|c| c.borrow().is_some()));
+            assert!(WASM_V1_DRBG.with(|c| c.borrow().is_none()));
+        });
+        assert!(fast_thread.join().is_ok());
+
+        ctai_wasm_kem_key_free(dk_h);
+        ctai_wasm_sig_key_free(sk_h);
     }
 }

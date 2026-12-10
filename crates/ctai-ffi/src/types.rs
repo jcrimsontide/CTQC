@@ -40,6 +40,12 @@ pub const CTAI_POLICY_CNSA2_STRICT_OPT_IN: u32 = 3;
 pub const CTAI_POLICY_SOVEREIGN_BALANCED_NON_MRAE: u32 = 4;
 /// Explicit opt-in high-frequency streaming/session policy preset: permits `0x0114` (`AEGIS-256 + CTX-384`).
 pub const CTAI_POLICY_SOVEREIGN_STREAM_HFT: u32 = 5;
+/// Strict `ctqc.prod.v1` sovereign allowlist preset: accepts ONLY `0x0102` over `0x01`–`0x04`.
+pub const CTAI_POLICY_PRODUCTION_V1_SOVEREIGN: u32 = 6;
+/// Strict `ctqc.prod.v1` compact allowlist preset: accepts ONLY `0x0201` over `0x01`–`0x04`.
+pub const CTAI_POLICY_PRODUCTION_V1_COMPACT: u32 = 7;
+/// Strict `ctqc.prod.v1` allowlist preset: accepts ONLY `{0x0102, 0x0201}` over `0x01`–`0x04`.
+pub const CTAI_POLICY_PRODUCTION_V1_ANY: u32 = 8;
 
 /// Multi-recipient mode emitting unlinkable KMAC256 routing hints.
 pub const CTAI_RECIPIENT_ROUTING_HINT: u32 = 0;
@@ -158,7 +164,7 @@ pub struct CtaiByteSlice {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CtaiPolicy {
-    /// Policy preset (`CTAI_POLICY_*`, `0..=4`).
+    /// Policy preset (`CTAI_POLICY_*`, `0..=8`).
     pub preset: u32,
     /// Minimum accepted key rotation epoch.
     pub min_key_epoch: u32,
@@ -305,6 +311,13 @@ pub fn parse_policy(policy: &CtaiPolicy) -> Result<MinimumPolicy, i32> {
         CTAI_POLICY_SOVEREIGN_STREAM_HFT => {
             MinimumPolicy::sovereign_stream_hft(policy.min_key_epoch)
         }
+        CTAI_POLICY_PRODUCTION_V1_SOVEREIGN => {
+            MinimumPolicy::production_v1_sovereign(policy.min_key_epoch)
+        }
+        CTAI_POLICY_PRODUCTION_V1_COMPACT => {
+            MinimumPolicy::production_v1_compact(policy.min_key_epoch)
+        }
+        CTAI_POLICY_PRODUCTION_V1_ANY => MinimumPolicy::production_v1_any(policy.min_key_epoch),
         _ => return Err(CTAI_ERR_INVALID_ARGUMENT),
     };
     out.require_sender_signature = policy.require_sender_signature != 0;

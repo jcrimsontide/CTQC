@@ -80,6 +80,12 @@ extern "C" {
 #define CTAI_POLICY_SOVEREIGN_BALANCED_NON_MRAE ((uint32_t)4u)
 /** Explicit non-MRAE streaming HFT policy: permits 0x0114 (CTAI-Sovereign-Stream-AEGIS) plus sovereign MRAE suites. */
 #define CTAI_POLICY_SOVEREIGN_STREAM_HFT        ((uint32_t)5u)
+/** Strict ctqc.prod.v1 sovereign allowlist: accepts ONLY 0x0102 over 0x01-0x04; rejects all other suites and 0x05/0x07. */
+#define CTAI_POLICY_PRODUCTION_V1_SOVEREIGN     ((uint32_t)6u)
+/** Strict ctqc.prod.v1 compact allowlist: accepts ONLY 0x0201 over 0x01-0x04; rejects all other suites and 0x05/0x07. */
+#define CTAI_POLICY_PRODUCTION_V1_COMPACT       ((uint32_t)7u)
+/** Strict ctqc.prod.v1 allowlist: accepts ONLY {0x0102, 0x0201} over 0x01-0x04; rejects all other suites and 0x05/0x07. */
+#define CTAI_POLICY_PRODUCTION_V1_ANY           ((uint32_t)8u)
 
 /* --------------------------------------------------------------------------
  * Multi-Recipient Modes & Envelope Types

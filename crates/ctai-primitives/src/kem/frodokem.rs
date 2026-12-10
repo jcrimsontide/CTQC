@@ -276,6 +276,7 @@ impl FrodoKem1344Shake {
         seed: &[u8; FRODO1344_SEED_BYTES],
         ct_bytes: &[u8],
     ) -> Result<[u8; FRODO1344_SS_BYTES], CtaiError> {
+        let _dit = DitGuard::enter();
         let expanded = Frodo1344ExpandedKey::from_seed(seed);
         expanded.decapsulate(ct_bytes)
     }

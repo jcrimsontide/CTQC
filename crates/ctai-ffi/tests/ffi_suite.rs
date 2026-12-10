@@ -14,7 +14,8 @@ use ctai_ffi::{
     CTAI_ERR_KEY_EPOCH_EXPIRED, CTAI_ERR_MALFORMED_HEADER, CTAI_ERR_NULL_POINTER,
     CTAI_ERR_POLICY_VIOLATION, CTAI_ERR_STREAM_STATE_VIOLATION, CTAI_FLAG_ATTACHED_SIG,
     CTAI_FLAG_DETACHED_SIG, CTAI_MAX_MERKLE_AGGREGATE_BYTES, CTAI_MAX_MERKLE_BATCH_LEAVES, CTAI_OK,
-    CTAI_POLICY_CNSA2_STRICT_OPT_IN, CTAI_POLICY_INTEROP_XWING,
+    CTAI_POLICY_CNSA2_STRICT_OPT_IN, CTAI_POLICY_INTEROP_XWING, CTAI_POLICY_PRODUCTION_V1_ANY,
+    CTAI_POLICY_PRODUCTION_V1_COMPACT, CTAI_POLICY_PRODUCTION_V1_SOVEREIGN,
     CTAI_POLICY_SOVEREIGN_BALANCED_NON_MRAE, CTAI_POLICY_SOVEREIGN_MAX,
     CTAI_POLICY_SOVEREIGN_MAX_NON_LATTICE, CTAI_POLICY_SOVEREIGN_STREAM_HFT,
     CTAI_RECIPIENT_ANONYMOUS, CTAI_RECIPIENT_ROUTING_HINT, CTAI_SEED_BYTES,
@@ -6056,4 +6057,645 @@ fn merkle_batch_bounds_aggregate_cap_suite_mismatch_overlap_and_nulls() {
         ctai_merkle_verified_root_free(ptr::null_mut());
         ctai_sig_key_free(prep_sig);
     }
+}
+
+#[test]
+fn production_v1_policy_presets_enforce_suite_and_envelope_allowlist() {
+    assert_eq!(CTAI_POLICY_PRODUCTION_V1_SOVEREIGN, 6);
+    assert_eq!(CTAI_POLICY_PRODUCTION_V1_COMPACT, 7);
+    assert_eq!(CTAI_POLICY_PRODUCTION_V1_ANY, 8);
+
+    let prod_sov = policy(CTAI_POLICY_PRODUCTION_V1_SOVEREIGN, 1, 0);
+    let prod_sov_sig = policy(CTAI_POLICY_PRODUCTION_V1_SOVEREIGN, 1, 1);
+    let prod_compact = policy(CTAI_POLICY_PRODUCTION_V1_COMPACT, 1, 0);
+    let prod_compact_sig = policy(CTAI_POLICY_PRODUCTION_V1_COMPACT, 1, 1);
+    let prod_any = policy(CTAI_POLICY_PRODUCTION_V1_ANY, 1, 0);
+    let prod_any_sig = policy(CTAI_POLICY_PRODUCTION_V1_ANY, 1, 1);
+
+    let msg = b"ctqc.prod.v1 allowlist payload";
+    let aad = b"prod-v1:aad";
+
+    // Helper: verify full 0x01-0x04 roundtrip succeeds for an allowed (suite, policy) pair.
+    let assert_v1_core_ops_allowed = |suite: u16, pol: &CtaiPolicy, pol_sig: &CtaiPolicy| {
+        let mut recip_sk = [0u8; CTAI_SEED_BYTES];
+        let mut recip_ek = OwnedBuf::new();
+        assert_eq!(
+            unsafe { ctai_kem_keygen(suite, 2, recip_sk.as_mut_ptr(), &mut recip_ek.0) },
+            CTAI_OK
+        );
+        let mut sender_sk = [0u8; CTAI_SEED_BYTES];
+        let mut sender_vk = OwnedBuf::new();
+        assert_eq!(
+            unsafe { ctai_sig_keygen(suite, 2, sender_sk.as_mut_ptr(), &mut sender_vk.0) },
+            CTAI_OK
+        );
+
+        // 0x01 SingleRecip (StE)
+        let mut env1 = OwnedBuf::new();
+        assert_eq!(
+            unsafe {
+                ctai_seal(
+                    suite,
+                    pol_sig,
+                    recip_ek.0.ptr,
+                    recip_ek.0.len,
+                    sender_sk.as_ptr(),
+                    2,
+                    msg.as_ptr(),
+                    msg.len(),
+                    aad.as_ptr(),
+                    aad.len(),
+                    &mut env1.0,
+                )
+            },
+            CTAI_OK
+        );
+        let mut pt1 = OwnedBuf::new();
+        assert_eq!(
+            unsafe {
+                ctai_open(
+                    suite,
+                    pol_sig,
+                    recip_sk.as_ptr(),
+                    2,
+                    sender_vk.0.ptr,
+                    sender_vk.0.len,
+                    env1.0.ptr,
+                    env1.0.len,
+                    aad.as_ptr(),
+                    aad.len(),
+                    &mut pt1.0,
+                )
+            },
+            CTAI_OK
+        );
+        assert_eq!(pt1.as_slice(), msg);
+
+        // 0x02 MultiRecip
+        let recips = [recip_ek.as_byte_slice()];
+        let mut env2 = OwnedBuf::new();
+        assert_eq!(
+            unsafe {
+                ctai_multi_seal(
+                    suite,
+                    pol,
+                    recips.as_ptr(),
+                    recips.len(),
+                    CTAI_RECIPIENT_ROUTING_HINT,
+                    ptr::null(),
+                    0,
+                    msg.as_ptr(),
+                    msg.len(),
+                    aad.as_ptr(),
+                    aad.len(),
+                    &mut env2.0,
+                )
+            },
+            CTAI_OK
+        );
+        let mut pt2 = OwnedBuf::new();
+        assert_eq!(
+            unsafe {
+                ctai_multi_open(
+                    suite,
+                    pol,
+                    recip_sk.as_ptr(),
+                    2,
+                    ptr::null(),
+                    0,
+                    env2.0.ptr,
+                    env2.0.len,
+                    aad.as_ptr(),
+                    aad.len(),
+                    &mut pt2.0,
+                )
+            },
+            CTAI_OK
+        );
+        assert_eq!(pt2.as_slice(), msg);
+
+        // 0x03 Signed
+        let mut env3 = OwnedBuf::new();
+        assert_eq!(
+            unsafe {
+                ctai_sign(
+                    suite,
+                    pol,
+                    sender_sk.as_ptr(),
+                    2,
+                    msg.as_ptr(),
+                    msg.len(),
+                    aad.as_ptr(),
+                    aad.len(),
+                    0,
+                    &mut env3.0,
+                )
+            },
+            CTAI_OK
+        );
+        let mut verified3 = OwnedBuf::new();
+        assert_eq!(
+            unsafe {
+                ctai_verify(
+                    suite,
+                    pol,
+                    sender_vk.0.ptr,
+                    sender_vk.0.len,
+                    env3.0.ptr,
+                    env3.0.len,
+                    ptr::null(),
+                    0,
+                    aad.as_ptr(),
+                    aad.len(),
+                    &mut verified3.0,
+                )
+            },
+            CTAI_OK
+        );
+        assert_eq!(verified3.as_slice(), msg);
+
+        // 0x04 StreamChunk
+        let mut sealer: *mut CtaiStreamSealer = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                ctai_stream_sealer_new(
+                    suite,
+                    pol,
+                    recip_ek.0.ptr,
+                    recip_ek.0.len,
+                    aad.as_ptr(),
+                    aad.len(),
+                    &mut sealer,
+                )
+            },
+            CTAI_OK
+        );
+        let mut chunk = OwnedBuf::new();
+        assert_eq!(
+            unsafe {
+                ctai_stream_sealer_seal_chunk(sealer, msg.as_ptr(), msg.len(), 1, &mut chunk.0)
+            },
+            CTAI_OK
+        );
+        unsafe { ctai_stream_sealer_free(sealer) };
+
+        let mut opener: *mut CtaiStreamOpener = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                ctai_stream_opener_new(
+                    suite,
+                    pol,
+                    recip_sk.as_ptr(),
+                    2,
+                    aad.as_ptr(),
+                    aad.len(),
+                    &mut opener,
+                )
+            },
+            CTAI_OK
+        );
+        let mut pt4 = OwnedBuf::new();
+        assert_eq!(
+            unsafe { ctai_stream_opener_open_chunk(opener, chunk.0.ptr, chunk.0.len, &mut pt4.0) },
+            CTAI_OK
+        );
+        assert_eq!(pt4.as_slice(), msg);
+        assert_eq!(unsafe { ctai_stream_opener_finish(opener) }, CTAI_OK);
+        unsafe { ctai_stream_opener_free(opener) };
+    };
+
+    // 1. Positive checks across 0x01-0x04
+    assert_v1_core_ops_allowed(CTAI_SUITE_SOVEREIGN_MAX_FRODO, &prod_sov, &prod_sov_sig);
+    assert_v1_core_ops_allowed(CTAI_SUITE_INTEROP_XWING, &prod_compact, &prod_compact_sig);
+    assert_v1_core_ops_allowed(CTAI_SUITE_SOVEREIGN_MAX_FRODO, &prod_any, &prod_any_sig);
+    assert_v1_core_ops_allowed(CTAI_SUITE_INTEROP_XWING, &prod_any, &prod_any_sig);
+
+    // 2. Suite rejections across 0x01-0x04
+    let assert_suite_rejected = |suite: u16, pol: &CtaiPolicy| {
+        let mut recip_sk = [0u8; CTAI_SEED_BYTES];
+        let mut recip_ek = OwnedBuf::new();
+        assert_eq!(
+            unsafe { ctai_kem_keygen(suite, 2, recip_sk.as_mut_ptr(), &mut recip_ek.0) },
+            CTAI_OK
+        );
+        let mut sender_sk = [0u8; CTAI_SEED_BYTES];
+        let mut sender_vk = OwnedBuf::new();
+        assert_eq!(
+            unsafe { ctai_sig_keygen(suite, 2, sender_sk.as_mut_ptr(), &mut sender_vk.0) },
+            CTAI_OK
+        );
+
+        let mut out = OwnedBuf::new();
+        assert_eq!(
+            unsafe {
+                ctai_seal(
+                    suite,
+                    pol,
+                    recip_ek.0.ptr,
+                    recip_ek.0.len,
+                    ptr::null(),
+                    0,
+                    msg.as_ptr(),
+                    msg.len(),
+                    aad.as_ptr(),
+                    aad.len(),
+                    &mut out.0,
+                )
+            },
+            CTAI_ERR_POLICY_VIOLATION
+        );
+        let recips = [recip_ek.as_byte_slice()];
+        assert_eq!(
+            unsafe {
+                ctai_multi_seal(
+                    suite,
+                    pol,
+                    recips.as_ptr(),
+                    recips.len(),
+                    CTAI_RECIPIENT_ROUTING_HINT,
+                    ptr::null(),
+                    0,
+                    msg.as_ptr(),
+                    msg.len(),
+                    aad.as_ptr(),
+                    aad.len(),
+                    &mut out.0,
+                )
+            },
+            CTAI_ERR_POLICY_VIOLATION
+        );
+        assert_eq!(
+            unsafe {
+                ctai_sign(
+                    suite,
+                    pol,
+                    sender_sk.as_ptr(),
+                    2,
+                    msg.as_ptr(),
+                    msg.len(),
+                    aad.as_ptr(),
+                    aad.len(),
+                    0,
+                    &mut out.0,
+                )
+            },
+            CTAI_ERR_POLICY_VIOLATION
+        );
+        let mut sealer: *mut CtaiStreamSealer = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                ctai_stream_sealer_new(
+                    suite,
+                    pol,
+                    recip_ek.0.ptr,
+                    recip_ek.0.len,
+                    aad.as_ptr(),
+                    aad.len(),
+                    &mut sealer,
+                )
+            },
+            CTAI_ERR_POLICY_VIOLATION
+        );
+        assert!(sealer.is_null());
+        let mut opener: *mut CtaiStreamOpener = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                ctai_stream_opener_new(
+                    suite,
+                    pol,
+                    recip_sk.as_ptr(),
+                    2,
+                    aad.as_ptr(),
+                    aad.len(),
+                    &mut opener,
+                )
+            },
+            CTAI_ERR_POLICY_VIOLATION
+        );
+        assert!(opener.is_null());
+    };
+
+    for blocked in [
+        CTAI_SUITE_SOVEREIGN_TURBO_MRAE,
+        CTAI_SUITE_SOVEREIGN_TURBO_SW_MRAE,
+        CTAI_SUITE_SOVEREIGN_STREAM_AEGIS,
+        CTAI_SUITE_SOVEREIGN_MAX_HQC,
+        CTAI_SUITE_SOVEREIGN_BALANCED,
+        CTAI_SUITE_INTEROP_XWING,
+        CTAI_SUITE_CNSA2_STRICT,
+    ] {
+        assert_suite_rejected(blocked, &prod_sov);
+    }
+
+    for blocked in [
+        CTAI_SUITE_SOVEREIGN_MAX_FRODO,
+        CTAI_SUITE_SOVEREIGN_TURBO_MRAE,
+        CTAI_SUITE_SOVEREIGN_TURBO_SW_MRAE,
+        CTAI_SUITE_SOVEREIGN_STREAM_AEGIS,
+        CTAI_SUITE_SOVEREIGN_MAX_HQC,
+        CTAI_SUITE_SOVEREIGN_BALANCED,
+        CTAI_SUITE_CNSA2_STRICT,
+    ] {
+        assert_suite_rejected(blocked, &prod_compact);
+    }
+
+    for blocked in [
+        CTAI_SUITE_SOVEREIGN_TURBO_MRAE,
+        CTAI_SUITE_SOVEREIGN_TURBO_SW_MRAE,
+        CTAI_SUITE_SOVEREIGN_STREAM_AEGIS,
+        CTAI_SUITE_SOVEREIGN_MAX_HQC,
+        CTAI_SUITE_SOVEREIGN_BALANCED,
+        CTAI_SUITE_CNSA2_STRICT,
+    ] {
+        assert_suite_rejected(blocked, &prod_any);
+    }
+
+    // 3. 0x05 SessionChannel and 0x07 MerkleBatchSigned MUST be rejected by ALL production_v1_*
+    //    presets even on approved v1.0 suites (0x0102 and 0x0201).
+    let v03_cases = [
+        (
+            CTAI_SUITE_SOVEREIGN_MAX_FRODO,
+            policy(CTAI_POLICY_SOVEREIGN_MAX, 1, 0),
+            [prod_sov, prod_compact, prod_any],
+        ),
+        (
+            CTAI_SUITE_INTEROP_XWING,
+            policy(CTAI_POLICY_INTEROP_XWING, 1, 0),
+            [prod_sov, prod_compact, prod_any],
+        ),
+    ];
+
+    for (suite, v03_pol, prod_pols) in v03_cases {
+        let mut resp_sk = [0u8; CTAI_SEED_BYTES];
+        let mut resp_ek = OwnedBuf::new();
+        assert_eq!(
+            unsafe { ctai_kem_keygen(suite, 2, resp_sk.as_mut_ptr(), &mut resp_ek.0) },
+            CTAI_OK
+        );
+        let mut resp_dk: *mut CtaiExpandedKemKey = ptr::null_mut();
+        assert_eq!(
+            unsafe { ctai_kem_key_expand(suite, resp_sk.as_ptr(), 2, &mut resp_dk) },
+            CTAI_OK
+        );
+
+        // Establish a real v0.3 session so we can also test accept/rekey rejection
+        let mut valid_pending: *mut CtaiSessionPending = ptr::null_mut();
+        let mut valid_ch = OwnedBuf::new();
+        assert_eq!(
+            unsafe {
+                ctai_session_initiate(
+                    suite,
+                    &v03_pol,
+                    resp_ek.0.ptr,
+                    resp_ek.0.len,
+                    aad.as_ptr(),
+                    aad.len(),
+                    &mut valid_pending,
+                    &mut valid_ch.0,
+                )
+            },
+            CTAI_OK
+        );
+        let mut resp_chan: *mut CtaiSessionChannel = ptr::null_mut();
+        let mut valid_sh = OwnedBuf::new();
+        assert_eq!(
+            unsafe {
+                ctai_session_accept_expanded(
+                    suite,
+                    &v03_pol,
+                    resp_dk,
+                    valid_ch.0.ptr,
+                    valid_ch.0.len,
+                    aad.as_ptr(),
+                    aad.len(),
+                    &mut resp_chan,
+                    &mut valid_sh.0,
+                )
+            },
+            CTAI_OK
+        );
+        let mut init_chan: *mut CtaiSessionChannel = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                ctai_session_finish_initiator(
+                    valid_pending,
+                    valid_sh.0.ptr,
+                    valid_sh.0.len,
+                    &mut init_chan,
+                )
+            },
+            CTAI_OK
+        );
+        unsafe { ctai_session_pending_free(valid_pending) };
+
+        let mut rekey_pending: *mut CtaiSessionPendingRekey = ptr::null_mut();
+        let mut valid_rekey = OwnedBuf::new();
+        assert_eq!(
+            unsafe {
+                ctai_session_initiate_pq_rekey(
+                    init_chan,
+                    &v03_pol,
+                    resp_ek.0.ptr,
+                    resp_ek.0.len,
+                    &mut rekey_pending,
+                    &mut valid_rekey.0,
+                )
+            },
+            CTAI_OK
+        );
+        unsafe { ctai_session_pending_rekey_free(rekey_pending) };
+        assert_eq!(
+            unsafe { ctai_session_cancel_pending_pq_rekey(init_chan) },
+            CTAI_OK
+        );
+
+        // Prepare a real v0.3 Merkle batch so we can also test verify_header rejection
+        let mut sig_sk = [0u8; CTAI_SEED_BYTES];
+        let mut sig_vk = OwnedBuf::new();
+        assert_eq!(
+            unsafe { ctai_sig_keygen(suite, 2, sig_sk.as_mut_ptr(), &mut sig_vk.0) },
+            CTAI_OK
+        );
+        let mut prep_sig: *mut CtaiPreparedSigKey = ptr::null_mut();
+        assert_eq!(
+            unsafe { ctai_sig_key_prepare(suite, sig_sk.as_ptr(), 2, &mut prep_sig) },
+            CTAI_OK
+        );
+        let leaves = [CtaiByteSlice {
+            ptr: msg.as_ptr(),
+            len: msg.len(),
+        }];
+        let mut valid_batch: *mut CtaiMerkleBatch = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                ctai_merkle_sign_batch_prepared(
+                    suite,
+                    &v03_pol,
+                    prep_sig,
+                    leaves.as_ptr(),
+                    leaves.len(),
+                    aad.as_ptr(),
+                    aad.len(),
+                    &mut valid_batch,
+                )
+            },
+            CTAI_OK
+        );
+        let mut valid_merkle_hdr = OwnedBuf::new();
+        assert_eq!(
+            unsafe { ctai_merkle_batch_header(valid_batch, &mut valid_merkle_hdr.0) },
+            CTAI_OK
+        );
+        unsafe { ctai_merkle_batch_free(valid_batch) };
+
+        for prod_pol in &prod_pols {
+            let mut blocked_pending: *mut CtaiSessionPending = ptr::null_mut();
+            let mut blocked_ch = OwnedBuf::new();
+            assert_eq!(
+                unsafe {
+                    ctai_session_initiate(
+                        suite,
+                        prod_pol,
+                        resp_ek.0.ptr,
+                        resp_ek.0.len,
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut blocked_pending,
+                        &mut blocked_ch.0,
+                    )
+                },
+                CTAI_ERR_POLICY_VIOLATION
+            );
+            assert!(blocked_pending.is_null());
+
+            let mut blocked_chan: *mut CtaiSessionChannel = ptr::null_mut();
+            let mut blocked_sh = OwnedBuf::new();
+            assert_eq!(
+                unsafe {
+                    ctai_session_accept_expanded(
+                        suite,
+                        prod_pol,
+                        resp_dk,
+                        valid_ch.0.ptr,
+                        valid_ch.0.len,
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut blocked_chan,
+                        &mut blocked_sh.0,
+                    )
+                },
+                CTAI_ERR_POLICY_VIOLATION
+            );
+            assert!(blocked_chan.is_null());
+
+            let mut blocked_rekey: *mut CtaiSessionPendingRekey = ptr::null_mut();
+            let mut blocked_rekey_wire = OwnedBuf::new();
+            assert_eq!(
+                unsafe {
+                    ctai_session_initiate_pq_rekey(
+                        init_chan,
+                        prod_pol,
+                        resp_ek.0.ptr,
+                        resp_ek.0.len,
+                        &mut blocked_rekey,
+                        &mut blocked_rekey_wire.0,
+                    )
+                },
+                CTAI_ERR_POLICY_VIOLATION
+            );
+            assert!(blocked_rekey.is_null());
+
+            assert_eq!(
+                unsafe {
+                    ctai_session_apply_pq_rekey_expanded(
+                        resp_chan,
+                        prod_pol,
+                        resp_dk,
+                        valid_rekey.0.ptr,
+                        valid_rekey.0.len,
+                    )
+                },
+                CTAI_ERR_POLICY_VIOLATION
+            );
+
+            let mut blocked_batch: *mut CtaiMerkleBatch = ptr::null_mut();
+            assert_eq!(
+                unsafe {
+                    ctai_merkle_sign_batch_prepared(
+                        suite,
+                        prod_pol,
+                        prep_sig,
+                        leaves.as_ptr(),
+                        leaves.len(),
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut blocked_batch,
+                    )
+                },
+                CTAI_ERR_POLICY_VIOLATION
+            );
+            assert!(blocked_batch.is_null());
+
+            let mut blocked_root: *mut CtaiMerkleVerifiedRoot = ptr::null_mut();
+            assert_eq!(
+                unsafe {
+                    ctai_merkle_verify_header(
+                        suite,
+                        prod_pol,
+                        sig_vk.0.ptr,
+                        sig_vk.0.len,
+                        valid_merkle_hdr.0.ptr,
+                        valid_merkle_hdr.0.len,
+                        aad.as_ptr(),
+                        aad.len(),
+                        &mut blocked_root,
+                    )
+                },
+                CTAI_ERR_POLICY_VIOLATION
+            );
+            assert!(blocked_root.is_null());
+        }
+
+        unsafe {
+            ctai_session_channel_free(init_chan);
+            ctai_session_channel_free(resp_chan);
+            ctai_kem_key_free(resp_dk);
+            ctai_sig_key_free(prep_sig);
+        }
+    }
+
+    // 4. Unknown preset (9) still rejected with INVALID_ARGUMENT
+    let unknown_pol = policy(9, 1, 0);
+    let mut dummy_sk = [0u8; CTAI_SEED_BYTES];
+    let mut dummy_ek = OwnedBuf::new();
+    assert_eq!(
+        unsafe {
+            ctai_kem_keygen(
+                CTAI_SUITE_INTEROP_XWING,
+                1,
+                dummy_sk.as_mut_ptr(),
+                &mut dummy_ek.0,
+            )
+        },
+        CTAI_OK
+    );
+    let mut dummy_out = OwnedBuf::new();
+    assert_eq!(
+        unsafe {
+            ctai_seal(
+                CTAI_SUITE_INTEROP_XWING,
+                &unknown_pol,
+                dummy_ek.0.ptr,
+                dummy_ek.0.len,
+                ptr::null(),
+                0,
+                msg.as_ptr(),
+                msg.len(),
+                aad.as_ptr(),
+                aad.len(),
+                &mut dummy_out.0,
+            )
+        },
+        CTAI_ERR_INVALID_ARGUMENT
+    );
 }

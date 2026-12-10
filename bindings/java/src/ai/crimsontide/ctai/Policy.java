@@ -26,7 +26,13 @@ public record Policy(Preset preset, int minKeyEpoch, boolean requireSenderSignat
         /** {@code 4}: Explicit non-MRAE opt-in policy; permits {@code 0x0103}. */
         SOVEREIGN_BALANCED_NON_MRAE(4),
         /** {@code 5}: Explicit non-MRAE HFT streaming policy; permits {@code 0x0114} plus sovereign MRAE suites. */
-        SOVEREIGN_STREAM_HFT(5);
+        SOVEREIGN_STREAM_HFT(5),
+        /** {@code 6}: Strict {@code ctqc.prod.v1} sovereign allowlist; accepts ONLY {@code 0x0102} over {@code 0x01}–{@code 0x04}. */
+        PRODUCTION_V1_SOVEREIGN(6),
+        /** {@code 7}: Strict {@code ctqc.prod.v1} compact allowlist; accepts ONLY {@code 0x0201} over {@code 0x01}–{@code 0x04}. */
+        PRODUCTION_V1_COMPACT(7),
+        /** {@code 8}: Strict {@code ctqc.prod.v1} allowlist; accepts ONLY {@code {0x0102, 0x0201}} over {@code 0x01}–{@code 0x04}. */
+        PRODUCTION_V1_ANY(8);
 
         private final int code;
 
@@ -67,6 +73,15 @@ public record Policy(Preset preset, int minKeyEpoch, boolean requireSenderSignat
 
     /** Sovereign HFT streaming opt-in policy with epoch {@code 1} and {@code requireSenderSignature = false}. */
     public static final Policy SOVEREIGN_STREAM_HFT = new Policy(Preset.SOVEREIGN_STREAM_HFT, 1, false);
+
+    /** Strict {@code ctqc.prod.v1} sovereign allowlist ({@code 0x0102} only, {@code 0x01}–{@code 0x04}) with epoch {@code 1} and {@code requireSenderSignature = false}. */
+    public static final Policy PRODUCTION_V1_SOVEREIGN = new Policy(Preset.PRODUCTION_V1_SOVEREIGN, 1, false);
+
+    /** Strict {@code ctqc.prod.v1} compact allowlist ({@code 0x0201} only, {@code 0x01}–{@code 0x04}) with epoch {@code 1} and {@code requireSenderSignature = false}. */
+    public static final Policy PRODUCTION_V1_COMPACT = new Policy(Preset.PRODUCTION_V1_COMPACT, 1, false);
+
+    /** Strict {@code ctqc.prod.v1} allowlist ({@code {0x0102, 0x0201}} only, {@code 0x01}–{@code 0x04}) with epoch {@code 1} and {@code requireSenderSignature = false}. */
+    public static final Policy PRODUCTION_V1_ANY = new Policy(Preset.PRODUCTION_V1_ANY, 1, false);
 
     /** Alias for {@link #SOVEREIGN_MAX}. */
     public static final Policy DEFAULT = SOVEREIGN_MAX;
@@ -147,6 +162,36 @@ public record Policy(Preset preset, int minKeyEpoch, boolean requireSenderSignat
     /** Creates a {@link Preset#SOVEREIGN_STREAM_HFT} policy with explicit epoch and signature enforcement. */
     public static Policy sovereignStreamHft(int minKeyEpoch, boolean requireSenderSignature) {
         return new Policy(Preset.SOVEREIGN_STREAM_HFT, minKeyEpoch, requireSenderSignature);
+    }
+
+    /** Returns {@link #PRODUCTION_V1_SOVEREIGN}. */
+    public static Policy productionV1Sovereign() {
+        return PRODUCTION_V1_SOVEREIGN;
+    }
+
+    /** Creates a {@link Preset#PRODUCTION_V1_SOVEREIGN} policy with explicit epoch and signature enforcement. */
+    public static Policy productionV1Sovereign(int minKeyEpoch, boolean requireSenderSignature) {
+        return new Policy(Preset.PRODUCTION_V1_SOVEREIGN, minKeyEpoch, requireSenderSignature);
+    }
+
+    /** Returns {@link #PRODUCTION_V1_COMPACT}. */
+    public static Policy productionV1Compact() {
+        return PRODUCTION_V1_COMPACT;
+    }
+
+    /** Creates a {@link Preset#PRODUCTION_V1_COMPACT} policy with explicit epoch and signature enforcement. */
+    public static Policy productionV1Compact(int minKeyEpoch, boolean requireSenderSignature) {
+        return new Policy(Preset.PRODUCTION_V1_COMPACT, minKeyEpoch, requireSenderSignature);
+    }
+
+    /** Returns {@link #PRODUCTION_V1_ANY}. */
+    public static Policy productionV1Any() {
+        return PRODUCTION_V1_ANY;
+    }
+
+    /** Creates a {@link Preset#PRODUCTION_V1_ANY} policy with explicit epoch and signature enforcement. */
+    public static Policy productionV1Any(int minKeyEpoch, boolean requireSenderSignature) {
+        return new Policy(Preset.PRODUCTION_V1_ANY, minKeyEpoch, requireSenderSignature);
     }
 
     /** Returns a copy of this policy with an updated {@code minKeyEpoch}. */

@@ -30,6 +30,9 @@ from ctqc import (
     MAX_MERKLE_BATCH_LEAVES,
     MalformedHeaderError,
     MerkleBatch,
+    POLICY_PRODUCTION_V1_ANY,
+    POLICY_PRODUCTION_V1_COMPACT,
+    POLICY_PRODUCTION_V1_SOVEREIGN,
     Policy,
     PolicyPreset,
     PolicyViolationError,
@@ -124,6 +127,12 @@ class TestMetadataAndDiscovery(unittest.TestCase):
         self.assertEqual(PolicyPreset.CNSA2_STRICT_OPT_IN, 3)
         self.assertEqual(PolicyPreset.SOVEREIGN_BALANCED_NON_MRAE, 4)
         self.assertEqual(PolicyPreset.SOVEREIGN_STREAM_HFT, 5)
+        self.assertEqual(PolicyPreset.PRODUCTION_V1_SOVEREIGN, 6)
+        self.assertEqual(PolicyPreset.PRODUCTION_V1_COMPACT, 7)
+        self.assertEqual(PolicyPreset.PRODUCTION_V1_ANY, 8)
+        self.assertEqual(POLICY_PRODUCTION_V1_SOVEREIGN, 6)
+        self.assertEqual(POLICY_PRODUCTION_V1_COMPACT, 7)
+        self.assertEqual(POLICY_PRODUCTION_V1_ANY, 8)
         self.assertEqual(Suite.SOVEREIGN_TURBO_MRAE, 0x0112)
         self.assertEqual(Suite.SOVEREIGN_TURBO_SW_MRAE, 0x0113)
         self.assertEqual(Suite.SOVEREIGN_STREAM_AEGIS, 0x0114)
@@ -2861,6 +2870,224 @@ class TestMerkleBatchSigned(unittest.TestCase):
         # Closed PreparedSigKey raises RuntimeError
         with self.assertRaises(RuntimeError):
             MerkleBatch.sign_prepared(alice_prep, [b"after-close"], policy=pol)
+
+
+class TestProductionV1AllowlistPresets(unittest.TestCase):
+    def test_production_v1_presets_enforce_suite_and_envelope_allowlist(self) -> None:
+        prod_sov = Policy.production_v1_sovereign(min_key_epoch=1)
+        prod_sov_sig = Policy.production_v1_sovereign(min_key_epoch=1, require_sender_signature=True)
+        prod_compact = Policy.production_v1_compact(min_key_epoch=1)
+        prod_compact_sig = Policy.production_v1_compact(min_key_epoch=1, require_sender_signature=True)
+        prod_any = Policy.production_v1_any(min_key_epoch=1)
+        prod_any_sig = Policy.production_v1_any(min_key_epoch=1, require_sender_signature=True)
+
+        self.assertEqual(prod_sov.preset, PolicyPreset.PRODUCTION_V1_SOVEREIGN)
+        self.assertEqual(prod_compact.preset, PolicyPreset.PRODUCTION_V1_COMPACT)
+        self.assertEqual(prod_any.preset, PolicyPreset.PRODUCTION_V1_ANY)
+
+        msg = b"ctqc.prod.v1 python allowlist payload"
+        aad = b"prod-v1:py"
+
+        def assert_v1_core_ops_allowed(suite: Suite, pol: Policy, pol_sig: Policy) -> None:
+            with kem_keygen(suite=suite, key_epoch=2) as recip, \
+                 sig_keygen(suite=suite, key_epoch=2) as sender:
+                # 0x01 SingleRecip (StE)
+                env1 = seal(
+                    recip.ek,
+                    msg,
+                    aad=aad,
+                    suite=suite,
+                    policy=pol_sig,
+                    sender_sk_seed=sender.sk_seed,
+                    sender_epoch=2,
+                )
+                pt1 = open_envelope(
+                    recip.sk_seed,
+                    env1,
+                    aad=aad,
+                    recipient_epoch=2,
+                    suite=suite,
+                    policy=pol_sig,
+                    expected_sender_vk=sender.vk,
+                )
+                self.assertEqual(pt1, msg)
+
+                # 0x02 MultiRecip
+                env2 = multi_seal(
+                    [recip.ek],
+                    msg,
+                    aad=aad,
+                    recipient_mode=RecipientMode.ROUTING_HINT,
+                    suite=suite,
+                    policy=pol,
+                )
+                pt2 = multi_open(
+                    recip.sk_seed,
+                    env2,
+                    aad=aad,
+                    recipient_epoch=2,
+                    suite=suite,
+                    policy=pol,
+                )
+                self.assertEqual(pt2, msg)
+
+                # 0x03 Signed
+                env3 = sign(
+                    sender.sk_seed,
+                    msg,
+                    aad=aad,
+                    detached=False,
+                    sender_epoch=2,
+                    suite=suite,
+                    policy=pol,
+                )
+                recovered = verify(sender.vk, env3, aad=aad, suite=suite, policy=pol)
+                self.assertEqual(recovered, msg)
+
+                # 0x04 StreamChunk
+                with StreamSealer(recip.ek, aad=aad, suite=suite, policy=pol) as sealer:
+                    chunk = sealer.seal_chunk(msg, is_final=True)
+                with StreamOpener(
+                    recip.sk_seed,
+                    aad=aad,
+                    recipient_epoch=2,
+                    suite=suite,
+                    policy=pol,
+                ) as opener:
+                    self.assertEqual(opener.open_chunk(chunk), msg)
+                    opener.finish()
+
+        # 1. Positive checks across 0x01-0x04
+        assert_v1_core_ops_allowed(Suite.SOVEREIGN_MAX_FRODO, prod_sov, prod_sov_sig)
+        assert_v1_core_ops_allowed(Suite.INTEROP_XWING, prod_compact, prod_compact_sig)
+        assert_v1_core_ops_allowed(Suite.SOVEREIGN_MAX_FRODO, prod_any, prod_any_sig)
+        assert_v1_core_ops_allowed(Suite.INTEROP_XWING, prod_any, prod_any_sig)
+
+        # 2. Suite rejections across 0x01-0x04
+        def assert_suite_rejected(suite: Suite, pol: Policy) -> None:
+            with kem_keygen(suite=suite, key_epoch=2) as recip, \
+                 sig_keygen(suite=suite, key_epoch=2) as sender:
+                with self.assertRaises(PolicyViolationError) as err1:
+                    seal(recip.ek, msg, aad=aad, suite=suite, policy=pol)
+                self.assertEqual(err1.exception.status_code, StatusCode.POLICY_VIOLATION)
+
+                with self.assertRaises(PolicyViolationError):
+                    multi_seal([recip.ek], msg, aad=aad, suite=suite, policy=pol)
+
+                with self.assertRaises(PolicyViolationError):
+                    sign(sender.sk_seed, msg, aad=aad, sender_epoch=2, suite=suite, policy=pol)
+
+                with self.assertRaises(PolicyViolationError):
+                    StreamSealer(recip.ek, aad=aad, suite=suite, policy=pol)
+
+                with self.assertRaises(PolicyViolationError):
+                    StreamOpener(recip.sk_seed, aad=aad, recipient_epoch=2, suite=suite, policy=pol)
+
+        for blocked in (
+            Suite.SOVEREIGN_TURBO_MRAE,
+            Suite.SOVEREIGN_TURBO_SW_MRAE,
+            Suite.SOVEREIGN_STREAM_AEGIS,
+            Suite.SOVEREIGN_MAX_HQC,
+            Suite.SOVEREIGN_BALANCED,
+            Suite.INTEROP_XWING,
+            Suite.CNSA2_STRICT,
+        ):
+            with self.subTest(preset="PRODUCTION_V1_SOVEREIGN", blocked=hex(blocked)):
+                assert_suite_rejected(blocked, prod_sov)
+
+        for blocked in (
+            Suite.SOVEREIGN_MAX_FRODO,
+            Suite.SOVEREIGN_TURBO_MRAE,
+            Suite.SOVEREIGN_TURBO_SW_MRAE,
+            Suite.SOVEREIGN_STREAM_AEGIS,
+            Suite.SOVEREIGN_MAX_HQC,
+            Suite.SOVEREIGN_BALANCED,
+            Suite.CNSA2_STRICT,
+        ):
+            with self.subTest(preset="PRODUCTION_V1_COMPACT", blocked=hex(blocked)):
+                assert_suite_rejected(blocked, prod_compact)
+
+        for blocked in (
+            Suite.SOVEREIGN_TURBO_MRAE,
+            Suite.SOVEREIGN_TURBO_SW_MRAE,
+            Suite.SOVEREIGN_STREAM_AEGIS,
+            Suite.SOVEREIGN_MAX_HQC,
+            Suite.SOVEREIGN_BALANCED,
+            Suite.CNSA2_STRICT,
+        ):
+            with self.subTest(preset="PRODUCTION_V1_ANY", blocked=hex(blocked)):
+                assert_suite_rejected(blocked, prod_any)
+
+        # 3. 0x05 SessionChannel and 0x07 MerkleBatchSigned MUST be rejected by ALL production_v1_*
+        #    presets even on approved v1.0 suites (0x0102 and 0x0201).
+        for suite, v03_pol in (
+            (Suite.SOVEREIGN_MAX_FRODO, Policy.sovereign_max(min_key_epoch=1)),
+            (Suite.INTEROP_XWING, Policy.interop_xwing(min_key_epoch=1)),
+        ):
+            with kem_keygen(suite=suite, key_epoch=2) as resp, \
+                 expand_kem_key(suite, resp.sk_seed, epoch=2) as resp_dk, \
+                 sig_keygen(suite=suite, key_epoch=2) as signer, \
+                 prepare_sig_key(suite, signer.sk_seed, epoch=2) as signer_prep:
+                pending, valid_ch = session_initiate(resp.ek, suite_id=suite, policy=v03_pol, aad=aad)
+                with pending:
+                    resp_chan, valid_sh = session_accept_expanded(
+                        resp_dk,
+                        valid_ch,
+                        suite_id=suite,
+                        policy=v03_pol,
+                        aad=aad,
+                    )
+                    init_chan = pending.finish(valid_sh)
+                with init_chan, resp_chan:
+                    rekey_pending, valid_rekey = init_chan.initiate_pq_rekey(resp.ek, policy=v03_pol)
+                    rekey_pending.close()
+                    init_chan.cancel_pending_pq_rekey()
+
+                    with merkle_sign_batch_prepared(
+                        signer_prep,
+                        [msg],
+                        suite_id=suite,
+                        policy=v03_pol,
+                        aad=aad,
+                    ) as valid_batch:
+                        valid_merkle_hdr = valid_batch.header_wire()
+
+                    for prod_pol in (prod_sov, prod_compact, prod_any):
+                        with self.subTest(suite=hex(suite), preset=prod_pol.preset.name):
+                            with self.assertRaises(PolicyViolationError):
+                                session_initiate(resp.ek, suite_id=suite, policy=prod_pol, aad=aad)
+                            with self.assertRaises(PolicyViolationError):
+                                session_accept_expanded(
+                                    resp_dk,
+                                    valid_ch,
+                                    suite_id=suite,
+                                    policy=prod_pol,
+                                    aad=aad,
+                                )
+                            with self.assertRaises(PolicyViolationError):
+                                init_chan.initiate_pq_rekey(resp.ek, policy=prod_pol)
+                            with self.assertRaises(PolicyViolationError):
+                                resp_chan.apply_pq_rekey_expanded(
+                                    resp_dk,
+                                    valid_rekey,
+                                    policy=prod_pol,
+                                )
+                            with self.assertRaises(PolicyViolationError):
+                                merkle_sign_batch_prepared(
+                                    signer_prep,
+                                    [msg],
+                                    suite_id=suite,
+                                    policy=prod_pol,
+                                    aad=aad,
+                                )
+                            with self.assertRaises(PolicyViolationError):
+                                merkle_verify_header(
+                                    signer.vk,
+                                    valid_merkle_hdr,
+                                    suite_id=suite,
+                                    policy=prod_pol,
+                                    aad=aad,
+                                )
 
 
 if __name__ == "__main__":

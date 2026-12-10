@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use ctai_combiners::{ExpandedDecapsulationKey, parse_encapsulation_key};
 use ctai_envelope::{EnvelopeSuite, StreamOpener, StreamSealer};
-use ctai_primitives::drbg::{CtaiFastDrbg, OsEntropy};
 use ctai_primitives::{
     Cnsa2Strict, CtaiError, CtaiInteropXWing, CtaiSovereignBalanced, CtaiSovereignMaxFrodo,
     CtaiSovereignMaxHqc, CtaiSovereignStreamAegis, CtaiSovereignTurboMrae,
@@ -12,6 +11,7 @@ use ctai_primitives::{
 };
 use zeroize::Zeroizing;
 
+use crate::dispatch::with_v1_drbg;
 use crate::keys::{ExpandedKemState, ExpandedKemVariant};
 use crate::types::{
     CTAI_ERR_BUFFER_TOO_SMALL, CTAI_ERR_POLICY_VIOLATION, CTAI_ERR_STREAM_STATE_VIOLATION,
@@ -110,7 +110,6 @@ pub(crate) enum SealerVariant {
 /// Concrete heap-owned state backing opaque `CtaiStreamSealer`.
 pub(crate) struct SealerState {
     variant: SealerVariant,
-    rng: CtaiFastDrbg<OsEntropy>,
 }
 
 impl SealerState {
@@ -123,27 +122,28 @@ impl SealerState {
             return Err(CTAI_ERR_POLICY_VIOLATION);
         }
         let ek = parse_encapsulation_key::<S>(ek_bytes).map_err(status_from_error)?;
-        let mut rng = CtaiFastDrbg::new_from_entropy(OsEntropy).map_err(status_from_error)?;
-        let sealer =
-            StreamSealer::<S>::new(&mut rng, &ek, aad, policy).map_err(status_from_error)?;
+        let sealer = with_v1_drbg(|rng| {
+            StreamSealer::<S>::new(rng, &ek, aad, policy).map_err(status_from_error)
+        })?;
         Ok(Self {
             variant: S::wrap_sealer(sealer),
-            rng,
         })
     }
 
     pub(crate) fn seal_chunk(&mut self, plaintext: &[u8], is_final: bool) -> Result<Vec<u8>, i32> {
-        let res = match &mut self.variant {
-            SealerVariant::Hqc(s) => s.seal_chunk(&mut self.rng, plaintext, is_final),
-            SealerVariant::Frodo(s) => s.seal_chunk(&mut self.rng, plaintext, is_final),
-            SealerVariant::Balanced(s) => s.seal_chunk(&mut self.rng, plaintext, is_final),
-            SealerVariant::XWing(s) => s.seal_chunk(&mut self.rng, plaintext, is_final),
-            SealerVariant::Cnsa2(s) => s.seal_chunk(&mut self.rng, plaintext, is_final),
-            SealerVariant::TurboMrae(s) => s.seal_chunk(&mut self.rng, plaintext, is_final),
-            SealerVariant::TurboSwMrae(s) => s.seal_chunk(&mut self.rng, plaintext, is_final),
-            SealerVariant::StreamAegis(s) => s.seal_chunk(&mut self.rng, plaintext, is_final),
-        };
-        res.map_err(status_from_error)
+        with_v1_drbg(|rng| {
+            let res = match &mut self.variant {
+                SealerVariant::Hqc(s) => s.seal_chunk(rng, plaintext, is_final),
+                SealerVariant::Frodo(s) => s.seal_chunk(rng, plaintext, is_final),
+                SealerVariant::Balanced(s) => s.seal_chunk(rng, plaintext, is_final),
+                SealerVariant::XWing(s) => s.seal_chunk(rng, plaintext, is_final),
+                SealerVariant::Cnsa2(s) => s.seal_chunk(rng, plaintext, is_final),
+                SealerVariant::TurboMrae(s) => s.seal_chunk(rng, plaintext, is_final),
+                SealerVariant::TurboSwMrae(s) => s.seal_chunk(rng, plaintext, is_final),
+                SealerVariant::StreamAegis(s) => s.seal_chunk(rng, plaintext, is_final),
+            };
+            res.map_err(status_from_error)
+        })
     }
 
     /// Zero-alloc caller-buffer chunk sealing. On undersized `out`, returns `Err((CTAI_ERR_BUFFER_TOO_SMALL, required_len))`.
@@ -155,7 +155,6 @@ impl SealerState {
     ) -> Result<usize, (i32, usize)> {
         fn inner<S: EnvelopeSuite>(
             s: &mut StreamSealer<S>,
-            rng: &mut CtaiFastDrbg<OsEntropy>,
             pt: &[u8],
             is_final: bool,
             out: &mut [u8],
@@ -166,18 +165,21 @@ impl SealerState {
             if out.len() < needed {
                 return Err((CTAI_ERR_BUFFER_TOO_SMALL, needed));
             }
-            s.seal_chunk_into(rng, pt, is_final, out)
-                .map_err(|e| (status_from_error(e), 0))
+            with_v1_drbg(|rng| {
+                s.seal_chunk_into(rng, pt, is_final, out)
+                    .map_err(status_from_error)
+            })
+            .map_err(|code| (code, 0))
         }
         match &mut self.variant {
-            SealerVariant::Hqc(s) => inner(s, &mut self.rng, plaintext, is_final, out),
-            SealerVariant::Frodo(s) => inner(s, &mut self.rng, plaintext, is_final, out),
-            SealerVariant::Balanced(s) => inner(s, &mut self.rng, plaintext, is_final, out),
-            SealerVariant::XWing(s) => inner(s, &mut self.rng, plaintext, is_final, out),
-            SealerVariant::Cnsa2(s) => inner(s, &mut self.rng, plaintext, is_final, out),
-            SealerVariant::TurboMrae(s) => inner(s, &mut self.rng, plaintext, is_final, out),
-            SealerVariant::TurboSwMrae(s) => inner(s, &mut self.rng, plaintext, is_final, out),
-            SealerVariant::StreamAegis(s) => inner(s, &mut self.rng, plaintext, is_final, out),
+            SealerVariant::Hqc(s) => inner(s, plaintext, is_final, out),
+            SealerVariant::Frodo(s) => inner(s, plaintext, is_final, out),
+            SealerVariant::Balanced(s) => inner(s, plaintext, is_final, out),
+            SealerVariant::XWing(s) => inner(s, plaintext, is_final, out),
+            SealerVariant::Cnsa2(s) => inner(s, plaintext, is_final, out),
+            SealerVariant::TurboMrae(s) => inner(s, plaintext, is_final, out),
+            SealerVariant::TurboSwMrae(s) => inner(s, plaintext, is_final, out),
+            SealerVariant::StreamAegis(s) => inner(s, plaintext, is_final, out),
         }
     }
 }

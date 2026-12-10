@@ -26,6 +26,9 @@ export const Policy = Object.freeze({
   CNSA2_STRICT_OPT_IN: 3,
   SOVEREIGN_BALANCED_NON_MRAE: 4,
   SOVEREIGN_STREAM_HFT: 5,
+  PRODUCTION_V1_SOVEREIGN: 6,
+  PRODUCTION_V1_COMPACT: 7,
+  PRODUCTION_V1_ANY: 8,
 });
 
 /** Recipient slot identification mode for `0x02 MultiRecip` envelopes. */

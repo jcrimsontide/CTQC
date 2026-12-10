@@ -224,7 +224,7 @@ Fixes the UtC MRAE privacy break by binding **`T_base` (the message-dependent sy
 
 ### 2.7 Operation-Level Security Contract & v1.0 Production Profile
 
-Deployments targeting the initial audit-first production release MUST follow the narrow scope and operational contracts defined in **[`docs/v1-production-profile.md`](docs/v1-production-profile.md)** (`0x01`–`0x04` over `0x0102` and `0x0201` with full 5-language parity; `0x05`, `0x07`, `0x0112`–`0x0114`, pre-FIPS-207 `0x0101`/`0x0103`, `0x0301`, and `0x0F01` remain on the v0.3 high-frequency / opt-in track).
+Deployments targeting the initial audit-first production release MUST follow the narrow scope, code-enforced `ctqc.prod.v1` allowlist (`AuditedV1Suite` + `production_v1_{sovereign,compact,any}`), Shared-Failure boundaries (§2.3), and Per-SDK Memory Ownership & Secret Lifecycle contract (§3.5) defined in **[`docs/v1-production-profile.md`](docs/v1-production-profile.md)** and verified against the machine-generated release inventory in **[`docs/release-inventory-v1.md`](docs/release-inventory-v1.md)** (`0x01`–`0x04` over `0x0102` and `0x0201` with full 5-language parity and `CtaiDrbg`; `0x05`, `0x07`, `0x0112`–`0x0114`, pre-FIPS-207 `0x0101`/`0x0103`, `0x0301`, and `0x0F01` remain outside `ctqc.prod.v1`).
 
 | Operation | Sender Identity Auth | Replay Protection | Finalization | FS / PCS Boundary | Formal Model Scope (`formal/README.md`) |
 |---|---|---|---|---|---|
@@ -257,11 +257,12 @@ See [docs/tier2-audit-checklist.md](docs/tier2-audit-checklist.md) for the exact
 | **`AEGIS-256` + `CTX-384`** | Owned `crates/ctai-aead/src/aegis256.rs` (`aes` `hazmat` `cipher_round_par` fallback) | **Tier 2 (No External Third-Party Audit Yet — Owned RFC 10032 + CTX-384)** | Used by opt-in `0x0114`; `48 B` (`384-bit`) `CTX-384` commitment tag (`192-bit` classical birthday / `>= 128-bit` generic quantum BHT, `>= 153.6-bit` CNS collision resistance under QROM sponge assumptions) defeats FROB; AES-NI kernel isolated in `simd_accel.rs` |
 | **`XChaCha20-TurboSIV`** | Owned `crates/ctai-aead/src/turbo_siv.rs` | **Tier 2 (No External Third-Party Audit Yet — Bespoke SW-CT MRAE)** | Used by `0x0113`; `TurboSHAKE256` SIV + `XChaCha20` + `TurboSHAKE256 RtC-384`; Gate 4 `dudect` PASS |
 | **Runtime SIMD / AES-NI Kernels** | Owned `crates/ctai-primitives/src/simd_accel.rs` (`#[allow(unsafe_code)]`) | **Tier 2 (No External Third-Party Audit Yet — Isolated `unsafe` ISA Boundary)** | One of two `#[allow(unsafe_code)]` core modules (with `hw_guard.rs`); AVX2/NEON/AES-NI runtime dispatch + `portable-scalar` `Keccak-p[1600, 12/24]` fallback (pair with RustCrypto `soft` `RUSTFLAGS` + Gate 3 `--forbid-hw-simd` for 100% pure-scalar artifacts) |
-| **`0x05 SessionChannel` & `AeadSession`** | Owned `crates/ctai-envelope/src/session.rs` & `crates/ctai-aead/src/session.rs` | **Tier 2 (No External Third-Party Audit Yet)** | 2-flight 1-RTT KEM handshake, one-way directional Key Phase ratchets (`MAX_SESSION_PHASE_CATCHUP = 8`), bounded 4-slot `rx_retained` window, `RFC 6479` replay window, initiator-owned single-flight `FLAG_SESSION_REKEY` (`cancel_pending_pq_rekey`, `rekey_mac`), zero-alloc in-place AEAD |
-| **`0x07 MerkleBatchSigned`** | Owned `crates/ctai-envelope/src/merkle_batch.rs` | **Tier 2 (No External Third-Party Audit Yet)** | Blinded RFC 9162 `TurboSHAKE256` Merkle tree, `SigDomain::MerkleBatch` root signing, canonical `MerkleInclusionProof` |
-| **`CtaiFastDrbg`** | Owned `crates/ctai-primitives/src/drbg.rs` | **Tier 2 (No External Third-Party Audit Yet)** | `4 KiB` forward-secure buffered variant of `CTAI-DRBG-v1` (amortized `32 B` entropy refill per `4 KiB` vs `CtaiDrbg` per-draw prediction resistance) |
+| **`ctai-aead::AeadSession`** | Owned `crates/ctai-aead/src/session.rs` | **Tier 2 (No External Third-Party Audit Yet — IN-SCOPE for `ctqc.prod.v1`)** | Pre-keyed AEAD + `RtC` `CMT-4` dispatch invoked by `single.rs` (`0x01`), `multi.rs` (`0x02`), and `stream.rs` (`0x04`) on every v1.0 operation (also shared by v0.3 `0x05`); zero-alloc in-place AEAD + `DitGuard::enter()` + `ZeroizeOnDrop` |
+| **`0x05 SessionChannel`** | Owned `crates/ctai-envelope/src/session.rs` | **Tier 2 (No External Third-Party Audit Yet — v0.3 High-Frequency Track, 5-Language Parity)** | Outside narrow `ctqc.prod.v1` audit scope; 2-flight 1-RTT KEM handshake, one-way directional Key Phase ratchets (`MAX_SESSION_PHASE_CATCHUP = 8`), bounded 4-slot `rx_retained` window, `RFC 6479` replay window, initiator-owned single-flight `FLAG_SESSION_REKEY` (`cancel_pending_pq_rekey`, `rekey_mac`) |
+| **`0x07 MerkleBatchSigned`** | Owned `crates/ctai-envelope/src/merkle_batch.rs` | **Tier 2 (No External Third-Party Audit Yet — v0.3 High-Frequency Track, 5-Language Parity)** | Outside narrow `ctqc.prod.v1` audit scope; blinded RFC 9162 `TurboSHAKE256` Merkle tree, `SigDomain::MerkleBatch` root signing, canonical `MerkleInclusionProof` |
+| **`CtaiFastDrbg`** | Owned `crates/ctai-primitives/src/drbg.rs` | **Tier 2 (No External Third-Party Audit Yet — Isolated to `v0.3-track`)** | `4 KiB` forward-secure buffered variant of `CTAI-DRBG-v1` (amortized `32 B` entropy refill per `4 KiB` vs `CtaiDrbg` per-draw prediction resistance); all `ctqc.prod.v1` (`0x01`–`0x04`) paths across Rust, `ctai-ffi`, and `ctai-wasm` use `CtaiDrbg` |
 | **`HQC-256`, `X448`** | `hqc-kem 0.1.0-rc.0`, `x448 0.14.0-pre.12` | **Tier 2 (No External Third-Party Audit Yet)** | **`hqc-kem` pre-v1.0 blocker:** `pke.rs:147-150` regenerates secret `y` on every decrypt and `sampling.rs:78-83,135-154` has secret-dependent loop stop, rejection branch, and secret-indexed reads/writes; await FIPS 207 (`0x0111`/`0x0115`). Zero `liboqs`/`tiny-keccak`/`memsec` (`deny.toml`) |
-| **Secret Hygiene** | `subtle`, `zeroize`, minimal `libc`/`windows-sys` `mlock`/`VirtualLock` (`MemoryLockPolicy::BestEffort \| Strict`) | **Tier 1** | `PSTATE.DIT` (`DitGuard::enter()`) wired across KEM decaps & signing, guarded strictly by runtime `FEAT_DIT` (`std`) or `#[cfg(target_feature = "dit")]` (`#![no_std]`) |
+| **Secret Hygiene & Hardware Guards** | `subtle`, `zeroize`, `crates/ctai-primitives/src/hw_guard.rs` (`GuardedSecretBox<T>`, `DitGuard`, `libc`/`windows-sys`) | **Tier 1 (`subtle`/`zeroize`) · Tier 2 (`hw_guard.rs` `#[allow(unsafe_code)]`, IN-SCOPE for `ctqc.prod.v1`)** | `GuardedSecretBox<T>` allocates page-aligned `mmap`/`VirtualAlloc` secret pages bracketed by `PROT_NONE` guard pages with `mlock`/`VirtualLock`, `MADV_DONTDUMP`, and `MADV_WIPEONFORK` (avoiding POSIX slice-level non-refcounted `mlock`). `DitGuard::enter()` (`PSTATE.DIT` behind `FEAT_DIT`) covers all KEM/sig/AEAD/DRBG secret entrypoints; mitigates Apple M3/M4 DMP (`GoFetch`) & helps curb `FLOP` (*USENIX Security 2025*), NOT Apple M1/M2 DMP or `SLAP` (*IEEE S&P 2025*), while Intel `DOITM` (`IA32_UARCH_MISC_CTL`, `MSR 0x1B01`) is Ring-0 privileged (OS/hypervisor-controlled) |
 
 ---
 
@@ -354,12 +355,25 @@ pub struct MinimumPolicy {
 }
 
 impl MinimumPolicy {
+    /// Code-enforced `ctqc.prod.v1` allowlists (reject all non-v1.0 suites AND reject `0x05`/`0x07` with `PolicyViolation`).
+    pub const fn production_v1_sovereign(min_key_epoch: u32) -> Self;   // `0x0102` only (`0x01`..`0x04` only)
+    pub const fn production_v1_compact(min_key_epoch: u32) -> Self;     // `0x0201` only (`0x01`..`0x04` only)
+    pub const fn production_v1_any(min_key_epoch: u32) -> Self;         // `{0x0102, 0x0201}` only (`0x01`..`0x04` only)
+
     pub const fn sovereign_max(min_key_epoch: u32) -> Self;             // allow_hft_stream_aegis = false; accepts 0x0101, 0x0102, 0x0112, 0x0113; rejects 0x0114, 0x0103, 0x0201, 0x0301
     pub const fn sovereign_max_non_lattice(min_key_epoch: u32) -> Self; // allow_hft_stream_aegis = false; accepts 0x0101 / 0x0F01; rejects 0x0102, 0x0112..0x0114
     pub const fn sovereign_stream_hft(min_key_epoch: u32) -> Self;      // ONLY preset with allow_hft_stream_aegis = true; opt-in 0x0114 (+ sovereign MRAE suites); Cat 5, Dual-PQC, 384-bit CMT-4, require_mrae = false
     pub const fn interop_xwing(min_key_epoch: u32) -> Self;             // allow_hft_stream_aegis = false; accepts 0x0201 + sovereign MRAE suites
     pub const fn cnsa2_strict_opt_in(min_key_epoch: u32) -> Self;       // allow_hft_stream_aegis = false; opt-in 0x0301 (rejects 0x0114; MultiRecip still forbidden)
 }
+
+/// Compile-time sealed marker trait implemented strictly for `ctqc.prod.v1` suites (`0x0102`, `0x0201`).
+pub trait AuditedV1Suite: Suite {}
+
+/// Explicit audit-logged capability tokens gating non-v1.0 / raw-seed / archive paths.
+pub struct ExperimentalSuiteAccess(/* private */);
+pub struct RawSeedExportAccess(/* private */);
+pub struct ArchiveReadCapability(/* private */);
 
 #[derive(Zeroize, ZeroizeOnDrop)]
 pub struct DecapsulationSeed<S: Suite> {
@@ -414,6 +428,7 @@ pub struct StreamOpener<'a, S: EnvelopeSuite> { /* tracks stream_id, expected_se
 
 ### 5.1 Multi-Language FFI & Binding Safety Contracts
 
+- **Code-Enforced `ctqc.prod.v1` Presets, RNG Routing & Per-SDK Memory Ownership:** All 5 SDKs expose the strict `ctqc.prod.v1` allowlist presets — Rust (`MinimumPolicy::production_v1_{sovereign,compact,any}`), C99 (`CTAI_POLICY_PRODUCTION_V1_{SOVEREIGN,COMPACT,ANY}`), Python (`Policy.production_v1_{sovereign,compact,any}`), JS/TS (`Policy.PRODUCTION_V1_{SOVEREIGN,COMPACT,ANY}`), and Java 22–25 FFM (`Policy.PRODUCTION_V1_{SOVEREIGN,COMPACT,ANY}`) — rejecting all non-v1.0 suites AND rejecting `0x05`/`0x07` with `PolicyViolation`. Across Rust, `ctai-ffi`, and `ctai-wasm`, all `ctqc.prod.v1` (`0x01`–`0x04`) paths route through **`CtaiDrbg`**, while `CtaiFastDrbg` is isolated to `v0.3-track` (`0x05`/`0x07`/`0x0112`–`0x0114`). See [`docs/v1-production-profile.md`](docs/v1-production-profile.md) §3.5 for the full **Per-SDK Memory Ownership & Secret Lifecycle Contract** (CTQC-owned vs. caller/GC-managed copies, opaque handle custody, failure/cancellation cleanup, and WASM `memory.grow()` guidance) and [`docs/release-inventory-v1.md`](docs/release-inventory-v1.md) for the machine-verified entrypoint inventory.
 - **C FFI Batch Aggregate Cap & Buffer Disjointness (`crates/ctai-ffi`):** Batch APIs (`ctai_open_batch_expanded`, `ctai_verify_batch`) enforce an aggregate byte cap of `MAX_BATCH_AGGREGATE_BYTES = 256 MiB` (`268,435,456` bytes) across all items in a single batch call to prevent unbounded memory/CPU DoS, and validate strict input/output buffer disjointness across caller-supplied pointers (rejecting aliased or overlapping input/output buffers across batch, `0x04` streaming `*_into`, and `0x05` session frame `*_into` calls).
 - **`0x05 SessionChannel` & `0x07 MerkleBatchSigned` C ABI Contracts (`crates/ctai-ffi`, `bindings/c/ctai.h`):**
   - **Bounds & Policy Constants:** `ctai_session_set_key_phase_limit` enforces `CTAI_SESSION_KEY_PHASE_MIN = 64` through `CTAI_SESSION_KEY_PHASE_MAX = 1,048,576` (`CTAI_ERR_INVALID_ARGUMENT` without mutating state on out-of-range inputs); `0x05` handshake and PQ PCS rekey entry points reject `policy->require_sender_signature != 0` with `CTAI_ERR_POLICY_VIOLATION`. `ctai_merkle_sign_batch_prepared` enforces `1..=CTAI_MAX_MERKLE_BATCH_LEAVES` (`65,536`) leaves and `CTAI_MAX_MERKLE_AGGREGATE_BYTES = 256 MiB` (`268,435,456` bytes) summed across leaf payloads before batch signing.
