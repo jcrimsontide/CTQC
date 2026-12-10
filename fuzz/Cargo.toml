@@ -5,16 +5,31 @@ name = "ctai-fuzz"
 version = "0.0.0"
 edition = "2024"
 publish = false
-description = "Standalone cargo-fuzz / libFuzzer targets for CTQC wire parsers, keys, SessionChannel, and Merkle proofs"
+description = "Standalone cargo-fuzz / libFuzzer targets and deterministic seed corpus generator for CTQC wire parsers, keys, Object API, AtomicStream, SessionChannel, and Merkle proofs"
 
 [package.metadata]
 cargo-fuzz = true
 
+[lib]
+path = "src/lib.rs"
+
 [dependencies]
+arbitrary = { version = "1", features = ["derive"] }
 libfuzzer-sys = "0.4"
 ctai-primitives = { path = "../crates/ctai-primitives" }
 ctai-combiners = { path = "../crates/ctai-combiners" }
 ctai-envelope = { path = "../crates/ctai-envelope" }
+
+# Keep PQ cryptographic dependencies fast when running gen_seed_corpus in dev builds.
+[profile.dev.package."*"]
+opt-level = 3
+
+[[bin]]
+name = "gen_seed_corpus"
+path = "src/bin/gen_seed_corpus.rs"
+test = false
+doc = false
+bench = false
 
 [[bin]]
 name = "fuzz_envelope_parse"
@@ -40,6 +55,13 @@ bench = false
 [[bin]]
 name = "fuzz_merkle_proof"
 path = "fuzz_targets/fuzz_merkle_proof.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_plan_and_mutate"
+path = "fuzz_targets/fuzz_plan_and_mutate.rs"
 test = false
 doc = false
 bench = false
