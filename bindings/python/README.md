@@ -7,13 +7,14 @@ Dual-licensed under **Apache-2.0 OR MIT** by **CrimsontideAI Limited**.
 ## Highlights
 
 - **Zero runtime dependencies**: uses Python's standard-library `ctypes` exclusively.
-- **Full `CTAI-PQ-ENV v1` parity** across all 5 suites (`0x0101..0x0301`):
-  - Key generation (`kem_keygen`, `sig_keygen`) returning zeroizable `bytearray`-backed keypairs.
-  - `0x01 SingleRecip` Sign-then-Encrypt (`seal`, `open_envelope`).
+- **Full `CTAI-PQ-ENV v1` & M2/v0.3 parity** across all 8 suites (`0x0101..0x0301`):
+  - Key generation (`kem_keygen`, `sig_keygen`) returning zeroizable `bytearray`-backed keypairs, plus cached native handles (`expand_kem_key`, `prepare_sig_key`).
+  - `0x01 SingleRecip` Sign-then-Encrypt (`seal`, `open_envelope`, plus mandatory-sender `seal_authenticated_object_prepared`, `open_authenticated_object_expanded`, `open_authenticated_object_expanded_with_receipt`, and recipient-bound `verify_ste_receipt`).
   - `0x02 MultiRecip` Broadcast (`multi_seal`, `multi_open` in `RoutingHint` and `Anonymous` modes).
-  - `0x03 Signed` Attached & Detached Signatures (`sign`, `verify`).
-  - `0x04 StreamChunk` Stateful Streaming AEAD (`StreamSealer`, `StreamOpener` with context managers & `.finish()`).
-  - Cleartext header inspection (`inspect_header`).
+  - `0x03 Signed` Attached & Detached Signatures (`sign`, `verify`, `verify_signed_fault_hardened`).
+  - `0x04 StreamChunk` Stateful Streaming AEAD (`StreamSealer`, `StreamOpener` with context managers & `.finish()`, plus `AtomicStreamOpener` staging chunks atomically with `max_output_bytes <= 256 MiB`).
+  - `0x05 SessionChannel` & `0x07 MerkleBatchSigned` (v0.3 high-frequency track).
+  - Canonical `CTAI-CTX-v1` context (`ExpectedContext`, `encode_canonical_context` normalizing ASCII-decimal timestamps to canonical 8-byte BE `i64`) and cleartext header inspection (`inspect_header`, including `EnvelopeType.SEEKABLE_ARCHIVE = 0x08`).
 - **Strict Memory Safety & Zeroization**:
   - Every `CtaiBuffer` allocated by Rust is freed via `ctai_buffer_free` inside `try ... finally` blocks (which cryptographically zeroizes `[0..cap]` before deallocating).
   - Private 64-byte seeds live in mutable `bytearray` buffers inside `KemKeypair` and `SigKeypair`, supporting `.zeroize()`, `.close()`, `with ... as kp:` context management, and a `__del__` zeroization fallback. Accessing `kp.sk_seed` after zeroization raises `RuntimeError`.
@@ -222,6 +223,36 @@ with kem_keygen() as bob:
         opener.finish()  # Mandatory: detects truncated streams
 ```
 
+### Misuse-Resistant Authenticated Objects, Recipient-Bound Receipts & Atomic Streams (`ctqc.prod.v1`)
+
+```python
+from ctqc import (
+    AtomicStreamOpener, ExpectedContext, Policy, Suite,
+    expand_kem_key, kem_keygen, open_authenticated_object_expanded_with_receipt,
+    prepare_sig_key, seal_authenticated_object_prepared, sig_keygen, verify_ste_receipt,
+)
+
+policy = Policy.production_v1_sovereign(min_key_epoch=1)
+ctx = ExpectedContext.standard_object_v1(
+    tenant="acme", application="ledger", purpose="invoice",
+    record_type="entry", object_id="inv-1", policy_version="2026.1",
+)
+with kem_keygen(Suite.SOVEREIGN_MAX_FRODO, key_epoch=1) as bob, \
+     sig_keygen(Suite.SOVEREIGN_MAX_FRODO, key_epoch=1) as alice, \
+     expand_kem_key(bob.sk_seed, Suite.SOVEREIGN_MAX_FRODO, key_epoch=1) as bob_dk, \
+     prepare_sig_key(alice.sk_seed, Suite.SOVEREIGN_MAX_FRODO, key_epoch=1) as alice_prep:
+    env = seal_authenticated_object_prepared(
+        Suite.SOVEREIGN_MAX_FRODO, bob.ek, alice_prep, b"signed payload", ctx, policy
+    )
+    pt, receipt = open_authenticated_object_expanded_with_receipt(
+        Suite.SOVEREIGN_MAX_FRODO, bob_dk, alice.vk, env, ctx, policy
+    )
+    # Third-party receipt verification binds BOTH sender_vk AND expected_recipient_ek (no recipient SK):
+    verify_ste_receipt(Suite.SOVEREIGN_MAX_FRODO, alice.vk, bob.ek, pt, ctx, receipt, policy)
+```
+
+> **Atomic stream cap:** `AtomicStreamOpener.open_expanded(..., max_output_bytes=0)` defaults to `64 MiB`; passing `max_output_bytes > 256 MiB` (`268_435_456`) fails closed with `InvalidArgumentError` (`-10`). `EnvelopeType.SEEKABLE_ARCHIVE` (`0x08`) is recognized by `inspect_header` and rejected under `Policy.production_v1_*`.
+
 ---
 
 ## 5. API Overview
@@ -231,9 +262,12 @@ with kem_keygen() as bob:
 | Suite Constant | Codepoint | Policy Factory | Notes |
 | --- | --- | --- | --- |
 | `Suite.SOVEREIGN_MAX_HQC` | `0x0101` | `Policy.sovereign_max_non_lattice()` | Non-lattice PQ hedge (`X448 + ML-KEM-1024 + HQC-256`) |
-| `Suite.SOVEREIGN_MAX_FRODO` / `Suite.DEFAULT` | `0x0102` | `Policy.sovereign_max()` | Interim default (`X448 + ML-KEM-1024 + FrodoKEM-1344-SHAKE`) |
+| `Suite.SOVEREIGN_MAX_FRODO` / `Suite.DEFAULT` | `0x0102` | `Policy.production_v1_sovereign()` / `Policy.sovereign_max()` | Interim default (`X448 + ML-KEM-1024 + FrodoKEM-1344-SHAKE`) |
 | `Suite.SOVEREIGN_BALANCED` | `0x0103` | `Policy.sovereign_balanced_non_mrae()` | Explicit opt-in non-MRAE high-throughput suite |
-| `Suite.INTEROP_XWING` | `0x0201` | `Policy.interop_xwing()` | IETF X-Wing + RFC 10073 `ML-DSA-65 + Ed25519` |
+| `Suite.SOVEREIGN_TURBO_MRAE` | `0x0112` | `Policy.sovereign_max()` | v0.3 Turbo MRAE (`AES-256-GCM-SIV + TurboSHAKE256 RtC-384`) |
+| `Suite.SOVEREIGN_TURBO_SW_MRAE` | `0x0113` | `Policy.sovereign_max()` | v0.3 SW-CT Turbo MRAE (`XChaCha20-TurboSIV + TurboSHAKE256 RtC-384`) |
+| `Suite.SOVEREIGN_STREAM_AEGIS` | `0x0114` | `Policy.sovereign_stream_hft()` | v0.3 opt-in non-MRAE HFT stream (`AEGIS-256 + CTX-384`) |
+| `Suite.INTEROP_XWING` | `0x0201` | `Policy.production_v1_compact()` / `Policy.interop_xwing()` | IETF X-Wing + RFC 10073 `ML-DSA-65 + Ed25519` |
 | `Suite.CNSA2_STRICT` | `0x0301` | `Policy.cnsa2_strict_opt_in()` | Opt-in CNSA 2.0 (`MultiRecip` forbidden) |
 
 ### Typed Exceptions (`CtaiError`)

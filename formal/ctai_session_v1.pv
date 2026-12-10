@@ -1,5 +1,5 @@
 (* ========================================================================== *)
-(* CTAI-PostQuantum 0x05 SessionChannel Symbolic Formal Model (ProVerif 2.05) *)
+(* CTQC 0x05 SessionChannel Symbolic Formal Model (ProVerif 2.05)             *)
 (*                                                                            *)
 (* Normative correspondence with crates/ctai-envelope/src/session.rs:         *)
 (*   - 1-RTT 2-flight Triple-Hedge PQ KEM handshake                           *)

@@ -14,17 +14,25 @@ use std::mem::size_of;
 use std::process::ExitCode;
 use std::time::Instant;
 
+use ctai_aead::{FLIGHTDECK_NONCE_BYTES, FlightDeckSession};
 use ctai_combiners::{
-    ExpandedDecapsulationKey, PreparedSigningKey, SigDomain, decapsulate, decapsulate_expanded,
-    encapsulate, keygen_from_seed, sig_keygen_from_seed, sign_message, sign_message_prepared,
-    verify_message,
+    ComponentSeed, ExpandedDecapsulationKey, LocalSplitKemCustody, PreparedSigningKey, SigDomain,
+    SplitKemCustody, buff_sign_prepared, buff_verify, combine_kem_v2, decapsulate,
+    decapsulate_expanded, decapsulate_kem_v2_expanded, decapsulate_split_custody, encapsulate,
+    encapsulate_kem_v2, keygen_from_seed, sig_keygen_from_seed, sign_message,
+    sign_message_prepared, verify_message,
 };
 use ctai_envelope::{
-    EnvelopeSuite, RecipientMode, SessionChannel, StreamOpener, StreamSealer, open_envelope,
-    open_envelope_expanded, open_multi_recipient, open_multi_recipient_expanded, seal_envelope,
-    seal_envelope_prepared, seal_multi_recipient, sign_envelope, sign_envelope_prepared,
-    sign_merkle_batch_prepared, verify_merkle_batch_header, verify_merkle_item_proof,
-    verify_signed_envelope,
+    AtomicStreamOpener, BoundedMemorySink, CtqcKeyring, EnvelopeSuite, ExpectedContext,
+    LifecyclePolicy, MIN_ARCHIVE_CHUNK_BYTES, RecipientMode, RequiredContextSchema,
+    SeekableArchiveReader, SessionChannel, StreamOpener, StreamSealer, compute_replay_id,
+    open_authenticated_object_expanded_with_receipt, open_envelope, open_envelope_expanded,
+    open_multi_recipient, open_multi_recipient_expanded, open_padded_authenticated_object_expanded,
+    padme_pad, padme_unpad, seal_authenticated_object_prepared, seal_envelope,
+    seal_envelope_prepared, seal_multi_recipient, seal_padded_authenticated_object_prepared,
+    seal_seekable_archive, sign_envelope, sign_envelope_prepared, sign_merkle_batch_prepared,
+    verify_chunk_proof_public, verify_merkle_batch_header, verify_merkle_item_proof,
+    verify_signed_envelope, verify_ste_receipt,
 };
 use ctai_primitives::cnsa_drbg::CnsaCtrDrbg;
 use ctai_primitives::drbg::{CtaiDrbg, CtaiFastDrbg, CtaiRng, EntropySource};
@@ -1089,7 +1097,273 @@ fn print_session_tables(rows: &[SessionBenchRow]) {
     }
 }
 
+/// Concretely exercises M2 (`split_custody`, `CtqcKeyring`, `compute_replay_id`,
+/// `ExpectedContext`, authenticated objects + `SteNonRepudiationReceipt`, `AtomicStreamOpener` /
+/// `BoundedMemorySink`) and M5 (`FlightDeckSession`, Sandwich `BUFF`, `CTAI-KEM-COMB-v2`,
+/// `PADMÉ` length hiding, and `0x08 SeekableArchive`) so thin-LTO retains every M2 & M5 crypto
+/// symbol in `ctai-verify-harness` for Gate 3 disassembly scanning.
+#[inline(never)]
+fn exercise_m2_m5_gate3_coverage() -> Result<(), CtaiError> {
+    let mut rng = CtaiDrbg::new_from_entropy(DeterministicEntropy(0x71))?;
+    let exp = ctai_primitives::ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let prod_v1 = MinimumPolicy::production_v1_any(1);
+    let interop = MinimumPolicy::interop_xwing(1, &exp);
+
+    let xw_sk = DecapsulationSeed::<CtaiInteropXWing>::from_seed([0xA1u8; 64], 1);
+    let xw_dk = ExpandedDecapsulationKey::from_seed(&xw_sk)?;
+    let xw_sig_sk = SigningSeed::<CtaiInteropXWing>::from_seed([0xA2u8; 64], 1);
+    let xw_sig_prep = PreparedSigningKey::from_seed(&xw_sig_sk)?;
+    let xw_vk = sig_keygen_from_seed(&xw_sig_sk)?;
+
+    // --- M2: Split-Custody KEM ---
+    let split_seeds = [
+        ComponentSeed::new(AlgId::X25519, [0xB1u8; 64]),
+        ComponentSeed::new(AlgId::MlKem768, [0xB2u8; 64]),
+    ];
+    let split_custody =
+        LocalSplitKemCustody::<CtaiInteropXWing>::from_independent_seeds(1, &split_seeds)?;
+    let (split_ct, split_ss_enc) = encapsulate(split_custody.encapsulation_key(), &mut rng)?;
+    let split_ss_dec = decapsulate_split_custody(&split_custody, &split_ct)?;
+    if split_ss_dec.as_bytes() != split_ss_enc.as_bytes() {
+        return Err(CtaiError::AuthenticationFailed);
+    }
+    black_box(split_ss_dec.as_bytes());
+
+    // --- M2: ExpectedContext + Authenticated Object + StE Receipt + Replay ID ---
+    let schema = RequiredContextSchema::standard_object_v1();
+    let expected_ctx = ExpectedContext::builder(&schema)
+        .set("tenant", "gate3-tenant")
+        .set("application", "ctai-verify-harness")
+        .set("purpose", "gate3-m2-m5-coverage")
+        .set("record_type", "coverage-object")
+        .set("object_id", "obj-gate3-0001")
+        .set("policy_version", "v1")
+        .build()?;
+    let payload = [0x4Du8; 256];
+    let auth_obj = seal_authenticated_object_prepared(
+        &mut rng,
+        xw_dk.encapsulation_key(),
+        &xw_sig_prep,
+        &payload,
+        &expected_ctx,
+        &prod_v1,
+    )?;
+    let replay_id = compute_replay_id(&auth_obj, &expected_ctx)?;
+    black_box(replay_id);
+
+    let (opened_obj, receipt) = open_authenticated_object_expanded_with_receipt(
+        &xw_dk,
+        &xw_vk,
+        &auth_obj,
+        &expected_ctx,
+        &prod_v1,
+    )?;
+    if opened_obj.as_slice() != payload.as_slice() {
+        return Err(CtaiError::AuthenticationFailed);
+    }
+    verify_ste_receipt(
+        &receipt,
+        &xw_vk,
+        xw_dk.encapsulation_key(),
+        &opened_obj,
+        &expected_ctx,
+        &prod_v1,
+    )?;
+
+    // --- M2: CtqcKeyring (four-floor lifecycle routing + primary seal/sign/verify) ---
+    let lifecycle_pol = LifecyclePolicy::new(1, 1, 1, 1, None, prod_v1)?;
+    let mut keyring = CtqcKeyring::<CtaiInteropXWing>::new(lifecycle_pol)?;
+    keyring.add_legacy_key(Some(&xw_sk), Some(&xw_sig_sk))?;
+    keyring.promote_primary(1)?;
+    let kr_env = keyring.seal_authenticated_to(
+        &mut rng,
+        xw_dk.encapsulation_key(),
+        &payload,
+        &expected_ctx,
+    )?;
+    let kr_pt = keyring.open_authenticated_routed(&xw_vk, &kr_env, &expected_ctx)?;
+    if kr_pt.as_slice() != payload.as_slice() {
+        return Err(CtaiError::AuthenticationFailed);
+    }
+    let kr_signed = keyring.sign_primary(&mut rng, &payload, &expected_ctx, false)?;
+    let kr_ver = keyring.verify_with_floor(&xw_vk, &kr_signed, None, &expected_ctx)?;
+    if kr_ver.as_slice() != payload.as_slice() {
+        return Err(CtaiError::AuthenticationFailed);
+    }
+
+    // --- M2: AtomicStreamOpener + BoundedMemorySink ---
+    let ctx_aad = expected_ctx.to_canonical_aad()?;
+    let mut atomic_sealer =
+        StreamSealer::new(&mut rng, xw_dk.encapsulation_key(), &ctx_aad, &prod_v1)?;
+    let ac0 = atomic_sealer.seal_chunk(&mut rng, b"gate3-atomic-0-", false)?;
+    let ac1 = atomic_sealer.seal_chunk(&mut rng, b"gate3-atomic-1", true)?;
+    let sink = BoundedMemorySink::new(1024);
+    let mut atomic_opener = AtomicStreamOpener::new_expanded(&xw_dk, &expected_ctx, prod_v1, sink)?;
+    atomic_opener.push_chunk(&ac0)?;
+    atomic_opener.push_chunk(&ac1)?;
+    let (committed_pt, stream_audit) = atomic_opener.finish_and_commit()?;
+    if committed_pt.as_slice() != b"gate3-atomic-0-gate3-atomic-1" {
+        return Err(CtaiError::AuthenticationFailed);
+    }
+    black_box(stream_audit.total_bytes());
+
+    // --- M5: FlightDeckSession (CTAI-FLIGHTDECK-BO-v1) ---
+    let fd_key = [0x55u8; 32];
+    let fd_nonce = [0x22u8; FLIGHTDECK_NONCE_BYTES];
+    let fd_session = FlightDeckSession::new(&fd_key);
+    let (fd_ct, fd_tag) = fd_session.seal_detached(&fd_nonce, b"gate3-flightdeck-aad", &payload)?;
+    let fd_pt = fd_session.open_detached(&fd_nonce, b"gate3-flightdeck-aad", &fd_ct, &fd_tag)?;
+    if fd_pt.as_slice() != payload.as_slice() {
+        return Err(CtaiError::AuthenticationFailed);
+    }
+    let mut fd_buf = payload;
+    let fd_ip_tag =
+        fd_session.seal_in_place_detached(&fd_nonce, b"gate3-flightdeck-ip", &mut fd_buf)?;
+    fd_session.open_in_place_detached(
+        &fd_nonce,
+        b"gate3-flightdeck-ip",
+        &mut fd_buf,
+        &fd_ip_tag,
+    )?;
+    if fd_buf != payload {
+        return Err(CtaiError::AuthenticationFailed);
+    }
+
+    // --- M5: Sandwich BUFF Signatures ---
+    let buff_sig = buff_sign_prepared(
+        &xw_sig_prep,
+        SigDomain::RawDetached,
+        b"gate3-buff",
+        &payload,
+        &mut rng,
+    )?;
+    buff_verify(
+        &xw_vk,
+        SigDomain::RawDetached,
+        b"gate3-buff",
+        &payload,
+        &buff_sig,
+    )?;
+
+    // --- M5: Rate-Aligned CTAI-KEM-COMB-v2 ---
+    let (kem_v2_ct, kem_v2_enc) = encapsulate_kem_v2(xw_dk.encapsulation_key(), &mut rng)?;
+    let kem_v2_dec = decapsulate_kem_v2_expanded(&xw_dk, &kem_v2_ct)?;
+    if kem_v2_dec.as_bytes() != kem_v2_enc.as_bytes() {
+        return Err(CtaiError::AuthenticationFailed);
+    }
+    let direct_v2 = combine_kem_v2(
+        SuiteId::CtaiInteropXWing,
+        1,
+        &[
+            (AlgId::X25519, &[0x11u8; 32]),
+            (AlgId::MlKem768, &[0x22u8; 32]),
+        ],
+        &[
+            (AlgId::X25519, &[0x33u8; 32]),
+            (AlgId::MlKem768, &[0x44u8; 32]),
+        ],
+        &[
+            (AlgId::X25519, [0x55u8; 64]),
+            (AlgId::MlKem768, [0x66u8; 64]),
+        ],
+    )?;
+    black_box(direct_v2.as_bytes());
+
+    // --- M5: PADMÉ Length-Hiding Padding ---
+    let padded_raw = padme_pad(&payload)?;
+    let unpadded_raw = padme_unpad(&padded_raw)?;
+    if unpadded_raw.as_slice() != payload.as_slice() {
+        return Err(CtaiError::AuthenticationFailed);
+    }
+    let padded_obj = seal_padded_authenticated_object_prepared(
+        &mut rng,
+        xw_dk.encapsulation_key(),
+        &xw_sig_prep,
+        &payload,
+        &expected_ctx,
+        &prod_v1,
+    )?;
+    let padded_opened = open_padded_authenticated_object_expanded(
+        &xw_dk,
+        &xw_vk,
+        &padded_obj,
+        &expected_ctx,
+        &prod_v1,
+    )?;
+    if padded_opened.as_slice() != payload.as_slice() {
+        return Err(CtaiError::AuthenticationFailed);
+    }
+
+    // --- M5: 0x08 SeekableArchive (CTAI-RAAE-MERKLE-v1) ---
+    let archive_pt = vec![0x7Eu8; MIN_ARCHIVE_CHUNK_BYTES + 512];
+    let archive_aad = b"gate3-seekable-archive-aad";
+    let sealed_archive = seal_seekable_archive(
+        &mut rng,
+        xw_dk.encapsulation_key(),
+        Some(&xw_sig_sk),
+        &archive_pt,
+        archive_aad,
+        MIN_ARCHIVE_CHUNK_BYTES,
+        &interop,
+    )?;
+    let proof1 = sealed_archive.outboard.extract_proof(1)?;
+    let chunk1 = sealed_archive
+        .encrypted_chunks
+        .get(1)
+        .ok_or(CtaiError::MalformedHeader)?;
+    verify_chunk_proof_public::<CtaiInteropXWing>(
+        &sealed_archive.manifest_wire,
+        &xw_vk,
+        archive_aad,
+        1,
+        chunk1,
+        &proof1,
+        &interop,
+    )?;
+    let reader = SeekableArchiveReader::<CtaiInteropXWing>::new(
+        &sealed_archive.manifest_wire,
+        &xw_dk,
+        Some(&xw_vk),
+        archive_aad,
+        &interop,
+    )?;
+    let range_start = (MIN_ARCHIVE_CHUNK_BYTES - 32) as u64;
+    let range_len = 128usize;
+    let range_pt = reader.read_range(range_start, range_len, |idx| {
+        let i = usize::try_from(idx).map_err(|_| CtaiError::MalformedHeader)?;
+        let c = sealed_archive
+            .encrypted_chunks
+            .get(i)
+            .ok_or(CtaiError::MalformedHeader)?
+            .clone();
+        let p = sealed_archive.outboard.extract_proof(idx)?;
+        Ok((c, p))
+    })?;
+    let expected_slice = archive_pt
+        .get((MIN_ARCHIVE_CHUNK_BYTES - 32)..(MIN_ARCHIVE_CHUNK_BYTES - 32 + range_len))
+        .ok_or(CtaiError::MalformedHeader)?;
+    if range_pt.as_slice() != expected_slice {
+        return Err(CtaiError::AuthenticationFailed);
+    }
+
+    // Also link Sovereign-Max FrodoKEM v2 combiner path for complete multi-KEM v2 symbol coverage
+    let frodo_sk = DecapsulationSeed::<CtaiSovereignMaxFrodo>::from_seed([0xD1u8; 64], 1);
+    let frodo_dk = ExpandedDecapsulationKey::from_seed(&frodo_sk)?;
+    let (fv2_ct, fv2_enc) = encapsulate_kem_v2(frodo_dk.encapsulation_key(), &mut rng)?;
+    let fv2_dec = decapsulate_kem_v2_expanded(&frodo_dk, &fv2_ct)?;
+    if fv2_dec.as_bytes() != fv2_enc.as_bytes() {
+        return Err(CtaiError::AuthenticationFailed);
+    }
+    black_box(fv2_dec.as_bytes());
+
+    println!("ctai-verify-harness: M2 + M5 Gate 3 coverage paths verified OK");
+    Ok(())
+}
+
 fn run() -> Result<(), CtaiError> {
+    if env::args().any(|a| a == "--exercise-m2-m5-gate3") {
+        return exercise_m2_m5_gate3_coverage();
+    }
     let bench = env::args().any(|a| a == "--bench");
     let logical_cores = std::thread::available_parallelism()
         .map(|n| n.get())

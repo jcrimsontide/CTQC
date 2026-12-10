@@ -135,22 +135,33 @@ RNG_PROFILES: dict[str, dict[str, Any]] = {
         ],
     },
     "cnsa2-opt-in": {
-        "rng": "CnsaCtrDrbg",
-        "classification": "SP 800-90A CTR_DRBG(AES-256)",
+        "rng": "CnsaCtrDrbgRng<E> (Rust) / CtaiDrbg & CtaiFastDrbg (FFI & WASM)",
+        "classification": "SP 800-90A CTR_DRBG(AES-256) in Rust; CtaiDrbg/CtaiFastDrbg in FFI/WASM",
         "module": "crates/ctai-primitives/src/cnsa_drbg.rs",
         "construction": (
-            "NIST SP 800-90A CTR_DRBG(AES-256) with derivation function and "
-            "per-call prediction-resistance reseed from SP 800-90B OS entropy"
+            "Rust callers pass fork-safe CnsaCtrDrbgRng<E> (NIST SP 800-90A CTR_DRBG(AES-256) "
+            "with Block_Cipher_df and per-call prediction-resistance reseed from OS entropy) on "
+            "0x0301 operations; ctai-ffi and ctai-wasm currently route 0x0301 keygen and "
+            "0x01/0x03/0x04 through CtaiDrbg (per-draw dual-PRNG) and 0x05/0x07 through CtaiFastDrbg."
         ),
-        "entropy_cadence": "Per-call prediction-resistance OS entropy reseed",
-        "scope_operations": ["Opt-in 0x0301 CNSA-2.0-Strict paths (0x02 MultiRecip forbidden)"],
+        "entropy_cadence": (
+            "Rust CnsaCtrDrbgRng: per-call prediction-resistance OS entropy reseed + fork_epoch check; "
+            "FFI/WASM 0x0301: 32 B OS entropy per call via CtaiDrbg (keygen/0x01/0x03/0x04) or per 4 KiB refill via CtaiFastDrbg (0x05/0x07)"
+        ),
+        "scope_operations": [
+            "Rust 0x0301 (0x01, 0x03, 0x04 via caller-supplied CnsaCtrDrbgRng; 0x02 MultiRecip forbidden)",
+            "FFI/WASM 0x0301 (keygen/0x01/0x03/0x04 via CtaiDrbg; 0x05/0x07 via CtaiFastDrbg)",
+        ],
         "scope_suites": ["0x0301"],
+        "per_sdk_routing": {
+            "rust": "Caller-supplied CnsaCtrDrbgRng<E> (SP 800-90A CTR_DRBG AES-256) on 0x01/0x03/0x04",
+            "c99_ffi_python_java": "THREAD_V1_DRBG (CtaiDrbg) on keygen/0x01/0x03/0x04; THREAD_FAST_DRBG (CtaiFastDrbg) on 0x05/0x07",
+            "js_wasm": "WASM_V1_DRBG (CtaiDrbg) on keygen/0x01/0x03/0x04; WASM_FAST_DRBG (CtaiFastDrbg) on 0x05/0x07",
+        },
         "sdks": [
-            "Rust",
-            "C99 / C++17 (ctai-ffi)",
-            "Python 3.9+ (ctqc)",
-            "JavaScript / TypeScript (ctai-wasm)",
-            "Java 22-25 (FFM)",
+            "Rust (CnsaCtrDrbgRng<E>)",
+            "C99 / C++17 / Python / Java (ctai-ffi: CtaiDrbg / CtaiFastDrbg)",
+            "JavaScript / TypeScript (ctai-wasm: CtaiDrbg / CtaiFastDrbg)",
         ],
     },
 }
@@ -180,16 +191,18 @@ SHARED_CORE_COMPONENTS: tuple[dict[str, Any], ...] = (
         "secret_containers": ["ZeroizeOnDrop", "Zeroizing<T>"],
     },
     {
-        "component": "ctai-primitives::hw_guard::{GuardedSecretBox, DitGuard}",
+        "component": "ctai-primitives::hw_guard::{GuardedSecretBox, ZeroValidSecret, DitGuard}",
         "module": "crates/ctai-primitives/src/hw_guard.rs",
         "profile_scope": "ctqc.prod.v1",
         "in_v1_audit_scope": True,
         "role": (
-            "Page-aligned mmap/VirtualAlloc guarded secret allocations (PROT_NONE "
-            "guard pages, mlock/VirtualLock, MADV_DONTDUMP, MADV_WIPEONFORK) and "
-            "runtime-checked AArch64 FEAT_DIT (PSTATE.DIT) RAII guard."
+            "Opt-in feature='std' application-layer secret custody container "
+            "(GuardedSecretBox<T: ZeroValidSecret> with fork_epoch tracking via is_fork_wiped(), "
+            "PROT_NONE/PAGE_NOACCESS guard pages, 16 B canary, mlock/VirtualLock, "
+            "MADV_DONTDUMP/MADV_WIPEONFORK, volatile drop wipe — distinct from internal #![no_std] "
+            "ZeroizeOnDrop/Zeroizing buffers) plus runtime-checked AArch64 FEAT_DIT (PSTATE.DIT) RAII guard."
         ),
-        "secret_containers": ["GuardedSecretBox<T>", "MemoryLockGuard<'a>", "ZeroizeOnDrop"],
+        "secret_containers": ["GuardedSecretBox<T: ZeroValidSecret>", "MemoryLockGuard<'a>", "ZeroizeOnDrop"],
     },
     {
         "component": "ctai-primitives::suite::{AuditedV1Suite, MinimumPolicy::production_v1_*}",
@@ -199,8 +212,9 @@ SHARED_CORE_COMPONENTS: tuple[dict[str, Any], ...] = (
         "role": (
             "Compile-time sealed AuditedV1Suite marker ({0x0102, 0x0201}), "
             "code-enforced production_v1_{sovereign,compact,any} allowlist presets "
-            "(rejecting non-v1 suites and 0x05/0x07), and explicit audit tokens "
-            "(ExperimentalSuiteAccess, RawSeedExportAccess, ArchiveReadCapability)."
+            "(rejecting non-v1 suites and 0x05/0x07/0x08), and compile-time enforced capability tokens "
+            "(ExperimentalSuiteAccess on all non-v1 MinimumPolicy constructors, RawSeedExportAccess on "
+            "DecapsulationSeed/SigningSeed::export_raw_seed, ArchiveReadCapability)."
         ),
         "secret_containers": ["ZeroizeOnDrop"],
     },
@@ -326,6 +340,140 @@ SHARED_CORE_COMPONENTS: tuple[dict[str, Any], ...] = (
             "(5-language SDK parity; outside initial ctqc.prod.v1 audit scope)."
         ),
         "secret_containers": ["ZeroizeOnDrop", "Zeroizing<T>"],
+    },
+)
+
+EXPERIMENTAL_FRONTIER_SURFACES: tuple[dict[str, Any], ...] = (
+    {
+        "id": "m5_0x08_seekable_archive",
+        "surface": "0x08 SeekableArchive (CTAI-RAAE-MERKLE-v1)",
+        "module": "crates/ctai-envelope/src/seekable_archive.rs",
+        "profile_scope": "experimental-m5-opt-in",
+        "in_v1_audit_scope": False,
+        "symbols": [
+            "EnvelopeType::SeekableArchive",
+            "seal_seekable_archive",
+            "seal_seekable_archive_prepared",
+            "SeekableArchiveReader",
+            "verify_chunk_proof_public",
+            "verify_chunk_proof_with_pinned_root",
+        ],
+        "ctqc_prod_v1_binding": (
+            "Explicitly rejected under ctqc.prod.v1 policies (policy.is_production_v1_only() returns "
+            "CtaiError::PolicyViolation across seal_seekable_archive*, SeekableArchiveReader::new*, "
+            "verify_chunk_proof_public, and verify_chunk_proof_with_pinned_root)."
+        ),
+        "role": (
+            "Opt-in random-access committing archive with RFC 9162 outboard Merkle chunk proofs "
+            "and optional Dual-PQC manifest signature (Rust core; outside ctqc.prod.v1 audit scope)."
+        ),
+    },
+    {
+        "id": "m5_padme_padding",
+        "surface": "PADMÉ Length-Hiding Plaintext Padding (CTAI-PADME1)",
+        "module": "crates/ctai-envelope/src/padme.rs",
+        "profile_scope": "experimental-m5-opt-in",
+        "in_v1_audit_scope": False,
+        "symbols": [
+            "PADME_FRAME_MAGIC",
+            "padme_pad",
+            "padme_unpad",
+            "seal_padded_authenticated_object_prepared",
+            "open_padded_authenticated_object_expanded",
+        ],
+        "ctqc_prod_v1_binding": (
+            "Opt-in Rust plaintext framing helper applied inside CMT-4 AEAD/StE on 0x01 without "
+            "modifying CTAI-PQ-ENV v1 wire bytes; delegates suite/epoch enforcement to the underlying "
+            "0x01 MinimumPolicy while remaining outside the initial ctqc.prod.v1 audit scope."
+        ),
+        "role": (
+            "Constant-time integer-only PADMÉ (PoPETS 2019) O(log log M) bucket padding wrapper "
+            "limiting size overhead to < 12%."
+        ),
+    },
+    {
+        "id": "m5_decoy_anonymous_0x02",
+        "surface": "Decoy Anonymous 0x02 MultiRecip Recipient-Count Hiding",
+        "module": "crates/ctai-envelope/src/multi.rs",
+        "profile_scope": "experimental-m5-opt-in",
+        "in_v1_audit_scope": False,
+        "symbols": [
+            "DecoyRecipientBucket",
+            "seal_multi_recipient_with_decoys",
+            "seal_multi_recipient_prepared_with_decoys",
+        ],
+        "ctqc_prod_v1_binding": (
+            "Requires RecipientMode::Anonymous (rejects RoutingHint with CtaiError::PolicyViolation) "
+            "and enforces policy.is_production_v1_only() per-draw DRBG and suite allowlist checks; "
+            "cataloged outside initial ctqc.prod.v1 audit scope as opt-in traffic-analysis hardening."
+        ),
+        "role": (
+            "Pads anonymous 0x02 recipient slot arrays up to canonical DecoyRecipientBucket sizes "
+            "(4/8/16/32/64) with ephemeral decoy KEM slots to hide exact recipient count."
+        ),
+    },
+    {
+        "id": "m5_flightdeck_aead",
+        "surface": "FlightDeck AEAD (CTAI-FLIGHTDECK-BO-v1)",
+        "module": "crates/ctai-aead/src/flightdeck.rs",
+        "profile_scope": "experimental-m5-opt-in",
+        "in_v1_audit_scope": False,
+        "symbols": [
+            "FlightDeckSession",
+            "flightdeck_seal_detached",
+            "flightdeck_open_detached",
+        ],
+        "ctqc_prod_v1_binding": (
+            "Standalone opt-in Rust ctai-aead experimental primitive not wired into any ctqc.prod.v1 "
+            "suite (0x0102/0x0201) or envelope operation (0x01-0x04); unreachable under ctqc.prod.v1 policies."
+        ),
+        "role": (
+            "Single-pass TurboSHAKE256 MRAE + 384-bit CMT-4 experimental authenticated encryption "
+            "research surface."
+        ),
+    },
+    {
+        "id": "m5_buff_sandwich_sig",
+        "surface": "Sandwich BUFF Signature Transform (CTAI-BUFF-SANDWICH-v1)",
+        "module": "crates/ctai-combiners/src/buff_v2.rs",
+        "profile_scope": "experimental-m5-opt-in",
+        "in_v1_audit_scope": False,
+        "symbols": [
+            "BUFF_SANDWICH_MAGIC",
+            "buff_sign_prepared",
+            "buff_sign_prepared_fault_hardened",
+            "buff_verify",
+            "buff_verify_fault_hardened",
+        ],
+        "ctqc_prod_v1_binding": (
+            "Standalone opt-in Rust ctai-combiners transform not wired into frozen CTAI-SIG-COMB-v1 "
+            "or RFC 10073 wire paths in ctqc.prod.v1; zero impact on v1.0 wire bytes."
+        ),
+        "role": (
+            "Lifts composite signatures to Exclusive Ownership (EO), Message-Bound Signatures (MBS), "
+            "and Non-Resignability (NR) via outer KMAC256 384-bit commitment."
+        ),
+    },
+    {
+        "id": "m5_kem_comb_v2",
+        "surface": "Rate-Aligned CTAI-KEM-COMB-v2 Foundation",
+        "module": "crates/ctai-combiners/src/buff_v2.rs",
+        "profile_scope": "experimental-m5-opt-in",
+        "in_v1_audit_scope": False,
+        "symbols": [
+            "KEM_COMB_V2_DOMAIN",
+            "combine_kem_v2",
+            "encapsulate_kem_v2",
+            "decapsulate_kem_v2_expanded",
+        ],
+        "ctqc_prod_v1_binding": (
+            "Standalone opt-in Rust ctai-combiners foundation not wired into frozen CTAI-KEM-COMB-v1 "
+            "or X-Wing wire paths in ctqc.prod.v1; unreachable under ctqc.prod.v1 policies."
+        ),
+        "role": (
+            "Single-sponge 136 B rate-aligned TurboSHAKE256 multi-KEM combiner aligning with quantum "
+            "sponge indifferentiability and NIST SP 800-227."
+        ),
     },
 )
 
@@ -456,7 +604,7 @@ SUITE_INVENTORY: tuple[dict[str, Any], ...] = (
         "pq_kem_family_count": 1,
         "has_unstructured_or_non_lattice_pq": False,
         "pq_sig_family_count": 1,
-        "rng": "CnsaCtrDrbg (SP 800-90A CTR_DRBG AES-256)",
+        "rng": "Rust: CnsaCtrDrbgRng<E> (SP 800-90A CTR_DRBG AES-256, caller-supplied on 0x01/0x03/0x04); FFI/WASM: CtaiDrbg (keygen/0x01/0x03/0x04) & CtaiFastDrbg (0x05/0x07)",
     },
     {
         "suite_id": "0x0F01",
@@ -625,7 +773,7 @@ def build_operations_inventory(
             "secret_containers": [
                 "ZeroizeOnDrop",
                 "Zeroizing<Vec<u8>>",
-                "GuardedSecretBox<T>",
+                "GuardedSecretBox<T> (opt-in std application custody; ZeroValidSecret + fork_epoch)",
                 "ExpandedDecapsulationKey<S>",
             ],
             "formal_proof": env_proof,
@@ -685,7 +833,7 @@ def build_operations_inventory(
             "secret_containers": [
                 "ZeroizeOnDrop",
                 "Zeroizing<Vec<u8>>",
-                "GuardedSecretBox<T>",
+                "GuardedSecretBox<T> (opt-in std application custody; ZeroValidSecret + fork_epoch)",
                 "ExpandedDecapsulationKey<S>",
                 "PreparedSigningKey<S>",
             ],
@@ -775,7 +923,7 @@ def build_operations_inventory(
             "secret_containers": [
                 "ZeroizeOnDrop",
                 "Zeroizing<Vec<u8>>",
-                "GuardedSecretBox<T>",
+                "GuardedSecretBox<T> (opt-in std application custody; ZeroValidSecret + fork_epoch)",
                 "ExpandedDecapsulationKey<S>",
                 "PreparedSigningKey<S>",
             ],
@@ -829,7 +977,7 @@ def build_operations_inventory(
             "secret_containers": [
                 "ZeroizeOnDrop",
                 "Zeroizing<Vec<u8>>",
-                "GuardedSecretBox<T>",
+                "GuardedSecretBox<T> (opt-in std application custody; ZeroValidSecret + fork_epoch)",
                 "PreparedSigningKey<S>",
             ],
             "formal_proof": None,
@@ -887,7 +1035,7 @@ def build_operations_inventory(
             "secret_containers": [
                 "ZeroizeOnDrop",
                 "Zeroizing<Vec<u8>>",
-                "GuardedSecretBox<T>",
+                "GuardedSecretBox<T> (opt-in std application custody; ZeroValidSecret + fork_epoch)",
                 "ExpandedDecapsulationKey<S>",
                 "StreamSealer<S>",
                 "StreamOpener<'a, S>",
@@ -1077,6 +1225,15 @@ def verify_static_invariants(
         ("crates/ctai-envelope/src/atomic_stream.rs", "pub struct AtomicStreamOpener"),
         ("crates/ctai-envelope/src/keyring.rs", "pub struct CtqcKeyring"),
         ("crates/ctai-envelope/src/replay.rs", "pub struct DurableFileReplayStore"),
+        ("crates/ctai-primitives/src/cnsa_drbg.rs", "pub struct CnsaCtrDrbgRng"),
+        ("crates/ctai-primitives/src/hw_guard.rs", "pub unsafe trait ZeroValidSecret"),
+        ("crates/ctai-primitives/src/keys.rs", "pub const fn export_raw_seed"),
+        ("crates/ctai-envelope/src/seekable_archive.rs", "pub struct SeekableArchiveReader"),
+        ("crates/ctai-envelope/src/padme.rs", "pub fn padme_pad"),
+        ("crates/ctai-envelope/src/multi.rs", "pub enum DecoyRecipientBucket"),
+        ("crates/ctai-aead/src/flightdeck.rs", "pub struct FlightDeckSession"),
+        ("crates/ctai-combiners/src/buff_v2.rs", "pub const BUFF_SANDWICH_MAGIC"),
+        ("crates/ctai-combiners/src/buff_v2.rs", "pub const KEM_COMB_V2_DOMAIN"),
     ):
         path = REPO_ROOT / rel
         if not path.is_file():
@@ -1128,6 +1285,25 @@ def verify_static_invariants(
         for sdk in ("rust", "c99_ffi", "python", "js_wasm", "java_ffm"):
             if not op["sdk_entrypoints"].get(sdk):
                 errors.append(f"Operation {op['id']} missing SDK entrypoints for {sdk}")
+
+    frontier = inventory.get("experimental_frontier_surfaces", [])
+    required_frontier_ids = {
+        "m5_0x08_seekable_archive",
+        "m5_padme_padding",
+        "m5_decoy_anonymous_0x02",
+        "m5_flightdeck_aead",
+        "m5_buff_sandwich_sig",
+        "m5_kem_comb_v2",
+    }
+    found_frontier_ids = {s["id"] for s in frontier}
+    missing_frontier = sorted(required_frontier_ids - found_frontier_ids)
+    if missing_frontier:
+        errors.append(f"Inventory missing M5 experimental frontier surface(s): {missing_frontier}")
+    for surf in frontier:
+        if surf.get("in_v1_audit_scope") is not False:
+            errors.append(f"Experimental frontier surface {surf['id']} must have in_v1_audit_scope == False")
+        if not surf.get("ctqc_prod_v1_binding"):
+            errors.append(f"Experimental frontier surface {surf['id']} missing ctqc_prod_v1_binding")
 
     # 4. Optional post-M1 code-binding verification (--check-code-bindings).
     if check_code_bindings:
@@ -1300,6 +1476,7 @@ def build_inventory() -> dict[str, Any]:
         },
         "rng_mapping": RNG_PROFILES,
         "shared_core_components": list(SHARED_CORE_COMPONENTS),
+        "experimental_frontier_surfaces": list(EXPERIMENTAL_FRONTIER_SURFACES),
         "suites": list(SUITE_INVENTORY),
         "operations": operations,
         "formal_models": formal_models,
@@ -1353,6 +1530,23 @@ def render_markdown(inv: dict[str, Any]) -> str:
             f"| `{comp['component']}` | [`{comp['module']}`](../{comp['module']}) "
             f"| `{comp['profile_scope']}` | {in_scope} "
             f"| {comp['role']} *(Containers: {containers})* |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "### 2.1 Opt-In Experimental Frontier Surfaces (Outside `ctqc.prod.v1` Audit Scope)",
+            "",
+            "| Surface | Source Module | Profile Scope | In `ctqc.prod.v1` Audit? | `ctqc.prod.v1` Rejection / Isolation Binding |",
+            "|---|---|---|---|---|",
+        ]
+    )
+    for surf in inv.get("experimental_frontier_surfaces", []):
+        syms = ", ".join(f"`{s}`" for s in surf["symbols"])
+        lines.append(
+            f"| **{surf['surface']}** | [`{surf['module']}`](../{surf['module']}) "
+            f"| `{surf['profile_scope']}` | No (`experimental-m5-opt-in`) "
+            f"| {surf['ctqc_prod_v1_binding']} *(Symbols: {syms})* |"
         )
 
     lines.extend(

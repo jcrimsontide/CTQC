@@ -61,8 +61,7 @@ fn write_seed(dir: &Path, name: &str, bytes: &[u8], counter: &mut usize) -> Resu
     fs::create_dir_all(dir)
         .map_err(|e| format!("failed to create directory {}: {e}", dir.display()))?;
     let path = dir.join(name);
-    fs::write(&path, bytes)
-        .map_err(|e| format!("failed to write seed {}: {e}", path.display()))?;
+    fs::write(&path, bytes).map_err(|e| format!("failed to write seed {}: {e}", path.display()))?;
     *counter += 1;
     Ok(())
 }
@@ -120,9 +119,9 @@ pub fn generate_all_seed_corpora(corpus_root: &Path) -> Result<SeedCorpusSummary
         PreparedSigningKey::from_seed(&frodo_sig_seed).map_err(|e| format!("frodo_sig: {e:?}"))?;
     let frodo_vk = sig_keygen_from_seed(&frodo_sig_seed).map_err(|e| format!("frodo_vk: {e:?}"))?;
 
-    let aegis_dk = ExpandedDecapsulationKey::from_seed(
-        &DecapsulationSeed::<CtaiSovereignStreamAegis>::from_seed([0x41u8; 64], 1),
-    )
+    let aegis_dk = ExpandedDecapsulationKey::from_seed(&DecapsulationSeed::<
+        CtaiSovereignStreamAegis,
+    >::from_seed([0x41u8; 64], 1))
     .map_err(|e| format!("aegis_dk expand: {e:?}"))?
     .with_cached_frodo_matrix_a();
     let aegis_sig_seed = SigningSeed::<CtaiSovereignStreamAegis>::from_seed([0x42u8; 64], 1);
@@ -422,8 +421,9 @@ pub fn generate_all_seed_corpora(corpus_root: &Path) -> Result<SeedCorpusSummary
     )?;
 
     // 0x04 StreamChunk (multi-chunk non-final + final across 0x0201, 0x0102, 0x0301)
-    let mut xw_sealer = StreamSealer::new(&mut rng, xw_dk.encapsulation_key(), ENVELOPE_AAD, &interop)
-        .map_err(|e| format!("xw stream new: {e:?}"))?;
+    let mut xw_sealer =
+        StreamSealer::new(&mut rng, xw_dk.encapsulation_key(), ENVELOPE_AAD, &interop)
+            .map_err(|e| format!("xw stream new: {e:?}"))?;
     let xw_chunk0 = xw_sealer
         .seal_chunk(&mut rng, b"stream-chunk-0-nonfinal", false)
         .map_err(|e| format!("xw chunk0: {e:?}"))?;
@@ -505,7 +505,9 @@ pub fn generate_all_seed_corpora(corpus_root: &Path) -> Result<SeedCorpusSummary
     let parsed_ctx_obj = ExpectedContext::from_canonical_aad(&ctx_obj_aad)
         .map_err(|e| format!("ctx_obj roundtrip: {e:?}"))?;
     if parsed_ctx_obj != ctx_obj {
-        return Err(String::from("CTAI-CTX-v1 object context roundtrip mismatch"));
+        return Err(String::from(
+            "CTAI-CTX-v1 object context roundtrip mismatch",
+        ));
     }
 
     let ctx_rpc = standard_rpc_context("tenant-alpha", 1_750_000_000, 1_750_003_600)
@@ -540,8 +542,9 @@ pub fn generate_all_seed_corpora(corpus_root: &Path) -> Result<SeedCorpusSummary
     let frodo_rcpt_bytes = frodo_rcpt
         .to_bytes()
         .map_err(|e| format!("frodo receipt to_bytes: {e:?}"))?;
-    let frodo_rcpt_parsed = SteNonRepudiationReceipt::<CtaiSovereignMaxFrodo>::from_bytes(&frodo_rcpt_bytes)
-        .map_err(|e| format!("frodo receipt from_bytes: {e:?}"))?;
+    let frodo_rcpt_parsed =
+        SteNonRepudiationReceipt::<CtaiSovereignMaxFrodo>::from_bytes(&frodo_rcpt_bytes)
+            .map_err(|e| format!("frodo receipt from_bytes: {e:?}"))?;
     verify_ste_receipt(
         &frodo_rcpt_parsed,
         &frodo_vk,
@@ -572,8 +575,9 @@ pub fn generate_all_seed_corpora(corpus_root: &Path) -> Result<SeedCorpusSummary
     let xwing_rcpt_bytes = xw_rcpt
         .to_bytes()
         .map_err(|e| format!("xw receipt to_bytes: {e:?}"))?;
-    let xw_rcpt_parsed = SteNonRepudiationReceipt::<CtaiInteropXWing>::from_bytes(&xwing_rcpt_bytes)
-        .map_err(|e| format!("xw receipt from_bytes: {e:?}"))?;
+    let xw_rcpt_parsed =
+        SteNonRepudiationReceipt::<CtaiInteropXWing>::from_bytes(&xwing_rcpt_bytes)
+            .map_err(|e| format!("xw receipt from_bytes: {e:?}"))?;
     verify_ste_receipt(
         &xw_rcpt_parsed,
         &xw_vk,
@@ -669,9 +673,9 @@ pub fn generate_all_seed_corpora(corpus_root: &Path) -> Result<SeedCorpusSummary
         &DecapsulationSeed::<CtaiInteropXWing>::from_seed([0x51u8; 64], 1),
     )
     .map_err(|e| format!("sess_xw_dk: {e:?}"))?;
-    let sess_aegis_dk = ExpandedDecapsulationKey::from_seed(
-        &DecapsulationSeed::<CtaiSovereignStreamAegis>::from_seed([0x52u8; 64], 1),
-    )
+    let sess_aegis_dk = ExpandedDecapsulationKey::from_seed(&DecapsulationSeed::<
+        CtaiSovereignStreamAegis,
+    >::from_seed([0x52u8; 64], 1))
     .map_err(|e| format!("sess_aegis_dk: {e:?}"))?
     .with_cached_frodo_matrix_a();
 
@@ -826,11 +830,9 @@ pub fn generate_all_seed_corpora(corpus_root: &Path) -> Result<SeedCorpusSummary
     let merkle_dir = corpus_root.join("fuzz_merkle_proof");
     let mut merkle_proof_files = 0usize;
 
-    let mk_xw_prep = PreparedSigningKey::from_seed(&SigningSeed::<CtaiInteropXWing>::from_seed(
-        [0x71u8; 64],
-        1,
-    ))
-    .map_err(|e| format!("mk_xw_prep: {e:?}"))?;
+    let mk_xw_prep =
+        PreparedSigningKey::from_seed(&SigningSeed::<CtaiInteropXWing>::from_seed([0x71u8; 64], 1))
+            .map_err(|e| format!("mk_xw_prep: {e:?}"))?;
     let mk_frodo_prep = PreparedSigningKey::from_seed(
         &SigningSeed::<CtaiSovereignMaxFrodo>::from_seed([0x72u8; 64], 1),
     )
@@ -889,12 +891,12 @@ pub fn generate_all_seed_corpora(corpus_root: &Path) -> Result<SeedCorpusSummary
     )?;
 
     // -------------------------------------------------------------------------
-    // 5. fuzz_plan_and_mutate/ (structured Arbitrary plan seeds for all 7 families)
+    // 5. fuzz_plan_and_mutate/ (structured Arbitrary plan seeds for all 11 families)
     // -------------------------------------------------------------------------
     let plan_dir = corpus_root.join("fuzz_plan_and_mutate");
     let mut plan_and_mutate_files = 0usize;
 
-    for family_idx in 0u8..7 {
+    for family_idx in 0u8..11 {
         for sovereign_flag in 0u8..2 {
             let mut plan_bytes = Vec::with_capacity(48);
             // Leading bytes steer arbitrary::Unstructured into distinct families, suites, and ops.

@@ -1,5 +1,5 @@
 (* ========================================================================== *)
-(* CTAI-PostQuantum v0.1.1 Symbolic Formal Model (ProVerif 2.05)              *)
+(* CTQC v0.1.1 Symbolic Formal Model (ProVerif 2.05)                          *)
 (*                                                                            *)
 (* Normative correspondence with crates/ctai-envelope/src/:                   *)
 (*   - wire.rs, single.rs, multi.rs, stream.rs (SPEC.md §2.2-§2.6 & §5)       *)
@@ -642,7 +642,7 @@ let OpenMultiStE0102(
         )
     ).
 
-(* --- Honest 2-Recipient MultiRecip Session (Fixes Codex #18!) --- *)
+(* --- Honest 2-Recipient MultiRecip Session --- *)
 let MultiRecipHonestSession(
     r1_sk1: kem_sk, r1_sk2: kem_sk, r1_sk4: kem_sk,
     r2_sk1: kem_sk, r2_sk2: kem_sk, r2_sk4: kem_sk,

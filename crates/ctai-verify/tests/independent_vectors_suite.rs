@@ -11,11 +11,16 @@
 //! 2. **NIST FIPS 204 (`ML-DSA-65` & `ML-DSA-87`)** — `C2SP/CCTV strcmp/` embedded `0x00`
 //!    NUL-byte traps in both `message` and `ctx`, exact `255`-byte accept / `256`-byte reject
 //!    FIPS 204 context boundaries, signature truncation / trailing-byte / hint / norm traps,
-//!    and live OpenSSL 3.5.10 + Botan 3.12.0 cross-verified deterministic vectors.
+//!    and deterministic (`rand = [0; 32]`) vectors cross-checked against OpenSSL 3.5.10
+//!    (empty, NUL-embedded, and `255`-byte `ctx`), pinned via `SHA3-512` golden digests of the
+//!    full key/signature wire outputs (Botan 3.12.0 cross-checks randomized empty-context
+//!    ML-DSA interoperability separately).
 //! 3. **NIST FIPS 205 (`SLH-DSA-SHAKE-256f` & `SLH-DSA-SHAKE-256s`)** — CTQC owned fast
-//!    engine cross-verified byte-for-byte against live OpenSSL 3.5.10 + Botan 3.12.0 across
-//!    empty `ctx`, NUL-embedded `ctx` (`b"a\x00b"` vs `b"a\x00c"`), and `255`-byte max `ctx`,
-//!    plus `256`-byte rejection and signature corruption traps.
+//!    engine cross-verified byte-for-byte against OpenSSL 3.5.10 and the `slh-dsa 0.2.0` crate
+//!    across deterministic (`opt_rand = None`) empty `ctx`, NUL-embedded `ctx` (`b"a\x00b"` vs
+//!    `b"a\x00c"`), and `255`-byte max `ctx` (pinned via `SHA3-512` golden digests of the full
+//!    signatures), plus `256`-byte rejection and signature corruption traps (Botan 3.12.0
+//!    cross-checks randomized empty-context SLH-DSA interoperability separately).
 //! 4. **RFC 7748 / RFC 8032 / Wycheproof Classical Curve Traps (`X25519`, `X448`, `Ed25519`)** —
 //!    All canonical & bit-255-set X25519 low-order points (constant-time KMAC256 implicit
 //!    rejection vs X-Wing raw DH zero), RFC 7748 §5 bit-255 masking, all X448 low-order
@@ -24,15 +29,20 @@
 //!    public keys, and NUL-byte message traps.
 //! 5. **ISO/IEC 18033-2:2006/Amd 2:2026 `FrodoKEM-1344-SHAKE`, IETF `X-Wing` Draft-11, and
 //!    Composite Combiner Cross-Spec Traps (`CTAI-SIG-COMB-v1` `0x0102` & `RFC 10073` `0x0201`)** —
-//!    Official PQCrypto-LWEKE COUNT=0 KAT + Botan 3.12.0 vector, multi-offset FrodoKEM
-//!    ciphertext tamper exact `SHAKE256(ct || s, 32)` implicit rejection, X-Wing Appendix C
-//!    Vector 1, and NUL-truncated context/message & cross-domain signature replay traps.
+//!    Official PQCrypto-LWEKE COUNT=0 KAT + live Botan 3.12.0 FrodoKEM-1344-SHAKE vector,
+//!    multi-offset FrodoKEM ciphertext tamper exact `SHAKE256(ct || s, 32)` implicit rejection,
+//!    X-Wing Appendix C Vector 1, and NUL-truncated context/message & cross-domain signature replay traps.
 //! 6. **Symmetric AEAD Wycheproof Boundary, Nonce/Tag, & CMT-4 Key-Commitment Traps** —
 //!    `AES-256-GCM-SIV` (`0x0101`), `XChaCha20-SIV` (`0x0102`), `XChaCha20-Poly1305` (`0x0103`),
 //!    `AES-256-GCM` (`0x0301`), `AEGIS-256` (`0x0114`), plus `0x0112`/`0x0113`/`0x0201`:
 //!    official spec KATs, empty-plaintext tag tampers, 1-bit & NUL-byte AAD flips, truncated
 //!    and extended tags, bad nonce lengths, non-block-aligned boundaries, cross-suite replay,
 //!    CMT-4 key commitment, and zeroize-on-error in-place verification.
+//!
+//! **Golden-digest methodology:** compact outputs (shared secrets, 32/64-byte keys, tags) are
+//! asserted verbatim in hex; multi-kilobyte PQ keys, ciphertexts, and signatures are pinned via
+//! exact `SHA3-512` golden digests computed over their complete canonical wire bytes to detect
+//! any 1-bit regression without bloating source files.
 
 #![forbid(unsafe_code)]
 
@@ -418,8 +428,10 @@ fn cat1_c2sp_cctv_mlkem_modulus_non_reduced_coefficient_rejection() -> Result<()
 #[test]
 fn cat2_fips204_mldsa_65_and_87_cross_lineage_kats_nul_traps_and_boundaries()
 -> Result<(), CtaiError> {
-    // Independent cross-lineage FIPS 204 deterministic vectors (rand = [0u8; 32]) verified
-    // bit-for-bit against OpenSSL 3.5.10 AND Botan 3.12.0 on seed = [0x12; 32].
+    // Independent cross-lineage FIPS 204 deterministic vectors (rand = [0u8; 32]) cross-checked
+    // against OpenSSL 3.5.10 (deterministic empty/NUL/255-byte context) on seed = [0x12; 32]
+    // and pinned via SHA3-512 golden digests of the full wire outputs (Botan 3.12.0 cross-checks
+    // randomized empty-context ML-DSA sign/verify interoperability separately).
     const MLDSA65_VK_SHA3_512: &str = "0c09d1f3e4861083dda7c65ea01b64ec9cd89ed3f88fbb74c0ea6ed6a0d8da06573946f192695a43ad50fe3b80c06206cbd2ddb8a742786ebcf00152eb04dfbb";
     const MLDSA65_SIG_EMPTY_SHA3_512: &str = "ea1b045aae1e7fc565325fbefb4395fa0c8ffa6d7f7528d0675c057dd5d43cbcefb460be10fcc479ca6101e5da7a611ffb1ca2748ed1e303796ce3ade120ca84";
     const MLDSA65_SIG_NUL_SHA3_512: &str = "847d77acda4ba0a9e68153cbb6b341b119d18930c4d3bba920f1d5b1bee930d02fd8d32f822fb54453b2356ea215ac25fc6864292bf0b8a38c61ea028a52e618";
@@ -614,8 +626,10 @@ fn cat2_fips204_mldsa_65_and_87_cross_lineage_kats_nul_traps_and_boundaries()
 #[test]
 fn cat3_fips205_slhdsa_shake256f_and_256s_multi_lineage_and_nul_ctx_traps() -> Result<(), CtaiError>
 {
-    // Independent FIPS 205 deterministic vectors (opt_rand = None) verified bit-for-bit against
-    // BOTH OpenSSL 3.5.10 (C) AND Botan 3.12.0 (C++) on seed = [0x5A; 96].
+    // Independent FIPS 205 deterministic vectors (opt_rand = None) cross-checked byte-for-byte
+    // against OpenSSL 3.5.10 (C) and the `slh-dsa 0.2.0` Rust crate across empty, NUL-embedded,
+    // and 255-byte contexts on seed = [0x5A; 96], pinned via SHA3-512 golden digests of the full
+    // signature bytes (Botan 3.12.0 cross-checks randomized empty-context SLH-DSA separately).
     const SLH256F_VK_HEX: &str = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a002bd235d96a34d3fea7a7635db4912c848fc3ebbcfbd136c05a14602bce6775";
     const SLH256F_SIG_EMPTY_SHA3_512: &str = "56557275e9c7fa06ea2f92425ba47da19b33d161abae6ed9c91b6187580ce102c7f5e250a87925349ea4712f6ac1ec1a7636d021b3f5e9dc8dcc417946ba6571";
     const SLH256F_SIG_NUL_SHA3_512: &str = "6f144610a81766c9b87576620cecb09646e6e9fce449ddcb2be8169df875709cb7d62154899ea8f0327b4103eeda3c3dc6f1fb8a419bb0ce42d82c5e613e60b9";

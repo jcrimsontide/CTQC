@@ -1,16 +1,20 @@
 #!/usr/bin/env bash
 # Gate 5: Reproducible Linux Docker runner for BINSEC symbolic constant-time verification
 # using Ledger Donjon `cargo-checkct` (Rust ELF symbolic taint-tracking) and
-# `BINSEC/Rel` + `BINSEC/Haunted` (`Spectre-PHT` / `Spectre-STL`) over `ci/binsec_ct.ini`.
+# `BINSEC/Rel` (+ capability-gated `BINSEC/Haunted` Spectre-PHT/STL when supported by
+# the installed `binsec` build) over `ci/binsec_ct.ini`.
 #
 # Architecture:
 #   - Mounts the repository read-only at /work so host build artifacts (target/) are never
 #     modified.
-#   - Builds ephemeral `cargo-checkct` verification drivers under /tmp/ctai-checkct-ws
-#     against `/work/crates/{ctai-primitives,ctai-aead,ctai-combiners}` using `#[checkct]`
-#     entrypoints with `PrivateRng` (symbolic secret taint) and `PublicRng` (public inputs).
-#   - Also executes direct `binsec -sse -checkct` and `BINSEC/Haunted` speculative-CT checks
-#     against `ci/binsec_ct.ini` (`ctai_binsec_target_open`, `ctai_binsec_target_multi_open`).
+#   - Scaffolds ephemeral `#![no_std]` + `alloc` `cargo-checkct` verification workspaces under
+#     `/tmp/ctai-checkct-ws` against `/work/crates/{ctai-primitives,ctai-aead,ctai-combiners}`
+#     using `#[checkct]` entrypoints with `PrivateRng` (symbolic secret taint), `PublicRng`
+#     (public inputs), `edition = "2024"`, and a freestanding constant-time bump allocator.
+#   - Also executes direct `binsec -sse -checkct` checks against `ci/binsec_ct.ini`
+#     (`ctai_binsec_target_open`, `ctai_binsec_target_multi_open`), gating optional
+#     Spectre-PHT/STL (`-sse-spectre-pht -sse-spectre-stl`) behind a live `binsec --help`
+#     capability probe so mainline `binsec 0.11` runs cleanly with honest reporting.
 #   - Optionally hands off to `ci/run_timecop_docker.sh` (`--with-timecop`) for dynamic
 #     Valgrind TIMECOP validation across default and `portable-scalar` profiles.
 #
@@ -20,19 +24,20 @@
 # Options:
 #   --suite <primitives|aead|combiners|binsec-ini|all>
 #                        Select verification suite(s) (default: all)
-#   --portable-scalar    Build with `--features portable-scalar` and RustCrypto `soft` RUSTFLAGS
+#   --portable-scalar    Build with `--features portable-scalar` and RustCrypto `soft` rustflags
 #   --with-timecop       Chain `ci/run_timecop_docker.sh` after BINSEC verification passes
 #   --dry-run            Print resolved Docker command, pinned versions, and harness plan without running
 #   --syntax-check       Validate shell syntax (`bash -n`) and companion Gate 5 scripts, then exit
 #   -h, --help           Show this help message
 #
 # Environment overrides:
-#   CTAI_CHECKCT_IMAGE   Base Linux container image (default: ubuntu:24.04)
-#   CTAI_RUST_VERSION    Pinned Rust toolchain      (default: 1.100.1)
-#   CTAI_BINSEC_VERSION  Minimum/pinned BINSEC ver  (default: 0.11.0)
-#   CTAI_CHECKCT_GIT     cargo-checkct git URL      (default: https://github.com/Ledger-Donjon/cargo-checkct)
-#   CTAI_CHECKCT_REV     Pinned cargo-checkct ref   (default: main; pin to commit SHA in release CI)
-#   CTAI_CHECKCT_ARCH    Target triple for checkct  (default: x86_64-unknown-linux-gnu)
+#   CTAI_CHECKCT_IMAGE    Base Linux container image (default: ubuntu:24.04)
+#   CTAI_RUST_VERSION     Pinned Rust toolchain      (default: 1.100.1)
+#   CTAI_BINSEC_VERSION   Minimum/pinned BINSEC ver  (default: 0.11.0)
+#   CTAI_CHECKCT_GIT      cargo-checkct git URL      (default: https://github.com/Ledger-Donjon/cargo-checkct)
+#   CTAI_CHECKCT_REV      Pinned cargo-checkct SHA   (default: 85271e5ce9eab9ba895c62c8b5d4129810a635a0)
+#   CTAI_CHECKCT_ARCH     Target triple in config    (default: x86_64-unknown-linux-gnu)
+#   CTAI_CHECKCT_TIMEOUT  Per-entrypoint timeout (s) (default: 600)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -42,8 +47,9 @@ BASE_IMAGE="${CTAI_CHECKCT_IMAGE:-ubuntu:24.04}"
 RUST_VERSION="${CTAI_RUST_VERSION:-1.100.1}"
 BINSEC_VERSION="${CTAI_BINSEC_VERSION:-0.11.0}"
 CHECKCT_GIT="${CTAI_CHECKCT_GIT:-https://github.com/Ledger-Donjon/cargo-checkct}"
-CHECKCT_REV="${CTAI_CHECKCT_REV:-main}"
+CHECKCT_REV="${CTAI_CHECKCT_REV:-85271e5ce9eab9ba895c62c8b5d4129810a635a0}"
 CHECKCT_ARCH="${CTAI_CHECKCT_ARCH:-x86_64-unknown-linux-gnu}"
+CHECKCT_TIMEOUT="${CTAI_CHECKCT_TIMEOUT:-600}"
 
 SUITE="all"
 PORTABLE_SCALAR=0
@@ -56,24 +62,25 @@ usage() {
 Usage: ci/run_checkct_binsec_docker.sh [OPTIONS]
 
 Reproducible Linux Docker Gate 5 symbolic CT runner (Ledger Donjon `cargo-checkct` +
-`BINSEC/Rel` + `BINSEC/Haunted`) with optional `ci/run_timecop_docker.sh` handoff.
+`BINSEC/Rel` + capability-gated `BINSEC/Haunted`) with optional `ci/run_timecop_docker.sh` handoff.
 
 Options:
   --suite <primitives|aead|combiners|binsec-ini|all>
                        Symbolic verification target group (default: all)
-  --portable-scalar    Enable `portable-scalar` feature + RustCrypto `soft` RUSTFLAGS
+  --portable-scalar    Enable `portable-scalar` feature + RustCrypto `soft` rustflags
   --with-timecop       Chain `ci/run_timecop_docker.sh` (Valgrind TIMECOP) after BINSEC passes
   --dry-run            Show resolved toolchain, entrypoints, and Docker plan without executing
   --syntax-check       Verify bash syntax (`bash -n`) and required companion files, then exit
   -h, --help           Display this help text
 
 Environment overrides:
-  CTAI_CHECKCT_IMAGE   Base Ubuntu/Debian image (default: ubuntu:24.04)
-  CTAI_RUST_VERSION    Pinned Rust toolchain    (default: 1.100.1)
-  CTAI_BINSEC_VERSION  BINSEC opam version floor (default: 0.11.0)
-  CTAI_CHECKCT_GIT     cargo-checkct repository URL
-  CTAI_CHECKCT_REV     cargo-checkct branch/tag/commit SHA (default: main)
-  CTAI_CHECKCT_ARCH    Target triple passed to cargo-checkct (default: x86_64-unknown-linux-gnu)
+  CTAI_CHECKCT_IMAGE    Base Ubuntu/Debian image (default: ubuntu:24.04)
+  CTAI_RUST_VERSION     Pinned Rust toolchain    (default: 1.100.1)
+  CTAI_BINSEC_VERSION   BINSEC opam version floor (default: 0.11.0)
+  CTAI_CHECKCT_GIT      cargo-checkct repository URL
+  CTAI_CHECKCT_REV      Pinned cargo-checkct commit SHA (default: 85271e5ce9eab9ba895c62c8b5d4129810a635a0)
+  CTAI_CHECKCT_ARCH     Target triple configured in checkct/.cargo/config.toml (default: x86_64-unknown-linux-gnu)
+  CTAI_CHECKCT_TIMEOUT  BINSEC per-entrypoint timeout in seconds (default: 600)
 EOF
 }
 
@@ -150,8 +157,9 @@ print_plan() {
   Container base image : ${BASE_IMAGE}
   Pinned Rust toolchain: ${RUST_VERSION}
   BINSEC version floor : >=${BINSEC_VERSION} (+ unisim_archisec, bitwuzla-cxx via opam)
-  cargo-checkct source : ${CHECKCT_GIT} (rev=${CHECKCT_REV})
-  Target architecture  : ${CHECKCT_ARCH}
+  cargo-checkct source : ${CHECKCT_GIT} (pinned rev=${CHECKCT_REV})
+  Target architecture  : ${CHECKCT_ARCH} (configured via checkct/.cargo/config.toml)
+  Entrypoint timeout   : ${CHECKCT_TIMEOUT}s
   Selected suite(s)    : ${SUITE}
   Portable scalar mode : ${PORTABLE_SCALAR}
   Chain Valgrind TIMECOP (--with-timecop): ${WITH_TIMECOP}
@@ -170,7 +178,7 @@ print_plan() {
        - checkct_derive_multirecip_kek       (PrivateRng ComponentSeeds -> ss -> KEK_r, PublicRng header/nonce)
     4. binsec-ini (ci/run_timecop_binsec.sh + ci/binsec_ct.ini):
        - binsec -sse -checkct -isa x86-64 (ctai_binsec_target_open, ctai_binsec_target_multi_open)
-       - binsec -sse -checkct -sse-spectre-pht -sse-spectre-stl (BINSEC/Haunted)
+       - optional BINSEC/Haunted (-sse-spectre-pht -sse-spectre-stl) gated by live \`binsec --help\` probe
 EOF
 }
 
@@ -189,7 +197,7 @@ print_plan
 echo "[gate5-checkct] Launching Linux Docker container (${BASE_IMAGE})..."
 
 # Inner container script runs inside `/work` (mounted read-only) with all ephemeral build
-# artifacts and generated cargo-checkct driver crates isolated under `/tmp/ctai-checkct-*`.
+# artifacts and generated cargo-checkct driver workspaces isolated under `/tmp/ctai-checkct-*`.
 MSYS_NO_PATHCONV=1 docker run --rm \
     -v "${REPO_ROOT}:/work:ro" \
     -e "CTAI_RUST_VERSION=${RUST_VERSION}" \
@@ -197,6 +205,7 @@ MSYS_NO_PATHCONV=1 docker run --rm \
     -e "CTAI_CHECKCT_GIT=${CHECKCT_GIT}" \
     -e "CTAI_CHECKCT_REV=${CHECKCT_REV}" \
     -e "CTAI_CHECKCT_ARCH=${CHECKCT_ARCH}" \
+    -e "CTAI_CHECKCT_TIMEOUT=${CHECKCT_TIMEOUT}" \
     -e "CTAI_CHECKCT_SUITE=${SUITE}" \
     -e "CTAI_PORTABLE_SCALAR=${PORTABLE_SCALAR}" \
     -e "DEBIAN_FRONTEND=noninteractive" \
@@ -206,15 +215,18 @@ MSYS_NO_PATHCONV=1 docker run --rm \
         apt-get update -qq
         apt-get install -y -qq --no-install-recommends \
             build-essential \
+            bzip2 \
             ca-certificates \
             cmake \
             curl \
             git \
             libgmp-dev \
+            libmpfr-dev \
             m4 \
             meson \
             ninja-build \
             opam \
+            patch \
             pkg-config \
             python3 \
             unzip \
@@ -225,7 +237,13 @@ MSYS_NO_PATHCONV=1 docker run --rm \
         opam switch create ctai-binsec ocaml-base-compiler.5.2.0 -y >/dev/null
         eval "$(opam env --switch=ctai-binsec)"
         opam install -y "binsec>=${CTAI_BINSEC_VERSION}" unisim_archisec bitwuzla-cxx >/dev/null
-        binsec --version
+        binsec -version || binsec --version
+
+        if binsec --help 2>&1 | grep -q '\''sse-spectre-pht'\''; then
+            echo "[gate5-checkct] BINSEC capability probe: Spectre-PHT/STL (BINSEC/Haunted) flags DETECTED."
+        else
+            echo "[gate5-checkct] BINSEC capability probe: mainline BINSEC/Rel detected (-sse-spectre-pht/-sse-spectre-stl absent; BINSEC/Haunted speculative CT checks will be skipped)."
+        fi
 
         echo "[gate5-checkct] Installing pinned Rust toolchain ${CTAI_RUST_VERSION}..."
         for attempt in 1 2 3 4 5; do
@@ -244,12 +262,7 @@ MSYS_NO_PATHCONV=1 docker run --rm \
         export PATH="/root/.cargo/bin:${PATH}"
         export RUSTUP_TOOLCHAIN="${CTAI_RUST_VERSION}"
 
-        if [[ "${CTAI_CHECKCT_ARCH}" != "x86_64-unknown-linux-gnu" ]]; then
-            rustup target add "${CTAI_CHECKCT_ARCH}"
-        fi
-
         if [[ "${CTAI_PORTABLE_SCALAR}" -eq 1 ]]; then
-            export RUSTFLAGS="--cfg aes_backend=\"soft\" --cfg chacha20_backend=\"soft\" --cfg polyval_backend=\"soft\" --cfg keccak_backend=\"soft\""
             CARGO_FEAT_TOML=", features = [\"portable-scalar\"]"
         else
             CARGO_FEAT_TOML=""
@@ -263,13 +276,137 @@ MSYS_NO_PATHCONV=1 docker run --rm \
 
             echo "=== [gate5-checkct] Building & verifying cargo-checkct target: ${driver_name} ==="
             rm -rf "${ws_dir}"
-            mkdir -p "${ws_dir}"
+            mkdir -p "${ws_dir}/src"
+
+            # Create a minimal freestanding stub library so `cargo checkct init -d` discovers a valid package
+            cat > "${ws_dir}/Cargo.toml" <<STUB_TOML
+[package]
+name = "${driver_name}-stub"
+version = "0.0.0"
+edition = "2024"
+publish = false
+STUB_TOML
+            cat > "${ws_dir}/src/lib.rs" <<'\''STUB_RS'\''
+#![no_std]
+STUB_RS
+
             cargo checkct init -d "${ws_dir}"
 
-            # Append CTQC crate path dependencies to the generated driver Cargo.toml
-            cat >> "${ws_dir}/checkct/driver/Cargo.toml" <<DEPS_EOF
+            # Configure target triple, build-std with `alloc`, and optional portable-scalar rustflags.
+            # Note: `cargo checkct run` intentionally ignores env RUSTFLAGS and reads config.toml.
+            if [[ "${CTAI_CHECKCT_ARCH}" == "x86_64-unknown-linux-gnu" ]]; then
+                if [[ "${CTAI_PORTABLE_SCALAR}" -eq 1 ]]; then
+                    TARGET_RUSTFLAGS='\''["-C", "linker=rust-lld", "-C", "linker-flavor=ld.lld", "-C", "relocation-model=static", "--cfg", "aes_backend=\"soft\"", "--cfg", "chacha20_backend=\"soft\"", "--cfg", "polyval_backend=\"soft\"", "--cfg", "keccak_backend=\"soft\""]'\''
+                else
+                    TARGET_RUSTFLAGS='\''["-C", "linker=rust-lld", "-C", "linker-flavor=ld.lld", "-C", "relocation-model=static"]'\''
+                fi
+            else
+                if [[ "${CTAI_PORTABLE_SCALAR}" -eq 1 ]]; then
+                    TARGET_RUSTFLAGS='\''["--cfg", "aes_backend=\"soft\"", "--cfg", "chacha20_backend=\"soft\"", "--cfg", "polyval_backend=\"soft\"", "--cfg", "keccak_backend=\"soft\""]'\''
+                else
+                    TARGET_RUSTFLAGS='\''[]'\''
+                fi
+            fi
+
+            cat > "${ws_dir}/checkct/.cargo/config.toml" <<CFG_EOF
+[build]
+target = ["${CTAI_CHECKCT_ARCH}"]
+
+[target.${CTAI_CHECKCT_ARCH}]
+rustflags = ${TARGET_RUSTFLAGS}
+
+[unstable]
+build-std = ["core", "alloc", "panic_abort"]
+build-std-features = ["compiler-builtins-mem"]
+CFG_EOF
+
+            # Ensure edition = "2024", rand_core support, and CTQC path dependencies on driver manifest
+            cat > "${ws_dir}/checkct/driver/Cargo.toml" <<DRIVER_TOML
+[package]
+name = "driver"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[dependencies]
+checkct_macros = { path = "../checkct_macros" }
+rand_core = "0.10"
+rand_core_09 = { package = "rand_core", version = "0.9" }
+rand_core_06 = { package = "rand_core", version = "0.6" }
 ${extra_deps}
-DEPS_EOF
+DRIVER_TOML
+
+            # Install freestanding deterministic constant-time bump #[global_allocator] for `#![no_std]` + `alloc`
+            cat > "${ws_dir}/checkct/driver/src/main.rs" <<'\''MAIN_RS'\''
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use core::alloc::{GlobalAlloc, Layout};
+use core::cell::UnsafeCell;
+use core::ptr::null_mut;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+mod driver;
+mod rng;
+
+const ARENA_BYTES: usize = 4 * 1024 * 1024;
+
+#[repr(align(64))]
+struct Arena(UnsafeCell<[u8; ARENA_BYTES]>);
+
+// Single-threaded freestanding ELF analyzed symbolically by BINSEC.
+unsafe impl Sync for Arena {}
+
+struct ConstantTimeBumpAlloc {
+    arena: Arena,
+    offset: AtomicUsize,
+}
+
+unsafe impl GlobalAlloc for ConstantTimeBumpAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let align_mask = layout.align().saturating_sub(1);
+        let size = layout.size();
+        let cur = self.offset.load(Ordering::Relaxed);
+        let aligned = match cur.checked_add(align_mask) {
+            Some(v) => v & !align_mask,
+            None => return null_mut(),
+        };
+        let next = match aligned.checked_add(size) {
+            Some(v) if v <= ARENA_BYTES => v,
+            _ => return null_mut(),
+        };
+        self.offset.store(next, Ordering::Relaxed);
+        unsafe { (self.arena.0.get() as *mut u8).add(aligned) }
+    }
+
+    unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {}
+}
+
+#[global_allocator]
+static ALLOC: ConstantTimeBumpAlloc = ConstantTimeBumpAlloc {
+    arena: Arena(UnsafeCell::new([0u8; ARENA_BYTES])),
+    offset: AtomicUsize::new(0),
+};
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _start() -> ! {
+    panic!()
+}
+
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo) -> ! {
+    __checkct_panic()
+}
+
+/// The analysis of a path stops when it reaches this function.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn __checkct_panic() -> ! {
+    loop {}
+}
+MAIN_RS
 
             # Write explicit #[checkct] taint-annotated verification harness
             cat > "${ws_dir}/checkct/driver/src/driver.rs" <<DRIVER_EOF
@@ -278,17 +415,23 @@ DRIVER_EOF
 
             (
                 cd "${ws_dir}"
-                CARGO_TARGET_DIR="/tmp/ctai-checkct-target/${driver_name}" \
-                    cargo checkct run --target "${CTAI_CHECKCT_ARCH}"
+                env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
+                    CARGO_TARGET_DIR="/tmp/ctai-checkct-target/${driver_name}" \
+                    cargo checkct run -d "${ws_dir}" \
+                        --timeout "${CTAI_CHECKCT_TIMEOUT}" \
+                        --checks control-flow,memory-access,dividend,divisor
             )
         }
 
         if [[ "${CTAI_CHECKCT_SUITE}" != "binsec-ini" ]]; then
             echo "[gate5-checkct] Installing Ledger Donjon cargo-checkct (${CTAI_CHECKCT_GIT} @ ${CTAI_CHECKCT_REV})..."
+            # Never leak host/target RUSTFLAGS into `cargo install`
             if [[ "${CTAI_CHECKCT_REV}" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
-                cargo install --locked --git "${CTAI_CHECKCT_GIT}" --rev "${CTAI_CHECKCT_REV}" cargo-checkct
+                env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
+                    cargo install --locked --git "${CTAI_CHECKCT_GIT}" --rev "${CTAI_CHECKCT_REV}" cargo-checkct
             else
-                cargo install --locked --git "${CTAI_CHECKCT_GIT}" --branch "${CTAI_CHECKCT_REV}" cargo-checkct
+                env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
+                    cargo install --locked --git "${CTAI_CHECKCT_GIT}" --branch "${CTAI_CHECKCT_REV}" cargo-checkct
             fi
         fi
 
@@ -298,15 +441,15 @@ ctai-primitives = { path = "/work/crates/ctai-primitives", default-features = fa
 EOF
 )
             PRIMITIVES_DRIVER=$(cat <<'\''EOF'\''
-use checkct::{PrivateRng, PublicRng, checkct};
+use checkct_macros::checkct;
+use crate::rng::{PrivateRng, PublicRng};
 use ctai_primitives::ct_eq;
 use ctai_primitives::kem::dh_kem::{X25519DhKem, X448DhKem};
-use rand_core::RngCore;
 
 #[checkct]
 pub fn checkct_ct_eq_64b() {
-    let mut secret_rng = PrivateRng::default();
-    let mut public_rng = PublicRng::default();
+    let mut secret_rng = PrivateRng::new();
+    let mut public_rng = PublicRng::new();
 
     let mut secret_digest = [0u8; 64];
     let mut public_digest = [0u8; 64];
@@ -318,8 +461,8 @@ pub fn checkct_ct_eq_64b() {
 
 #[checkct]
 pub fn checkct_x25519_dh_kem_decap() {
-    let mut secret_rng = PrivateRng::default();
-    let mut public_rng = PublicRng::default();
+    let mut secret_rng = PrivateRng::new();
+    let mut public_rng = PublicRng::new();
 
     let mut sk = [0u8; 32];
     let mut rej_seed = [0u8; 32];
@@ -333,8 +476,8 @@ pub fn checkct_x25519_dh_kem_decap() {
 
 #[checkct]
 pub fn checkct_x448_dh_kem_decap() {
-    let mut secret_rng = PrivateRng::default();
-    let mut public_rng = PublicRng::default();
+    let mut secret_rng = PrivateRng::new();
+    let mut public_rng = PublicRng::new();
 
     let mut sk = [0u8; 56];
     let mut rej_seed = [0u8; 32];
@@ -357,17 +500,17 @@ ctai-aead = { path = "/work/crates/ctai-aead", default-features = false${CARGO_F
 EOF
 )
             AEAD_DRIVER=$(cat <<'\''EOF'\''
-use checkct::{PrivateRng, PublicRng, checkct};
+use checkct_macros::checkct;
+use crate::rng::{PrivateRng, PublicRng};
 use ctai_aead::{AeadSession, unwrap_dek_ct};
 use ctai_primitives::{
     CtaiSovereignMaxFrodo, CtaiSovereignStreamAegis, CtaiSovereignTurboSwMrae, Suite,
 };
-use rand_core::RngCore;
 
 #[checkct]
 pub fn checkct_xchacha20_siv_rtc384_open() {
-    let mut secret_rng = PrivateRng::default();
-    let mut public_rng = PublicRng::default();
+    let mut secret_rng = PrivateRng::new();
+    let mut public_rng = PublicRng::new();
 
     let mut key = [0u8; 32];
     let mut nonce = [0u8; 24];
@@ -397,8 +540,8 @@ pub fn checkct_xchacha20_siv_rtc384_open() {
 
 #[checkct]
 pub fn checkct_turbo_sw_mrae_open_in_place() {
-    let mut secret_rng = PrivateRng::default();
-    let mut public_rng = PublicRng::default();
+    let mut secret_rng = PrivateRng::new();
+    let mut public_rng = PublicRng::new();
 
     let mut key = [0u8; 32];
     let mut nonce = [0u8; 24];
@@ -418,8 +561,8 @@ pub fn checkct_turbo_sw_mrae_open_in_place() {
 
 #[checkct]
 pub fn checkct_aegis256_ctx384_open() {
-    let mut secret_rng = PrivateRng::default();
-    let mut public_rng = PublicRng::default();
+    let mut secret_rng = PrivateRng::new();
+    let mut public_rng = PublicRng::new();
 
     let mut key = [0u8; 32];
     let mut nonce = [0u8; 32];
@@ -448,13 +591,13 @@ ctai-combiners = { path = "/work/crates/ctai-combiners", default-features = fals
 EOF
 )
             COMBINERS_DRIVER=$(cat <<'\''EOF'\''
-use checkct::{PrivateRng, PublicRng, checkct};
+use checkct_macros::checkct;
+use crate::rng::{PrivateRng, PublicRng};
 use ctai_combiners::{
     ComponentSeed, LocalSplitKemCustody, SplitKemCustody, decapsulate_split_custody,
     derive_multirecip_kek,
 };
 use ctai_primitives::{AlgId, CtaiInteropXWing};
-use rand_core::RngCore;
 
 fn build_public_xwing_kem_ct(public_rng: &mut PublicRng) -> [u8; 1134] {
     let mut kem_ct = [0u8; 1134];
@@ -478,8 +621,8 @@ fn build_public_xwing_kem_ct(public_rng: &mut PublicRng) -> [u8; 1134] {
 
 #[checkct]
 pub fn checkct_xwing_split_custody_decap() {
-    let mut secret_rng = PrivateRng::default();
-    let mut public_rng = PublicRng::default();
+    let mut secret_rng = PrivateRng::new();
+    let mut public_rng = PublicRng::new();
 
     let mut s_x = [0u8; 64];
     let mut s_m = [0u8; 64];
@@ -499,8 +642,8 @@ pub fn checkct_xwing_split_custody_decap() {
 
 #[checkct]
 pub fn checkct_derive_multirecip_kek() {
-    let mut secret_rng = PrivateRng::default();
-    let mut public_rng = PublicRng::default();
+    let mut secret_rng = PrivateRng::new();
+    let mut public_rng = PublicRng::new();
 
     let mut s_x = [0u8; 64];
     let mut s_m = [0u8; 64];
@@ -534,7 +677,7 @@ EOF
         fi
 
         if [[ "${CTAI_CHECKCT_SUITE}" == "all" || "${CTAI_CHECKCT_SUITE}" == "binsec-ini" ]]; then
-            echo "=== [gate5-checkct] Running BINSEC/Rel + BINSEC/Haunted via ci/run_timecop_binsec.sh ==="
+            echo "=== [gate5-checkct] Running BINSEC/Rel (+ capability-gated BINSEC/Haunted) via ci/run_timecop_binsec.sh ==="
             cd /work
             if [[ "${CTAI_PORTABLE_SCALAR}" -eq 1 ]]; then
                 CARGO_TARGET_DIR=/tmp/ctai-checkct-target/ffi-binsec-scalar \

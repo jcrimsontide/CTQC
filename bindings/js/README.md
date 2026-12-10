@@ -10,9 +10,9 @@ Zero-dependency WebAssembly (`wasm32-unknown-unknown`) ESM + TypeScript bindings
   - `0x01 SingleRecip` Sign-then-Encrypt (`seal`, `sealPrepared`, `open`, `openExpanded`).
   - `0x02 MultiRecip` Broadcast (`multiSeal`, `multiSealPrepared`, `multiOpen`, `multiOpenExpanded` in `RoutingHint` & `Anonymous` modes).
   - `0x03 Signed` Attached & Detached Containers (`sign`, `signPrepared`, `verify`, `verifySignedFaultHardened`).
-  - `0x04 StreamChunk` Stateful Streaming AEAD (`createStreamSealer`, `createStreamOpener`, `streamOpenerNewExpanded`) and atomic complete-stream staging (`openAtomicStreamExpanded`).
-  - Misuse-resistant application layer: deterministic `CTAI-CTX-v1` canonical context (`ExpectedContext`, `encodeCanonicalContext`), mandatory-signature authenticated objects & third-party verifiable Sign-then-Encrypt non-repudiation receipts (`sealAuthenticatedObjectPrepared`, `openAuthenticatedObjectExpanded`, `openAuthenticatedObjectExpandedWithReceipt`, `verifySteReceipt`).
-  - Cleartext header metadata inspection (`inspectHeader`).
+  - `0x04 StreamChunk` Stateful Streaming AEAD (`createStreamSealer`, `createStreamOpener`, `streamOpenerNewExpanded`) and atomic complete-stream staging (`openAtomicStreamExpanded`, where `maxOutputBytes = 0` defaults to `64 MiB` and values `> 256 MiB` fail closed with `Status.INVALID_ARGUMENT`).
+  - Misuse-resistant application layer: deterministic `CTAI-CTX-v1` canonical context (`ExpectedContext`, `encodeCanonicalContext` normalizing ASCII-decimal timestamps to canonical 8-byte BE `i64`), mandatory-signature authenticated objects & recipient-bound third-party verifiable Sign-then-Encrypt non-repudiation receipts (`sealAuthenticatedObjectPrepared`, `openAuthenticatedObjectExpanded`, `openAuthenticatedObjectExpandedWithReceipt`, `verifySteReceipt` requiring both `senderVk` and `expectedRecipientEk`).
+  - Cleartext header metadata inspection (`inspectHeader`, including `EnvelopeType.SEEKABLE_ARCHIVE = 0x08`).
 - **CSPRNG & Zeroization**: Host CSPRNG bridge (`env.ctai_get_random`) uses `globalThis.crypto.getRandomValues` chunked at `<= 64 KiB`; every WASM heap allocation containing seeds, plaintexts, or envelopes (as well as temporary UTF-8 string buffers encoded for `plaintext`/`message`) is cryptographically zeroized before deallocation in `finally {}` blocks. Use `kp.zeroize()` or `zeroize(bytes)` to wipe JS-side private seeds and plaintext buffers when finished.
 
 ## Building & Loading the WebAssembly Module
@@ -148,10 +148,12 @@ try {
     Policy.PRODUCTION_V1_SOVEREIGN,
   );
 
-  // Any third-party verifier checks the receipt with ZERO recipient private key:
+  // Any third-party verifier checks the receipt bound to BOTH senderVk AND expectedRecipientEk
+  // with ZERO recipient private key material:
   ctai.verifySteReceipt(
     Suite.SOVEREIGN_MAX_FRODO,
     alice.vk,
+    bob.ek,
     plaintext,
     ctx,
     receipt,

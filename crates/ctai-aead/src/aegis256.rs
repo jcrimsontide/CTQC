@@ -18,7 +18,7 @@
 use aes::hazmat::{Block, Block8, cipher_round_par};
 use ctai_primitives::simd_accel::{aegis256_decrypt_hw, aegis256_encrypt_hw};
 use ctai_primitives::turbo_hash::{TURBOSHAKE_DEFAULT_DOMAIN, TurboShake256KeyedState};
-use ctai_primitives::{CtaiError, DitGuard, SuiteId};
+use ctai_primitives::{CtaiError, DitGuard, SuiteId, declassify_auth_verdict};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -366,7 +366,7 @@ pub fn raw_aegis256_decrypt_in_place_256(
     };
     tag128.zeroize();
     let expected = Zeroizing::new(expected);
-    if bool::from(expected.ct_eq(tag256)) {
+    if declassify_auth_verdict(expected.ct_eq(tag256)) {
         Ok(())
     } else {
         buffer.zeroize();
@@ -490,7 +490,7 @@ impl Aegis256Ctx384Session {
                 return Err(e);
             }
         };
-        if bool::from(expected_ctx.ct_eq(ctx_tag)) {
+        if declassify_auth_verdict(expected_ctx.ct_eq(ctx_tag)) {
             Ok(())
         } else {
             buffer.zeroize();

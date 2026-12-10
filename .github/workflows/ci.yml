@@ -7,13 +7,14 @@ on:
   pull_request:
     branches:
       - main
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -84,6 +85,9 @@ jobs:
           --target thumbv7em-none-eabihf
           --no-default-features
           --locked
+
+      - name: Check standalone fuzz targets compile (prevent harness bit-rot)
+        run: cargo check --manifest-path fuzz/Cargo.toml --all-targets
 
   supply-chain-deny:
     name: Supply-Chain, Advisories & License Policy (cargo-deny)
@@ -175,6 +179,9 @@ jobs:
         run: |
           python3 ci/check_no_secret_div.py --binary target/release/ctai-verify-harness --audit-all-crypto-deps
           python3 ci/check_no_secret_div.py --binary target/release/libctai_ffi.so --audit-all-crypto-deps
+
+      - name: Gate 1 - Independent Test Vectors Suite (release, default)
+        run: cargo test --release -p ctai-verify --test independent_vectors_suite --locked
 
       - name: Gate 6, Differential Equivalence & Fuzz Regression Suites (release, default)
         run: cargo test --release -p ctai-verify --test fault_injection_suite --test negative_abuse_suite --test differential_backend_suite --test fuzz_regression_suite --locked

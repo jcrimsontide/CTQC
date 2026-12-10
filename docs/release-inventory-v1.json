@@ -61,23 +61,27 @@
       ]
     },
     "cnsa2-opt-in": {
-      "rng": "CnsaCtrDrbg",
-      "classification": "SP 800-90A CTR_DRBG(AES-256)",
+      "rng": "CnsaCtrDrbgRng<E> (Rust) / CtaiDrbg & CtaiFastDrbg (FFI & WASM)",
+      "classification": "SP 800-90A CTR_DRBG(AES-256) in Rust; CtaiDrbg/CtaiFastDrbg in FFI/WASM",
       "module": "crates/ctai-primitives/src/cnsa_drbg.rs",
-      "construction": "NIST SP 800-90A CTR_DRBG(AES-256) with derivation function and per-call prediction-resistance reseed from SP 800-90B OS entropy",
-      "entropy_cadence": "Per-call prediction-resistance OS entropy reseed",
+      "construction": "Rust callers pass fork-safe CnsaCtrDrbgRng<E> (NIST SP 800-90A CTR_DRBG(AES-256) with Block_Cipher_df and per-call prediction-resistance reseed from OS entropy) on 0x0301 operations; ctai-ffi and ctai-wasm currently route 0x0301 keygen and 0x01/0x03/0x04 through CtaiDrbg (per-draw dual-PRNG) and 0x05/0x07 through CtaiFastDrbg.",
+      "entropy_cadence": "Rust CnsaCtrDrbgRng: per-call prediction-resistance OS entropy reseed + fork_epoch check; FFI/WASM 0x0301: 32 B OS entropy per call via CtaiDrbg (keygen/0x01/0x03/0x04) or per 4 KiB refill via CtaiFastDrbg (0x05/0x07)",
       "scope_operations": [
-        "Opt-in 0x0301 CNSA-2.0-Strict paths (0x02 MultiRecip forbidden)"
+        "Rust 0x0301 (0x01, 0x03, 0x04 via caller-supplied CnsaCtrDrbgRng; 0x02 MultiRecip forbidden)",
+        "FFI/WASM 0x0301 (keygen/0x01/0x03/0x04 via CtaiDrbg; 0x05/0x07 via CtaiFastDrbg)"
       ],
       "scope_suites": [
         "0x0301"
       ],
+      "per_sdk_routing": {
+        "rust": "Caller-supplied CnsaCtrDrbgRng<E> (SP 800-90A CTR_DRBG AES-256) on 0x01/0x03/0x04",
+        "c99_ffi_python_java": "THREAD_V1_DRBG (CtaiDrbg) on keygen/0x01/0x03/0x04; THREAD_FAST_DRBG (CtaiFastDrbg) on 0x05/0x07",
+        "js_wasm": "WASM_V1_DRBG (CtaiDrbg) on keygen/0x01/0x03/0x04; WASM_FAST_DRBG (CtaiFastDrbg) on 0x05/0x07"
+      },
       "sdks": [
-        "Rust",
-        "C99 / C++17 (ctai-ffi)",
-        "Python 3.9+ (ctqc)",
-        "JavaScript / TypeScript (ctai-wasm)",
-        "Java 22-25 (FFM)"
+        "Rust (CnsaCtrDrbgRng<E>)",
+        "C99 / C++17 / Python / Java (ctai-ffi: CtaiDrbg / CtaiFastDrbg)",
+        "JavaScript / TypeScript (ctai-wasm: CtaiDrbg / CtaiFastDrbg)"
       ]
     }
   },
@@ -106,13 +110,13 @@
       ]
     },
     {
-      "component": "ctai-primitives::hw_guard::{GuardedSecretBox, DitGuard}",
+      "component": "ctai-primitives::hw_guard::{GuardedSecretBox, ZeroValidSecret, DitGuard}",
       "module": "crates/ctai-primitives/src/hw_guard.rs",
       "profile_scope": "ctqc.prod.v1",
       "in_v1_audit_scope": true,
-      "role": "Page-aligned mmap/VirtualAlloc guarded secret allocations (PROT_NONE guard pages, mlock/VirtualLock, MADV_DONTDUMP, MADV_WIPEONFORK) and runtime-checked AArch64 FEAT_DIT (PSTATE.DIT) RAII guard.",
+      "role": "Opt-in feature='std' application-layer secret custody container (GuardedSecretBox<T: ZeroValidSecret> with fork_epoch tracking via is_fork_wiped(), PROT_NONE/PAGE_NOACCESS guard pages, 16 B canary, mlock/VirtualLock, MADV_DONTDUMP/MADV_WIPEONFORK, volatile drop wipe — distinct from internal #![no_std] ZeroizeOnDrop/Zeroizing buffers) plus runtime-checked AArch64 FEAT_DIT (PSTATE.DIT) RAII guard.",
       "secret_containers": [
-        "GuardedSecretBox<T>",
+        "GuardedSecretBox<T: ZeroValidSecret>",
         "MemoryLockGuard<'a>",
         "ZeroizeOnDrop"
       ]
@@ -122,7 +126,7 @@
       "module": "crates/ctai-primitives/src/suite.rs",
       "profile_scope": "ctqc.prod.v1",
       "in_v1_audit_scope": true,
-      "role": "Compile-time sealed AuditedV1Suite marker ({0x0102, 0x0201}), code-enforced production_v1_{sovereign,compact,any} allowlist presets (rejecting non-v1 suites and 0x05/0x07), and explicit audit tokens (ExperimentalSuiteAccess, RawSeedExportAccess, ArchiveReadCapability).",
+      "role": "Compile-time sealed AuditedV1Suite marker ({0x0102, 0x0201}), code-enforced production_v1_{sovereign,compact,any} allowlist presets (rejecting non-v1 suites and 0x05/0x07/0x08), and compile-time enforced capability tokens (ExperimentalSuiteAccess on all non-v1 MinimumPolicy constructors, RawSeedExportAccess on DecapsulationSeed/SigningSeed::export_raw_seed, ArchiveReadCapability).",
       "secret_containers": [
         "ZeroizeOnDrop"
       ]
@@ -239,6 +243,100 @@
         "ZeroizeOnDrop",
         "Zeroizing<T>"
       ]
+    }
+  ],
+  "experimental_frontier_surfaces": [
+    {
+      "id": "m5_0x08_seekable_archive",
+      "surface": "0x08 SeekableArchive (CTAI-RAAE-MERKLE-v1)",
+      "module": "crates/ctai-envelope/src/seekable_archive.rs",
+      "profile_scope": "experimental-m5-opt-in",
+      "in_v1_audit_scope": false,
+      "symbols": [
+        "EnvelopeType::SeekableArchive",
+        "seal_seekable_archive",
+        "seal_seekable_archive_prepared",
+        "SeekableArchiveReader",
+        "verify_chunk_proof_public",
+        "verify_chunk_proof_with_pinned_root"
+      ],
+      "ctqc_prod_v1_binding": "Explicitly rejected under ctqc.prod.v1 policies (policy.is_production_v1_only() returns CtaiError::PolicyViolation across seal_seekable_archive*, SeekableArchiveReader::new*, verify_chunk_proof_public, and verify_chunk_proof_with_pinned_root).",
+      "role": "Opt-in random-access committing archive with RFC 9162 outboard Merkle chunk proofs and optional Dual-PQC manifest signature (Rust core; outside ctqc.prod.v1 audit scope)."
+    },
+    {
+      "id": "m5_padme_padding",
+      "surface": "PADMÉ Length-Hiding Plaintext Padding (CTAI-PADME1)",
+      "module": "crates/ctai-envelope/src/padme.rs",
+      "profile_scope": "experimental-m5-opt-in",
+      "in_v1_audit_scope": false,
+      "symbols": [
+        "PADME_FRAME_MAGIC",
+        "padme_pad",
+        "padme_unpad",
+        "seal_padded_authenticated_object_prepared",
+        "open_padded_authenticated_object_expanded"
+      ],
+      "ctqc_prod_v1_binding": "Opt-in Rust plaintext framing helper applied inside CMT-4 AEAD/StE on 0x01 without modifying CTAI-PQ-ENV v1 wire bytes; delegates suite/epoch enforcement to the underlying 0x01 MinimumPolicy while remaining outside the initial ctqc.prod.v1 audit scope.",
+      "role": "Constant-time integer-only PADMÉ (PoPETS 2019) O(log log M) bucket padding wrapper limiting size overhead to < 12%."
+    },
+    {
+      "id": "m5_decoy_anonymous_0x02",
+      "surface": "Decoy Anonymous 0x02 MultiRecip Recipient-Count Hiding",
+      "module": "crates/ctai-envelope/src/multi.rs",
+      "profile_scope": "experimental-m5-opt-in",
+      "in_v1_audit_scope": false,
+      "symbols": [
+        "DecoyRecipientBucket",
+        "seal_multi_recipient_with_decoys",
+        "seal_multi_recipient_prepared_with_decoys"
+      ],
+      "ctqc_prod_v1_binding": "Requires RecipientMode::Anonymous (rejects RoutingHint with CtaiError::PolicyViolation) and enforces policy.is_production_v1_only() per-draw DRBG and suite allowlist checks; cataloged outside initial ctqc.prod.v1 audit scope as opt-in traffic-analysis hardening.",
+      "role": "Pads anonymous 0x02 recipient slot arrays up to canonical DecoyRecipientBucket sizes (4/8/16/32/64) with ephemeral decoy KEM slots to hide exact recipient count."
+    },
+    {
+      "id": "m5_flightdeck_aead",
+      "surface": "FlightDeck AEAD (CTAI-FLIGHTDECK-BO-v1)",
+      "module": "crates/ctai-aead/src/flightdeck.rs",
+      "profile_scope": "experimental-m5-opt-in",
+      "in_v1_audit_scope": false,
+      "symbols": [
+        "FlightDeckSession",
+        "flightdeck_seal_detached",
+        "flightdeck_open_detached"
+      ],
+      "ctqc_prod_v1_binding": "Standalone opt-in Rust ctai-aead experimental primitive not wired into any ctqc.prod.v1 suite (0x0102/0x0201) or envelope operation (0x01-0x04); unreachable under ctqc.prod.v1 policies.",
+      "role": "Single-pass TurboSHAKE256 MRAE + 384-bit CMT-4 experimental authenticated encryption research surface."
+    },
+    {
+      "id": "m5_buff_sandwich_sig",
+      "surface": "Sandwich BUFF Signature Transform (CTAI-BUFF-SANDWICH-v1)",
+      "module": "crates/ctai-combiners/src/buff_v2.rs",
+      "profile_scope": "experimental-m5-opt-in",
+      "in_v1_audit_scope": false,
+      "symbols": [
+        "BUFF_SANDWICH_MAGIC",
+        "buff_sign_prepared",
+        "buff_sign_prepared_fault_hardened",
+        "buff_verify",
+        "buff_verify_fault_hardened"
+      ],
+      "ctqc_prod_v1_binding": "Standalone opt-in Rust ctai-combiners transform not wired into frozen CTAI-SIG-COMB-v1 or RFC 10073 wire paths in ctqc.prod.v1; zero impact on v1.0 wire bytes.",
+      "role": "Lifts composite signatures to Exclusive Ownership (EO), Message-Bound Signatures (MBS), and Non-Resignability (NR) via outer KMAC256 384-bit commitment."
+    },
+    {
+      "id": "m5_kem_comb_v2",
+      "surface": "Rate-Aligned CTAI-KEM-COMB-v2 Foundation",
+      "module": "crates/ctai-combiners/src/buff_v2.rs",
+      "profile_scope": "experimental-m5-opt-in",
+      "in_v1_audit_scope": false,
+      "symbols": [
+        "KEM_COMB_V2_DOMAIN",
+        "combine_kem_v2",
+        "encapsulate_kem_v2",
+        "decapsulate_kem_v2_expanded"
+      ],
+      "ctqc_prod_v1_binding": "Standalone opt-in Rust ctai-combiners foundation not wired into frozen CTAI-KEM-COMB-v1 or X-Wing wire paths in ctqc.prod.v1; unreachable under ctqc.prod.v1 policies.",
+      "role": "Single-sponge 136 B rate-aligned TurboSHAKE256 multi-KEM combiner aligning with quantum sponge indifferentiability and NIST SP 800-227."
     }
   ],
   "suites": [
@@ -424,7 +522,7 @@
       "pq_kem_family_count": 1,
       "has_unstructured_or_non_lattice_pq": false,
       "pq_sig_family_count": 1,
-      "rng": "CnsaCtrDrbg (SP 800-90A CTR_DRBG AES-256)"
+      "rng": "Rust: CnsaCtrDrbgRng<E> (SP 800-90A CTR_DRBG AES-256, caller-supplied on 0x01/0x03/0x04); FFI/WASM: CtaiDrbg (keygen/0x01/0x03/0x04) & CtaiFastDrbg (0x05/0x07)"
     },
     {
       "suite_id": "0x0F01",
@@ -470,17 +568,17 @@
       "secret_containers": [
         "ZeroizeOnDrop",
         "Zeroizing<Vec<u8>>",
-        "GuardedSecretBox<T>",
+        "GuardedSecretBox<T> (opt-in std application custody; ZeroValidSecret + fork_epoch)",
         "ExpandedDecapsulationKey<S>"
       ],
       "formal_proof": {
         "model": "formal/ctai_envelope_v1.pv",
-        "sha256": "79463cdce082c7f98bebddb33c730ef92854f510cf20612cd85a1cc342cb541c",
+        "sha256": "0a279d4d36186cdb814149ac10a503573065b2e336f15ef9aef66434e4c7aaae",
         "lines": 882,
         "queries": "16/16 security queries true (0 warnings, 0 errors)",
         "non_vacuity_witness": {
           "model": "formal/ctai_envelope_v1_sanity.pv",
-          "sha256": "0c3eb8b66bf9279d8eee513e32ed41d9100528d8f65312576158ca72f3f7dc84",
+          "sha256": "810f4c5c1c55d51c0403e912639625f23f85c7a3471b7c35e338cc2476002f14",
           "lines": 829,
           "queries": "7/7 non-vacuity reachability witnesses false (reachable)"
         }
@@ -536,18 +634,18 @@
       "secret_containers": [
         "ZeroizeOnDrop",
         "Zeroizing<Vec<u8>>",
-        "GuardedSecretBox<T>",
+        "GuardedSecretBox<T> (opt-in std application custody; ZeroValidSecret + fork_epoch)",
         "ExpandedDecapsulationKey<S>",
         "PreparedSigningKey<S>"
       ],
       "formal_proof": {
         "model": "formal/ctai_envelope_v1.pv",
-        "sha256": "79463cdce082c7f98bebddb33c730ef92854f510cf20612cd85a1cc342cb541c",
+        "sha256": "0a279d4d36186cdb814149ac10a503573065b2e336f15ef9aef66434e4c7aaae",
         "lines": 882,
         "queries": "16/16 security queries true (0 warnings, 0 errors)",
         "non_vacuity_witness": {
           "model": "formal/ctai_envelope_v1_sanity.pv",
-          "sha256": "0c3eb8b66bf9279d8eee513e32ed41d9100528d8f65312576158ca72f3f7dc84",
+          "sha256": "810f4c5c1c55d51c0403e912639625f23f85c7a3471b7c35e338cc2476002f14",
           "lines": 829,
           "queries": "7/7 non-vacuity reachability witnesses false (reachable)"
         }
@@ -632,18 +730,18 @@
       "secret_containers": [
         "ZeroizeOnDrop",
         "Zeroizing<Vec<u8>>",
-        "GuardedSecretBox<T>",
+        "GuardedSecretBox<T> (opt-in std application custody; ZeroValidSecret + fork_epoch)",
         "ExpandedDecapsulationKey<S>",
         "PreparedSigningKey<S>"
       ],
       "formal_proof": {
         "model": "formal/ctai_envelope_v1.pv",
-        "sha256": "79463cdce082c7f98bebddb33c730ef92854f510cf20612cd85a1cc342cb541c",
+        "sha256": "0a279d4d36186cdb814149ac10a503573065b2e336f15ef9aef66434e4c7aaae",
         "lines": 882,
         "queries": "16/16 security queries true (0 warnings, 0 errors)",
         "non_vacuity_witness": {
           "model": "formal/ctai_envelope_v1_sanity.pv",
-          "sha256": "0c3eb8b66bf9279d8eee513e32ed41d9100528d8f65312576158ca72f3f7dc84",
+          "sha256": "810f4c5c1c55d51c0403e912639625f23f85c7a3471b7c35e338cc2476002f14",
           "lines": 829,
           "queries": "7/7 non-vacuity reachability witnesses false (reachable)"
         }
@@ -700,7 +798,7 @@
       "secret_containers": [
         "ZeroizeOnDrop",
         "Zeroizing<Vec<u8>>",
-        "GuardedSecretBox<T>",
+        "GuardedSecretBox<T> (opt-in std application custody; ZeroValidSecret + fork_epoch)",
         "PreparedSigningKey<S>"
       ],
       "formal_proof": null,
@@ -761,19 +859,19 @@
       "secret_containers": [
         "ZeroizeOnDrop",
         "Zeroizing<Vec<u8>>",
-        "GuardedSecretBox<T>",
+        "GuardedSecretBox<T> (opt-in std application custody; ZeroValidSecret + fork_epoch)",
         "ExpandedDecapsulationKey<S>",
         "StreamSealer<S>",
         "StreamOpener<'a, S>"
       ],
       "formal_proof": {
         "model": "formal/ctai_envelope_v1.pv",
-        "sha256": "79463cdce082c7f98bebddb33c730ef92854f510cf20612cd85a1cc342cb541c",
+        "sha256": "0a279d4d36186cdb814149ac10a503573065b2e336f15ef9aef66434e4c7aaae",
         "lines": 882,
         "queries": "16/16 security queries true (0 warnings, 0 errors)",
         "non_vacuity_witness": {
           "model": "formal/ctai_envelope_v1_sanity.pv",
-          "sha256": "0c3eb8b66bf9279d8eee513e32ed41d9100528d8f65312576158ca72f3f7dc84",
+          "sha256": "810f4c5c1c55d51c0403e912639625f23f85c7a3471b7c35e338cc2476002f14",
           "lines": 829,
           "queries": "7/7 non-vacuity reachability witnesses false (reachable)"
         }
@@ -845,7 +943,7 @@
       ],
       "formal_proof": {
         "model": "formal/ctai_session_v1.pv",
-        "sha256": "8fa09b523da336c871798d72c41238a881e671f736a675804d3c88977514af4b",
+        "sha256": "12c1e2dbcbababc1a127a40918cc2dd977b14045101af76a97a69fecf202d4b0",
         "lines": 1038,
         "queries": "20/20 security queries true + 9/9 non-vacuity checks false (reachable)"
       },
@@ -960,7 +1058,7 @@
         "0x0102"
       ],
       "lines": 882,
-      "sha256": "79463cdce082c7f98bebddb33c730ef92854f510cf20612cd85a1cc342cb541c"
+      "sha256": "0a279d4d36186cdb814149ac10a503573065b2e336f15ef9aef66434e4c7aaae"
     },
     {
       "id": "envelope_v1_sanity",
@@ -979,7 +1077,7 @@
         "0x0102"
       ],
       "lines": 829,
-      "sha256": "0c3eb8b66bf9279d8eee513e32ed41d9100528d8f65312576158ca72f3f7dc84"
+      "sha256": "810f4c5c1c55d51c0403e912639625f23f85c7a3471b7c35e338cc2476002f14"
     },
     {
       "id": "session_v1",
@@ -994,7 +1092,7 @@
         "0x0102"
       ],
       "lines": 1038,
-      "sha256": "8fa09b523da336c871798d72c41238a881e671f736a675804d3c88977514af4b"
+      "sha256": "12c1e2dbcbababc1a127a40918cc2dd977b14045101af76a97a69fecf202d4b0"
     }
   ],
   "release_crates": [
