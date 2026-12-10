@@ -17,7 +17,9 @@ pub mod keyring;
 pub mod merkle_batch;
 pub mod multi;
 pub mod object_api;
+pub mod padme;
 pub mod replay;
+pub mod seekable_archive;
 pub mod session;
 pub mod signed;
 pub mod single;
@@ -48,8 +50,9 @@ pub use merkle_batch::{
     verify_merkle_batch_header, verify_merkle_item_proof,
 };
 pub use multi::{
-    RecipientMode, open_multi_recipient, open_multi_recipient_expanded, seal_multi_recipient,
-    seal_multi_recipient_prepared,
+    DecoyRecipientBucket, RecipientMode, open_multi_recipient, open_multi_recipient_expanded,
+    seal_multi_recipient, seal_multi_recipient_prepared, seal_multi_recipient_prepared_with_decoys,
+    seal_multi_recipient_with_decoys,
 };
 pub use object_api::{
     SteNonRepudiationReceipt, open_anonymous_object, open_anonymous_object_expanded,
@@ -59,11 +62,22 @@ pub use object_api::{
     seal_anonymous_object, seal_authenticated_object, seal_authenticated_object_prepared,
     seal_authenticated_split_custody, verify_ste_receipt,
 };
+pub use padme::{
+    PADME_FRAME_MAGIC, PADME_HEADER_BYTES, PADME_MIN_FRAME_BYTES, open_padded_authenticated_object,
+    open_padded_authenticated_object_expanded, padme_framed_len, padme_pad, padme_padded_len,
+    padme_unpad, seal_padded_authenticated_object, seal_padded_authenticated_object_prepared,
+};
 #[cfg(feature = "std")]
 pub use replay::{DurableFileReplayStore, DurableReplayTx, ReplayStoreError};
 pub use replay::{
     ReplayDecision, TransactionalReplayStore, compute_replay_id,
     open_authenticated_object_expanded_once, open_authenticated_object_once,
+};
+pub use seekable_archive::{
+    ARCHIVE_HASH_BYTES, ARCHIVE_ID_BYTES, ARCHIVE_SALT_BYTES, ArchiveChunkProof, ArchiveHeader,
+    ArchiveOutboardTree, DEFAULT_ARCHIVE_CHUNK_BYTES, MAX_ARCHIVE_CHUNK_BYTES,
+    MIN_ARCHIVE_CHUNK_BYTES, SealedArchive, SeekableArchiveReader, seal_seekable_archive,
+    seal_seekable_archive_prepared, verify_chunk_proof_public,
 };
 pub use session::{
     MAX_SESSION_KEY_PHASE_FRAMES, MIN_SESSION_KEY_PHASE_FRAMES, PendingPqRekey,
@@ -79,7 +93,7 @@ pub use single::{
 };
 pub use stream::{StreamOpener, StreamSealer, VerifiedStreamReceipt};
 pub use wire::{
-    EnvelopeType, FLAG_ATTACHED_SIG, FLAG_DETACHED_SIG, FLAG_SESSION_HANDSHAKE,
-    FLAG_SESSION_HANDSHAKE_ACK, FLAG_SESSION_KEY_PHASE, FLAG_SESSION_REKEY, MAX_HEADER_EXT_BYTES,
-    MAX_RECIPIENTS, MAX_STREAM_CHUNK_BYTES, ParsedHeader, TlvEntry,
+    EnvelopeType, FLAG_ARCHIVE_SIGNED, FLAG_ATTACHED_SIG, FLAG_DETACHED_SIG,
+    FLAG_SESSION_HANDSHAKE, FLAG_SESSION_HANDSHAKE_ACK, FLAG_SESSION_KEY_PHASE, FLAG_SESSION_REKEY,
+    MAX_HEADER_EXT_BYTES, MAX_RECIPIENTS, MAX_STREAM_CHUNK_BYTES, ParsedHeader, TlvEntry,
 };

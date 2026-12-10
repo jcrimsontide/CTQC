@@ -202,7 +202,7 @@ fn roundtrip() -> Result<(), CtaiError> {
 }
 ```
 
-### 7 Runnable Rust Examples
+### 8 Runnable Rust Examples
 
 Every workflow ships with a standalone, Clippy-clean example in [`crates/ctai-envelope/examples/`](crates/ctai-envelope/examples/). Run any of them with:
 
@@ -219,6 +219,7 @@ cargo run --release -p ctai-envelope --example <name> --locked
 | [`05_interop_and_cnsa2`](crates/ctai-envelope/examples/05_interop_and_cnsa2.rs) | Policy Opt-In | Default policy blocking weak suites vs. explicit `X-Wing` (`0x0201`) & `CNSA 2.0` (`0x0301`) |
 | [`06_drbg_policy_and_fault_hardening`](crates/ctai-envelope/examples/06_drbg_policy_and_fault_hardening.rs) | Hardening | Fork-safe `CtaiDrbg`, `key_epoch` rotation, non-lattice policy & simulated fault detection |
 | [`07_high_frequency_session_and_merkle`](crates/ctai-envelope/examples/07_high_frequency_session_and_merkle.rs) | `0x05` & `0x07` | Persistent `SessionChannel` (`0x0112`/`0x0114`, async PQ PCS rekey) & `MerkleBatchSigned` (1,024 items, 1 Dual-PQC sig) |
+| [`08_seekable_archive_and_padme`](crates/ctai-envelope/examples/08_seekable_archive_and_padme.rs) | `0x08` & `PADMÉ` | `0x08 SeekableArchive` ($O(\log_2 N)$ random-access range reads + public CDN verification), `PADMÉ` padding, and Decoy Anonymous `0x02` buckets |
 
 <details>
 <summary><strong>Preview snippets: Multi-Recipient Anonymous, Detached Signatures &amp; Streaming</strong></summary>
@@ -519,9 +520,9 @@ CTQC includes opt-in CNSA 2.0 algorithm-suite alignment (`0x0301`, distinct from
 CTQC/
 ├── crates/
 │   ├── ctai-primitives/   # Core no_std + alloc algorithms, validated keys, epoch seeds, fork-safe dual-PRNG
-│   ├── ctai-combiners/    # Hybrid KEM combiners (CTAI-KEM-COMB-v1, X-Wing) & dual signatures (RFC 10073)
-│   ├── ctai-aead/         # Nonce-reuse-resistant + key-committing AEAD (XChaCha20-SIV, AES-GCM-SIV, AEGIS-256)
-│   ├── ctai-envelope/     # Wire envelope (0x01-0x04, 0x05 SessionChannel, 0x07 MerkleBatch) + 7 examples
+│   ├── ctai-combiners/    # Hybrid KEM combiners (CTAI-KEM-COMB-v1, X-Wing, v2 rate-aligned) & dual signatures (RFC 10073, Sandwich BUFF)
+│   ├── ctai-aead/         # Nonce-reuse-resistant + key-committing AEAD (XChaCha20-SIV, AES-GCM-SIV, AEGIS-256, FlightDeck Deck-BO)
+│   ├── ctai-envelope/     # Wire envelope (0x01–0x04, 0x05 SessionChannel, 0x07 MerkleBatch, 0x08 SeekableArchive, PADMÉ, Decoy 0x02) + 8 examples
 │   ├── ctai-ffi/          # Panic-safe C99 ABI library powering C, Python, and Java
 │   ├── ctai-wasm/         # WebAssembly engine (wasm32-unknown-unknown +simd128) for Node.js & Browsers
 │   └── ctai-verify/       # Benchmarks, 21-class SILENT/RTLF + dudect CT, independent vectors, differential, fuzz & fault suites

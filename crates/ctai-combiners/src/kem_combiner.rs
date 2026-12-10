@@ -148,6 +148,9 @@ impl Drop for ExpandedKemInner {
 
 impl ZeroizeOnDrop for ExpandedKemInner {}
 
+/// Crate-internal component shared secret pair `(AlgId, ss_i)` wrapped in `Zeroizing`.
+pub(crate) type RawComponentSecret = (AlgId, Zeroizing<Vec<u8>>);
+
 /// Pre-expanded suite-bound KEM decapsulation key (`ZeroizeOnDrop`).
 ///
 /// Expands all suite component secret keys and caches the validated [`EncapsulationKey<S>`]
@@ -252,6 +255,50 @@ impl<S: HybridKemSuite> ExpandedDecapsulationKey<S> {
         self.dummy_dek_state
             .mac_parts(&[header_dig, aead_nonce], &mut out);
         out
+    }
+
+    /// Decapsulates raw component ciphertexts into `(AlgId, ss_i)` pairs for crate-internal
+    /// opt-in combiners (`CTAI-KEM-COMB-v2`). Does not alter `CTAI-KEM-COMB-v1` behavior.
+    pub(crate) fn decapsulate_raw_components(
+        &self,
+        comp_cts: &[&[u8]],
+    ) -> Result<Vec<RawComponentSecret>, CtaiError> {
+        let _dit = DitGuard::enter();
+        match &self.inner {
+            ExpandedKemInner::XWing(xwing) => {
+                let ct_x = comp_cts.first().ok_or(CtaiError::InvalidKeyLength)?;
+                let ct_m = comp_cts.get(1).ok_or(CtaiError::InvalidKeyLength)?;
+                if ct_m.len() != 1088 || ct_x.len() != 32 {
+                    return Err(CtaiError::InvalidKeyLength);
+                }
+                let mut xwing_ct = [0u8; XWING_CT_BYTES];
+                let (left, right) = xwing_ct.split_at_mut(1088);
+                left.copy_from_slice(ct_m);
+                right.copy_from_slice(ct_x);
+                let mut ss_xwing = Zeroizing::new(xwing.decapsulate(&xwing_ct)?);
+                let out = alloc::vec![(AlgId::MlKem768, Zeroizing::new(ss_xwing.to_vec()))];
+                ss_xwing.zeroize();
+                Ok(out)
+            }
+            ExpandedKemInner::Cnsa2(mlkem) => {
+                let ct_m = comp_cts.first().ok_or(CtaiError::InvalidKeyLength)?;
+                let mut ss_m = Zeroizing::new(mlkem.decapsulate(ct_m)?);
+                let out = alloc::vec![(AlgId::MlKem1024, Zeroizing::new(ss_m.to_vec()))];
+                ss_m.zeroize();
+                Ok(out)
+            }
+            ExpandedKemInner::Hybrid { reject_seed, comps } => {
+                if comps.len() != comp_cts.len() {
+                    return Err(CtaiError::InvalidKeyLength);
+                }
+                let mut secrets: Vec<(AlgId, Zeroizing<Vec<u8>>)> = Vec::with_capacity(comps.len());
+                for (comp, &ct_bytes) in comps.iter().zip(comp_cts.iter()) {
+                    let ss = comp.decapsulate(reject_seed, ct_bytes)?;
+                    secrets.push((comp.alg_id(), ss));
+                }
+                Ok(secrets)
+            }
+        }
     }
 }
 

@@ -7,12 +7,19 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+pub mod buff_v2;
 pub mod kem_combiner;
 pub mod rfc10073;
 pub mod sig_combiner;
 pub mod split_custody;
 pub mod xwing;
 
+pub use buff_v2::{
+    BUFF_MAX_SIG_BUNDLE_BYTES, BUFF_SANDWICH_MAGIC, BUFF_TAG_BYTES, KEM_COMB_V2_DOMAIN,
+    KEM_COMB_V2_RATE_BYTES, KemV2MasterSecret, buff_sign_prepared,
+    buff_sign_prepared_fault_hardened, buff_verify, buff_verify_fault_hardened, combine_kem_v2,
+    decapsulate_kem_v2_expanded, encapsulate_kem_v2,
+};
 pub use kem_combiner::{
     ExpandedDecapsulationKey, HybridKemSuite, SharedSecretMaster, decapsulate,
     decapsulate_expanded, decapsulate_expanded_serial, derive_cnsa2_keys, derive_cnsa2_keys_raw,
