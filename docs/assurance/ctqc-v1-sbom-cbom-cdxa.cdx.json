@@ -1,0 +1,3335 @@
+{
+  "$schema": "http://cyclonedx.org/schema/bom-1.7.schema.json",
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.7",
+  "serialNumber": "urn:uuid:2fe8d498-93a9-5856-abbd-ca13096c5d75",
+  "version": 1,
+  "metadata": {
+    "tools": {
+      "components": [
+        {
+          "type": "application",
+          "bom-ref": "tool-ctqc-generate-cbom-cdxa",
+          "name": "ci/generate_cbom_cdxa.py",
+          "version": "0.2.0-alpha.1",
+          "description": "Zero-dependency deterministic CTQC CycloneDX 1.7 SBOM+CBOM+CDXA and OSCAL 1.1.3 generator."
+        }
+      ]
+    },
+    "component": {
+      "type": "library",
+      "bom-ref": "pkg:cargo/ctqc@0.2.0-alpha.1?profile=ctqc.prod.v1",
+      "group": "ai.crimsontide",
+      "name": "ctqc",
+      "version": "0.2.0-alpha.1",
+      "description": "ctqc.prod.v1 (0x01-0x04 over 0x0102 and 0x0201) enforces authenticated, context-bound, downgrade-resistant, key-committing post-quantum object protection consistently across Rust, C99, Python, JS/WASM, and Java 22-25 FFM, with documented scope and pending external audit.",
+      "purl": "pkg:cargo/ctqc@0.2.0-alpha.1?profile=ctqc.prod.v1",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ]
+    },
+    "properties": [
+      {
+        "name": "ctqc:profile_id",
+        "value": "ctqc.prod.v1"
+      },
+      {
+        "name": "ctqc:assessment_epoch",
+        "value": "2026-12-10T00:00:00Z"
+      },
+      {
+        "name": "ctqc:cargo_lock_lf_sha256",
+        "value": "96bd3f5e9a9c01a047f83f83496717ca40cd0b5bf8cc661d58bee97d5ff015e5"
+      },
+      {
+        "name": "ctqc:claims_graph_lf_sha256",
+        "value": "fe9e4f753d03a1ed23af2e60cd0f2b2ddeb51dd8882de8d5897b2099e3991e8c"
+      },
+      {
+        "name": "ctqc:release_inventory_lf_sha256",
+        "value": "a287a480a5ab88c905d6e7fca8a841fc09342955a40b6b6c90218d483477e24c"
+      },
+      {
+        "name": "ctqc:external_audit_status",
+        "value": "pending_independent_external_audit"
+      }
+    ]
+  },
+  "components": [
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/ctai-primitives@0.2.0-alpha.1",
+      "group": "ai.crimsontide",
+      "name": "ctai-primitives",
+      "version": "0.2.0-alpha.1",
+      "description": "CTQC Stage 1 #![no_std] cryptographic core contracts, suites, key types, and primitive adapters",
+      "purl": "pkg:cargo/ctai-primitives@0.2.0-alpha.1",
+      "scope": "required",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ctqc:manifest_path",
+          "value": "crates/ctai-primitives/Cargo.toml"
+        },
+        {
+          "name": "ctqc:crate_types",
+          "value": "rlib"
+        },
+        {
+          "name": "ctqc:edition",
+          "value": "2024"
+        },
+        {
+          "name": "ctqc:rust_version",
+          "value": "1.100.1"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/ctai-combiners@0.2.0-alpha.1",
+      "group": "ai.crimsontide",
+      "name": "ctai-combiners",
+      "version": "0.2.0-alpha.1",
+      "description": "CTQC Stage 2 #![no_std] hybrid KEM combiners (CTAI-KEM-COMB-v1, X-Wing) and composite signatures (CTAI-SIG-COMB-v1, RFC 10073)",
+      "purl": "pkg:cargo/ctai-combiners@0.2.0-alpha.1",
+      "scope": "required",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ctqc:manifest_path",
+          "value": "crates/ctai-combiners/Cargo.toml"
+        },
+        {
+          "name": "ctqc:crate_types",
+          "value": "rlib"
+        },
+        {
+          "name": "ctqc:edition",
+          "value": "2024"
+        },
+        {
+          "name": "ctqc:rust_version",
+          "value": "1.100.1"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/ctai-aead@0.2.0-alpha.1",
+      "group": "ai.crimsontide",
+      "name": "ctai-aead",
+      "version": "0.2.0-alpha.1",
+      "description": "Bellare-Hoang RtC CMT-4 MRAE-preserving AEAD (AES-256-GCM-SIV, XChaCha20-SIV, XChaCha20-Poly1305) and CNSA-2.0-Strict AES-256-GCM for CTQC",
+      "purl": "pkg:cargo/ctai-aead@0.2.0-alpha.1",
+      "scope": "required",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ctqc:manifest_path",
+          "value": "crates/ctai-aead/Cargo.toml"
+        },
+        {
+          "name": "ctqc:crate_types",
+          "value": "rlib"
+        },
+        {
+          "name": "ctqc:edition",
+          "value": "2024"
+        },
+        {
+          "name": "ctqc:rust_version",
+          "value": "1.100.1"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/ctai-envelope@0.2.0-alpha.1",
+      "group": "ai.crimsontide",
+      "name": "ctai-envelope",
+      "version": "0.2.0-alpha.1",
+      "description": "Frozen canonical CTAI-PQ-ENV v1 wire envelope (SingleRecip, MultiRecip, Signed, StreamChunk) and misuse-resistant high-level API for CTQC",
+      "purl": "pkg:cargo/ctai-envelope@0.2.0-alpha.1",
+      "scope": "required",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ctqc:manifest_path",
+          "value": "crates/ctai-envelope/Cargo.toml"
+        },
+        {
+          "name": "ctqc:crate_types",
+          "value": "rlib"
+        },
+        {
+          "name": "ctqc:edition",
+          "value": "2024"
+        },
+        {
+          "name": "ctqc:rust_version",
+          "value": "1.100.1"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/ctai-ffi@0.2.0-alpha.1",
+      "group": "ai.crimsontide",
+      "name": "ctai-ffi",
+      "version": "0.2.0-alpha.1",
+      "description": "Stable C ABI shared/static library for CTQC (C, C++, Python, Java FFM, Go, C#)",
+      "purl": "pkg:cargo/ctai-ffi@0.2.0-alpha.1",
+      "scope": "required",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ctqc:manifest_path",
+          "value": "crates/ctai-ffi/Cargo.toml"
+        },
+        {
+          "name": "ctqc:crate_types",
+          "value": "cdylib,staticlib,rlib"
+        },
+        {
+          "name": "ctqc:edition",
+          "value": "2024"
+        },
+        {
+          "name": "ctqc:rust_version",
+          "value": "1.100.1"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/ctai-wasm@0.2.0-alpha.1",
+      "group": "ai.crimsontide",
+      "name": "ctai-wasm",
+      "version": "0.2.0-alpha.1",
+      "description": "Zero-tool-dependency WebAssembly (wasm32-unknown-unknown) module for Node.js and Browsers backed by CTQC",
+      "purl": "pkg:cargo/ctai-wasm@0.2.0-alpha.1",
+      "scope": "required",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ctqc:manifest_path",
+          "value": "crates/ctai-wasm/Cargo.toml"
+        },
+        {
+          "name": "ctqc:crate_types",
+          "value": "cdylib,rlib"
+        },
+        {
+          "name": "ctqc:edition",
+          "value": "2024"
+        },
+        {
+          "name": "ctqc:rust_version",
+          "value": "1.100.1"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/aes@0.9.4",
+      "name": "aes",
+      "version": "0.9.4",
+      "purl": "pkg:cargo/aes@0.9.4",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "fc0fc36d7440d015b45468ba08a21e80e056ebbd014c611c6298bb7503e04bd1"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ctqc:usage",
+          "value": "runtime"
+        },
+        {
+          "name": "ctqc:used_by",
+          "value": "ctai-primitives,ctai-aead"
+        },
+        {
+          "name": "ctqc:source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/aes-gcm@0.11.1",
+      "name": "aes-gcm",
+      "version": "0.11.1",
+      "purl": "pkg:cargo/aes-gcm@0.11.1",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "7f2b8006a0c83f52b62ba44a97b58bf76fe2f70a329e588f67f89691d93d498f"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ctqc:usage",
+          "value": "runtime"
+        },
+        {
+          "name": "ctqc:used_by",
+          "value": "ctai-aead"
+        },
+        {
+          "name": "ctqc:source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/aes-gcm-siv@0.12.1",
+      "name": "aes-gcm-siv",
+      "version": "0.12.1",
+      "purl": "pkg:cargo/aes-gcm-siv@0.12.1",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "4c32325128cb24de2a2d14d92da7569dae7073f9e47334521d494747fa94d902"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ctqc:usage",
+          "value": "runtime"
+        },
+        {
+          "name": "ctqc:used_by",
+          "value": "ctai-aead"
+        },
+        {
+          "name": "ctqc:source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/chacha20@0.10.2",
+      "name": "chacha20",
+      "version": "0.10.2",
+      "purl": "pkg:cargo/chacha20@0.10.2",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ctqc:usage",
+          "value": "runtime"
+        },
+        {
+          "name": "ctqc:used_by",
+          "value": "ctai-primitives,ctai-aead"
+        },
+        {
+          "name": "ctqc:source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/chacha20poly1305@0.11.0",
+      "name": "chacha20poly1305",
+      "version": "0.11.0",
+      "purl": "pkg:cargo/chacha20poly1305@0.11.0",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "9b89e1c441e926b9c82a8d023f6e1b7ae0adcfaa7d621814e4d60789bac751cb"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ctqc:usage",
+          "value": "runtime"
+        },
+        {
+          "name": "ctqc:used_by",
+          "value": "ctai-aead"
+        },
+        {
+          "name": "ctqc:source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/ed25519-dalek@3.0.0",
+      "name": "ed25519-dalek",
+      "version": "3.0.0",
+      "purl": "pkg:cargo/ed25519-dalek@3.0.0",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ctqc:usage",
+          "value": "runtime"
+        },
+        {
+          "name": "ctqc:used_by",
+          "value": "ctai-primitives"
+        },
+        {
+          "name": "ctqc:source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/getrandom@0.4.4",
+      "name": "getrandom",
+      "version": "0.4.4",
+      "purl": "pkg:cargo/getrandom@0.4.4",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "5f75376cdd048a779756122d303fbc591883b726d51683b0d6f681990d188f3f"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ctqc:usage",
+          "value": "runtime"
+        },
+        {
+          "name": "ctqc:used_by",
+          "value": "ctai-primitives"
+        },
+        {
+          "name": "ctqc:source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/hkdf@0.13.0",
+      "name": "hkdf",
+      "version": "0.13.0",
+      "purl": "pkg:cargo/hkdf@0.13.0",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "4aaa26c720c68b866f2c96ef5c1264b3e6f473fe5d4ce61cd44bbe913e553018"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ctqc:usage",
+          "value": "runtime"
+        },
+        {
+          "name": "ctqc:used_by",
+          "value": "ctai-primitives"
+        },
+        {
+          "name": "ctqc:source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/hqc-kem@0.1.0-rc.0",
+      "name": "hqc-kem",
+      "version": "0.1.0-rc.0",
+      "purl": "pkg:cargo/hqc-kem@0.1.0-rc.0",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "a17f8c7ca9e20957a346a39a110c8f05a4c9fdb9ce2bb15d08a1a72ecec44710"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ctqc:usage",
+          "value": "runtime"
+        },
+        {
+          "name": "ctqc:used_by",
+          "value": "ctai-primitives"
+        },
+        {
+          "name": "ctqc:source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/keccak@0.2.2",
+      "name": "keccak",
+      "version": "0.2.2",
+      "purl": "pkg:cargo/keccak@0.2.2",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "d8f198d1db720e4940b5a493201d199d9f24f568f8f746bd13706243a2f71598"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ctqc:usage",
+          "value": "runtime"
+        },
+        {
+          "name": "ctqc:used_by",
+          "value": "ctai-primitives"
+        },
+        {
+          "name": "ctqc:source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/libc@0.2.191",
+      "name": "libc",
+      "version": "0.2.191",
+      "purl": "pkg:cargo/libc@0.2.191",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ctqc:usage",
+          "value": "runtime"
+        },
+        {
+          "name": "ctqc:used_by",
+          "value": "ctai-primitives"
+        },
+        {
+          "name": "ctqc:source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/libcrux-kmac@0.0.3",
+      "name": "libcrux-kmac",
+      "version": "0.0.3",
+      "purl": "pkg:cargo/libcrux-kmac@0.0.3",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "dcb358d828df1f46a35bfee4f03d8b8c88e02d79954a974d9e28d789c08bddaf"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ctqc:usage",
+          "value": "runtime"
+        },
+        {
+          "name": "ctqc:used_by",
+          "value": "ctai-primitives"
+        },
+        {
+          "name": "ctqc:source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/libcrux-ml-dsa@0.0.12",
+      "name": "libcrux-ml-dsa",
+      "version": "0.0.12",
+      "purl": "pkg:cargo/libcrux-ml-dsa@0.0.12",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "dd80cac96e7f4a231afcb3369332c3f0718dfba76cf03312506f4388c9de91fa"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ctqc:usage",
+          "value": "runtime"
+        },
+        {
+          "name": "ctqc:used_by",
+          "value": "ctai-primitives"
+        },
+        {
+          "name": "ctqc:source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/libcrux-ml-kem@0.0.12",
+      "name": "libcrux-ml-kem",
+      "version": "0.0.12",
+      "purl": "pkg:cargo/libcrux-ml-kem@0.0.12",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "2ed5284aca0564023fd37205b1becb103bfcd37ef6f6a220192d1b075a8e19b3"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ctqc:usage",
+          "value": "runtime"
+        },
+        {
+          "name": "ctqc:used_by",
+          "value": "ctai-primitives"
+        },
+        {
+          "name": "ctqc:source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/libcrux-sha3@0.0.12",
+      "name": "libcrux-sha3",
+      "version": "0.0.12",
+      "purl": "pkg:cargo/libcrux-sha3@0.0.12",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "90b0cf80f6519037036d7a6ccfb9e0e38364584f185c03ee53a09f593578fa32"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ctqc:usage",
+          "value": "runtime"
+        },
+        {
+          "name": "ctqc:used_by",
+          "value": "ctai-primitives"
+        },
+        {
+          "name": "ctqc:source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/sha2@0.11.3",
+      "name": "sha2",
+      "version": "0.11.3",
+      "purl": "pkg:cargo/sha2@0.11.3",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ctqc:usage",
+          "value": "runtime"
+        },
+        {
+          "name": "ctqc:used_by",
+          "value": "ctai-primitives"
+        },
+        {
+          "name": "ctqc:source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/subtle@2.6.1",
+      "name": "subtle",
+      "version": "2.6.1",
+      "purl": "pkg:cargo/subtle@2.6.1",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ctqc:usage",
+          "value": "runtime"
+        },
+        {
+          "name": "ctqc:used_by",
+          "value": "ctai-primitives,ctai-combiners,ctai-aead,ctai-envelope"
+        },
+        {
+          "name": "ctqc:source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/windows-sys@0.101.0",
+      "name": "windows-sys",
+      "version": "0.101.0",
+      "purl": "pkg:cargo/windows-sys@0.101.0",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ctqc:usage",
+          "value": "runtime"
+        },
+        {
+          "name": "ctqc:used_by",
+          "value": "ctai-primitives"
+        },
+        {
+          "name": "ctqc:source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/x25519-dalek@3.0.0",
+      "name": "x25519-dalek",
+      "version": "3.0.0",
+      "purl": "pkg:cargo/x25519-dalek@3.0.0",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "e7e8131a03190127fb2263afc72b322ecadae46b6ff8c6f399ff5d02f5559af6"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ctqc:usage",
+          "value": "runtime"
+        },
+        {
+          "name": "ctqc:used_by",
+          "value": "ctai-primitives"
+        },
+        {
+          "name": "ctqc:source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/x448@0.14.0-pre.12",
+      "name": "x448",
+      "version": "0.14.0-pre.12",
+      "purl": "pkg:cargo/x448@0.14.0-pre.12",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "1c166d06b9fa4328c890d46bda797269fb6aeca96393aeaad0e74b4b11550e06"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ctqc:usage",
+          "value": "runtime"
+        },
+        {
+          "name": "ctqc:used_by",
+          "value": "ctai-primitives"
+        },
+        {
+          "name": "ctqc:source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/zeroize@1.9.2",
+      "name": "zeroize",
+      "version": "1.9.2",
+      "purl": "pkg:cargo/zeroize@1.9.2",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ctqc:usage",
+          "value": "runtime"
+        },
+        {
+          "name": "ctqc:used_by",
+          "value": "ctai-primitives,ctai-combiners,ctai-aead,ctai-envelope,ctai-ffi,ctai-wasm"
+        },
+        {
+          "name": "ctqc:source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/slh-dsa@0.2.0",
+      "name": "slh-dsa",
+      "version": "0.2.0",
+      "purl": "pkg:cargo/slh-dsa@0.2.0",
+      "scope": "excluded",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "0dd7976c8380341ee0de5d3f492465e8dd7d4f8a8d77819676346de9143313a8"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ctqc:usage",
+          "value": "dev-only"
+        },
+        {
+          "name": "ctqc:used_by",
+          "value": "ctai-primitives (dev)"
+        },
+        {
+          "name": "ctqc:source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto-alg-ml-kem-1024",
+      "name": "ML-KEM-1024",
+      "description": "NIST FIPS 203 ML-KEM-1024 post-quantum key encapsulation mechanism (Category 5, F*-verified via libcrux-ml-kem).",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "kem",
+          "algorithmFamily": "ML-KEM",
+          "parameterSetIdentifier": "1024",
+          "executionEnvironment": "software-plain-ram",
+          "cryptoFunctions": [
+            "keygen",
+            "encapsulate",
+            "decapsulate"
+          ],
+          "classicalSecurityLevel": 256,
+          "nistQuantumSecurityLevel": 5
+        },
+        "oid": "2.16.840.1.101.3.4.4.3"
+      },
+      "properties": [
+        {
+          "name": "ctqc:profile_scope",
+          "value": "ctqc.prod.v1"
+        },
+        {
+          "name": "ctqc:suites",
+          "value": "0x0102"
+        },
+        {
+          "name": "ctqc:standard_ref",
+          "value": "NIST FIPS 203"
+        },
+        {
+          "name": "ctqc:audit_tier",
+          "value": "Tier-1 (libcrux-ml-kem F*-verified)"
+        },
+        {
+          "name": "ctqc:implementation_module",
+          "value": "crates/ctai-primitives/src/kem/ml_kem.rs"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto-alg-ml-kem-768",
+      "name": "ML-KEM-768",
+      "description": "NIST FIPS 203 ML-KEM-768 post-quantum key encapsulation mechanism used in X-Wing (Category 3, F*-verified via libcrux-ml-kem).",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "kem",
+          "algorithmFamily": "ML-KEM",
+          "parameterSetIdentifier": "768",
+          "executionEnvironment": "software-plain-ram",
+          "cryptoFunctions": [
+            "keygen",
+            "encapsulate",
+            "decapsulate"
+          ],
+          "classicalSecurityLevel": 192,
+          "nistQuantumSecurityLevel": 3
+        },
+        "oid": "2.16.840.1.101.3.4.4.2"
+      },
+      "properties": [
+        {
+          "name": "ctqc:profile_scope",
+          "value": "ctqc.prod.v1"
+        },
+        {
+          "name": "ctqc:suites",
+          "value": "0x0201"
+        },
+        {
+          "name": "ctqc:standard_ref",
+          "value": "NIST FIPS 203"
+        },
+        {
+          "name": "ctqc:audit_tier",
+          "value": "Tier-1 (libcrux-ml-kem F*-verified)"
+        },
+        {
+          "name": "ctqc:implementation_module",
+          "value": "crates/ctai-primitives/src/kem/ml_kem.rs"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto-alg-frodokem-1344-shake",
+      "name": "FrodoKEM-1344-SHAKE",
+      "description": "ISO/IEC 18033-2:2006/Amd 2:2026 unstructured plain-LWE post-quantum KEM (Category 5, owned #![no_std] constant-time Rust implementation).",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "kem",
+          "algorithmFamily": "FrodoKEM",
+          "parameterSetIdentifier": "1344-SHAKE",
+          "executionEnvironment": "software-plain-ram",
+          "cryptoFunctions": [
+            "keygen",
+            "encapsulate",
+            "decapsulate"
+          ],
+          "classicalSecurityLevel": 256,
+          "nistQuantumSecurityLevel": 5
+        }
+      },
+      "properties": [
+        {
+          "name": "ctqc:profile_scope",
+          "value": "ctqc.prod.v1"
+        },
+        {
+          "name": "ctqc:suites",
+          "value": "0x0102"
+        },
+        {
+          "name": "ctqc:standard_ref",
+          "value": "ISO/IEC 18033-2 Amd 2"
+        },
+        {
+          "name": "ctqc:audit_tier",
+          "value": "Tier-2 (owned CT Rust; pending independent external audit)"
+        },
+        {
+          "name": "ctqc:implementation_module",
+          "value": "crates/ctai-primitives/src/kem/frodokem.rs"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto-alg-ml-dsa-87",
+      "name": "ML-DSA-87",
+      "description": "NIST FIPS 204 ML-DSA-87 lattice digital signature (Category 5, libcrux-ml-dsa with fixed-hedged dual-exec and verify-after-sign).",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "signature",
+          "algorithmFamily": "ML-DSA",
+          "parameterSetIdentifier": "87",
+          "executionEnvironment": "software-plain-ram",
+          "cryptoFunctions": [
+            "keygen",
+            "sign",
+            "verify"
+          ],
+          "classicalSecurityLevel": 256,
+          "nistQuantumSecurityLevel": 5
+        },
+        "oid": "2.16.840.1.101.3.4.3.19"
+      },
+      "properties": [
+        {
+          "name": "ctqc:profile_scope",
+          "value": "ctqc.prod.v1"
+        },
+        {
+          "name": "ctqc:suites",
+          "value": "0x0102"
+        },
+        {
+          "name": "ctqc:standard_ref",
+          "value": "NIST FIPS 204"
+        },
+        {
+          "name": "ctqc:audit_tier",
+          "value": "Tier-1.5 (libcrux-ml-dsa core F*-verified)"
+        },
+        {
+          "name": "ctqc:implementation_module",
+          "value": "crates/ctai-primitives/src/sig/ml_dsa.rs"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto-alg-ml-dsa-65",
+      "name": "ML-DSA-65",
+      "description": "NIST FIPS 204 ML-DSA-65 lattice digital signature used in RFC 10073 composite signing (Category 3, libcrux-ml-dsa).",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "signature",
+          "algorithmFamily": "ML-DSA",
+          "parameterSetIdentifier": "65",
+          "executionEnvironment": "software-plain-ram",
+          "cryptoFunctions": [
+            "keygen",
+            "sign",
+            "verify"
+          ],
+          "classicalSecurityLevel": 192,
+          "nistQuantumSecurityLevel": 3
+        },
+        "oid": "2.16.840.1.101.3.4.3.18"
+      },
+      "properties": [
+        {
+          "name": "ctqc:profile_scope",
+          "value": "ctqc.prod.v1"
+        },
+        {
+          "name": "ctqc:suites",
+          "value": "0x0201"
+        },
+        {
+          "name": "ctqc:standard_ref",
+          "value": "NIST FIPS 204"
+        },
+        {
+          "name": "ctqc:audit_tier",
+          "value": "Tier-1.5 (libcrux-ml-dsa core F*-verified)"
+        },
+        {
+          "name": "ctqc:implementation_module",
+          "value": "crates/ctai-primitives/src/sig/ml_dsa.rs"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto-alg-slh-dsa-shake-256f",
+      "name": "SLH-DSA-SHAKE-256f",
+      "description": "NIST FIPS 205 stateless hash-based post-quantum signature (Category 5, owned #![no_std] fast implementation with verify-after-sign).",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "signature",
+          "algorithmFamily": "SLH-DSA",
+          "parameterSetIdentifier": "SHAKE-256f",
+          "executionEnvironment": "software-plain-ram",
+          "cryptoFunctions": [
+            "keygen",
+            "sign",
+            "verify"
+          ],
+          "classicalSecurityLevel": 256,
+          "nistQuantumSecurityLevel": 5
+        },
+        "oid": "2.16.840.1.101.3.4.3.31"
+      },
+      "properties": [
+        {
+          "name": "ctqc:profile_scope",
+          "value": "ctqc.prod.v1"
+        },
+        {
+          "name": "ctqc:suites",
+          "value": "0x0102"
+        },
+        {
+          "name": "ctqc:standard_ref",
+          "value": "NIST FIPS 205"
+        },
+        {
+          "name": "ctqc:audit_tier",
+          "value": "Tier-2 (owned CT Rust; pending independent external audit)"
+        },
+        {
+          "name": "ctqc:implementation_module",
+          "value": "crates/ctai-primitives/src/sig/slh_dsa_fast.rs"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto-alg-x448",
+      "name": "X448",
+      "description": "RFC 7748 Curve448 ECDH instantiated as RFC 9180 DH-KEM with constant-time KMAC256 implicit rejection (classical hedge leg in 0x0102).",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "key-agreement",
+          "algorithmFamily": "X448",
+          "parameterSetIdentifier": "448",
+          "curve": "Curve448",
+          "executionEnvironment": "software-plain-ram",
+          "cryptoFunctions": [
+            "keygen",
+            "keyderive"
+          ],
+          "classicalSecurityLevel": 224,
+          "nistQuantumSecurityLevel": 0
+        },
+        "oid": "1.3.101.111"
+      },
+      "properties": [
+        {
+          "name": "ctqc:profile_scope",
+          "value": "ctqc.prod.v1"
+        },
+        {
+          "name": "ctqc:suites",
+          "value": "0x0102"
+        },
+        {
+          "name": "ctqc:standard_ref",
+          "value": "RFC 7748 / RFC 9180"
+        },
+        {
+          "name": "ctqc:audit_tier",
+          "value": "Tier-2 (x448 0.14.0-pre.12; pending independent external audit)"
+        },
+        {
+          "name": "ctqc:implementation_module",
+          "value": "crates/ctai-primitives/src/kem/dh_kem.rs"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto-alg-x25519",
+      "name": "X25519",
+      "description": "RFC 7748 Curve25519 ECDH used as the raw classical leg inside X-Wing (0x0201).",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "key-agreement",
+          "algorithmFamily": "X25519",
+          "parameterSetIdentifier": "25519",
+          "curve": "Curve25519",
+          "executionEnvironment": "software-plain-ram",
+          "cryptoFunctions": [
+            "keygen",
+            "keyderive"
+          ],
+          "classicalSecurityLevel": 128,
+          "nistQuantumSecurityLevel": 0
+        },
+        "oid": "1.3.101.110"
+      },
+      "properties": [
+        {
+          "name": "ctqc:profile_scope",
+          "value": "ctqc.prod.v1"
+        },
+        {
+          "name": "ctqc:suites",
+          "value": "0x0201"
+        },
+        {
+          "name": "ctqc:standard_ref",
+          "value": "RFC 7748"
+        },
+        {
+          "name": "ctqc:audit_tier",
+          "value": "Tier-1 (x25519-dalek 3.0.0 externally audited)"
+        },
+        {
+          "name": "ctqc:implementation_module",
+          "value": "crates/ctai-primitives/src/kem/dh_kem.rs"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto-alg-ed25519",
+      "name": "Ed25519",
+      "description": "RFC 8032 Ed25519 classical signature component inside RFC 10073 ML-DSA-65 + Ed25519 (0x0201).",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "signature",
+          "algorithmFamily": "EdDSA",
+          "parameterSetIdentifier": "Ed25519",
+          "curve": "Edwards25519",
+          "executionEnvironment": "software-plain-ram",
+          "cryptoFunctions": [
+            "keygen",
+            "sign",
+            "verify"
+          ],
+          "classicalSecurityLevel": 128,
+          "nistQuantumSecurityLevel": 0
+        },
+        "oid": "1.3.101.112"
+      },
+      "properties": [
+        {
+          "name": "ctqc:profile_scope",
+          "value": "ctqc.prod.v1"
+        },
+        {
+          "name": "ctqc:suites",
+          "value": "0x0201"
+        },
+        {
+          "name": "ctqc:standard_ref",
+          "value": "RFC 8032"
+        },
+        {
+          "name": "ctqc:audit_tier",
+          "value": "Tier-1 (ed25519-dalek 3.0.0 externally audited)"
+        },
+        {
+          "name": "ctqc:implementation_module",
+          "value": "crates/ctai-primitives/src/sig/ed25519.rs"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto-alg-xchacha20-siv",
+      "name": "XChaCha20-SIV",
+      "description": "100% software constant-time MRAE composition (KMAC256 192-bit SIV + XChaCha20) with Bellare-Hoang §7 RtC-384 CMT-4 commitment (0x0102 payload AEAD and unified 56 B MultiRecip DEK wrap).",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "ae",
+          "algorithmFamily": "XChaCha20-SIV",
+          "parameterSetIdentifier": "256",
+          "mode": "other",
+          "executionEnvironment": "software-plain-ram",
+          "cryptoFunctions": [
+            "encrypt",
+            "decrypt",
+            "tag"
+          ],
+          "classicalSecurityLevel": 256,
+          "nistQuantumSecurityLevel": 1
+        }
+      },
+      "properties": [
+        {
+          "name": "ctqc:profile_scope",
+          "value": "ctqc.prod.v1"
+        },
+        {
+          "name": "ctqc:suites",
+          "value": "0x0102 (payload & DEK wrap), 0x0201 (DEK wrap)"
+        },
+        {
+          "name": "ctqc:standard_ref",
+          "value": "SPEC.md §2.4 (CTAI-XSIV-v1 + RtC-384 CMT-4)"
+        },
+        {
+          "name": "ctqc:audit_tier",
+          "value": "Tier-2 (bespoke CTAI SIV composition; pending independent external audit)"
+        },
+        {
+          "name": "ctqc:implementation_module",
+          "value": "crates/ctai-aead/src/xchacha_siv.rs"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto-alg-aes-256-gcm-siv",
+      "name": "AES-256-GCM-SIV",
+      "description": "RFC 8452 Q1 MRAE authenticated encryption paired with Bellare-Hoang §7 RtC-384 CMT-4 commitment and blind_tag_on_p_mismatch (0x0201 payload AEAD).",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "ae",
+          "algorithmFamily": "AES",
+          "parameterSetIdentifier": "256",
+          "mode": "other",
+          "executionEnvironment": "software-plain-ram",
+          "cryptoFunctions": [
+            "encrypt",
+            "decrypt",
+            "tag"
+          ],
+          "classicalSecurityLevel": 256,
+          "nistQuantumSecurityLevel": 1
+        }
+      },
+      "properties": [
+        {
+          "name": "ctqc:profile_scope",
+          "value": "ctqc.prod.v1"
+        },
+        {
+          "name": "ctqc:suites",
+          "value": "0x0201"
+        },
+        {
+          "name": "ctqc:standard_ref",
+          "value": "RFC 8452 + SPEC.md §2.4 (RtC-384 CMT-4)"
+        },
+        {
+          "name": "ctqc:audit_tier",
+          "value": "Tier-1.5 (aes-gcm-siv 0.12.1 composition unaudited upstream)"
+        },
+        {
+          "name": "ctqc:implementation_module",
+          "value": "crates/ctai-aead/src/rtc_cmt4.rs"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto-alg-kmac256",
+      "name": "KMAC256",
+      "description": "NIST SP 800-185 Keccak Message Authentication Code used for CTAI-KEM-COMB-v1 Stage-1 PRF extraction, subkey derivation, RtC-384 CMT-4 commitment, and XChaCha20-SIV tagging.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "mac",
+          "algorithmFamily": "KMAC",
+          "parameterSetIdentifier": "256",
+          "executionEnvironment": "software-plain-ram",
+          "cryptoFunctions": [
+            "tag",
+            "keyderive"
+          ],
+          "classicalSecurityLevel": 256,
+          "nistQuantumSecurityLevel": 5
+        },
+        "oid": "2.16.840.1.101.3.4.2.22"
+      },
+      "properties": [
+        {
+          "name": "ctqc:profile_scope",
+          "value": "ctqc.prod.v1"
+        },
+        {
+          "name": "ctqc:suites",
+          "value": "0x0102, 0x0201"
+        },
+        {
+          "name": "ctqc:standard_ref",
+          "value": "NIST SP 800-185"
+        },
+        {
+          "name": "ctqc:audit_tier",
+          "value": "Tier-1.5 (libcrux-kmac 0.0.3 + streaming CShake256; zeroization gap tracked)"
+        },
+        {
+          "name": "ctqc:implementation_module",
+          "value": "crates/ctai-primitives/src/hash.rs"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto-alg-sha3-512",
+      "name": "SHA3-512",
+      "description": "NIST FIPS 202 SHA3-512 cryptographic hash used for epoch-bound public key digests, recipient-set commitments, and StE/Signed envelope message digests.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "hash",
+          "algorithmFamily": "SHA-3",
+          "parameterSetIdentifier": "512",
+          "executionEnvironment": "software-plain-ram",
+          "cryptoFunctions": [
+            "digest"
+          ],
+          "classicalSecurityLevel": 256,
+          "nistQuantumSecurityLevel": 5
+        },
+        "oid": "2.16.840.1.101.3.4.2.10"
+      },
+      "properties": [
+        {
+          "name": "ctqc:profile_scope",
+          "value": "ctqc.prod.v1"
+        },
+        {
+          "name": "ctqc:suites",
+          "value": "0x0102, 0x0201"
+        },
+        {
+          "name": "ctqc:standard_ref",
+          "value": "NIST FIPS 202"
+        },
+        {
+          "name": "ctqc:audit_tier",
+          "value": "Tier-1 (libcrux-sha3 0.0.12 F*-verified)"
+        },
+        {
+          "name": "ctqc:implementation_module",
+          "value": "crates/ctai-primitives/src/hash.rs"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto-alg-sha3-256",
+      "name": "SHA3-256",
+      "description": "NIST FIPS 202 SHA3-256 cryptographic hash used in X-Wing combiner (draft-connolly-cfrg-xwing-kem-11) and PreparedSigningKey DRAM integrity digests.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "hash",
+          "algorithmFamily": "SHA-3",
+          "parameterSetIdentifier": "256",
+          "executionEnvironment": "software-plain-ram",
+          "cryptoFunctions": [
+            "digest"
+          ],
+          "classicalSecurityLevel": 128,
+          "nistQuantumSecurityLevel": 3
+        },
+        "oid": "2.16.840.1.101.3.4.2.8"
+      },
+      "properties": [
+        {
+          "name": "ctqc:profile_scope",
+          "value": "ctqc.prod.v1"
+        },
+        {
+          "name": "ctqc:suites",
+          "value": "0x0102, 0x0201"
+        },
+        {
+          "name": "ctqc:standard_ref",
+          "value": "NIST FIPS 202"
+        },
+        {
+          "name": "ctqc:audit_tier",
+          "value": "Tier-1 (libcrux-sha3 0.0.12 F*-verified)"
+        },
+        {
+          "name": "ctqc:implementation_module",
+          "value": "crates/ctai-primitives/src/hash.rs"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto-alg-shake256",
+      "name": "SHAKE256",
+      "description": "NIST FIPS 202 SHAKE256 extendable-output function used for CTAI-KEM-COMB-v1 Stage-2 QROM binding, X-Wing seed expansion, FrodoKEM-1344-SHAKE, and SLH-DSA-SHAKE-256f.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "xof",
+          "algorithmFamily": "SHA-3",
+          "parameterSetIdentifier": "256",
+          "executionEnvironment": "software-plain-ram",
+          "cryptoFunctions": [
+            "digest",
+            "keyderive"
+          ],
+          "classicalSecurityLevel": 256,
+          "nistQuantumSecurityLevel": 5
+        },
+        "oid": "2.16.840.1.101.3.4.2.12"
+      },
+      "properties": [
+        {
+          "name": "ctqc:profile_scope",
+          "value": "ctqc.prod.v1"
+        },
+        {
+          "name": "ctqc:suites",
+          "value": "0x0102, 0x0201"
+        },
+        {
+          "name": "ctqc:standard_ref",
+          "value": "NIST FIPS 202"
+        },
+        {
+          "name": "ctqc:audit_tier",
+          "value": "Tier-1 (libcrux-sha3 0.0.12 F*-verified; incremental/SIMD zeroization gap tracked)"
+        },
+        {
+          "name": "ctqc:implementation_module",
+          "value": "crates/ctai-primitives/src/hash.rs"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto-alg-ctai-drbg-v1",
+      "name": "CTAI-DRBG-v1",
+      "description": "Per-draw fork-safe dual-PRNG (Keccak1600-SpongePRNG with post-draw forget() XOR ChaCha20-FastKeyErasure with SHA-512 decoupled reseed), mixing 32 B OS entropy per call on all ctqc.prod.v1 paths.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "drbg",
+          "algorithmFamily": "CTAI-DRBG-v1",
+          "parameterSetIdentifier": "Keccak1600-SpongePRNG-XOR-ChaCha20-FKE",
+          "executionEnvironment": "software-plain-ram",
+          "cryptoFunctions": [
+            "generate"
+          ],
+          "classicalSecurityLevel": 256,
+          "nistQuantumSecurityLevel": 5
+        }
+      },
+      "properties": [
+        {
+          "name": "ctqc:profile_scope",
+          "value": "ctqc.prod.v1"
+        },
+        {
+          "name": "ctqc:suites",
+          "value": "0x0102, 0x0201"
+        },
+        {
+          "name": "ctqc:standard_ref",
+          "value": "SPEC.md §2.5 (defense-in-depth dual-PRNG; distinct from SP 800-90C certification)"
+        },
+        {
+          "name": "ctqc:audit_tier",
+          "value": "Tier-2 (owned Rust; pending independent external audit)"
+        },
+        {
+          "name": "ctqc:implementation_module",
+          "value": "crates/ctai-primitives/src/drbg.rs"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto-alg-ctai-kem-comb-v1",
+      "name": "CTAI-KEM-COMB-v1",
+      "description": "Two-stage hybrid KEM combiner: Stage-1 GHP18 Split-Key XOR-of-KMAC256 followed by Stage-2 QROM collision-resistant SHAKE256 outer binding over full transcript.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "combiner",
+          "algorithmFamily": "CTAI-KEM-COMB-v1",
+          "parameterSetIdentifier": "GHP18-KMAC256-XOR-SHAKE256-Bind",
+          "executionEnvironment": "software-plain-ram",
+          "cryptoFunctions": [
+            "encapsulate",
+            "decapsulate",
+            "keyderive"
+          ],
+          "classicalSecurityLevel": 256,
+          "nistQuantumSecurityLevel": 5
+        }
+      },
+      "properties": [
+        {
+          "name": "ctqc:profile_scope",
+          "value": "ctqc.prod.v1"
+        },
+        {
+          "name": "ctqc:suites",
+          "value": "0x0102"
+        },
+        {
+          "name": "ctqc:standard_ref",
+          "value": "SPEC.md §2.2"
+        },
+        {
+          "name": "ctqc:audit_tier",
+          "value": "Tier-2 (owned Rust; ProVerif 2.05 verified; pending independent external audit)"
+        },
+        {
+          "name": "ctqc:implementation_module",
+          "value": "crates/ctai-combiners/src/kem_combiner.rs"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto-alg-x-wing",
+      "name": "X-Wing",
+      "description": "IETF draft-connolly-cfrg-xwing-kem-11 hybrid KEM combiner pairing ML-KEM-768 and raw X25519 via SHA3-256 and XWingLabel.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "combiner",
+          "algorithmFamily": "X-Wing",
+          "parameterSetIdentifier": "X25519-ML-KEM-768",
+          "executionEnvironment": "software-plain-ram",
+          "cryptoFunctions": [
+            "keygen",
+            "encapsulate",
+            "decapsulate"
+          ],
+          "classicalSecurityLevel": 192,
+          "nistQuantumSecurityLevel": 3
+        }
+      },
+      "properties": [
+        {
+          "name": "ctqc:profile_scope",
+          "value": "ctqc.prod.v1"
+        },
+        {
+          "name": "ctqc:suites",
+          "value": "0x0201"
+        },
+        {
+          "name": "ctqc:standard_ref",
+          "value": "draft-connolly-cfrg-xwing-kem-11"
+        },
+        {
+          "name": "ctqc:audit_tier",
+          "value": "Tier-2 (owned combiner; Appendix C KAT verified; pending independent external audit)"
+        },
+        {
+          "name": "ctqc:implementation_module",
+          "value": "crates/ctai-combiners/src/xwing.rs"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto-alg-rfc10073-mldsa65-ed25519",
+      "name": "RFC-10073-MLDSA65-Ed25519",
+      "description": "Exact IETF RFC 10073 id-MLDSA65-Ed25519-SHA512 composite signature scheme used by 0x0201 CTAI-Interop-XWing.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "combiner",
+          "algorithmFamily": "Composite-ML-DSA-Ed25519",
+          "parameterSetIdentifier": "id-MLDSA65-Ed25519-SHA512",
+          "executionEnvironment": "software-plain-ram",
+          "cryptoFunctions": [
+            "sign",
+            "verify"
+          ],
+          "classicalSecurityLevel": 192,
+          "nistQuantumSecurityLevel": 3
+        },
+        "oid": "1.3.6.1.5.5.7.6.48"
+      },
+      "properties": [
+        {
+          "name": "ctqc:profile_scope",
+          "value": "ctqc.prod.v1"
+        },
+        {
+          "name": "ctqc:suites",
+          "value": "0x0201"
+        },
+        {
+          "name": "ctqc:standard_ref",
+          "value": "IETF RFC 10073"
+        },
+        {
+          "name": "ctqc:audit_tier",
+          "value": "Tier-2 (owned combiner; KAT verified; pending independent external audit)"
+        },
+        {
+          "name": "ctqc:implementation_module",
+          "value": "crates/ctai-combiners/src/rfc10073.rs"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto-proto-ctai-pq-env-v1",
+      "name": "CTAI-PQ-ENV-v1",
+      "version": "1",
+      "description": "Frozen canonical binary post-quantum envelope protocol (0x01 SingleRecip, 0x02 MultiRecip, 0x03 Signed, 0x04 StreamChunk) for ctqc.prod.v1.",
+      "cryptoProperties": {
+        "assetType": "protocol",
+        "protocolProperties": {
+          "type": "other",
+          "version": "1",
+          "cipherSuites": [
+            {
+              "name": "CTAI-Sovereign-Max-Frodo",
+              "identifiers": [
+                "0x0102"
+              ],
+              "algorithms": [
+                "crypto-alg-x448",
+                "crypto-alg-ml-kem-1024",
+                "crypto-alg-frodokem-1344-shake",
+                "crypto-alg-ctai-kem-comb-v1",
+                "crypto-alg-ml-dsa-87",
+                "crypto-alg-slh-dsa-shake-256f",
+                "crypto-alg-xchacha20-siv",
+                "crypto-alg-kmac256",
+                "crypto-alg-sha3-512",
+                "crypto-alg-sha3-256",
+                "crypto-alg-shake256",
+                "crypto-alg-ctai-drbg-v1"
+              ]
+            },
+            {
+              "name": "CTAI-Interop-XWing",
+              "identifiers": [
+                "0x0201"
+              ],
+              "algorithms": [
+                "crypto-alg-x25519",
+                "crypto-alg-ml-kem-768",
+                "crypto-alg-x-wing",
+                "crypto-alg-ml-dsa-65",
+                "crypto-alg-ed25519",
+                "crypto-alg-rfc10073-mldsa65-ed25519",
+                "crypto-alg-aes-256-gcm-siv",
+                "crypto-alg-xchacha20-siv",
+                "crypto-alg-kmac256",
+                "crypto-alg-sha3-512",
+                "crypto-alg-sha3-256",
+                "crypto-alg-shake256",
+                "crypto-alg-ctai-drbg-v1"
+              ]
+            }
+          ]
+        }
+      },
+      "properties": [
+        {
+          "name": "ctqc:profile_scope",
+          "value": "ctqc.prod.v1"
+        },
+        {
+          "name": "ctqc:operations",
+          "value": "0x01, 0x02, 0x03, 0x04"
+        },
+        {
+          "name": "ctqc:formal_model",
+          "value": "formal/ctai_envelope_v1.pv"
+        },
+        {
+          "name": "ctqc:audit_tier",
+          "value": "Tier-2 (pending independent external audit)"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto-mat-ctqc-root-seed",
+      "name": "CTQC-Epoch-Bound-Seed-Material",
+      "description": "64-byte epoch-bound DecapsulationSeed/SigningSeed (CTAI-SEED-EXP-v1) and independent per-component Split Custody ComponentSeed (CTAI-SPLIT-COMP-v1) stored in GuardedSecretBox<T> with ZeroizeOnDrop.",
+      "cryptoProperties": {
+        "assetType": "related-crypto-material",
+        "relatedCryptoMaterialProperties": {
+          "type": "private-key",
+          "size": 512,
+          "state": "active",
+          "securedBy": {
+            "mechanism": "Software",
+            "algorithmRef": "crypto-alg-kmac256"
+          }
+        }
+      },
+      "properties": [
+        {
+          "name": "ctqc:profile_scope",
+          "value": "ctqc.prod.v1"
+        },
+        {
+          "name": "ctqc:custody_container",
+          "value": "GuardedSecretBox<T> / ZeroizeOnDrop"
+        },
+        {
+          "name": "ctqc:export_gate",
+          "value": "RawSeedExportAccess"
+        },
+        {
+          "name": "ctqc:audit_tier",
+          "value": "Tier-2 (GuardedSecretBox / ZeroizeOnDrop; pending independent external audit)"
+        }
+      ]
+    }
+  ],
+  "dependencies": [
+    {
+      "ref": "pkg:cargo/ctqc@0.2.0-alpha.1?profile=ctqc.prod.v1",
+      "dependsOn": [
+        "crypto-proto-ctai-pq-env-v1",
+        "pkg:cargo/ctai-aead@0.2.0-alpha.1",
+        "pkg:cargo/ctai-combiners@0.2.0-alpha.1",
+        "pkg:cargo/ctai-envelope@0.2.0-alpha.1",
+        "pkg:cargo/ctai-ffi@0.2.0-alpha.1",
+        "pkg:cargo/ctai-primitives@0.2.0-alpha.1",
+        "pkg:cargo/ctai-wasm@0.2.0-alpha.1"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/ctai-primitives@0.2.0-alpha.1",
+      "dependsOn": [
+        "pkg:cargo/aes@0.9.4",
+        "pkg:cargo/chacha20@0.10.2",
+        "pkg:cargo/ed25519-dalek@3.0.0",
+        "pkg:cargo/getrandom@0.4.4",
+        "pkg:cargo/hkdf@0.13.0",
+        "pkg:cargo/hqc-kem@0.1.0-rc.0",
+        "pkg:cargo/keccak@0.2.2",
+        "pkg:cargo/libc@0.2.191",
+        "pkg:cargo/libcrux-kmac@0.0.3",
+        "pkg:cargo/libcrux-ml-dsa@0.0.12",
+        "pkg:cargo/libcrux-ml-kem@0.0.12",
+        "pkg:cargo/libcrux-sha3@0.0.12",
+        "pkg:cargo/sha2@0.11.3",
+        "pkg:cargo/subtle@2.6.1",
+        "pkg:cargo/windows-sys@0.101.0",
+        "pkg:cargo/x25519-dalek@3.0.0",
+        "pkg:cargo/x448@0.14.0-pre.12",
+        "pkg:cargo/zeroize@1.9.2"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/ctai-combiners@0.2.0-alpha.1",
+      "dependsOn": [
+        "pkg:cargo/ctai-primitives@0.2.0-alpha.1",
+        "pkg:cargo/subtle@2.6.1",
+        "pkg:cargo/zeroize@1.9.2"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/ctai-aead@0.2.0-alpha.1",
+      "dependsOn": [
+        "pkg:cargo/aes-gcm-siv@0.12.1",
+        "pkg:cargo/aes-gcm@0.11.1",
+        "pkg:cargo/aes@0.9.4",
+        "pkg:cargo/chacha20@0.10.2",
+        "pkg:cargo/chacha20poly1305@0.11.0",
+        "pkg:cargo/ctai-primitives@0.2.0-alpha.1",
+        "pkg:cargo/subtle@2.6.1",
+        "pkg:cargo/zeroize@1.9.2"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/ctai-envelope@0.2.0-alpha.1",
+      "dependsOn": [
+        "pkg:cargo/ctai-aead@0.2.0-alpha.1",
+        "pkg:cargo/ctai-combiners@0.2.0-alpha.1",
+        "pkg:cargo/ctai-primitives@0.2.0-alpha.1",
+        "pkg:cargo/subtle@2.6.1",
+        "pkg:cargo/zeroize@1.9.2"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/ctai-ffi@0.2.0-alpha.1",
+      "dependsOn": [
+        "pkg:cargo/ctai-combiners@0.2.0-alpha.1",
+        "pkg:cargo/ctai-envelope@0.2.0-alpha.1",
+        "pkg:cargo/ctai-primitives@0.2.0-alpha.1",
+        "pkg:cargo/zeroize@1.9.2"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/ctai-wasm@0.2.0-alpha.1",
+      "dependsOn": [
+        "pkg:cargo/ctai-combiners@0.2.0-alpha.1",
+        "pkg:cargo/ctai-envelope@0.2.0-alpha.1",
+        "pkg:cargo/ctai-primitives@0.2.0-alpha.1",
+        "pkg:cargo/zeroize@1.9.2"
+      ]
+    },
+    {
+      "ref": "crypto-proto-ctai-pq-env-v1",
+      "dependsOn": [
+        "crypto-alg-aes-256-gcm-siv",
+        "crypto-alg-ctai-drbg-v1",
+        "crypto-alg-ctai-kem-comb-v1",
+        "crypto-alg-ed25519",
+        "crypto-alg-frodokem-1344-shake",
+        "crypto-alg-kmac256",
+        "crypto-alg-ml-dsa-65",
+        "crypto-alg-ml-dsa-87",
+        "crypto-alg-ml-kem-1024",
+        "crypto-alg-ml-kem-768",
+        "crypto-alg-rfc10073-mldsa65-ed25519",
+        "crypto-alg-sha3-256",
+        "crypto-alg-sha3-512",
+        "crypto-alg-shake256",
+        "crypto-alg-slh-dsa-shake-256f",
+        "crypto-alg-x-wing",
+        "crypto-alg-x25519",
+        "crypto-alg-x448",
+        "crypto-alg-xchacha20-siv",
+        "crypto-mat-ctqc-root-seed"
+      ]
+    }
+  ],
+  "definitions": {
+    "standards": [
+      {
+        "bom-ref": "std-ctqc-prod-v1",
+        "name": "CTQC v1.0 Production Profile Assurance Standard (ctqc.prod.v1)",
+        "version": "0.2.0-alpha.1",
+        "description": "ctqc.prod.v1 (0x01-0x04 over 0x0102 and 0x0201) enforces authenticated, context-bound, downgrade-resistant, key-committing post-quantum object protection consistently across Rust, C99, Python, JS/WASM, and Java 22-25 FFM, with documented scope and pending external audit.",
+        "owner": "CrimsontideAI Limited",
+        "requirements": [
+          {
+            "bom-ref": "req-g1-1",
+            "identifier": "G1.1",
+            "title": "Code-Enforced ctqc.prod.v1 Suite and Operation Allowlist Across All 5 SDKs",
+            "text": "Compile-time AuditedV1Suite and runtime PRODUCTION_V1_* allowlist presets strictly permit ONLY suites {0x0102, 0x0201} over envelope operations {0x01, 0x02, 0x03, 0x04}, rejecting all non-v1 suites (0x0101, 0x0103, 0x0112-0x0114, 0x0301, 0x0F01) and non-v1 protocols (0x05 SessionChannel, 0x07 MerkleBatchSigned) with PolicyViolation across Rust, C99, Python, JS/WASM, and Java 22-25 FFM.",
+            "descriptions": [
+              "SPEC.md §2.1",
+              "SPEC.md §5",
+              "docs/v1-production-profile.md §1.1-§1.3"
+            ]
+          },
+          {
+            "bom-ref": "req-g1-2",
+            "identifier": "G1.2",
+            "title": "Mandatory Sender Identity and Malone-Lee Third-Party StE Non-Repudiation",
+            "text": "Distinct Authenticated Object APIs unconditionally enforce attached StE sender signatures against a non-optional VerifyingKey (rejecting unsigned 0x01 downgrades with PolicyViolation even when require_sender_signature is false) and extract self-contained CTAI-RCPT-v1 SteNonRepudiationReceipt bundles verifiable by third parties holding only the sender VerifyingKey.",
+            "descriptions": [
+              "SPEC.md §2.6",
+              "docs/v1-production-profile.md §1.4",
+              "docs/specs/SPEC-ctai-envelope.md"
+            ]
+          },
+          {
+            "bom-ref": "req-g1-3",
+            "identifier": "G1.3",
+            "title": "Canonical Context Binding and Cross-Tenant Swap Immunity (CTAI-CTX-v1)",
+            "text": "ExpectedContext deterministically serializes required application metadata (STANDARD_OBJECT_V1, STANDARD_RPC_V1, CUSTOM) into canonical sorted binary TLV ext_aad (CTAI-CTX-v1) independent of input map order, binding tenant, purpose, object identity, and optional time bounds into A_canon and StE digests while rejecting non-canonical AAD or cross-tenant swaps.",
+            "descriptions": [
+              "SPEC.md §2.6",
+              "docs/v1-production-profile.md §1.4",
+              "docs/v1-production-profile.md §3.1"
+            ]
+          },
+          {
+            "bom-ref": "req-g1-4",
+            "identifier": "G1.4",
+            "title": "Complete-Stream Truncation Immunity via Linear Receipts and Atomic Sinks",
+            "text": "0x04 StreamChunk enforces monotonic chunk_seq, stream_id binding, post-final rejection, and mandatory terminal is_final==1 verification via StreamOpener::finish() / finish_with_receipt() returning a linear VerifiedStreamReceipt; AtomicStreamOpener (BoundedMemorySink across all 5 SDKs plus crash-safe AtomicFileSink in Rust std) reveals zero unverified plaintext until finish_and_commit() and aborts/zeroizes on truncation or drop.",
+            "descriptions": [
+              "SPEC.md §2.6",
+              "docs/v1-production-profile.md §1.4",
+              "docs/v1-production-profile.md §3.4"
+            ]
+          },
+          {
+            "bom-ref": "req-g1-5",
+            "identifier": "G1.5",
+            "title": "Hybrid KEM Combiner, Composite Signature, and 4-Lineage Primitive Correctness",
+            "text": "CTAI-KEM-COMB-v1 (GHP18 Split-Key KMAC256 XOR + QROM SHAKE256 outer bind), X-Wing (draft-connolly-cfrg-xwing-kem-11), CTAI-SIG-COMB-v1, RFC 10073 (ML-DSA-65 + Ed25519), FrodoKEM-1344-SHAKE, and SLH-DSA-SHAKE-256f conform to normative specifications and cross-verify bit-for-bit across four independent cryptographic lineages (CTQC, OpenSSL 3.5.10, Botan 3.12.0, and RustCrypto slh-dsa 0.2.0).",
+            "descriptions": [
+              "SPEC.md §2.1-§2.3",
+              "docs/decisions/ADR-002-triple-hedge-kem-and-dual-pqc-signatures.md",
+              "docs/specs/SPEC-ctai-combiners.md"
+            ]
+          },
+          {
+            "bom-ref": "req-g1-6",
+            "identifier": "G1.6",
+            "title": "Nonce-Misuse-Resistant and Key-Committing AEAD (RtC-384 CMT-4 and AeadSession)",
+            "text": "All ctqc.prod.v1 encrypted operations (0x01, 0x02, 0x04) execute through ctai-aead::AeadSession combining formal Q1 MRAE base ciphers (100% SW-CT XChaCha20-SIV for 0x0102 and unified 56 B MultiRecip DEK wrap; AES-256-GCM-SIV with blind_tag_on_p_mismatch for 0x0201) with Bellare-Hoang §7 RtC 384-bit KMAC256 CMT-4 key commitment.",
+            "descriptions": [
+              "SPEC.md §2.4",
+              "docs/decisions/ADR-003-nmr-cmt4-aead-and-dual-drbg.md",
+              "docs/specs/SPEC-ctai-aead.md"
+            ]
+          },
+          {
+            "bom-ref": "req-g1-7",
+            "identifier": "G1.7",
+            "title": "Per-Draw Fork-Safe Entropy Isolation on All ctqc.prod.v1 Paths",
+            "text": "Every ctqc.prod.v1 operation (0x01-0x04 over 0x0102 and 0x0201) across Rust, ctai-ffi, and ctai-wasm draws randomness exclusively from CtaiDrbg (Keccak1600-SpongePRNG with post-draw forget() XOR ChaCha20-FastKeyErasure, mixing 32 B fresh OS/host entropy per draw, checking current_fork_epoch(), and failing closed on entropy outage), while CtaiFastDrbg is strictly isolated to v0.3-track paths.",
+            "descriptions": [
+              "SPEC.md §2.5",
+              "docs/v1-production-profile.md §1.3",
+              "docs/release-inventory-v1.json"
+            ]
+          },
+          {
+            "bom-ref": "req-g1-8",
+            "identifier": "G1.8",
+            "title": "Signature Fault Defenses and Zero-MPC Split Custody",
+            "text": "Composite signing enforces mandatory recomputed-M' verify_after_sign, fixed-hedged-nonce ML-DSA dual execution, PreparedSigningKey SHA3-256 DRAM integrity verification, latching FaultCircuitBreaker, and complementary-token verify_twice_hardened (exposed across all 5 SDKs for 0x03 Signed); SplitKemCustody and SplitSigCustody enable independent per-component ComponentSeed custody with zero shared root seed and wire-identical CTAI-PQ-ENV v1 output.",
+            "descriptions": [
+              "SPEC.md §2.3",
+              "docs/v1-production-profile.md §1.4",
+              "docs/v1-production-profile.md §2.2-§2.3",
+              "docs/decisions/ADR-004-verified-rust-core-sidechannel-and-fault-defenses.md"
+            ]
+          },
+          {
+            "bom-ref": "req-g1-9",
+            "identifier": "G1.9",
+            "title": "Controlled Secret-Dependent Execution and Guarded Memory Custody",
+            "text": "Owned CTQC crates maintain zero variable-time hardware division opcodes (Gate 3), zero forbidden hardware crypto SIMD instructions in portable-scalar + soft builds, 21/21 passing empirical Welch + SILENT/RTLF timing classes (Gate 4), zero CTQC secret-dependent branches or secret-indexed memory accesses under Linux Docker Valgrind TIMECOP (Gate 5), page-isolated GuardedSecretBox<T> allocations, and runtime-guarded AArch64 FEAT_DIT (DitGuard::enter()).",
+            "descriptions": [
+              "SPEC.md §3",
+              "docs/side-channel-evidence-v1.md §1-§5",
+              "docs/v1-production-profile.md §3.5",
+              "docs/decisions/ADR-004-verified-rust-core-sidechannel-and-fault-defenses.md"
+            ]
+          },
+          {
+            "bom-ref": "req-g1-10",
+            "identifier": "G1.10",
+            "title": "Symbolic Protocol Verification, Differential Equivalence, Fuzzing, and Bounded Model Checking",
+            "text": "Symbolic Dolev-Yao proofs (ProVerif 2.05) verify 16/16 security queries plus 7/7 non-vacuity reachability witnesses over 0x01/0x02/0x04; 21 locked SHA3-512 golden digests prove bit-for-bit scalar-vs-SIMD equivalence; structure-aware Plan-and-Mutate fuzzing (up to 256 KiB) and 7 Kani #[kani::proof] harnesses guard untrusted wire parsers and policy boundaries against panics and logic bypasses.",
+            "descriptions": [
+              "SPEC.md §3",
+              "formal/README.md",
+              "fuzz/README.md",
+              "docs/v1-production-profile.md §5.2"
+            ]
+          },
+          {
+            "bom-ref": "req-ext-audit-v1",
+            "identifier": "EXT-AUDIT-V1",
+            "title": "Independent Third-Party Cryptographic and Implementation Audit",
+            "text": "Publish an independent external cryptographic and Rust/FFI implementation audit report covering docs/v1-production-profile.md §5.1 with all Critical and High findings remediated.",
+            "descriptions": [
+              "docs/v1-production-profile.md §5.2",
+              "docs/tier2-audit-checklist.md"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "declarations": {
+    "assessors": [
+      {
+        "bom-ref": "assessor-ctqc-internal-ci",
+        "thirdParty": false,
+        "organization": {
+          "name": "CrimsontideAI Limited (Automated CI & Internal Assurance)"
+        }
+      },
+      {
+        "bom-ref": "assessor-pending-external-auditor",
+        "thirdParty": true,
+        "organization": {
+          "name": "Pending Independent Third-Party Cryptographic Auditor"
+        }
+      }
+    ],
+    "attestations": [
+      {
+        "summary": "First-party automated verification across CI, 4-lineage independent oracles, Gate 3/4/5 TIMECOP, and ProVerif 2.05 (external audit pending).",
+        "assessor": "assessor-ctqc-internal-ci",
+        "map": [
+          {
+            "requirement": "req-g1-1",
+            "claims": [
+              "claim-g1-1"
+            ],
+            "conformance": {
+              "score": 0.8,
+              "rationale": "All automated CI and local Docker verification gates pass; Linux CI Kani/BINSEC/libFuzzer harness execution remains open, and independent external audit is pending."
+            },
+            "confidence": {
+              "score": 0.7,
+              "rationale": "First-party automated verification only; third-party independent audit has not yet been completed."
+            }
+          },
+          {
+            "requirement": "req-g1-2",
+            "claims": [
+              "claim-g1-2"
+            ],
+            "conformance": {
+              "score": 0.8,
+              "rationale": "All automated CI and local Docker verification gates pass; Linux CI Kani/BINSEC/libFuzzer harness execution remains open, and independent external audit is pending."
+            },
+            "confidence": {
+              "score": 0.7,
+              "rationale": "First-party automated verification only; third-party independent audit has not yet been completed."
+            }
+          },
+          {
+            "requirement": "req-g1-3",
+            "claims": [
+              "claim-g1-3"
+            ],
+            "conformance": {
+              "score": 0.8,
+              "rationale": "All automated CI and local Docker verification gates pass; Linux CI Kani/BINSEC/libFuzzer harness execution remains open, and independent external audit is pending."
+            },
+            "confidence": {
+              "score": 0.7,
+              "rationale": "First-party automated verification only; third-party independent audit has not yet been completed."
+            }
+          },
+          {
+            "requirement": "req-g1-4",
+            "claims": [
+              "claim-g1-4"
+            ],
+            "conformance": {
+              "score": 0.8,
+              "rationale": "All automated CI and local Docker verification gates pass; Linux CI Kani/BINSEC/libFuzzer harness execution remains open, and independent external audit is pending."
+            },
+            "confidence": {
+              "score": 0.7,
+              "rationale": "First-party automated verification only; third-party independent audit has not yet been completed."
+            }
+          },
+          {
+            "requirement": "req-g1-5",
+            "claims": [
+              "claim-g1-5"
+            ],
+            "conformance": {
+              "score": 1.0,
+              "rationale": "All automated CI and local Docker verification gates for this claim pass; independent external third-party audit remains pending."
+            },
+            "confidence": {
+              "score": 0.85,
+              "rationale": "First-party automated verification only; third-party independent audit has not yet been completed."
+            }
+          },
+          {
+            "requirement": "req-g1-6",
+            "claims": [
+              "claim-g1-6"
+            ],
+            "conformance": {
+              "score": 1.0,
+              "rationale": "All automated CI and local Docker verification gates for this claim pass; independent external third-party audit remains pending."
+            },
+            "confidence": {
+              "score": 0.85,
+              "rationale": "First-party automated verification only; third-party independent audit has not yet been completed."
+            }
+          },
+          {
+            "requirement": "req-g1-7",
+            "claims": [
+              "claim-g1-7"
+            ],
+            "conformance": {
+              "score": 1.0,
+              "rationale": "All automated CI and local Docker verification gates for this claim pass; independent external third-party audit remains pending."
+            },
+            "confidence": {
+              "score": 0.85,
+              "rationale": "First-party automated verification only; third-party independent audit has not yet been completed."
+            }
+          },
+          {
+            "requirement": "req-g1-8",
+            "claims": [
+              "claim-g1-8"
+            ],
+            "conformance": {
+              "score": 1.0,
+              "rationale": "All automated CI and local Docker verification gates for this claim pass; independent external third-party audit remains pending."
+            },
+            "confidence": {
+              "score": 0.85,
+              "rationale": "First-party automated verification only; third-party independent audit has not yet been completed."
+            }
+          },
+          {
+            "requirement": "req-g1-9",
+            "claims": [
+              "claim-g1-9"
+            ],
+            "conformance": {
+              "score": 0.8,
+              "rationale": "All automated CI and local Docker verification gates pass; Linux CI Kani/BINSEC/libFuzzer harness execution remains open, and independent external audit is pending."
+            },
+            "confidence": {
+              "score": 0.7,
+              "rationale": "First-party automated verification only; third-party independent audit has not yet been completed."
+            }
+          },
+          {
+            "requirement": "req-g1-10",
+            "claims": [
+              "claim-g1-10"
+            ],
+            "conformance": {
+              "score": 0.8,
+              "rationale": "All automated CI and local Docker verification gates pass; Linux CI Kani/BINSEC/libFuzzer harness execution remains open, and independent external audit is pending."
+            },
+            "confidence": {
+              "score": 0.7,
+              "rationale": "First-party automated verification only; third-party independent audit has not yet been completed."
+            }
+          }
+        ]
+      },
+      {
+        "summary": "Independent external third-party cryptographic and implementation audit (NOT YET COMPLETED — pending_independent_external_audit).",
+        "assessor": "assessor-pending-external-auditor",
+        "map": [
+          {
+            "requirement": "req-ext-audit-v1",
+            "claims": [
+              "claim-ext-audit-v1"
+            ],
+            "conformance": {
+              "score": 0.0,
+              "rationale": "Independent external third-party cryptographic and Rust/FFI implementation audit has not yet been performed (pending_independent_external_audit).",
+              "mitigationStrategies": [
+                "Complete independent third-party audit scoped to docs/v1-production-profile.md §5.1 prior to tagging v1.0.0.",
+                "Close upstream libcrux-sha3 0.0.12 sponge/SIMD stack zeroization and run Linux CI Kani/Miri/BINSEC campaigns."
+              ]
+            },
+            "confidence": {
+              "score": 1.0,
+              "rationale": "Verified transparently that no external audit report is claimed or attached."
+            }
+          }
+        ]
+      }
+    ],
+    "claims": [
+      {
+        "bom-ref": "claim-g1-1",
+        "target": "pkg:cargo/ctqc@0.2.0-alpha.1?profile=ctqc.prod.v1",
+        "predicate": "Compile-time AuditedV1Suite and runtime PRODUCTION_V1_* allowlist presets strictly permit ONLY suites {0x0102, 0x0201} over envelope operations {0x01, 0x02, 0x03, 0x04}, rejecting all non-v1 suites (0x0101, 0x0103, 0x0112-0x0114, 0x0301, 0x0F01) and non-v1 protocols (0x05 SessionChannel, 0x07 MerkleBatchSigned) with PolicyViolation across Rust, C99, Python, JS/WASM, and Java 22-25 FFM.",
+        "reasoning": "Backed by 5 verified source files and 4 evidence records. Assumptions: Deployments select MinimumPolicy::production_v1_{sovereign,compact,any} (or equivalent SDK presets) rather than permissive v0.3/opt-in presets.; Enterprise builds enforce clippy::disallowed_methods on ExperimentalSuiteAccess::acknowledge_non_v1_profile where non-v1 suites must be prohibited.",
+        "evidence": [
+          "ev-g1-1-1",
+          "ev-g1-1-2",
+          "ev-g1-1-3",
+          "ev-g1-1-4"
+        ]
+      },
+      {
+        "bom-ref": "claim-g1-2",
+        "target": "pkg:cargo/ctqc@0.2.0-alpha.1?profile=ctqc.prod.v1",
+        "predicate": "Distinct Authenticated Object APIs unconditionally enforce attached StE sender signatures against a non-optional VerifyingKey (rejecting unsigned 0x01 downgrades with PolicyViolation even when require_sender_signature is false) and extract self-contained CTAI-RCPT-v1 SteNonRepudiationReceipt bundles verifiable by third parties holding only the sender VerifyingKey.",
+        "reasoning": "Backed by 6 verified source files and 4 evidence records. Assumptions: Callers requiring sender authenticity invoke the Authenticated Object APIs (or set require_sender_signature=true with a trusted VerifyingKey) rather than anonymous entrypoints.; Third-party receipt verifiers validate the disclosed sender VerifyingKey against trusted organizational PKI and enforce application-level replay/expiry checks.",
+        "evidence": [
+          "ev-g1-2-1",
+          "ev-g1-2-2",
+          "ev-g1-2-3",
+          "ev-g1-2-4"
+        ]
+      },
+      {
+        "bom-ref": "claim-g1-3",
+        "target": "pkg:cargo/ctqc@0.2.0-alpha.1?profile=ctqc.prod.v1",
+        "predicate": "ExpectedContext deterministically serializes required application metadata (STANDARD_OBJECT_V1, STANDARD_RPC_V1, CUSTOM) into canonical sorted binary TLV ext_aad (CTAI-CTX-v1) independent of input map order, binding tenant, purpose, object identity, and optional time bounds into A_canon and StE digests while rejecting non-canonical AAD or cross-tenant swaps.",
+        "reasoning": "Backed by 6 verified source files and 4 evidence records. Assumptions: Receivers reconstruct ExpectedContext strictly from trusted local application state (tenant, route, record ID), never from untrusted cleartext headers.; UntrustedHeaderHint / inspect_header fields are treated as unauthenticated routing hints until open/verify succeeds.",
+        "evidence": [
+          "ev-g1-3-1",
+          "ev-g1-3-2",
+          "ev-g1-3-3",
+          "ev-g1-3-4"
+        ]
+      },
+      {
+        "bom-ref": "claim-g1-4",
+        "target": "pkg:cargo/ctqc@0.2.0-alpha.1?profile=ctqc.prod.v1",
+        "predicate": "0x04 StreamChunk enforces monotonic chunk_seq, stream_id binding, post-final rejection, and mandatory terminal is_final==1 verification via StreamOpener::finish() / finish_with_receipt() returning a linear VerifiedStreamReceipt; AtomicStreamOpener (BoundedMemorySink across all 5 SDKs plus crash-safe AtomicFileSink in Rust std) reveals zero unverified plaintext until finish_and_commit() and aborts/zeroizes on truncation or drop.",
+        "reasoning": "Backed by 6 verified source files and 5 evidence records. Assumptions: Streaming applications that bypass AtomicStreamOpener and use low-level StreamOpener::open_chunk directly MUST invoke opener.finish() upon EOF and roll back if finish() fails.; 0x04 StreamChunk forbids FLAG_ATTACHED_SIG; applications requiring stream sender authentication bind sender identity externally or via authenticated control-plane metadata.",
+        "evidence": [
+          "ev-g1-4-1",
+          "ev-g1-4-2",
+          "ev-g1-4-3",
+          "ev-g1-4-4",
+          "ev-g1-4-5"
+        ]
+      },
+      {
+        "bom-ref": "claim-g1-5",
+        "target": "pkg:cargo/ctqc@0.2.0-alpha.1?profile=ctqc.prod.v1",
+        "predicate": "CTAI-KEM-COMB-v1 (GHP18 Split-Key KMAC256 XOR + QROM SHAKE256 outer bind), X-Wing (draft-connolly-cfrg-xwing-kem-11), CTAI-SIG-COMB-v1, RFC 10073 (ML-DSA-65 + Ed25519), FrodoKEM-1344-SHAKE, and SLH-DSA-SHAKE-256f conform to normative specifications and cross-verify bit-for-bit across four independent cryptographic lineages (CTQC, OpenSSL 3.5.10, Botan 3.12.0, and RustCrypto slh-dsa 0.2.0).",
+        "reasoning": "Backed by 6 verified source files and 4 evidence records. Assumptions: 0x0102 pairs structured MLWE (ML-KEM-1024) with unstructured plain LWE (FrodoKEM-1344-SHAKE), accounting accurately for PQ_KEM_FAMILY_COUNT = 1 and HAS_UNSTRUCTURED_OR_NON_LATTICE_PQ = true.; 0x0201 carries a single PQ KEM (ML-KEM-768) and single PQ signature (ML-DSA-65); long-term HNDL deployments requiring unstructured LWE + dual-PQ signatures select 0x0102.; Hybrid confidentiality and EUF-CMA + WNS hold when at least one component algorithm in each stack remains unbroken and the shared 64-byte root seed is not disclosed.",
+        "evidence": [
+          "ev-g1-5-1",
+          "ev-g1-5-2",
+          "ev-g1-5-3",
+          "ev-g1-5-4"
+        ]
+      },
+      {
+        "bom-ref": "claim-g1-6",
+        "target": "pkg:cargo/ctqc@0.2.0-alpha.1?profile=ctqc.prod.v1",
+        "predicate": "All ctqc.prod.v1 encrypted operations (0x01, 0x02, 0x04) execute through ctai-aead::AeadSession combining formal Q1 MRAE base ciphers (100% SW-CT XChaCha20-SIV for 0x0102 and unified 56 B MultiRecip DEK wrap; AES-256-GCM-SIV with blind_tag_on_p_mismatch for 0x0201) with Bellare-Hoang §7 RtC 384-bit KMAC256 CMT-4 key commitment.",
+        "reasoning": "Backed by 3 verified source files and 4 evidence records. Assumptions: MRAE nonce-reuse privacy and RtC-384 CMT-4 security are scoped to Q1 adversaries; AES-256-GCM-SIV (0x0201) uses algebraic POLYVAL and is not claimed to resist Q2 superposition queries.; Nonce repetition under identical (key, AAD, plaintext) leaks only plaintext equality, as inherent to deterministic MRAE.",
+        "evidence": [
+          "ev-g1-6-1",
+          "ev-g1-6-2",
+          "ev-g1-6-3",
+          "ev-g1-6-4"
+        ]
+      },
+      {
+        "bom-ref": "claim-g1-7",
+        "target": "pkg:cargo/ctqc@0.2.0-alpha.1?profile=ctqc.prod.v1",
+        "predicate": "Every ctqc.prod.v1 operation (0x01-0x04 over 0x0102 and 0x0201) across Rust, ctai-ffi, and ctai-wasm draws randomness exclusively from CtaiDrbg (Keccak1600-SpongePRNG with post-draw forget() XOR ChaCha20-FastKeyErasure, mixing 32 B fresh OS/host entropy per draw, checking current_fork_epoch(), and failing closed on entropy outage), while CtaiFastDrbg is strictly isolated to v0.3-track paths.",
+        "reasoning": "Backed by 3 verified source files and 3 evidence records. Assumptions: CTAI-DRBG-v1 is explicitly documented as defense-in-depth rather than a NIST SP 800-90C formally certified DRBG.; Virtualization platforms provide VMGenID or equivalent entropy divergence across VM snapshot rollbacks; OS getrandom/WebCrypto endpoints remain healthy.",
+        "evidence": [
+          "ev-g1-7-1",
+          "ev-g1-7-2",
+          "ev-g1-7-3"
+        ]
+      },
+      {
+        "bom-ref": "claim-g1-8",
+        "target": "pkg:cargo/ctqc@0.2.0-alpha.1?profile=ctqc.prod.v1",
+        "predicate": "Composite signing enforces mandatory recomputed-M' verify_after_sign, fixed-hedged-nonce ML-DSA dual execution, PreparedSigningKey SHA3-256 DRAM integrity verification, latching FaultCircuitBreaker, and complementary-token verify_twice_hardened (exposed across all 5 SDKs for 0x03 Signed); SplitKemCustody and SplitSigCustody enable independent per-component ComponentSeed custody with zero shared root seed and wire-identical CTAI-PQ-ENV v1 output.",
+        "reasoning": "Backed by 8 verified source files and 4 evidence records. Assumptions: Software fault defenses raise the bar from single transient glitches to synchronized multi-fault attacks; active physical laser/EMFI adversaries still require HSM or dual-core lockstep hardware isolation.; Split-custody component compromise resilience requires placing each ComponentSeed in an actually independent trust domain (e.g., HSM/KMS vs. enclave).",
+        "evidence": [
+          "ev-g1-8-1",
+          "ev-g1-8-2",
+          "ev-g1-8-3",
+          "ev-g1-8-4"
+        ]
+      },
+      {
+        "bom-ref": "claim-g1-9",
+        "target": "pkg:cargo/ctqc@0.2.0-alpha.1?profile=ctqc.prod.v1",
+        "predicate": "Owned CTQC crates maintain zero variable-time hardware division opcodes (Gate 3), zero forbidden hardware crypto SIMD instructions in portable-scalar + soft builds, 21/21 passing empirical Welch + SILENT/RTLF timing classes (Gate 4), zero CTQC secret-dependent branches or secret-indexed memory accesses under Linux Docker Valgrind TIMECOP (Gate 5), page-isolated GuardedSecretBox<T> allocations, and runtime-guarded AArch64 FEAT_DIT (DitGuard::enter()).",
+        "reasoning": "Backed by 5 verified source files and 5 evidence records. Assumptions: Empirical Gate 4 and binary Gate 3/5 passes are regression evidence for the exact tested compiler, flags, and CPU — not a universal microarchitectural proof across untested CPUs.; PSTATE.DIT does not mitigate Apple M1/M2 DMP or SLAP; x86-64 Intel DOITM (MSR 0x1B01) requires host OS/hypervisor Ring-0 enablement; managed runtimes (Python/JS/JVM) hold heap copies outside Rust zeroization.",
+        "evidence": [
+          "ev-g1-9-1",
+          "ev-g1-9-2",
+          "ev-g1-9-3",
+          "ev-g1-9-4",
+          "ev-g1-9-5"
+        ]
+      },
+      {
+        "bom-ref": "claim-g1-10",
+        "target": "pkg:cargo/ctqc@0.2.0-alpha.1?profile=ctqc.prod.v1",
+        "predicate": "Symbolic Dolev-Yao proofs (ProVerif 2.05) verify 16/16 security queries plus 7/7 non-vacuity reachability witnesses over 0x01/0x02/0x04; 21 locked SHA3-512 golden digests prove bit-for-bit scalar-vs-SIMD equivalence; structure-aware Plan-and-Mutate fuzzing (up to 256 KiB) and 7 Kani #[kani::proof] harnesses guard untrusted wire parsers and policy boundaries against panics and logic bypasses.",
+        "reasoning": "Backed by 5 verified source files and 6 evidence records. Assumptions: ProVerif models symbolic Dolev-Yao protocol invariants under idealized cryptographic equations; it does not prove computational QROM bounds or Rust-to-ProVerif code refinement equivalence.; 0x03 Signed is a signature-only container outside ProVerif scope and verified via KAT, fault-injection, abuse, differential, and fuzz suites.",
+        "evidence": [
+          "ev-g1-10-1",
+          "ev-g1-10-2",
+          "ev-g1-10-3",
+          "ev-g1-10-4",
+          "ev-g1-10-5",
+          "ev-g1-10-6"
+        ]
+      },
+      {
+        "bom-ref": "claim-ext-audit-v1",
+        "target": "pkg:cargo/ctqc@0.2.0-alpha.1?profile=ctqc.prod.v1",
+        "predicate": "Independent third-party audit over ctqc.prod.v1 is pending_independent_external_audit and MUST be completed before removing the alpha label for v1.0.0.",
+        "reasoning": "Honest release transparency: internal automated gates do not substitute for external cryptographic review.",
+        "evidence": [
+          "ev-ext-audit-v1-pending"
+        ]
+      }
+    ],
+    "evidence": [
+      {
+        "bom-ref": "ev-g1-1-1",
+        "propertyName": "Gate 6 / Cross-Language Conformance",
+        "description": "[verified_in_ci] ci/test_cross_lang_m2_conformance.py: Verifies positive wire parity and identical PolicyViolation rejections of non-v1 suites and 0x05/0x07 across Python, Node.js WASM, and Java 22-25 FFM.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"ci/test_cross_lang_m2_conformance.py\", \"gate\": \"Gate 6 / Cross-Language Conformance\", \"status\": \"verified_in_ci\", \"summary\": \"Verifies positive wire parity and identical PolicyViolation rejections of non-v1 suites and 0x05/0x07 across Python, Node.js WASM, and Java 22-25 FFM.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-1-2",
+        "propertyName": "Gate 6 / Negative Abuse Suite",
+        "description": "[verified_in_ci] crates/ctai-verify/tests/negative_abuse_suite.rs: Exercises suite downgrade, key-epoch expiration, and allowlist enforcement in Rust CI.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"crates/ctai-verify/tests/negative_abuse_suite.rs\", \"gate\": \"Gate 6 / Negative Abuse Suite\", \"status\": \"verified_in_ci\", \"summary\": \"Exercises suite downgrade, key-epoch expiration, and allowlist enforcement in Rust CI.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-1-3",
+        "propertyName": "Gate 2 / Kani Bounded Proof",
+        "description": "[harness_ready_linux_ci_pending] crates/ctai-envelope/src/kani_proofs.rs: proof_production_v1_policy_exact_allowlist exhaustively checks u16 suite IDs, epoch bounds, and 0x05/0x07 rejection; live Linux cargo kani execution pending.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"crates/ctai-envelope/src/kani_proofs.rs\", \"gate\": \"Gate 2 / Kani Bounded Proof\", \"status\": \"harness_ready_linux_ci_pending\", \"summary\": \"proof_production_v1_policy_exact_allowlist exhaustively checks u16 suite IDs, epoch bounds, and 0x05/0x07 rejection; live Linux cargo kani execution pending.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-1-4",
+        "propertyName": "External Audit",
+        "description": "[pending_external_audit] docs/v1-production-profile.md: Independent third-party review of policy boundary and capability token ergonomics pending.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"docs/v1-production-profile.md\", \"gate\": \"External Audit\", \"status\": \"pending_external_audit\", \"summary\": \"Independent third-party review of policy boundary and capability token ergonomics pending.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-2-1",
+        "propertyName": "Gate 6 / M2 Misuse-Resistance Suite",
+        "description": "[verified_in_ci] crates/ctai-envelope/tests/m2_misuse_resistance_suite.rs: Verifies unsigned-downgrade rejection, wrong-sender rejection, third-party CTAI-RCPT-v1 receipt verification without recipient secret key, and tampered-receipt rejection.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"crates/ctai-envelope/tests/m2_misuse_resistance_suite.rs\", \"gate\": \"Gate 6 / M2 Misuse-Resistance Suite\", \"status\": \"verified_in_ci\", \"summary\": \"Verifies unsigned-downgrade rejection, wrong-sender rejection, third-party CTAI-RCPT-v1 receipt verification without recipient secret key, and tampered-receipt rejection.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-2-2",
+        "propertyName": "Gate 6 / Cross-Language Conformance",
+        "description": "[verified_in_ci] ci/test_cross_lang_m2_conformance.py: Cross-verifies authenticated object seal/open and CTAI-RCPT-v1 receipts across Python, Node.js WASM, and Java 22-25 FFM for 0x0102 and 0x0201.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"ci/test_cross_lang_m2_conformance.py\", \"gate\": \"Gate 6 / Cross-Language Conformance\", \"status\": \"verified_in_ci\", \"summary\": \"Cross-verifies authenticated object seal/open and CTAI-RCPT-v1 receipts across Python, Node.js WASM, and Java 22-25 FFM for 0x0102 and 0x0201.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-2-3",
+        "propertyName": "Gate 2 / Kani Bounded Proof",
+        "description": "[harness_ready_linux_ci_pending] crates/ctai-envelope/src/kani_proofs.rs: proof_validate_attached_sig_policy_no_silent_downgrade and proof_ste_receipt_from_bytes_never_panics_and_bounds_sig; live Linux cargo kani execution pending.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"crates/ctai-envelope/src/kani_proofs.rs\", \"gate\": \"Gate 2 / Kani Bounded Proof\", \"status\": \"harness_ready_linux_ci_pending\", \"summary\": \"proof_validate_attached_sig_policy_no_silent_downgrade and proof_ste_receipt_from_bytes_never_panics_and_bounds_sig; live Linux cargo kani execution pending.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-2-4",
+        "propertyName": "External Audit",
+        "description": "[pending_external_audit] docs/tier2-audit-checklist.md: Independent third-party security review of object_api.rs and CTAI-RCPT-v1 receipt parsing pending.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"docs/tier2-audit-checklist.md\", \"gate\": \"External Audit\", \"status\": \"pending_external_audit\", \"summary\": \"Independent third-party security review of object_api.rs and CTAI-RCPT-v1 receipt parsing pending.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-3-1",
+        "propertyName": "Gate 6 / M2 Misuse-Resistance & FFI Suites",
+        "description": "[verified_in_ci] crates/ctai-ffi/tests/m2_ffi_suite.rs: Verifies order-independent canonical encoding, duplicate/empty-key rejection, inverted time-bound rejection, and cross-tenant swap failure.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"crates/ctai-ffi/tests/m2_ffi_suite.rs\", \"gate\": \"Gate 6 / M2 Misuse-Resistance & FFI Suites\", \"status\": \"verified_in_ci\", \"summary\": \"Verifies order-independent canonical encoding, duplicate/empty-key rejection, inverted time-bound rejection, and cross-tenant swap failure.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-3-2",
+        "propertyName": "Gate 6 / Cross-Language Conformance",
+        "description": "[verified_in_ci] ci/test_cross_lang_m2_conformance.py: Confirms byte-for-byte identical CTAI-CTX-v1 AAD outputs and cross-context rejection across Python, Node.js WASM, and Java 22-25 FFM.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"ci/test_cross_lang_m2_conformance.py\", \"gate\": \"Gate 6 / Cross-Language Conformance\", \"status\": \"verified_in_ci\", \"summary\": \"Confirms byte-for-byte identical CTAI-CTX-v1 AAD outputs and cross-context rejection across Python, Node.js WASM, and Java 22-25 FFM.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-3-3",
+        "propertyName": "Gate 2 / Kani Bounded Proof",
+        "description": "[harness_ready_linux_ci_pending] crates/ctai-envelope/src/kani_proofs.rs: proof_expected_context_from_canonical_aad_strict_canonical proves panic-freedom, canonical roundtrip, and not_before > expires_at rejection; live Linux cargo kani pending.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"crates/ctai-envelope/src/kani_proofs.rs\", \"gate\": \"Gate 2 / Kani Bounded Proof\", \"status\": \"harness_ready_linux_ci_pending\", \"summary\": \"proof_expected_context_from_canonical_aad_strict_canonical proves panic-freedom, canonical roundtrip, and not_before > expires_at rejection; live Linux cargo kani pending.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-3-4",
+        "propertyName": "External Audit",
+        "description": "[pending_external_audit] docs/tier2-audit-checklist.md: External review of context schema validation and TLV canonicalization pending.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"docs/tier2-audit-checklist.md\", \"gate\": \"External Audit\", \"status\": \"pending_external_audit\", \"summary\": \"External review of context schema validation and TLV canonicalization pending.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-4-1",
+        "propertyName": "Gate 6 / M2 Misuse-Resistance Suite",
+        "description": "[verified_in_ci] crates/ctai-envelope/tests/m2_misuse_resistance_suite.rs: Verifies truncated streams fail finish_and_commit, drop aborts/unlinks AtomicFileSink temp files, and BoundedMemorySink enforces max_bytes strictly.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"crates/ctai-envelope/tests/m2_misuse_resistance_suite.rs\", \"gate\": \"Gate 6 / M2 Misuse-Resistance Suite\", \"status\": \"verified_in_ci\", \"summary\": \"Verifies truncated streams fail finish_and_commit, drop aborts/unlinks AtomicFileSink temp files, and BoundedMemorySink enforces max_bytes strictly.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-4-2",
+        "propertyName": "Gate 6 / Cross-Language Conformance",
+        "description": "[verified_in_ci] ci/test_cross_lang_m2_conformance.py: Cross-verifies AtomicStreamOpener commit, truncation rejection, and cap enforcement across Python, Node.js WASM, and Java 22-25 FFM.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"ci/test_cross_lang_m2_conformance.py\", \"gate\": \"Gate 6 / Cross-Language Conformance\", \"status\": \"verified_in_ci\", \"summary\": \"Cross-verifies AtomicStreamOpener commit, truncation rejection, and cap enforcement across Python, Node.js WASM, and Java 22-25 FFM.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-4-3",
+        "propertyName": "Formal Symbolic Proof (ProVerif 2.05)",
+        "description": "[verified_locally_docker] formal/ctai_envelope_v1.pv: Q7 proves StreamFinished injective correspondence (monotonic order, anti-splicing, and truncation detection) in ProVerif 2.05.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"formal/ctai_envelope_v1.pv\", \"formal_model_path\": \"formal/ctai_envelope_v1.pv\", \"gate\": \"Formal Symbolic Proof (ProVerif 2.05)\", \"sha256\": \"79463cdce082c7f98bebddb33c730ef92854f510cf20612cd85a1cc342cb541c\", \"status\": \"verified_locally_docker\", \"summary\": \"Q7 proves StreamFinished injective correspondence (monotonic order, anti-splicing, and truncation detection) in ProVerif 2.05.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-4-4",
+        "propertyName": "Gate 2 / Kani Bounded Proof",
+        "description": "[harness_ready_linux_ci_pending] crates/ctai-envelope/src/kani_proofs.rs: proof_bounded_memory_sink_never_exceeds_cap proves overflow-free capacity bounds; live Linux cargo kani pending.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"crates/ctai-envelope/src/kani_proofs.rs\", \"gate\": \"Gate 2 / Kani Bounded Proof\", \"status\": \"harness_ready_linux_ci_pending\", \"summary\": \"proof_bounded_memory_sink_never_exceeds_cap proves overflow-free capacity bounds; live Linux cargo kani pending.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-4-5",
+        "propertyName": "External Audit",
+        "description": "[pending_external_audit] docs/tier2-audit-checklist.md: Independent review of AtomicFileSink crash-safety and stream state transitions pending.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"docs/tier2-audit-checklist.md\", \"gate\": \"External Audit\", \"status\": \"pending_external_audit\", \"summary\": \"Independent review of AtomicFileSink crash-safety and stream state transitions pending.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-5-1",
+        "propertyName": "Gate 1 / Offline Independent Vectors Suite",
+        "description": "[verified_in_ci] crates/ctai-verify/tests/independent_vectors_suite.rs: 10/10 offline tests pass on default and portable-scalar covering FIPS 203 modulus traps, FIPS 204/205 NUL-byte and 255/256B context bounds, Wycheproof curve traps, FrodoKEM ISO 18033-2 COUNT=0, X-Wing Draft-11 Appendix C, and RFC 10073 fixtures.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"crates/ctai-verify/tests/independent_vectors_suite.rs\", \"gate\": \"Gate 1 / Offline Independent Vectors Suite\", \"status\": \"verified_in_ci\", \"summary\": \"10/10 offline tests pass on default and portable-scalar covering FIPS 203 modulus traps, FIPS 204/205 NUL-byte and 255/256B context bounds, Wycheproof curve traps, FrodoKEM ISO 18033-2 COUNT=0, X-Wing Draft-11 Appendix C, and RFC 10073 fixtures.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-5-2",
+        "propertyName": "Gate 1 / 4-Lineage Docker Independent Oracles",
+        "description": "[verified_locally_docker] ci/run_independent_oracles_docker.sh: 11/11 live bidirectional cross-lineage checks pass across CTQC <-> OpenSSL 3.5.10 <-> Botan 3.12.0 (including FrodoKEM-1344-SHAKE) <-> RustCrypto slh-dsa 0.2.0.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"ci/run_independent_oracles_docker.sh\", \"gate\": \"Gate 1 / 4-Lineage Docker Independent Oracles\", \"status\": \"verified_locally_docker\", \"summary\": \"11/11 live bidirectional cross-lineage checks pass across CTQC <-> OpenSSL 3.5.10 <-> Botan 3.12.0 (including FrodoKEM-1344-SHAKE) <-> RustCrypto slh-dsa 0.2.0.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-5-3",
+        "propertyName": "Gate 1 / Primitive & Combiner KAT Suites",
+        "description": "[verified_in_ci] crates/ctai-combiners/tests/kat_kem_combiner.rs: Deterministic KATs validate CTAI-KEM-COMB-v1, X-Wing, CTAI-SIG-COMB-v1, and RFC 10073 across default and portable-scalar.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"crates/ctai-combiners/tests/kat_kem_combiner.rs\", \"gate\": \"Gate 1 / Primitive & Combiner KAT Suites\", \"status\": \"verified_in_ci\", \"summary\": \"Deterministic KATs validate CTAI-KEM-COMB-v1, X-Wing, CTAI-SIG-COMB-v1, and RFC 10073 across default and portable-scalar.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-5-4",
+        "propertyName": "External Audit",
+        "description": "[pending_external_audit] docs/tier2-audit-checklist.md: Owned FrodoKEM-1344-SHAKE, owned slh_dsa_fast.rs, x448 0.14.0-pre.12, and owned combiners remain Tier-2 unaudited pending external review.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"docs/tier2-audit-checklist.md\", \"gate\": \"External Audit\", \"status\": \"pending_external_audit\", \"summary\": \"Owned FrodoKEM-1344-SHAKE, owned slh_dsa_fast.rs, x448 0.14.0-pre.12, and owned combiners remain Tier-2 unaudited pending external review.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-6-1",
+        "propertyName": "Gate 1 / AEAD KAT & Independent Wycheproof Traps",
+        "description": "[verified_in_ci] crates/ctai-aead/tests/kat_aead.rs: Validates XChaCha20-SIV, AES-256-GCM-SIV, RtC-384 CMT-4 commitment, multi-key forgery rejection, and branchless unwrap_dek_ct.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"crates/ctai-aead/tests/kat_aead.rs\", \"gate\": \"Gate 1 / AEAD KAT & Independent Wycheproof Traps\", \"status\": \"verified_in_ci\", \"summary\": \"Validates XChaCha20-SIV, AES-256-GCM-SIV, RtC-384 CMT-4 commitment, multi-key forgery rejection, and branchless unwrap_dek_ct.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-6-2",
+        "propertyName": "Gate 4 / Empirical Statistical CT (SILENT/RTLF + Welch)",
+        "description": "[verified_locally_docker] crates/ctai-verify/tests/dudect_suite.rs: Passes Welch and SILENT/RTLF on RtC-384 unconditional verification and anonymous MultiRecip open; closed prior upstream aes-gcm-siv MAC-failure timing difference via blind_tag_on_p_mismatch.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"crates/ctai-verify/tests/dudect_suite.rs\", \"gate\": \"Gate 4 / Empirical Statistical CT (SILENT/RTLF + Welch)\", \"status\": \"verified_locally_docker\", \"summary\": \"Passes Welch and SILENT/RTLF on RtC-384 unconditional verification and anonymous MultiRecip open; closed prior upstream aes-gcm-siv MAC-failure timing difference via blind_tag_on_p_mismatch.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-6-3",
+        "propertyName": "Gate 5 / Docker Valgrind TIMECOP",
+        "description": "[verified_locally_docker] ci/run_timecop_docker.sh: Passes Stage 1 and Stage 2 + taint-all on both default and portable-scalar builds with zero CTQC secret-dependent branches in AeadSession or XChaCha20-SIV.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"ci/run_timecop_docker.sh\", \"gate\": \"Gate 5 / Docker Valgrind TIMECOP\", \"status\": \"verified_locally_docker\", \"summary\": \"Passes Stage 1 and Stage 2 + taint-all on both default and portable-scalar builds with zero CTQC secret-dependent branches in AeadSession or XChaCha20-SIV.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-6-4",
+        "propertyName": "External Audit",
+        "description": "[pending_external_audit] docs/tier2-audit-checklist.md: Bespoke XChaCha20-SIV composition, AeadSession dispatch, and upstream aes-gcm-siv 0.12.1 composition require external cryptographic audit.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"docs/tier2-audit-checklist.md\", \"gate\": \"External Audit\", \"status\": \"pending_external_audit\", \"summary\": \"Bespoke XChaCha20-SIV composition, AeadSession dispatch, and upstream aes-gcm-siv 0.12.1 composition require external cryptographic audit.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-7-1",
+        "propertyName": "Gate 1 / DRBG KAT & Fail-Closed Tests",
+        "description": "[verified_in_ci] crates/ctai-primitives/tests/kat_drbg.rs: Validates dual-PRNG independence, 1 MiB automatic reseed, backtracking forget(), fork-epoch reseeding, and EntropyFailure fail-closed behavior.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"crates/ctai-primitives/tests/kat_drbg.rs\", \"gate\": \"Gate 1 / DRBG KAT & Fail-Closed Tests\", \"status\": \"verified_in_ci\", \"summary\": \"Validates dual-PRNG independence, 1 MiB automatic reseed, backtracking forget(), fork-epoch reseeding, and EntropyFailure fail-closed behavior.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-7-2",
+        "propertyName": "Release Inventory Code-Binding Audit",
+        "description": "[verified_in_ci] ci/generate_release_inventory.py: ci/generate_release_inventory.py --verify --check-code-bindings enforces CtaiDrbg routing on all v1.0 Rust/FFI/WASM paths and isolates CtaiFastDrbg to v0.3-track.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"ci/generate_release_inventory.py\", \"gate\": \"Release Inventory Code-Binding Audit\", \"status\": \"verified_in_ci\", \"summary\": \"ci/generate_release_inventory.py --verify --check-code-bindings enforces CtaiDrbg routing on all v1.0 Rust/FFI/WASM paths and isolates CtaiFastDrbg to v0.3-track.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-7-3",
+        "propertyName": "External Audit",
+        "description": "[pending_external_audit] docs/tier2-audit-checklist.md: Independent review of CTAI-DRBG-v1 construction and fork-detection hooks pending.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"docs/tier2-audit-checklist.md\", \"gate\": \"External Audit\", \"status\": \"pending_external_audit\", \"summary\": \"Independent review of CTAI-DRBG-v1 construction and fork-detection hooks pending.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-8-1",
+        "propertyName": "Gate 6 / Fault Injection Suite",
+        "description": "[verified_in_ci] crates/ctai-verify/tests/fault_injection_suite.rs: Tests verify_after_sign fault detection, ML-DSA dual-exec divergence, PreparedSigningKey DRAM bit-flip detection, verify_twice_hardened pass disagreement, and FaultCircuitBreaker latching.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"crates/ctai-verify/tests/fault_injection_suite.rs\", \"gate\": \"Gate 6 / Fault Injection Suite\", \"status\": \"verified_in_ci\", \"summary\": \"Tests verify_after_sign fault detection, ML-DSA dual-exec divergence, PreparedSigningKey DRAM bit-flip detection, verify_twice_hardened pass disagreement, and FaultCircuitBreaker latching.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-8-2",
+        "propertyName": "Gate 6 / M2 Misuse-Resistance & Cross-Language Conformance",
+        "description": "[verified_in_ci] ci/test_cross_lang_m2_conformance.py: Verifies wire-identical zero-MPC split-custody KEM/Sig interop in Rust and 5-language verifySignedFaultHardened parity.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"ci/test_cross_lang_m2_conformance.py\", \"gate\": \"Gate 6 / M2 Misuse-Resistance & Cross-Language Conformance\", \"status\": \"verified_in_ci\", \"summary\": \"Verifies wire-identical zero-MPC split-custody KEM/Sig interop in Rust and 5-language verifySignedFaultHardened parity.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-8-3",
+        "propertyName": "Gate 4 / Empirical Statistical CT (Split Custody)",
+        "description": "[verified_locally_docker] crates/ctai-verify/tests/dudect_suite.rs: Includes decapsulate_split_custody timing classes for 0x0102 and 0x0201 passing both Welch and SILENT/RTLF.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"crates/ctai-verify/tests/dudect_suite.rs\", \"gate\": \"Gate 4 / Empirical Statistical CT (Split Custody)\", \"status\": \"verified_locally_docker\", \"summary\": \"Includes decapsulate_split_custody timing classes for 0x0102 and 0x0201 passing both Welch and SILENT/RTLF.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-8-4",
+        "propertyName": "External Audit",
+        "description": "[pending_external_audit] docs/tier2-audit-checklist.md: Independent fault-model and assembly review of fault_guard.rs, ml_dsa.rs, and split_custody.rs pending.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"docs/tier2-audit-checklist.md\", \"gate\": \"External Audit\", \"status\": \"pending_external_audit\", \"summary\": \"Independent fault-model and assembly review of fault_guard.rs, ml_dsa.rs, and split_custody.rs pending.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-9-1",
+        "propertyName": "Gate 3 / Static Disassembly & Pure-Scalar SIMD Scan",
+        "description": "[verified_in_ci] ci/check_no_secret_div.py: Enforced in CI on ctai-verify-harness (default & portable-scalar --forbid-hw-simd) and libctai_ffi.so: 0 owned divisions, 0 unaudited dependency divisions, 0 forbidden hw-simd.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"ci/check_no_secret_div.py\", \"gate\": \"Gate 3 / Static Disassembly & Pure-Scalar SIMD Scan\", \"status\": \"verified_in_ci\", \"summary\": \"Enforced in CI on ctai-verify-harness (default & portable-scalar --forbid-hw-simd) and libctai_ffi.so: 0 owned divisions, 0 unaudited dependency divisions, 0 forbidden hw-simd.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-9-2",
+        "propertyName": "Gate 4 / Empirical Statistical CT (SILENT/RTLF + Welch)",
+        "description": "[verified_locally_docker] crates/ctai-verify/tests/dudect_suite.rs: 21/21 timing classes pass both Welch (max |t| = 2.437 < 4.5) and 9-decile SILENT/RTLF (max z_excess = 0.9746 <= 4.241) plus synthetic/tail-leak self-tests on tested x86_64 release host.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"crates/ctai-verify/tests/dudect_suite.rs\", \"gate\": \"Gate 4 / Empirical Statistical CT (SILENT/RTLF + Welch)\", \"status\": \"verified_locally_docker\", \"summary\": \"21/21 timing classes pass both Welch (max |t| = 2.437 < 4.5) and 9-decile SILENT/RTLF (max z_excess = 0.9746 <= 4.241) plus synthetic/tail-leak self-tests on tested x86_64 release host.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-9-3",
+        "propertyName": "Gate 5 / Dynamic Valgrind TIMECOP (Linux Docker)",
+        "description": "[verified_locally_docker] ci/run_timecop_docker.sh: Stage 1 (0 errors from 0 contexts) and Stage 2 + taint-all pass on both default (807/807) and portable-scalar (762/762) with 0 unclassified findings and 0 CTQC secret-dependent branches.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"ci/run_timecop_docker.sh\", \"gate\": \"Gate 5 / Dynamic Valgrind TIMECOP (Linux Docker)\", \"status\": \"verified_locally_docker\", \"summary\": \"Stage 1 (0 errors from 0 contexts) and Stage 2 + taint-all pass on both default (807/807) and portable-scalar (762/762) with 0 unclassified findings and 0 CTQC secret-dependent branches.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-9-4",
+        "propertyName": "Gate 5 / Symbolic Binary CT (BINSEC + cargo-checkct)",
+        "description": "[harness_ready_linux_ci_pending] ci/run_checkct_binsec_docker.sh: Docker runner verified via --syntax-check and --dry-run; live BINSEC/Rel, BINSEC/Haunted, and cargo-checkct container campaign pending Linux CI.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"ci/run_checkct_binsec_docker.sh\", \"gate\": \"Gate 5 / Symbolic Binary CT (BINSEC + cargo-checkct)\", \"status\": \"harness_ready_linux_ci_pending\", \"summary\": \"Docker runner verified via --syntax-check and --dry-run; live BINSEC/Rel, BINSEC/Haunted, and cargo-checkct container campaign pending Linux CI.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-9-5",
+        "propertyName": "External Audit & Upstream libcrux-sha3 Zeroization",
+        "description": "[pending_external_audit] docs/tier2-audit-checklist.md: Line-by-line unsafe review of hw_guard.rs and simd_accel.rs plus upstream libcrux-sha3 0.0.12 sponge/SIMD stack zeroization remediation remain open pre-v1.0.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"docs/tier2-audit-checklist.md\", \"gate\": \"External Audit & Upstream libcrux-sha3 Zeroization\", \"status\": \"pending_external_audit\", \"summary\": \"Line-by-line unsafe review of hw_guard.rs and simd_accel.rs plus upstream libcrux-sha3 0.0.12 sponge/SIMD stack zeroization remediation remain open pre-v1.0.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-10-1",
+        "propertyName": "Formal Symbolic Proof (ProVerif 2.05 Security)",
+        "description": "[verified_locally_docker] formal/ctai_envelope_v1.pv: 16/16 security queries true (0 warnings, 0 errors, runtime 45m13s) in Docker ProVerif 2.05 covering 0x01, 0x02, and 0x04.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"formal/ctai_envelope_v1.pv\", \"formal_model_path\": \"formal/ctai_envelope_v1.pv\", \"gate\": \"Formal Symbolic Proof (ProVerif 2.05 Security)\", \"sha256\": \"79463cdce082c7f98bebddb33c730ef92854f510cf20612cd85a1cc342cb541c\", \"status\": \"verified_locally_docker\", \"summary\": \"16/16 security queries true (0 warnings, 0 errors, runtime 45m13s) in Docker ProVerif 2.05 covering 0x01, 0x02, and 0x04.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-10-2",
+        "propertyName": "Formal Symbolic Proof (ProVerif 2.05 Non-Vacuity)",
+        "description": "[verified_locally_docker] formal/ctai_envelope_v1_sanity.pv: 7/7 reachability witnesses confirmed reachable (is false, 0 warnings, 0 errors, runtime 84s) proving non-vacuity.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"formal/ctai_envelope_v1_sanity.pv\", \"formal_model_path\": \"formal/ctai_envelope_v1_sanity.pv\", \"gate\": \"Formal Symbolic Proof (ProVerif 2.05 Non-Vacuity)\", \"sha256\": \"0c3eb8b66bf9279d8eee513e32ed41d9100528d8f65312576158ca72f3f7dc84\", \"status\": \"verified_locally_docker\", \"summary\": \"7/7 reachability witnesses confirmed reachable (is false, 0 warnings, 0 errors, runtime 84s) proving non-vacuity.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-10-3",
+        "propertyName": "Gate 2 / Differential Backend Equivalence",
+        "description": "[verified_in_ci] crates/ctai-verify/tests/differential_backend_suite.rs: 21 locked SHA3-512 golden digests match bit-for-bit across default SIMD/multi-core and portable-scalar + RustCrypto soft in CI.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"crates/ctai-verify/tests/differential_backend_suite.rs\", \"gate\": \"Gate 2 / Differential Backend Equivalence\", \"status\": \"verified_in_ci\", \"summary\": \"21 locked SHA3-512 golden digests match bit-for-bit across default SIMD/multi-core and portable-scalar + RustCrypto soft in CI.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-10-4",
+        "propertyName": "Gate 2 / Deterministic Plan-and-Mutate Fuzz Regression",
+        "description": "[verified_in_ci] crates/ctai-verify/tests/fuzz_regression_suite.rs: Exercises seeded Plan-and-Mutate mutations over real 79,001 B signed 0x0102 envelopes, CTAI-CTX-v1, CTAI-RCPT-v1, and AtomicStreamOpener in CI.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"crates/ctai-verify/tests/fuzz_regression_suite.rs\", \"gate\": \"Gate 2 / Deterministic Plan-and-Mutate Fuzz Regression\", \"status\": \"verified_in_ci\", \"summary\": \"Exercises seeded Plan-and-Mutate mutations over real 79,001 B signed 0x0102 envelopes, CTAI-CTX-v1, CTAI-RCPT-v1, and AtomicStreamOpener in CI.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-10-5",
+        "propertyName": "Gate 2 / Standalone cargo-fuzz (256 KiB) & Kani Bounded Model Checking",
+        "description": "[harness_ready_linux_ci_pending] crates/ctai-envelope/src/kani_proofs.rs: 5 standalone fuzz/ targets (63 generated seeds, -max_len=262144) and 7 #[kani::proof] harnesses implemented; extended Linux nightly libFuzzer, Miri, and cargo kani runs pending CI.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"crates/ctai-envelope/src/kani_proofs.rs\", \"gate\": \"Gate 2 / Standalone cargo-fuzz (256 KiB) & Kani Bounded Model Checking\", \"status\": \"harness_ready_linux_ci_pending\", \"summary\": \"5 standalone fuzz/ targets (63 generated seeds, -max_len=262144) and 7 #[kani::proof] harnesses implemented; extended Linux nightly libFuzzer, Miri, and cargo kani runs pending CI.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-10-6",
+        "propertyName": "External Audit",
+        "description": "[pending_external_audit] docs/v1-production-profile.md: Formal model-to-code refinement audit (and future hax extraction seam in docs/hax-extraction-roadmap.md) pending.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"docs/v1-production-profile.md\", \"gate\": \"External Audit\", \"status\": \"pending_external_audit\", \"summary\": \"Formal model-to-code refinement audit (and future hax extraction seam in docs/hax-extraction-roadmap.md) pending.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-ext-audit-v1-pending",
+        "propertyName": "External Third-Party Audit Status",
+        "description": "[pending_independent_external_audit] No independent third-party audit report has been completed or published yet for ctqc.prod.v1.",
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      }
+    ],
+    "targets": {
+      "components": [
+        {
+          "type": "library",
+          "bom-ref": "pkg:cargo/ctqc@0.2.0-alpha.1?profile=ctqc.prod.v1",
+          "name": "ctqc",
+          "version": "0.2.0-alpha.1",
+          "purl": "pkg:cargo/ctqc@0.2.0-alpha.1?profile=ctqc.prod.v1"
+        }
+      ]
+    },
+    "affirmation": {
+      "statement": "Internal automated verification gates (CI clippy/no_std/tests, 5-language conformance, 4-lineage independent oracles, Gate 3 disassembly, Gate 4 SILENT/RTLF + Welch, Gate 5 Docker Valgrind TIMECOP, and ProVerif 2.05 proofs) are verified as recorded in assurance/claims-v1.yaml. Independent third-party cryptographic and implementation audit is EXPLICITLY PENDING (pending_independent_external_audit) and Linux CI execution of Kani/Miri/BINSEC and sustained libFuzzer campaigns remain open pre-v1.0.0 exit criteria.",
+      "signatories": [
+        {
+          "name": "CTQC Release Engineering (Automated First-Party Declaration)",
+          "role": "First-Party Assurance Automation — External Audit Pending"
+        }
+      ]
+    }
+  }
+}

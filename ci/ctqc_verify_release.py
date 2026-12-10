@@ -1,0 +1,625 @@
+#!/usr/bin/env python3
+"""Offline verifiable CTQC release bundle checker and dogfooded 0x03 Dual-PQC signer.
+
+Zero external Python dependencies (Python 3.9+ stdlib + bindings/python/ctqc).
+
+Verifies a CTQC release directory offline:
+  1. Checks `SHA256SUMS` against every listed artifact (rejecting path traversal,
+     duplicates, missing files, or single-byte mismatches).
+  2. Verifies that `ctqc-v1-sbom-cbom-cdxa.cdx.json` and `release-inventory-v1.json`
+     are explicitly covered by `SHA256SUMS` and pass structural & cross-document
+     integrity checks (CycloneDX 1.7 + CBOM + CDXA + matching Cargo.lock digest & version).
+  3. Verifies the dogfooded CTQC `0x03 Signed` detached Dual-PQC (`0x0102`
+     `ML-DSA-87 + SLH-DSA-SHAKE-256f`) signature over `SHA256SUMS` using
+     `ctqc.verify_signed_fault_hardened`, strictly enforcing
+     `Policy.production_v1_sovereign(min_key_epoch=...)` and canonical `CTAI-CTX-v1`
+     release-signing context.
+
+Usage:
+  # Offline self-test (proves valid bundle PASS + tamper/key/context/epoch FAIL CLOSED)
+  PYTHONPATH=bindings/python python3 ci/ctqc_verify_release.py --self-test
+
+  # Verify an offline release directory
+  PYTHONPATH=bindings/python python3 ci/ctqc_verify_release.py \\
+      --release-dir dist/release \\
+      --vk dist/release/ctqc-release-signing.vk \\
+      --tag v0.2.0-alpha.1 \\
+      --min-key-epoch 1
+
+  # Sign SHA256SUMS in CI release workflow (reads 64-byte hex seed from env var)
+  CTQC_RELEASE_SIGNING_SEED_HEX=... PYTHONPATH=bindings/python \\
+      python3 ci/ctqc_verify_release.py --sign \\
+      --release-dir dist/release \\
+      --tag v0.2.0-alpha.1 \\
+      --signing-epoch 1
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+PYTHON_BINDINGS_DIR = REPO_ROOT / "bindings" / "python"
+if str(PYTHON_BINDINGS_DIR) not in sys.path:
+    sys.path.insert(0, str(PYTHON_BINDINGS_DIR))
+
+import ctqc  # noqa: E402
+
+SHA256SUMS_NAME = "SHA256SUMS"
+DETACHED_SIG_NAME = "SHA256SUMS.ctqc.sig"
+CDX_FILENAME = "ctqc-v1-sbom-cbom-cdxa.cdx.json"
+INVENTORY_FILENAME = "release-inventory-v1.json"
+OSCAL_FILENAME = "ctqc-v1-oscal-assessment.json"
+
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+class ReleaseVerificationError(Exception):
+    """Raised whenever any release integrity, schema, or cryptographic check fails."""
+
+
+def build_release_signing_context(release_tag: str) -> ctqc.ExpectedContext:
+    """Build canonical CTAI-CTX-v1 AAD binding the release tag and profile."""
+    if not release_tag or not release_tag.strip():
+        raise ReleaseVerificationError("release_tag must be a non-empty string")
+    return ctqc.ExpectedContext.standard_object_v1(
+        {
+            "tenant": "crimsontide-ctqc",
+            "application": "ctqc-release-signing",
+            "purpose": "release-sha256sums-detached-signature",
+            "record_type": "SHA256SUMS",
+            "object_id": release_tag.strip(),
+            "policy_version": "ctqc.prod.v1",
+        }
+    )
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def parse_sha256sums(raw_text: str) -> List[Tuple[str, str]]:
+    """Strictly parse GNU sha256sum manifest lines `<hex64>  <relpath>`."""
+    entries: List[Tuple[str, str]] = []
+    seen_paths: set[str] = set()
+    for lineno, raw_line in enumerate(raw_text.splitlines(), start=1):
+        line = raw_line.strip("\r\n")
+        if not line:
+            continue
+        match = re.match(r"^([0-9a-fA-F]{64}) [ *](.+)$", line)
+        if not match:
+            raise ReleaseVerificationError(
+                f"Malformed SHA256SUMS entry at line {lineno}: {line!r}"
+            )
+        digest = match.group(1).lower()
+        rel_str = match.group(2)
+        if not HEX64_RE.fullmatch(digest):
+            raise ReleaseVerificationError(f"Invalid SHA-256 hex digest at line {lineno}")
+
+        # Reject absolute paths, backslashes, drive prefixes, and parent traversal
+        if (
+            rel_str.startswith("/")
+            or rel_str.startswith("\\")
+            or "\\" in rel_str
+            or ":" in rel_str
+        ):
+            raise ReleaseVerificationError(
+                f"Unsafe path in SHA256SUMS at line {lineno}: {rel_str!r}"
+            )
+        parts = Path(rel_str).parts
+        if not parts or any(part in ("..", ".", "") for part in parts):
+            raise ReleaseVerificationError(
+                f"Path traversal or non-canonical path in SHA256SUMS at line {lineno}: {rel_str!r}"
+            )
+        if rel_str in seen_paths:
+            raise ReleaseVerificationError(
+                f"Duplicate path in SHA256SUMS at line {lineno}: {rel_str!r}"
+            )
+        seen_paths.add(rel_str)
+        entries.append((digest, rel_str))
+
+    if not entries:
+        raise ReleaseVerificationError("SHA256SUMS manifest contains zero entries")
+    return entries
+
+
+def _verify_cdx_and_inventory_integrity(
+    release_dir: Path,
+    covered_paths: set[str],
+) -> Dict[str, Any]:
+    """Validate structural and cross-document integrity of CBOM/CDXA and release inventory."""
+    cdx_path = release_dir / CDX_FILENAME
+    inv_path = release_dir / INVENTORY_FILENAME
+
+    if CDX_FILENAME not in covered_paths:
+        raise ReleaseVerificationError(
+            f"{CDX_FILENAME} is not covered by {SHA256SUMS_NAME}"
+        )
+    if INVENTORY_FILENAME not in covered_paths:
+        raise ReleaseVerificationError(
+            f"{INVENTORY_FILENAME} is not covered by {SHA256SUMS_NAME}"
+        )
+    if not cdx_path.is_file():
+        raise ReleaseVerificationError(f"Missing required bundle file: {cdx_path}")
+    if not inv_path.is_file():
+        raise ReleaseVerificationError(f"Missing required bundle file: {inv_path}")
+
+    try:
+        cdx = json.loads(cdx_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ReleaseVerificationError(f"Invalid JSON in {CDX_FILENAME}: {exc}") from exc
+
+    try:
+        inv = json.loads(inv_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ReleaseVerificationError(f"Invalid JSON in {INVENTORY_FILENAME}: {exc}") from exc
+
+    if cdx.get("bomFormat") != "CycloneDX" or cdx.get("specVersion") != "1.7":
+        raise ReleaseVerificationError(
+            f"{CDX_FILENAME} must be CycloneDX 1.7 "
+            f"(got bomFormat={cdx.get('bomFormat')!r}, specVersion={cdx.get('specVersion')!r})"
+        )
+
+    components = cdx.get("components")
+    if not isinstance(components, list) or not components:
+        raise ReleaseVerificationError(f"{CDX_FILENAME} has missing or empty components list")
+
+    crypto_assets = [c for c in components if c.get("type") == "cryptographic-asset"]
+    if len(crypto_assets) < 17:
+        raise ReleaseVerificationError(
+            f"{CDX_FILENAME} must declare CBOM cryptographic-asset entries (found {len(crypto_assets)})"
+        )
+
+    declarations = cdx.get("declarations")
+    if not isinstance(declarations, dict):
+        raise ReleaseVerificationError(f"{CDX_FILENAME} missing CycloneDX 1.7 declarations (CDXA)")
+    for req_decl in ("targets", "claims", "evidence", "affirmation", "attestations"):
+        if not declarations.get(req_decl):
+            raise ReleaseVerificationError(
+                f"{CDX_FILENAME} declarations missing required field {req_decl!r}"
+            )
+    standards = cdx.get("definitions", {}).get("standards")
+    if not isinstance(standards, list) or not standards:
+        raise ReleaseVerificationError(f"{CDX_FILENAME} missing definitions.standards")
+
+    if inv.get("profile_id") != "ctqc.prod.v1":
+        raise ReleaseVerificationError(
+            f"{INVENTORY_FILENAME} profile_id must be 'ctqc.prod.v1' (got {inv.get('profile_id')!r})"
+        )
+
+    inv_ws = inv.get("workspace", {})
+    inv_version = str(inv_ws.get("version", ""))
+    cdx_version = str(cdx.get("metadata", {}).get("component", {}).get("version", ""))
+    if not inv_version or inv_version != cdx_version:
+        raise ReleaseVerificationError(
+            f"Version mismatch between {INVENTORY_FILENAME} ({inv_version!r}) "
+            f"and {CDX_FILENAME} ({cdx_version!r})"
+        )
+
+    cdx_props = {
+        p.get("name"): p.get("value")
+        for p in cdx.get("metadata", {}).get("properties", [])
+        if isinstance(p, dict)
+    }
+    inv_lock_sha = str(inv_ws.get("cargo_lock_lf_sha256", ""))
+    cdx_lock_sha = str(cdx_props.get("ctqc:cargo_lock_lf_sha256", ""))
+    if not inv_lock_sha or inv_lock_sha != cdx_lock_sha:
+        raise ReleaseVerificationError(
+            f"Cargo.lock SHA-256 mismatch between {INVENTORY_FILENAME} ({inv_lock_sha!r}) "
+            f"and {CDX_FILENAME} ({cdx_lock_sha!r})"
+        )
+
+    # Optional OSCAL structural check when bundled
+    oscal_path = release_dir / OSCAL_FILENAME
+    oscal_findings_count = 0
+    if oscal_path.is_file():
+        if OSCAL_FILENAME not in covered_paths:
+            raise ReleaseVerificationError(
+                f"{OSCAL_FILENAME} is present in bundle but NOT covered by {SHA256SUMS_NAME}"
+            )
+        try:
+            oscal = json.loads(oscal_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ReleaseVerificationError(f"Invalid JSON in {OSCAL_FILENAME}: {exc}") from exc
+        ar = oscal.get("assessment-results", {})
+        if ar.get("metadata", {}).get("oscal-version") != "1.1.3":
+            raise ReleaseVerificationError(f"{OSCAL_FILENAME} must declare oscal-version '1.1.3'")
+        results = ar.get("results", [])
+        if not results or not results[0].get("findings"):
+            raise ReleaseVerificationError(f"{OSCAL_FILENAME} has no assessment findings")
+        oscal_findings_count = len(results[0]["findings"])
+
+    return {
+        "version": inv_version,
+        "cargo_lock_lf_sha256": inv_lock_sha,
+        "cbom_crypto_asset_count": len(crypto_assets),
+        "cdxa_claim_count": len(declarations["claims"]),
+        "oscal_findings_count": oscal_findings_count,
+    }
+
+
+def verify_release_dir(
+    release_dir: Path,
+    sender_vk: bytes,
+    release_tag: str,
+    *,
+    min_key_epoch: int = 1,
+    sig_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Verify an offline CTQC release bundle directory end-to-end (fail-closed)."""
+    if not release_dir.is_dir():
+        raise ReleaseVerificationError(f"Release directory does not exist: {release_dir}")
+
+    sums_path = release_dir / SHA256SUMS_NAME
+    if not sums_path.is_file():
+        raise ReleaseVerificationError(f"Missing {SHA256SUMS_NAME} in {release_dir}")
+
+    resolved_sig_path = sig_path if sig_path is not None else (release_dir / DETACHED_SIG_NAME)
+    if not resolved_sig_path.is_file():
+        raise ReleaseVerificationError(
+            f"Missing detached CTQC signature file: {resolved_sig_path}"
+        )
+
+    sums_bytes = sums_path.read_bytes()
+    sig_bytes = resolved_sig_path.read_bytes()
+
+    # 1. Inspect header and verify dogfooded CTQC 0x03 detached Dual-PQC (0x0102) signature
+    #    BEFORE trusting any manifest contents.
+    try:
+        hdr = ctqc.inspect_header(sig_bytes)
+    except ctqc.CtaiError as exc:
+        raise ReleaseVerificationError(
+            f"Invalid CTQC signature header in {resolved_sig_path.name}: {exc}"
+        ) from exc
+
+    if hdr.suite_id != ctqc.Suite.SOVEREIGN_MAX_FRODO:
+        raise ReleaseVerificationError(
+            f"Release signature MUST use 0x0102 Sovereign Max Frodo (got {hdr.suite_id!r})"
+        )
+    if hdr.envelope_type != ctqc.EnvelopeType.SIGNED:
+        raise ReleaseVerificationError(
+            f"Release signature MUST be 0x03 Signed envelope (got {hdr.envelope_type!r})"
+        )
+    if (hdr.flags & ctqc.FLAG_DETACHED_SIG) == 0:
+        raise ReleaseVerificationError("Release signature MUST be detached (FLAG_DETACHED_SIG)")
+
+    policy = ctqc.Policy.production_v1_sovereign(min_key_epoch=min_key_epoch)
+    ctx = build_release_signing_context(release_tag)
+
+    try:
+        recovered = ctqc.verify_signed_fault_hardened(
+            suite_id=ctqc.Suite.SOVEREIGN_MAX_FRODO,
+            sender_vk=sender_vk,
+            envelope=sig_bytes,
+            aad=ctx,
+            policy=policy,
+            detached_payload=sums_bytes,
+        )
+    except ctqc.CtaiError as exc:
+        raise ReleaseVerificationError(
+            f"CTQC 0x03 fault-hardened Dual-PQC signature verification FAILED: {exc}"
+        ) from exc
+
+    if recovered != b"":
+        raise ReleaseVerificationError(
+            "Expected empty payload return for detached 0x03 signature verification"
+        )
+
+    # 2. Parse SHA256SUMS and verify every single bundled artifact byte-for-byte
+    try:
+        sums_text = sums_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ReleaseVerificationError(f"{SHA256SUMS_NAME} is not valid UTF-8: {exc}") from exc
+
+    entries = parse_sha256sums(sums_text)
+    release_root_resolved = release_dir.resolve()
+    covered_paths: set[str] = set()
+    for expected_sha, rel_str in entries:
+        artifact_path = (release_dir / rel_str).resolve()
+        try:
+            artifact_path.relative_to(release_root_resolved)
+        except ValueError as exc:
+            raise ReleaseVerificationError(
+                f"SHA256SUMS path escapes release directory: {rel_str!r}"
+            ) from exc
+        if not artifact_path.is_file():
+            raise ReleaseVerificationError(f"Bundled artifact listed in SHA256SUMS is missing: {rel_str}")
+        actual_sha = sha256_file(artifact_path)
+        if actual_sha != expected_sha:
+            raise ReleaseVerificationError(
+                f"SHA-256 mismatch for {rel_str}: expected {expected_sha}, got {actual_sha}"
+            )
+        covered_paths.add(rel_str)
+
+    # 3. Verify CycloneDX 1.7 SBOM+CBOM+CDXA & release-inventory-v1.json structural integrity
+    doc_summary = _verify_cdx_and_inventory_integrity(release_dir, covered_paths)
+
+    return {
+        "release_tag": release_tag,
+        "key_epoch": hdr.key_epoch,
+        "suite_id": "0x0102",
+        "artifacts_verified": len(entries),
+        **doc_summary,
+    }
+
+
+def sign_release_sha256sums(
+    release_dir: Path,
+    release_tag: str,
+    *,
+    signing_epoch: int = 1,
+    seed_hex_env: str = "CTQC_RELEASE_SIGNING_SEED_HEX",
+    vk_path: Optional[Path] = None,
+) -> Path:
+    """Sign release_dir/SHA256SUMS with a detached 0x03 Dual-PQC (0x0102) signature."""
+    raw_hex = os.environ.get(seed_hex_env, "").strip()
+    if not raw_hex:
+        raise ReleaseVerificationError(
+            f"Missing required signing seed environment variable: {seed_hex_env}"
+        )
+    try:
+        seed_bytes = bytearray(bytes.fromhex(raw_hex))
+    except ValueError as exc:
+        raise ReleaseVerificationError(f"{seed_hex_env} is not valid hex: {exc}") from exc
+
+    try:
+        if len(seed_bytes) != ctqc.SEED_BYTES:
+            raise ReleaseVerificationError(
+                f"{seed_hex_env} must decode to exactly {ctqc.SEED_BYTES} bytes, got {len(seed_bytes)}"
+            )
+        sums_path = release_dir / SHA256SUMS_NAME
+        if not sums_path.is_file():
+            raise ReleaseVerificationError(f"Missing {SHA256SUMS_NAME} in {release_dir}")
+        sums_bytes = sums_path.read_bytes()
+
+        policy = ctqc.Policy.production_v1_sovereign(min_key_epoch=signing_epoch)
+        ctx = build_release_signing_context(release_tag)
+
+        with ctqc.prepare_sig_key(
+            ctqc.Suite.SOVEREIGN_MAX_FRODO,
+            seed_bytes,
+            epoch=signing_epoch,
+        ) as prepared:
+            sig_bytes = ctqc.sign_prepared(
+                sender_key=prepared,
+                message=sums_bytes,
+                aad=ctx.to_canonical_aad(),
+                detached=True,
+                policy=policy,
+            )
+
+        out_sig = release_dir / DETACHED_SIG_NAME
+        out_sig.write_bytes(sig_bytes)
+
+        if vk_path is not None and vk_path.is_file():
+            verify_release_dir(
+                release_dir,
+                vk_path.read_bytes(),
+                release_tag,
+                min_key_epoch=signing_epoch,
+                sig_path=out_sig,
+            )
+        return out_sig
+    finally:
+        seed_bytes[:] = bytes(len(seed_bytes))
+
+
+def _write_sha256sums(release_dir: Path, rel_paths: List[str]) -> Path:
+    lines: List[str] = []
+    for rel in sorted(rel_paths):
+        digest = sha256_file(release_dir / rel)
+        lines.append(f"{digest}  {rel}")
+    sums_path = release_dir / SHA256SUMS_NAME
+    sums_path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    return sums_path
+
+
+def run_self_test() -> int:
+    """Create a synthetic release bundle, sign it with 0x0102 0x03, and prove fail-closed tampering."""
+    cdx_src = REPO_ROOT / "docs" / "assurance" / CDX_FILENAME
+    oscal_src = REPO_ROOT / "docs" / "assurance" / OSCAL_FILENAME
+    inv_src = REPO_ROOT / "docs" / INVENTORY_FILENAME
+    for src in (cdx_src, oscal_src, inv_src):
+        if not src.is_file():
+            raise ReleaseVerificationError(
+                f"Self-test requires generated assurance file: {src}. "
+                "Run `python ci/generate_cbom_cdxa.py --write` first."
+            )
+
+    tag = "v0.2.0-alpha.1-selftest"
+    with tempfile.TemporaryDirectory(prefix="ctqc-release-selftest-") as tmp:
+        bundle_dir = Path(tmp)
+        (bundle_dir / CDX_FILENAME).write_bytes(cdx_src.read_bytes())
+        (bundle_dir / OSCAL_FILENAME).write_bytes(oscal_src.read_bytes())
+        (bundle_dir / INVENTORY_FILENAME).write_bytes(inv_src.read_bytes())
+        artifact_path = bundle_dir / "ctai_wasm.wasm"
+        artifact_path.write_bytes(b"\x00asm\x01\x00\x00\x00CTQC-SYNTHETIC-RELEASE-ARTIFACT")
+
+        _write_sha256sums(
+            bundle_dir,
+            [CDX_FILENAME, OSCAL_FILENAME, INVENTORY_FILENAME, artifact_path.name],
+        )
+
+        with ctqc.sig_keygen(ctqc.Suite.SOVEREIGN_MAX_FRODO, key_epoch=1) as release_signer, (
+            ctqc.sig_keygen(ctqc.Suite.SOVEREIGN_MAX_FRODO, key_epoch=1)
+        ) as wrong_signer:
+            policy = ctqc.Policy.production_v1_sovereign(min_key_epoch=1)
+            ctx = build_release_signing_context(tag)
+            sums_bytes = (bundle_dir / SHA256SUMS_NAME).read_bytes()
+
+            with ctqc.PreparedSigKey.from_keypair(release_signer) as prepared:
+                sig_bytes = ctqc.sign_prepared(
+                    sender_key=prepared,
+                    message=sums_bytes,
+                    aad=ctx.to_canonical_aad(),
+                    detached=True,
+                    policy=policy,
+                )
+
+            sig_path = bundle_dir / DETACHED_SIG_NAME
+            sig_path.write_bytes(sig_bytes)
+
+            # 1. Valid bundle MUST PASS
+            summary = verify_release_dir(
+                bundle_dir,
+                release_signer.vk,
+                tag,
+                min_key_epoch=1,
+            )
+            assert summary["artifacts_verified"] == 4
+            assert summary["suite_id"] == "0x0102"
+            print(
+                f"[self-test] 1/5 PASS: intact bundle verified "
+                f"(artifacts={summary['artifacts_verified']}, "
+                f"cbom_assets={summary['cbom_crypto_asset_count']}, "
+                f"oscal_findings={summary['oscal_findings_count']}, "
+                f"sig_bytes={len(sig_bytes)})."
+            )
+
+            # 2. Tamper 1 byte in a bundled artifact -> MUST FAIL CLOSED
+            orig_artifact = artifact_path.read_bytes()
+            tampered_artifact = bytearray(orig_artifact)
+            tampered_artifact[-1] ^= 0x01
+            artifact_path.write_bytes(bytes(tampered_artifact))
+            try:
+                verify_release_dir(bundle_dir, release_signer.vk, tag, min_key_epoch=1)
+            except ReleaseVerificationError as exc:
+                assert "SHA-256 mismatch" in str(exc), f"Unexpected error: {exc}"
+                print(f"[self-test] 2/5 PASS: 1-byte artifact tamper rejected ({exc}).")
+            else:
+                raise AssertionError("1-byte artifact tamper was NOT rejected!")
+            finally:
+                artifact_path.write_bytes(orig_artifact)
+
+            # 3. Tamper 1 byte in the 0x03 Dual-PQC signature -> MUST FAIL CLOSED
+            tampered_sig = bytearray(sig_bytes)
+            tampered_sig[-1] ^= 0x01
+            sig_path.write_bytes(bytes(tampered_sig))
+            try:
+                verify_release_dir(bundle_dir, release_signer.vk, tag, min_key_epoch=1)
+            except ReleaseVerificationError as exc:
+                print(f"[self-test] 3/5 PASS: 1-byte signature tamper rejected ({exc}).")
+            else:
+                raise AssertionError("1-byte signature tamper was NOT rejected!")
+            finally:
+                sig_path.write_bytes(sig_bytes)
+
+            # 4. Wrong signing key -> MUST FAIL CLOSED
+            try:
+                verify_release_dir(bundle_dir, wrong_signer.vk, tag, min_key_epoch=1)
+            except ReleaseVerificationError as exc:
+                print(f"[self-test] 4/5 PASS: wrong verifying key rejected ({exc}).")
+            else:
+                raise AssertionError("Wrong signing key was NOT rejected!")
+
+            # 5. Wrong release tag (CTAI-CTX-v1 context swap) & expired epoch -> MUST FAIL CLOSED
+            try:
+                verify_release_dir(
+                    bundle_dir,
+                    release_signer.vk,
+                    "v9.9.9-wrong-tag",
+                    min_key_epoch=1,
+                )
+            except ReleaseVerificationError as exc:
+                print(f"[self-test] 5/5 PASS: release-tag CTAI-CTX-v1 swap rejected ({exc}).")
+            else:
+                raise AssertionError("Wrong release tag CTAI-CTX-v1 context was NOT rejected!")
+
+            try:
+                verify_release_dir(bundle_dir, release_signer.vk, tag, min_key_epoch=2)
+            except ReleaseVerificationError:
+                pass
+            else:
+                raise AssertionError("Expired key epoch (epoch 1 < min_key_epoch 2) was NOT rejected!")
+
+    print("[ctqc_verify_release] SELF-TEST PASS (all positive and fail-closed tamper checks succeeded).")
+    return 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Offline CTQC release bundle verifier (SHA256SUMS + CBOM/CDXA + 0x03 Dual-PQC)."
+    )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run offline synthetic release bundle + tamper fail-closed self-test.",
+    )
+    parser.add_argument(
+        "--sign",
+        action="store_true",
+        help="Sign release-dir/SHA256SUMS with 0x03 Dual-PQC (0x0102) using CTQC_RELEASE_SIGNING_SEED_HEX.",
+    )
+    parser.add_argument("--release-dir", type=Path, help="Path to unpacked release bundle directory.")
+    parser.add_argument("--vk", type=Path, help="Path to pinned CTQC 0x0102 release VerifyingKey file.")
+    parser.add_argument("--sig", type=Path, help="Optional override path to detached signature file.")
+    parser.add_argument("--tag", type=str, help="Release tag bound into canonical CTAI-CTX-v1 context.")
+    parser.add_argument(
+        "--min-key-epoch",
+        type=int,
+        default=1,
+        help="Minimum accepted key_epoch under Policy.production_v1_sovereign (default: 1).",
+    )
+    parser.add_argument(
+        "--signing-epoch",
+        type=int,
+        default=1,
+        help="Key epoch for --sign mode (default: 1).",
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        if args.self_test:
+            return run_self_test()
+
+        if args.sign:
+            if not args.release_dir or not args.tag:
+                parser.error("--sign requires --release-dir and --tag")
+            out_sig = sign_release_sha256sums(
+                args.release_dir,
+                args.tag,
+                signing_epoch=args.signing_epoch,
+                vk_path=args.vk,
+            )
+            print(f"[ctqc_verify_release] SIGNED {out_sig} (suite=0x0102, tag={args.tag}).")
+            return 0
+
+        if not args.release_dir or not args.vk or not args.tag:
+            parser.error("Verification requires --release-dir, --vk, and --tag (or pass --self-test)")
+
+        summary = verify_release_dir(
+            args.release_dir,
+            args.vk.read_bytes(),
+            args.tag,
+            min_key_epoch=args.min_key_epoch,
+            sig_path=args.sig,
+        )
+        print(
+            f"[ctqc_verify_release] VERIFY PASS: tag={summary['release_tag']} "
+            f"version={summary['version']} suite={summary['suite_id']} "
+            f"epoch={summary['key_epoch']} artifacts={summary['artifacts_verified']} "
+            f"cbom_assets={summary['cbom_crypto_asset_count']}."
+        )
+        return 0
+    except (ReleaseVerificationError, AssertionError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

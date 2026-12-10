@@ -2,6 +2,7 @@ import ai.crimsontide.ctai.AtomicStreamOpener;
 import ai.crimsontide.ctai.BatchOpenResult;
 import ai.crimsontide.ctai.CtaiException;
 import ai.crimsontide.ctai.Ctqc;
+import ai.crimsontide.ctai.CtqcRuntimeInfo;
 import ai.crimsontide.ctai.EnvelopeType;
 import ai.crimsontide.ctai.ExpandedKemKey;
 import ai.crimsontide.ctai.ExpectedContext;
@@ -100,6 +101,7 @@ public final class CtaiTest {
         run("Authenticated Objects & StE non-repudiation receipts across 0x0102/0x0201 prod v1 policies", () -> testAuthenticatedObjectsAndReceipts(ctai));
         run("AtomicStreamOpener complete-stream staging, truncation, poison, cap, lifecycle & Cleaners", () -> testAtomicStreamOpener(ctai));
         run("verifySignedFaultHardened attached/detached, tamper & policy checks across 0x0102/0x0201", () -> testVerifySignedFaultHardened(ctai));
+        run("CtqcRuntimeInfo & surgical critical(false) downcalls under virtual-thread + GC stress", () -> testRuntimeInfoAndCriticalDowncallGcStress(ctai));
 
         System.out.println("ALL " + passed + " TEST SUITES PASSED.");
     }
@@ -3582,6 +3584,160 @@ public final class CtaiTest {
                 byte[] emptyDetOut = ctai.verifySignedFaultHardened(
                         suite, prodPol, signer.vk(), emptyDetached, new byte[0], null);
                 assertEquals(0, emptyDetOut.length, suite + " fault-hardened 0-byte detached payload verifies");
+            }
+        }
+    }
+
+    private static void testRuntimeInfoAndCriticalDowncallGcStress(Ctqc ctai) {
+        // 1. Verify Java 22+ runtime backend metadata
+        assertEquals("panama-ffm-22", CtqcRuntimeInfo.backend(), "CtqcRuntimeInfo.backend()");
+        assertEquals(22, CtqcRuntimeInfo.javaReleaseTarget(), "CtqcRuntimeInfo.javaReleaseTarget()");
+        assertTrue(CtqcRuntimeInfo.supportsPanamaFfm(), "CtqcRuntimeInfo.supportsPanamaFfm()");
+        assertTrue(CtqcRuntimeInfo.supportsCriticalDowncalls(), "CtqcRuntimeInfo.supportsCriticalDowncalls()");
+        assertTrue(CtqcRuntimeInfo.runtimeJavaFeatureVersion() >= 22,
+                "CtqcRuntimeInfo.runtimeJavaFeatureVersion() >= 22");
+        assertTrue(CtqcRuntimeInfo.summary().contains("panama-ffm-22"),
+                "CtqcRuntimeInfo.summary() includes backend");
+
+        // 2. High-iteration virtual-thread + concurrent GC safepoint stress across all 9
+        //    Linker.Option.critical(false) downcall paths (plus >64 KiB safepoint-polling fallback).
+        Suite suite = Suite.INTEROP_XWING;
+        Policy policy = Policy.interopXwing(1, false);
+        byte[] aad = "critical-gc-stress:v1".getBytes(StandardCharsets.UTF_8);
+
+        try (KemKeypair responder = ctai.kemKeygen(suite, 1);
+             SigKeypair signer = ctai.sigKeygen(suite, 1);
+             ExpandedKemKey responderDk = ctai.expandKemKey(suite, responder);
+             PreparedSigKey signerPrep = ctai.prepareSigKey(suite, signer)) {
+
+            byte[] smallEnv = ctai.seal(suite, policy, responder.ek(), "hdr-small".getBytes(StandardCharsets.UTF_8), aad);
+            byte[] largePt = new byte[72 * 1024];
+            for (int i = 0; i < largePt.length; i++) {
+                largePt[i] = (byte) ((i * 31) ^ 0x5A);
+            }
+            byte[] largeEnv = ctai.seal(suite, policy, responder.ek(), largePt, aad);
+
+            int leafCount = 16;
+            List<byte[]> leaves = new ArrayList<>(leafCount);
+            leaves.add(new byte[0]);
+            for (int i = 1; i < leafCount - 1; i++) {
+                leaves.add(("merkle-critical-leaf-" + i + "-payload").getBytes(StandardCharsets.UTF_8));
+            }
+            leaves.add(largePt); // >64 KiB leaf exercises non-critical fallback
+
+            try (MerkleBatch batch = ctai.merkleSignBatchPrepared(suite, policy, signerPrep, leaves, aad);
+                 VerifiedMerkleRoot root = ctai.merkleVerifyHeader(
+                         suite, policy, signer.vk(), batch.headerWire(), aad)) {
+                assertEquals(leafCount, batch.leafCount(), "MerkleBatch.leafCount()");
+                List<byte[]> proofs = new ArrayList<>(leafCount);
+                for (int i = 0; i < leafCount; i++) {
+                    proofs.add(batch.extractProof(i));
+                }
+
+                AtomicBoolean stopGc = new AtomicBoolean(false);
+                Thread gcThread = new Thread(() -> {
+                    int cycle = 0;
+                    while (!stopGc.get()) {
+                        byte[] garbage = new byte[128 * 1024];
+                        garbage[0] = (byte) cycle++;
+                        if ((cycle & 7) == 0) {
+                            System.gc();
+                        }
+                        try {
+                            Thread.sleep(5);
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                    }
+                }, "ctqc-gc-stress");
+                gcThread.setDaemon(true);
+                gcThread.start();
+
+                int workers = 16;
+                int framesPerWorker = 320;
+                int proofsPerWorker = 256;
+                try (ExecutorService vthreads = Executors.newVirtualThreadPerTaskExecutor()) {
+                    List<Future<?>> futures = new ArrayList<>(workers);
+                    for (int w = 0; w < workers; w++) {
+                        final int workerId = w;
+                        futures.add(vthreads.submit(() -> {
+                            String ver = ctai.version();
+                            assertTrue(ver != null && !ver.isEmpty(), "critical version()");
+                            String okMsg = ctai.statusMessage(CtaiException.OK);
+                            assertTrue(okMsg != null && !okMsg.isBlank(), "critical statusMessage()");
+
+                            HeaderInfo hSmall = ctai.inspectHeader(smallEnv);
+                            HeaderInfo hLarge = ctai.inspectHeader(largeEnv);
+                            assertEquals(suite, hSmall.suite(), "critical inspectHeader(small)");
+                            assertEquals(suite, hLarge.suite(), "critical inspectHeader(large)");
+                            assertEquals(leafCount, batch.leafCount(), "critical merkleBatchLeafCount()");
+
+                            SessionInitiateResult init = ctai.sessionInitiate(suite, policy, responder.ek(), aad);
+                            try (SessionPending pending = init.pending()) {
+                                SessionAcceptResult acc = ctai.sessionAcceptExpanded(
+                                        suite, policy, responderDk, init.clientHello(), aad);
+                                try (SessionChannel server = acc.channel();
+                                     SessionChannel client = pending.finish(acc.serverHello())) {
+                                    byte[] msg = new byte[512];
+                                    int wireCap = client.frameWireLen(msg.length);
+                                    byte[] wireBuf = new byte[wireCap];
+                                    byte[] ptBuf = new byte[msg.length];
+
+                                    for (int i = 0; i < framesPerWorker; i++) {
+                                        msg[0] = (byte) workerId;
+                                        msg[1] = (byte) (i & 0xFF);
+                                        msg[2] = (byte) ((i >>> 8) & 0xFF);
+                                        int expectedWire = client.frameWireLen(msg.length);
+                                        assertEquals(wireCap, expectedWire, "critical frameWireLen");
+                                        int wireLen = client.sealFrameInto(msg, wireBuf, 0, wireBuf.length);
+                                        assertEquals(wireCap, wireLen, "critical sealFrameInto len");
+                                        int ptLen = server.openFrameInto(wireBuf, ptBuf, 0, ptBuf.length);
+                                        assertEquals(msg.length, ptLen, "critical openFrameInto len");
+                                        assertArrayEquals(msg, ptBuf, "critical session frame roundtrip");
+                                        if ((i & 63) == 0) {
+                                            SessionInfo info = client.info();
+                                            assertEquals(suite.code(), info.suiteId(), "critical sessionInfo");
+                                            HeaderInfo hdrCheck = ctai.inspectHeader(smallEnv);
+                                            assertEquals(EnvelopeType.SINGLE_RECIP, hdrCheck.envelopeType(),
+                                                    "critical inspectHeader under loop");
+                                        }
+                                    }
+
+                                    // Exercise >64 KiB safepoint-polling fallback on sealFrameInto / openFrameInto
+                                    int bigWireCap = client.frameWireLen(largePt.length);
+                                    byte[] bigWire = new byte[bigWireCap];
+                                    byte[] bigOut = new byte[largePt.length];
+                                    int bigW = client.sealFrameInto(largePt, bigWire, 0, bigWire.length);
+                                    assertEquals(bigWireCap, bigW, "fallback >64KiB sealFrameInto");
+                                    int bigP = server.openFrameInto(bigWire, bigOut, 0, bigOut.length);
+                                    assertEquals(largePt.length, bigP, "fallback >64KiB openFrameInto");
+                                    assertArrayEquals(largePt, bigOut, "fallback >64KiB frame payload");
+                                }
+                            }
+
+                            // Concurrent SHAKE256 Merkle proof verifications (critical <=64 KiB + >64 KiB fallback)
+                            for (int i = 0; i < proofsPerWorker; i++) {
+                                int idx = (workerId + i) % (leafCount - 1);
+                                root.verifyItemProof(leaves.get(idx), proofs.get(idx));
+                            }
+                            root.verifyItemProof(leaves.get(leafCount - 1), proofs.get(leafCount - 1));
+                            return null;
+                        }));
+                    }
+                    for (Future<?> f : futures) {
+                        f.get(60, TimeUnit.SECONDS);
+                    }
+                } catch (Exception e) {
+                    throw new AssertionError("Critical downcall virtual-thread GC stress test failed", e);
+                } finally {
+                    stopGc.set(true);
+                    try {
+                        gcThread.join(5_000);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
             }
         }
     }
