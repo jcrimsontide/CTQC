@@ -90,6 +90,7 @@ public final class CtaiTest {
         run("0x05 SessionChannel virtual-thread concurrency and StampedLock close race", () -> testSessionChannelVirtualThreadConcurrency(ctai));
         run("0x07 MerkleBatchSigned (0x0102 & 0x0201, 32 leaves, proof verify, tamper & range checks)", () -> testMerkleBatchSigned(ctai));
         run("0x07 MerkleBatchSigned defensive List snapshot, concurrent close race & Cleaners", () -> testMerkleDefensiveSnapshotAndLifecycle(ctai));
+        run("ctqc.prod.v1 allowlist presets (PRODUCTION_V1_SOVEREIGN/COMPACT/ANY) across 0x01-0x04, 0x05, 0x07", () -> testProductionV1AllowlistPresets(ctai));
 
         System.out.println("ALL " + passed + " TEST SUITES PASSED.");
     }
@@ -2776,6 +2777,200 @@ public final class CtaiTest {
                 new WeakReference<>(b),
                 new WeakReference<>(r)
         };
+    }
+
+    private static void testProductionV1AllowlistPresets(Ctqc ctai) {
+        assertEquals(6, Policy.Preset.PRODUCTION_V1_SOVEREIGN.code(), "PRODUCTION_V1_SOVEREIGN code");
+        assertEquals(7, Policy.Preset.PRODUCTION_V1_COMPACT.code(), "PRODUCTION_V1_COMPACT code");
+        assertEquals(8, Policy.Preset.PRODUCTION_V1_ANY.code(), "PRODUCTION_V1_ANY code");
+        assertEquals(Policy.Preset.PRODUCTION_V1_SOVEREIGN, Policy.Preset.fromCode(6), "fromCode(6)");
+        assertEquals(Policy.Preset.PRODUCTION_V1_COMPACT, Policy.Preset.fromCode(7), "fromCode(7)");
+        assertEquals(Policy.Preset.PRODUCTION_V1_ANY, Policy.Preset.fromCode(8), "fromCode(8)");
+
+        assertEquals(Policy.PRODUCTION_V1_SOVEREIGN, Policy.productionV1Sovereign(), "productionV1Sovereign()");
+        assertEquals(Policy.PRODUCTION_V1_COMPACT, Policy.productionV1Compact(), "productionV1Compact()");
+        assertEquals(Policy.PRODUCTION_V1_ANY, Policy.productionV1Any(), "productionV1Any()");
+
+        Policy prodSov = Policy.PRODUCTION_V1_SOVEREIGN;
+        Policy prodSovSig = Policy.productionV1Sovereign(1, true);
+        Policy prodCompact = Policy.PRODUCTION_V1_COMPACT;
+        Policy prodCompactSig = Policy.productionV1Compact(1, true);
+        Policy prodAny = Policy.PRODUCTION_V1_ANY;
+        Policy prodAnySig = Policy.productionV1Any(1, true);
+
+        byte[] msg = "ctqc.prod.v1 java allowlist payload".getBytes(StandardCharsets.UTF_8);
+        byte[] aad = "prod-v1:java".getBytes(StandardCharsets.UTF_8);
+
+        // 1. Positive checks across 0x01-0x04
+        assertV1CoreOpsAllowed(ctai, Suite.SOVEREIGN_MAX_FRODO, prodSov, prodSovSig, msg, aad);
+        assertV1CoreOpsAllowed(ctai, Suite.INTEROP_XWING, prodCompact, prodCompactSig, msg, aad);
+        assertV1CoreOpsAllowed(ctai, Suite.SOVEREIGN_MAX_FRODO, prodAny, prodAnySig, msg, aad);
+        assertV1CoreOpsAllowed(ctai, Suite.INTEROP_XWING, prodAny, prodAnySig, msg, aad);
+
+        // 2. Suite rejections across 0x01-0x04
+        for (Suite blocked : List.of(
+                Suite.SOVEREIGN_TURBO_MRAE,
+                Suite.SOVEREIGN_TURBO_SW_MRAE,
+                Suite.SOVEREIGN_STREAM_AEGIS,
+                Suite.SOVEREIGN_MAX_HQC,
+                Suite.SOVEREIGN_BALANCED,
+                Suite.INTEROP_XWING,
+                Suite.CNSA2_STRICT)) {
+            assertSuiteRejectedByPolicy(ctai, blocked, prodSov, msg, aad);
+        }
+
+        for (Suite blocked : List.of(
+                Suite.SOVEREIGN_MAX_FRODO,
+                Suite.SOVEREIGN_TURBO_MRAE,
+                Suite.SOVEREIGN_TURBO_SW_MRAE,
+                Suite.SOVEREIGN_STREAM_AEGIS,
+                Suite.SOVEREIGN_MAX_HQC,
+                Suite.SOVEREIGN_BALANCED,
+                Suite.CNSA2_STRICT)) {
+            assertSuiteRejectedByPolicy(ctai, blocked, prodCompact, msg, aad);
+        }
+
+        for (Suite blocked : List.of(
+                Suite.SOVEREIGN_TURBO_MRAE,
+                Suite.SOVEREIGN_TURBO_SW_MRAE,
+                Suite.SOVEREIGN_STREAM_AEGIS,
+                Suite.SOVEREIGN_MAX_HQC,
+                Suite.SOVEREIGN_BALANCED,
+                Suite.CNSA2_STRICT)) {
+            assertSuiteRejectedByPolicy(ctai, blocked, prodAny, msg, aad);
+        }
+
+        // 3. 0x05 SessionChannel and 0x07 MerkleBatchSigned MUST be rejected by ALL PRODUCTION_V1_*
+        //    presets even on approved v1.0 suites (0x0102 and 0x0201).
+        record V03Suite(Suite suite, Policy v03Pol) {
+        }
+        List<Policy> prodPolicies = List.of(prodSov, prodCompact, prodAny);
+        for (V03Suite vs : List.of(
+                new V03Suite(Suite.SOVEREIGN_MAX_FRODO, Policy.SOVEREIGN_MAX),
+                new V03Suite(Suite.INTEROP_XWING, Policy.INTEROP_XWING))) {
+            Suite suite = vs.suite();
+            Policy v03Pol = vs.v03Pol();
+            try (KemKeypair resp = ctai.kemKeygen(suite, 2);
+                 ExpandedKemKey respDk = ctai.expandKemKey(suite, resp);
+                 SigKeypair signer = ctai.sigKeygen(suite, 2);
+                 PreparedSigKey signerPrep = ctai.prepareSigKey(suite, signer)) {
+                SessionInitiateResult initRes = ctai.sessionInitiate(suite, v03Pol, resp.ek(), aad);
+                byte[] validCh = initRes.clientHello();
+                SessionAcceptResult accRes = ctai.sessionAcceptExpanded(suite, v03Pol, respDk, validCh, aad);
+                SessionChannel initChan;
+                try (SessionPending pending = initRes.pending()) {
+                    initChan = pending.finish(accRes.serverHello());
+                }
+                try (SessionChannel activeInit = initChan;
+                     SessionChannel activeResp = accRes.channel()) {
+                    SessionRekeyResult rekeyRes = activeInit.initiatePqRekey(v03Pol, resp.ek());
+                    byte[] validRekey = rekeyRes.rekeyWire();
+                    rekeyRes.pendingRekey().close();
+                    activeInit.cancelPendingPqRekey();
+
+                    byte[] validMerkleHdr;
+                    try (MerkleBatch batch = ctai.merkleSignBatchPrepared(suite, v03Pol, signerPrep, List.of(msg), aad)) {
+                        validMerkleHdr = batch.headerWire();
+                    }
+
+                    for (Policy prodPol : prodPolicies) {
+                        String tag = suite + "/" + prodPol.preset();
+                        assertCtaiStatus(
+                                CtaiException.ERR_POLICY_VIOLATION,
+                                tag + " rejects 0x05 sessionInitiate",
+                                () -> ctai.sessionInitiate(suite, prodPol, resp.ek(), aad));
+                        assertCtaiStatus(
+                                CtaiException.ERR_POLICY_VIOLATION,
+                                tag + " rejects 0x05 sessionAcceptExpanded",
+                                () -> ctai.sessionAcceptExpanded(suite, prodPol, respDk, validCh, aad));
+                        assertCtaiStatus(
+                                CtaiException.ERR_POLICY_VIOLATION,
+                                tag + " rejects 0x05 initiatePqRekey",
+                                () -> activeInit.initiatePqRekey(prodPol, resp.ek()));
+                        assertCtaiStatus(
+                                CtaiException.ERR_POLICY_VIOLATION,
+                                tag + " rejects 0x05 applyPqRekeyExpanded",
+                                () -> activeResp.applyPqRekeyExpanded(prodPol, respDk, validRekey));
+                        assertCtaiStatus(
+                                CtaiException.ERR_POLICY_VIOLATION,
+                                tag + " rejects 0x07 merkleSignBatchPrepared",
+                                () -> ctai.merkleSignBatchPrepared(suite, prodPol, signerPrep, List.of(msg), aad));
+                        assertCtaiStatus(
+                                CtaiException.ERR_POLICY_VIOLATION,
+                                tag + " rejects 0x07 merkleVerifyHeader",
+                                () -> ctai.merkleVerifyHeader(suite, prodPol, signer.vk(), validMerkleHdr, aad));
+                    }
+                }
+            }
+        }
+    }
+
+    private static void assertV1CoreOpsAllowed(
+            Ctqc ctai,
+            Suite suite,
+            Policy pol,
+            Policy polSig,
+            byte[] msg,
+            byte[] aad) {
+        try (KemKeypair recip = ctai.kemKeygen(suite, 2);
+             SigKeypair sender = ctai.sigKeygen(suite, 2)) {
+            // 0x01 SingleRecip (StE)
+            byte[] env1 = ctai.seal(suite, polSig, recip.ek(), sender, msg, aad);
+            byte[] pt1 = ctai.open(suite, polSig, recip, sender.vk(), env1, aad);
+            assertArrayEquals(msg, pt1, suite + " " + polSig.preset() + " 0x01 roundtrip");
+
+            // 0x02 MultiRecip
+            byte[] env2 = ctai.multiSeal(suite, pol, List.of(recip.ek()), RecipientMode.ROUTING_HINT, msg, aad);
+            byte[] pt2 = ctai.multiOpen(suite, pol, recip, env2, aad);
+            assertArrayEquals(msg, pt2, suite + " " + pol.preset() + " 0x02 roundtrip");
+
+            // 0x03 Signed
+            byte[] env3 = ctai.sign(suite, pol, sender, msg, aad, false);
+            byte[] verified3 = ctai.verify(suite, pol, sender.vk(), env3, aad);
+            assertArrayEquals(msg, verified3, suite + " " + pol.preset() + " 0x03 roundtrip");
+
+            // 0x04 StreamChunk
+            byte[] chunk;
+            try (StreamSealer sealer = ctai.createStreamSealer(suite, pol, recip.ek(), aad)) {
+                chunk = sealer.sealChunk(msg, true);
+            }
+            try (StreamOpener opener = ctai.createStreamOpener(suite, pol, recip, aad)) {
+                assertArrayEquals(msg, opener.openChunk(chunk), suite + " " + pol.preset() + " 0x04 roundtrip");
+                opener.finish();
+            }
+        }
+    }
+
+    private static void assertSuiteRejectedByPolicy(
+            Ctqc ctai,
+            Suite suite,
+            Policy pol,
+            byte[] msg,
+            byte[] aad) {
+        String tag = pol.preset() + " rejects " + suite;
+        try (KemKeypair recip = ctai.kemKeygen(suite, 2);
+             SigKeypair sender = ctai.sigKeygen(suite, 2)) {
+            assertCtaiStatus(
+                    CtaiException.ERR_POLICY_VIOLATION,
+                    tag + " on 0x01 seal",
+                    () -> ctai.seal(suite, pol, recip.ek(), msg, aad));
+            assertCtaiStatus(
+                    CtaiException.ERR_POLICY_VIOLATION,
+                    tag + " on 0x02 multiSeal",
+                    () -> ctai.multiSeal(suite, pol, List.of(recip.ek()), RecipientMode.ROUTING_HINT, msg, aad));
+            assertCtaiStatus(
+                    CtaiException.ERR_POLICY_VIOLATION,
+                    tag + " on 0x03 sign",
+                    () -> ctai.sign(suite, pol, sender, msg, aad, false));
+            assertCtaiStatus(
+                    CtaiException.ERR_POLICY_VIOLATION,
+                    tag + " on 0x04 createStreamSealer",
+                    () -> ctai.createStreamSealer(suite, pol, recip.ek(), aad));
+            assertCtaiStatus(
+                    CtaiException.ERR_POLICY_VIOLATION,
+                    tag + " on 0x04 createStreamOpener",
+                    () -> ctai.createStreamOpener(suite, pol, recip, aad));
+        }
     }
 
     private static String normalizedOs() {

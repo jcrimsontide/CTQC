@@ -70,6 +70,7 @@ impl MlDsa87PreparedKey {
         context: &[u8],
         randomness: &[u8; MLDSA_SIGN_RAND_BYTES],
     ) -> Result<Vec<u8>, CtaiError> {
+        let _dit = DitGuard::enter();
         let mut sig_vec = self.sign_deterministic_unverified(message, context, randomness)?;
         let vk = self.verifying_key_bytes();
         if let Err(e) = verify_after_sign(&sig_vec, |s| MlDsa87Sig::verify(vk, message, context, s))
@@ -150,6 +151,7 @@ impl MlDsa65PreparedKey {
         context: &[u8],
         randomness: &[u8; MLDSA_SIGN_RAND_BYTES],
     ) -> Result<Vec<u8>, CtaiError> {
+        let _dit = DitGuard::enter();
         let mut sig_vec = self.sign_deterministic_unverified(message, context, randomness)?;
         let vk = self.verifying_key_bytes();
         if let Err(e) = verify_after_sign(&sig_vec, |s| MlDsa65Sig::verify(vk, message, context, s))
@@ -215,6 +217,7 @@ impl MlDsa87Sig {
         context: &[u8],
         randomness: &[u8; MLDSA_SIGN_RAND_BYTES],
     ) -> Result<Vec<u8>, CtaiError> {
+        let _dit = DitGuard::enter();
         let key = MlDsa87PreparedKey::from_seed(seed);
         key.sign_deterministic(message, context, randomness)
     }
@@ -227,6 +230,7 @@ impl MlDsa87Sig {
         context: &[u8],
         randomness: &[u8; MLDSA_SIGN_RAND_BYTES],
     ) -> Result<Vec<u8>, CtaiError> {
+        let _dit = DitGuard::enter();
         let key = MlDsa87PreparedKey::from_seed(seed);
         key.sign_deterministic_unverified(message, context, randomness)
     }
@@ -286,6 +290,7 @@ impl MlDsa65Sig {
         context: &[u8],
         randomness: &[u8; MLDSA_SIGN_RAND_BYTES],
     ) -> Result<Vec<u8>, CtaiError> {
+        let _dit = DitGuard::enter();
         let key = MlDsa65PreparedKey::from_seed(seed);
         key.sign_deterministic(message, context, randomness)
     }
@@ -298,6 +303,7 @@ impl MlDsa65Sig {
         context: &[u8],
         randomness: &[u8; MLDSA_SIGN_RAND_BYTES],
     ) -> Result<Vec<u8>, CtaiError> {
+        let _dit = DitGuard::enter();
         let key = MlDsa65PreparedKey::from_seed(seed);
         key.sign_deterministic_unverified(message, context, randomness)
     }

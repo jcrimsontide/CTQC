@@ -4,14 +4,16 @@
 //! batched `libcrux-sha3` engine with NIST SP 800-230 IPD §3 top-tree caching and `std`
 //! multi-core parallelism (cross-verified byte-for-byte against `slh-dsa 0.2.0` and official
 //! FIPS 205 KATs). Passes native FIPS 205 `ctx` (`<= 255 B`) and enforces mandatory
-//! [`verify_after_sign`] to defeat single-fault *Grafting Trees* attacks (`ePrint 2023/042`,
-//! `SPEC.md` §2.3).
+//! [`verify_after_sign`] to defeat single-fault *Grafting Trees* attacks (Castelnovi, Martinelli,
+//! and Prest, `PQCrypto 2018`, `ePrint 2018/102`; SPHINCS+ fault countermeasures in Genêt,
+//! `TCHES 2023(2)`, `ePrint 2023/042`; `SPEC.md` §2.3).
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::CtaiError;
+use crate::hw_guard::DitGuard;
 use crate::sig::fault_guard::verify_after_sign;
 use crate::sig::slh_dsa_fast::{FastSlhSigningKey, PARAMS_256F, PARAMS_256S, verify_fast};
 
@@ -40,6 +42,7 @@ impl ZeroizeOnDrop for SlhDsaShake256sPreparedKey {}
 impl SlhDsaShake256sPreparedKey {
     /// Expands a `96`-byte `SLH-DSA-SHAKE-256s` seed once into a reusable signing key.
     pub fn from_seed(seed: &[u8; SLHDSA256_SEED_BYTES]) -> Self {
+        let _dit = DitGuard::enter();
         Self {
             inner: Box::new(FastSlhSigningKey::from_seed(PARAMS_256S, seed)),
         }
@@ -58,6 +61,7 @@ impl SlhDsaShake256sPreparedKey {
         ctx: &[u8],
         opt_rand: Option<&[u8; 32]>,
     ) -> Result<Vec<u8>, CtaiError> {
+        let _dit = DitGuard::enter();
         let mut sig_vec = self.sign_deterministic_unverified(message, ctx, opt_rand)?;
         let vk = self.verifying_key_bytes();
         if let Err(e) =
@@ -78,6 +82,7 @@ impl SlhDsaShake256sPreparedKey {
         ctx: &[u8],
         opt_rand: Option<&[u8; 32]>,
     ) -> Result<Vec<u8>, CtaiError> {
+        let _dit = DitGuard::enter();
         self.inner
             .sign_with_context_unverified(message, ctx, opt_rand)
     }
@@ -97,6 +102,7 @@ impl ZeroizeOnDrop for SlhDsaShake256fPreparedKey {}
 impl SlhDsaShake256fPreparedKey {
     /// Expands a `96`-byte `SLH-DSA-SHAKE-256f` seed once into a reusable signing key.
     pub fn from_seed(seed: &[u8; SLHDSA256_SEED_BYTES]) -> Self {
+        let _dit = DitGuard::enter();
         Self {
             inner: Box::new(FastSlhSigningKey::from_seed(PARAMS_256F, seed)),
         }
@@ -115,6 +121,7 @@ impl SlhDsaShake256fPreparedKey {
         ctx: &[u8],
         opt_rand: Option<&[u8; 32]>,
     ) -> Result<Vec<u8>, CtaiError> {
+        let _dit = DitGuard::enter();
         let mut sig_vec = self.sign_deterministic_unverified(message, ctx, opt_rand)?;
         let vk = self.verifying_key_bytes();
         if let Err(e) =
@@ -135,6 +142,7 @@ impl SlhDsaShake256fPreparedKey {
         ctx: &[u8],
         opt_rand: Option<&[u8; 32]>,
     ) -> Result<Vec<u8>, CtaiError> {
+        let _dit = DitGuard::enter();
         self.inner
             .sign_with_context_unverified(message, ctx, opt_rand)
     }
@@ -146,6 +154,7 @@ pub struct SlhDsaShake256sSig;
 impl SlhDsaShake256sSig {
     /// Derives the `64`-byte `SLH-DSA-SHAKE-256s` verifying key from a `96`-byte seed.
     pub fn verifying_key_from_seed(seed: &[u8; SLHDSA256_SEED_BYTES]) -> [u8; SLHDSA256_VK_BYTES] {
+        let _dit = DitGuard::enter();
         *SlhDsaShake256sPreparedKey::from_seed(seed).verifying_key_bytes()
     }
 
@@ -156,6 +165,7 @@ impl SlhDsaShake256sSig {
         ctx: &[u8],
         opt_rand: Option<&[u8; 32]>,
     ) -> Result<Vec<u8>, CtaiError> {
+        let _dit = DitGuard::enter();
         let key = SlhDsaShake256sPreparedKey::from_seed(seed);
         key.sign_deterministic(message, ctx, opt_rand)
     }
@@ -168,6 +178,7 @@ impl SlhDsaShake256sSig {
         ctx: &[u8],
         opt_rand: Option<&[u8; 32]>,
     ) -> Result<Vec<u8>, CtaiError> {
+        let _dit = DitGuard::enter();
         let key = SlhDsaShake256sPreparedKey::from_seed(seed);
         key.sign_deterministic_unverified(message, ctx, opt_rand)
     }
@@ -189,6 +200,7 @@ pub struct SlhDsaShake256fSig;
 impl SlhDsaShake256fSig {
     /// Derives the `64`-byte `SLH-DSA-SHAKE-256f` verifying key from a `96`-byte seed.
     pub fn verifying_key_from_seed(seed: &[u8; SLHDSA256_SEED_BYTES]) -> [u8; SLHDSA256_VK_BYTES] {
+        let _dit = DitGuard::enter();
         *SlhDsaShake256fPreparedKey::from_seed(seed).verifying_key_bytes()
     }
 
@@ -199,6 +211,7 @@ impl SlhDsaShake256fSig {
         ctx: &[u8],
         opt_rand: Option<&[u8; 32]>,
     ) -> Result<Vec<u8>, CtaiError> {
+        let _dit = DitGuard::enter();
         let key = SlhDsaShake256fPreparedKey::from_seed(seed);
         key.sign_deterministic(message, ctx, opt_rand)
     }
@@ -211,6 +224,7 @@ impl SlhDsaShake256fSig {
         ctx: &[u8],
         opt_rand: Option<&[u8; 32]>,
     ) -> Result<Vec<u8>, CtaiError> {
+        let _dit = DitGuard::enter();
         let key = SlhDsaShake256fPreparedKey::from_seed(seed);
         key.sign_deterministic_unverified(message, ctx, opt_rand)
     }

@@ -1147,7 +1147,8 @@ describe('CTQC WebAssembly SDK', async () => {
     opener.close();
     bob.zeroize();
 
-    // 2. Direct WASM ABI verification for scratch buffer, zeroize, _into, BUFFER_TOO_SMALL, and CtaiFastDrbg amortization
+    // 2. Direct WASM ABI verification for scratch buffer, zeroize, _into, BUFFER_TOO_SMALL,
+    // and CtaiDrbg (v1.0 per-draw) vs. CtaiFastDrbg (v0.3 amortized) host CSPRNG behavior
     const wasmUrl = new URL('../../../target/wasm32-unknown-unknown/release/ctai_wasm.wasm', import.meta.url);
     const wasmBytes = await readFile(wasmUrl);
     let randomCalls = 0;
@@ -1179,8 +1180,8 @@ describe('CTQC WebAssembly SDK', async () => {
       'ctai_wasm_scratch_zeroize must wipe all 65,536 bytes',
     );
 
-    // Amortized CtaiFastDrbg: 5 consecutive keygens (320 B < 4 KiB buffer) seed once (2 reads)
-    // and perform 1 fresh-entropy refill mix on the first 4 KiB buffer fill (3 reads total, 0 on keys 2..5).
+    // Per-draw CtaiDrbg (v1.0): 5 consecutive keygens seed WASM_V1_DRBG once (2 reads)
+    // and mix 32 B fresh host entropy on every draw (2 + 5 = 7 total reads; +1 per draw).
     const callsBefore = randomCalls;
     const seedPtr = exp.ctai_wasm_alloc(64) >>> 0;
     const slots = exp.ctai_wasm_alloc(12) >>> 0;
@@ -1202,8 +1203,44 @@ describe('CTQC WebAssembly SDK', async () => {
         exp.ctai_wasm_dealloc_zeroize(p, l);
       }
     }
-    assert.equal(randomCalls - callsBefore, 3, 'CtaiFastDrbg should amortize host CSPRNG across 4 KiB buffer');
-    assert.equal(randomCalls, callsAfterFirst, 'Subsequent draws within 4 KiB buffer must make 0 host CSPRNG calls');
+    assert.equal(callsAfterFirst - callsBefore, 3, 'First v1.0 keygen seeds CtaiDrbg (2) and mixes fresh entropy (1)');
+    assert.equal(randomCalls - callsBefore, 7, 'CtaiDrbg must mix fresh host CSPRNG entropy on every v1.0 draw');
+    assert.equal(randomCalls - callsAfterFirst, 4, 'Each subsequent v1.0 draw must make 1 host CSPRNG call');
+
+    // Amortized CtaiFastDrbg (v0.3): 5 consecutive 0x05 session initiations (< 4 KiB total RNG)
+    // seed WASM_FAST_DRBG once (2 reads) and fill the 4 KiB buffer once (3 reads total, 0 on calls 2..5).
+    const fastBefore = randomCalls;
+    let fastAfterFirst = 0;
+    for (let i = 0; i < 5; i += 1) {
+      assert.equal(
+        exp.ctai_wasm_session_initiate(
+          Suite.INTEROP_XWING,
+          Policy.INTEROP_XWING,
+          1,
+          0,
+          ekPtr,
+          ekLen,
+          0,
+          0,
+          slots + 8,
+          slots,
+          slots + 4,
+        ),
+        Status.OK,
+      );
+      if (i === 0) {
+        fastAfterFirst = randomCalls;
+      }
+      const dv = new DataView(rawMem.buffer);
+      const helloPtr = dv.getUint32(slots, true);
+      const helloLen = dv.getUint32(slots + 4, true);
+      const pendHandle = dv.getUint32(slots + 8, true);
+      assert.ok(pendHandle > 0);
+      exp.ctai_wasm_free_buf(helloPtr, helloLen);
+      assert.equal(exp.ctai_wasm_session_pending_free(pendHandle), Status.OK);
+    }
+    assert.equal(randomCalls - fastBefore, 3, 'CtaiFastDrbg should amortize host CSPRNG across 4 KiB buffer on v0.3 paths');
+    assert.equal(randomCalls, fastAfterFirst, 'Subsequent v0.3 draws within 4 KiB buffer must make 0 host CSPRNG calls');
 
     // Create sealer & test BUFFER_TOO_SMALL + scratch _into roundtrip
     const sealerH = exp.ctai_wasm_stream_sealer_new(
@@ -2569,6 +2606,473 @@ describe('CTQC WebAssembly SDK', async () => {
         prepared.close();
         signer.zeroize();
         other.zeroize();
+      }
+    }
+  });
+
+  it('enforces PRODUCTION_V1_SOVEREIGN (6), PRODUCTION_V1_COMPACT (7), and PRODUCTION_V1_ANY (8) allowlists across 0x01-0x04 and rejects 0x05/0x07', () => {
+    assert.equal(Policy.PRODUCTION_V1_SOVEREIGN, 6);
+    assert.equal(Policy.PRODUCTION_V1_COMPACT, 7);
+    assert.equal(Policy.PRODUCTION_V1_ANY, 8);
+
+    const suiteSpecs = [
+      { suite: Suite.SOVEREIGN_MAX_HQC, generalPolicy: Policy.SOVEREIGN_MAX_NON_LATTICE, name: '0x0101' },
+      { suite: Suite.SOVEREIGN_MAX_FRODO, generalPolicy: Policy.SOVEREIGN_MAX, name: '0x0102' },
+      { suite: Suite.SOVEREIGN_BALANCED, generalPolicy: Policy.SOVEREIGN_BALANCED_NON_MRAE, name: '0x0103' },
+      { suite: Suite.SOVEREIGN_TURBO_MRAE, generalPolicy: Policy.SOVEREIGN_MAX, name: '0x0112' },
+      { suite: Suite.SOVEREIGN_TURBO_SW_MRAE, generalPolicy: Policy.SOVEREIGN_MAX, name: '0x0113' },
+      { suite: Suite.SOVEREIGN_STREAM_AEGIS, generalPolicy: Policy.SOVEREIGN_STREAM_HFT, name: '0x0114' },
+      { suite: Suite.INTEROP_XWING, generalPolicy: Policy.INTEROP_XWING, name: '0x0201' },
+      { suite: Suite.CNSA2_STRICT, generalPolicy: Policy.CNSA2_STRICT_OPT_IN, name: '0x0301' },
+    ];
+
+    const pt = encoder.encode('prod-v1-js-allowlist-payload');
+    const aad = 'prod-v1-js-allowlist-aad';
+
+    const fixtures = suiteSpecs.map(({ suite, generalPolicy, name }) => {
+      const kem = ctai.kemKeygen({ suite, epoch: 2 });
+      const sig = ctai.sigKeygen({ suite, epoch: 2 });
+      const sealedEnv = ctai.seal({
+        suite,
+        policy: generalPolicy,
+        minEpoch: 2,
+        recipientEk: kem.ek,
+        plaintext: pt,
+        aad,
+      });
+      const signedEnv = ctai.sign({
+        suite,
+        policy: generalPolicy,
+        minEpoch: 2,
+        senderSeed: sig.seed,
+        senderEpoch: 2,
+        message: pt,
+        aad,
+      });
+      return { suite, generalPolicy, name, kem, sig, sealedEnv, signedEnv };
+    });
+
+    try {
+      const verifyAcceptsCoreOps = (policy, policyLabel, fx) => {
+        const { suite, kem, sig, name } = fx;
+        const expanded = ctai.expandKemKey({ seed: kem.seed, suite, epoch: 2 });
+        const prepared = ctai.prepareSigKey({ seed: sig.seed, suite, epoch: 2 });
+        try {
+          // 0x01 SingleRecip (direct + prepared/expanded)
+          const env = ctai.seal({
+            suite,
+            policy,
+            minEpoch: 2,
+            requireSenderSignature: true,
+            recipientEk: kem.ek,
+            senderSeed: sig.seed,
+            senderEpoch: 2,
+            plaintext: pt,
+            aad,
+          });
+          assert.deepEqual(
+            ctai.open({
+              suite,
+              policy,
+              minEpoch: 2,
+              requireSenderSignature: true,
+              recipientSeed: kem.seed,
+              recipientEpoch: 2,
+              expectedSenderVk: sig.vk,
+              envelope: env,
+              aad,
+            }),
+            pt,
+          );
+          const envPrep = ctai.sealPrepared({
+            senderKey: prepared,
+            policy,
+            minEpoch: 2,
+            requireSenderSignature: true,
+            recipientEk: kem.ek,
+            plaintext: pt,
+            aad,
+          });
+          assert.deepEqual(
+            ctai.openExpanded({
+              recipientKey: expanded,
+              policy,
+              minEpoch: 2,
+              requireSenderSignature: true,
+              expectedSenderVk: sig.vk,
+              envelope: envPrep,
+              aad,
+            }),
+            pt,
+          );
+
+          // 0x02 MultiRecip (direct + prepared/expanded)
+          const mEnv = ctai.multiSeal({
+            suite,
+            policy,
+            minEpoch: 2,
+            requireSenderSignature: true,
+            recipientEks: [kem.ek],
+            mode: RecipientMode.ROUTING_HINT,
+            senderSeed: sig.seed,
+            senderEpoch: 2,
+            plaintext: pt,
+            aad,
+          });
+          assert.deepEqual(
+            ctai.multiOpen({
+              suite,
+              policy,
+              minEpoch: 2,
+              requireSenderSignature: true,
+              recipientSeed: kem.seed,
+              recipientEpoch: 2,
+              expectedSenderVk: sig.vk,
+              envelope: mEnv,
+              aad,
+            }),
+            pt,
+          );
+          const mPrep = ctai.multiSealPrepared({
+            senderKey: prepared,
+            policy,
+            minEpoch: 2,
+            requireSenderSignature: true,
+            recipientEks: [kem.ek],
+            mode: RecipientMode.ANONYMOUS,
+            plaintext: pt,
+            aad,
+          });
+          assert.deepEqual(
+            ctai.multiOpenExpanded({
+              recipientKey: expanded,
+              policy,
+              minEpoch: 2,
+              requireSenderSignature: true,
+              expectedSenderVk: sig.vk,
+              envelope: mPrep,
+              aad,
+            }),
+            pt,
+          );
+
+          // 0x03 Signed (direct + prepared)
+          const sEnv = ctai.sign({
+            suite,
+            policy,
+            minEpoch: 2,
+            senderSeed: sig.seed,
+            senderEpoch: 2,
+            message: pt,
+            aad,
+          });
+          assert.deepEqual(
+            ctai.verify({ suite, policy, minEpoch: 2, senderVk: sig.vk, envelope: sEnv, aad }),
+            pt,
+          );
+          const sPrep = ctai.signPrepared({
+            senderKey: prepared,
+            policy,
+            minEpoch: 2,
+            message: pt,
+            aad,
+          });
+          assert.deepEqual(
+            ctai.verify({ suite, policy, minEpoch: 2, senderVk: sig.vk, envelope: sPrep, aad }),
+            pt,
+          );
+
+          // 0x04 StreamChunk (direct + expanded opener)
+          const sealer = ctai.createStreamSealer({
+            suite,
+            policy,
+            minEpoch: 2,
+            recipientEk: kem.ek,
+            aad,
+          });
+          const chunk = sealer.sealChunk(pt, true);
+          sealer.close();
+
+          const opener = ctai.createStreamOpener({
+            suite,
+            policy,
+            minEpoch: 2,
+            recipientSeed: kem.seed,
+            recipientEpoch: 2,
+            aad,
+          });
+          assert.deepEqual(opener.openChunk(chunk), pt);
+          opener.finish();
+          opener.close();
+
+          const expOpener = ctai.streamOpenerNewExpanded({
+            recipientKey: expanded,
+            policy,
+            minEpoch: 2,
+            aad,
+          });
+          assert.deepEqual(expOpener.openChunk(chunk), pt);
+          expOpener.finish();
+          expOpener.close();
+        } finally {
+          expanded.close();
+          prepared.close();
+        }
+        assert.ok(policyLabel.length > 0 && name.length > 0);
+      };
+
+      const verifyRejectsSuite = (policy, policyLabel, fx) => {
+        const { suite, kem, sig, sealedEnv, signedEnv, name } = fx;
+        assertCtaiStatus(
+          () =>
+            ctai.seal({
+              suite,
+              policy,
+              minEpoch: 2,
+              recipientEk: kem.ek,
+              plaintext: pt,
+              aad,
+            }),
+          Status.POLICY_VIOLATION,
+          `${policyLabel} rejects seal on ${name}`,
+        );
+        assertCtaiStatus(
+          () =>
+            ctai.open({
+              suite,
+              policy,
+              minEpoch: 2,
+              recipientSeed: kem.seed,
+              recipientEpoch: 2,
+              envelope: sealedEnv,
+              aad,
+            }),
+          Status.POLICY_VIOLATION,
+          `${policyLabel} rejects open on ${name}`,
+        );
+        assertCtaiStatus(
+          () =>
+            ctai.multiSeal({
+              suite,
+              policy,
+              minEpoch: 2,
+              recipientEks: [kem.ek],
+              plaintext: pt,
+              aad,
+            }),
+          Status.POLICY_VIOLATION,
+          `${policyLabel} rejects multiSeal on ${name}`,
+        );
+        assertCtaiStatus(
+          () =>
+            ctai.sign({
+              suite,
+              policy,
+              minEpoch: 2,
+              senderSeed: sig.seed,
+              senderEpoch: 2,
+              message: pt,
+              aad,
+            }),
+          Status.POLICY_VIOLATION,
+          `${policyLabel} rejects sign on ${name}`,
+        );
+        assertCtaiStatus(
+          () =>
+            ctai.verify({
+              suite,
+              policy,
+              minEpoch: 2,
+              senderVk: sig.vk,
+              envelope: signedEnv,
+              aad,
+            }),
+          Status.POLICY_VIOLATION,
+          `${policyLabel} rejects verify on ${name}`,
+        );
+        assertCtaiStatus(
+          () =>
+            ctai.createStreamSealer({
+              suite,
+              policy,
+              minEpoch: 2,
+              recipientEk: kem.ek,
+              aad,
+            }),
+          Status.POLICY_VIOLATION,
+          `${policyLabel} rejects stream sealer on ${name}`,
+        );
+      };
+
+      const verifyRejectsV03Ops = (policy, policyLabel, fx) => {
+        const { suite, generalPolicy, kem, sig, name } = fx;
+        const expanded = ctai.expandKemKey({ seed: kem.seed, suite, epoch: 2 });
+        const prepared = ctai.prepareSigKey({ seed: sig.seed, suite, epoch: 2 });
+        try {
+          // 0x05 SessionChannel: initiate, acceptExpanded, initiatePqRekey, applyPqRekeyExpanded
+          assertCtaiStatus(
+            () =>
+              ctai.sessionInitiate({
+                suiteId: suite,
+                policy,
+                minEpoch: 2,
+                responderEk: kem.ek,
+                aad,
+              }),
+            Status.POLICY_VIOLATION,
+            `${policyLabel} rejects 0x05 sessionInitiate on ${name}`,
+          );
+
+          const { pending, clientHello } = ctai.sessionInitiate({
+            suiteId: suite,
+            policy: generalPolicy,
+            minEpoch: 2,
+            responderEk: kem.ek,
+            aad,
+          });
+          try {
+            assertCtaiStatus(
+              () =>
+                ctai.sessionAcceptExpanded({
+                  suiteId: suite,
+                  policy,
+                  minEpoch: 2,
+                  responderKey: expanded,
+                  clientHello,
+                  aad,
+                }),
+              Status.POLICY_VIOLATION,
+              `${policyLabel} rejects 0x05 sessionAcceptExpanded on ${name}`,
+            );
+
+            const { channel: respCh, serverHello } = ctai.sessionAcceptExpanded({
+              suiteId: suite,
+              policy: generalPolicy,
+              minEpoch: 2,
+              responderKey: expanded,
+              clientHello,
+              aad,
+            });
+            const initCh = pending.finish(serverHello);
+            try {
+              assertCtaiStatus(
+                () =>
+                  initCh.initiatePqRekey({
+                    policy,
+                    minEpoch: 2,
+                    peerEk: kem.ek,
+                  }),
+                Status.POLICY_VIOLATION,
+                `${policyLabel} rejects 0x05 initiatePqRekey on ${name}`,
+              );
+
+              const { pendingRekey, rekeyWire } = initCh.initiatePqRekey({
+                policy: generalPolicy,
+                minEpoch: 2,
+                peerEk: kem.ek,
+              });
+              try {
+                assertCtaiStatus(
+                  () =>
+                    respCh.applyPqRekeyExpanded({
+                      policy,
+                      minEpoch: 2,
+                      ownKey: expanded,
+                      rekeyWire,
+                    }),
+                  Status.POLICY_VIOLATION,
+                  `${policyLabel} rejects 0x05 applyPqRekeyExpanded on ${name}`,
+                );
+              } finally {
+                pendingRekey.close();
+              }
+            } finally {
+              initCh.close();
+              respCh.close();
+            }
+          } finally {
+            pending.close();
+          }
+
+          // 0x07 MerkleBatchSigned: merkleSignBatchPrepared & merkleVerifyHeader
+          assertCtaiStatus(
+            () =>
+              ctai.merkleSignBatchPrepared({
+                suiteId: suite,
+                policy,
+                minEpoch: 2,
+                signerKey: prepared,
+                messages: ['leaf-0'],
+                aad,
+              }),
+            Status.POLICY_VIOLATION,
+            `${policyLabel} rejects 0x07 merkleSignBatchPrepared on ${name}`,
+          );
+
+          const batch = ctai.merkleSignBatchPrepared({
+            suiteId: suite,
+            policy: generalPolicy,
+            minEpoch: 2,
+            signerKey: prepared,
+            messages: ['leaf-0'],
+            aad,
+          });
+          try {
+            const headerWire = batch.headerWire();
+            assertCtaiStatus(
+              () =>
+                ctai.merkleVerifyHeader({
+                  suiteId: suite,
+                  policy,
+                  minEpoch: 2,
+                  senderVk: sig.vk,
+                  headerWire,
+                  aad,
+                }),
+              Status.POLICY_VIOLATION,
+              `${policyLabel} rejects 0x07 merkleVerifyHeader on ${name}`,
+            );
+          } finally {
+            batch.close();
+          }
+        } finally {
+          expanded.close();
+          prepared.close();
+        }
+      };
+
+      const presetMatrix = [
+        {
+          policy: Policy.PRODUCTION_V1_SOVEREIGN,
+          label: 'PRODUCTION_V1_SOVEREIGN',
+          allowed: new Set([Suite.SOVEREIGN_MAX_FRODO]),
+        },
+        {
+          policy: Policy.PRODUCTION_V1_COMPACT,
+          label: 'PRODUCTION_V1_COMPACT',
+          allowed: new Set([Suite.INTEROP_XWING]),
+        },
+        {
+          policy: Policy.PRODUCTION_V1_ANY,
+          label: 'PRODUCTION_V1_ANY',
+          allowed: new Set([Suite.SOVEREIGN_MAX_FRODO, Suite.INTEROP_XWING]),
+        },
+      ];
+
+      for (const { policy, label, allowed } of presetMatrix) {
+        for (const fx of fixtures) {
+          if (allowed.has(fx.suite)) {
+            verifyAcceptsCoreOps(policy, label, fx);
+            verifyRejectsV03Ops(policy, label, fx);
+          } else {
+            verifyRejectsSuite(policy, label, fx);
+          }
+        }
+      }
+    } finally {
+      for (const fx of fixtures) {
+        fx.kem.zeroize();
+        fx.sig.zeroize();
       }
     }
   });

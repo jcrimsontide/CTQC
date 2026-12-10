@@ -44,6 +44,7 @@ impl Ed25519PreparedKey {
 
     /// Signs `message` deterministically per RFC 8032 with mandatory verify-after-sign.
     pub fn sign(&self, message: &[u8]) -> Result<[u8; ED25519_SIG_BYTES], CtaiError> {
+        let _dit = DitGuard::enter();
         let mut sig = self.sign_unverified(message);
         if let Err(e) = verify_after_sign(&sig, |s| {
             let arr: [u8; ED25519_SIG_BYTES] =
@@ -80,6 +81,7 @@ impl Ed25519Sig {
         seed: &[u8; ED25519_SEED_BYTES],
         message: &[u8],
     ) -> Result<[u8; ED25519_SIG_BYTES], CtaiError> {
+        let _dit = DitGuard::enter();
         let key = Ed25519PreparedKey::from_seed(seed);
         key.sign(message)
     }

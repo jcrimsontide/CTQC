@@ -19,7 +19,7 @@ use ctai_envelope::{
     sign_envelope, sign_envelope_prepared, sign_merkle_batch_prepared, verify_merkle_batch_header,
     verify_merkle_item_proof, verify_signed_envelope, wire,
 };
-use ctai_primitives::drbg::{CtaiFastDrbg, CtaiRng, OsEntropy};
+use ctai_primitives::drbg::{CtaiDrbg, CtaiFastDrbg, CtaiRng, OsEntropy};
 use ctai_primitives::{
     Cnsa2Strict, CtaiError, CtaiInteropXWing, CtaiSovereignBalanced, CtaiSovereignMaxFrodo,
     CtaiSovereignMaxHqc, CtaiSovereignStreamAegis, CtaiSovereignTurboMrae,
@@ -77,15 +77,33 @@ pub(crate) fn is_known_suite(suite_id: u16) -> bool {
 }
 
 thread_local! {
-    static THREAD_DRBG: RefCell<Option<CtaiFastDrbg<OsEntropy>>> = const { RefCell::new(None) };
+    static THREAD_V1_DRBG: RefCell<Option<CtaiDrbg<OsEntropy>>> = const { RefCell::new(None) };
+    static THREAD_FAST_DRBG: RefCell<Option<CtaiFastDrbg<OsEntropy>>> = const { RefCell::new(None) };
 }
 
-/// Runs `f` with a thread-local fork-safe [`CtaiFastDrbg<OsEntropy>`], avoiding repeated
-/// per-call OS entropy syscalls while retaining automatic fork detection and `1 MiB` reseeding.
-pub(crate) fn with_thread_rng<T>(
+/// Runs `f` with the thread-local per-draw fork-safe [`CtaiDrbg<OsEntropy>`] used by all
+/// `ctqc.prod.v1` (`0x01`–`0x04`) and key-generation operations.
+pub(crate) fn with_v1_drbg<T>(
+    f: impl FnOnce(&mut CtaiDrbg<OsEntropy>) -> Result<T, i32>,
+) -> Result<T, i32> {
+    THREAD_V1_DRBG.with(|cell| {
+        let mut guard = cell
+            .try_borrow_mut()
+            .map_err(|_| CTAI_ERR_INVALID_ARGUMENT)?;
+        if guard.is_none() {
+            *guard = Some(CtaiDrbg::new_from_entropy(OsEntropy).map_err(status_from_error)?);
+        }
+        let rng = guard.as_mut().ok_or(CTAI_ERR_INVALID_ARGUMENT)?;
+        f(rng)
+    })
+}
+
+/// Runs `f` with the thread-local buffered fork-safe [`CtaiFastDrbg<OsEntropy>`] isolated
+/// strictly to v0.3 high-frequency operations (`0x05 SessionChannel`, `0x07 MerkleBatchSigned`).
+pub(crate) fn with_fast_drbg<T>(
     f: impl FnOnce(&mut CtaiFastDrbg<OsEntropy>) -> Result<T, i32>,
 ) -> Result<T, i32> {
-    THREAD_DRBG.with(|cell| {
+    THREAD_FAST_DRBG.with(|cell| {
         let mut guard = cell
             .try_borrow_mut()
             .map_err(|_| CTAI_ERR_INVALID_ARGUMENT)?;
@@ -100,7 +118,7 @@ pub(crate) fn with_thread_rng<T>(
 fn kem_keygen_impl<S: EnvelopeSuite>(
     key_epoch: u32,
 ) -> Result<(Zeroizing<[u8; 64]>, Vec<u8>), i32> {
-    let raw_seed = with_thread_rng(|rng| {
+    let raw_seed = with_v1_drbg(|rng| {
         let mut seed = Zeroizing::new([0u8; 64]);
         rng.fill_bytes(&mut *seed).map_err(status_from_error)?;
         Ok(seed)
@@ -120,7 +138,7 @@ pub(crate) fn dispatch_kem_keygen(
 fn sig_keygen_impl<S: EnvelopeSuite>(
     key_epoch: u32,
 ) -> Result<(Zeroizing<[u8; 64]>, Vec<u8>), i32> {
-    let raw_seed = with_thread_rng(|rng| {
+    let raw_seed = with_v1_drbg(|rng| {
         let mut seed = Zeroizing::new([0u8; 64]);
         rng.fill_bytes(&mut *seed).map_err(status_from_error)?;
         Ok(seed)
@@ -147,7 +165,7 @@ fn seal_impl<S: EnvelopeSuite>(
 ) -> Result<Vec<u8>, i32> {
     let ek = parse_encapsulation_key::<S>(recipient_ek).map_err(status_from_error)?;
     let sender_sk = sender_sk_seed_opt.map(|s| SigningSeed::<S>::from_seed(**s, sender_epoch));
-    with_thread_rng(|rng| {
+    with_v1_drbg(|rng| {
         seal_envelope(rng, &ek, sender_sk.as_ref(), plaintext, aad, policy)
             .map_err(status_from_error)
     })
@@ -226,7 +244,7 @@ fn multi_seal_impl<S: EnvelopeSuite>(
     }
     let ek_refs: Vec<&EncapsulationKey<S>> = parsed_eks.iter().collect();
     let sender_sk = sender_sk_seed_opt.map(|s| SigningSeed::<S>::from_seed(**s, sender_epoch));
-    with_thread_rng(|rng| {
+    with_v1_drbg(|rng| {
         seal_multi_recipient(
             rng,
             &ek_refs,
@@ -311,7 +329,7 @@ fn sign_impl<S: EnvelopeSuite>(
     detached: bool,
 ) -> Result<Vec<u8>, i32> {
     let sk = SigningSeed::<S>::from_seed(**sender_sk_seed, sender_epoch);
-    with_thread_rng(|rng| {
+    with_v1_drbg(|rng| {
         sign_envelope(rng, &sk, message, aad, detached, policy).map_err(status_from_error)
     })
 }
@@ -560,7 +578,7 @@ fn seal_prepared_typed<S: EnvelopeSuite>(
     aad: &[u8],
 ) -> Result<Vec<u8>, i32> {
     let ek = parse_encapsulation_key::<S>(recipient_ek).map_err(status_from_error)?;
-    with_thread_rng(|rng| {
+    with_v1_drbg(|rng| {
         seal_envelope_prepared(rng, &ek, Some(sk), plaintext, aad, policy)
             .map_err(status_from_error)
     })
@@ -614,7 +632,7 @@ fn multi_seal_prepared_typed<S: EnvelopeSuite>(
         parsed_eks.push(parse_encapsulation_key::<S>(raw).map_err(status_from_error)?);
     }
     let ek_refs: Vec<&EncapsulationKey<S>> = parsed_eks.iter().collect();
-    with_thread_rng(|rng| {
+    with_v1_drbg(|rng| {
         seal_multi_recipient_prepared(rng, &ek_refs, mode, Some(sk), plaintext, aad, policy)
             .map_err(status_from_error)
     })
@@ -663,7 +681,7 @@ fn sign_prepared_typed<S: EnvelopeSuite>(
     aad: &[u8],
     detached: bool,
 ) -> Result<Vec<u8>, i32> {
-    with_thread_rng(|rng| {
+    with_v1_drbg(|rng| {
         sign_envelope_prepared(rng, sk, message, aad, detached, policy).map_err(status_from_error)
     })
 }
@@ -1123,7 +1141,7 @@ fn session_initiate_impl<S: SessionMerkleSuiteExt>(
 ) -> Result<(SessionPendingState, Vec<u8>), i32> {
     let ek = parse_encapsulation_key::<S>(responder_ek).map_err(status_from_error)?;
     let key_epoch = ek.key_epoch();
-    let (pending, client_hello) = with_thread_rng(|rng| {
+    let (pending, client_hello) = with_fast_drbg(|rng| {
         SessionChannel::<S>::initiate(rng, &ek, aad, policy).map_err(status_from_error)
     })?;
     Ok((
@@ -1151,7 +1169,7 @@ fn session_accept_expanded_typed<S: SessionMerkleSuiteExt>(
     client_hello: &[u8],
     aad: &[u8],
 ) -> Result<(SessionChannelState, Vec<u8>), i32> {
-    let (chan, server_hello) = with_thread_rng(|rng| {
+    let (chan, server_hello) = with_fast_drbg(|rng| {
         SessionChannel::<S>::accept_expanded(rng, dk, client_hello, aad, policy)
             .map_err(status_from_error)
     })?;
@@ -1334,7 +1352,7 @@ fn initiate_pq_rekey_typed<S: SessionMerkleSuiteExt>(
     peer_ek: &[u8],
 ) -> Result<(SessionPendingRekeyState, Vec<u8>), i32> {
     let ek = parse_encapsulation_key::<S>(peer_ek).map_err(status_from_error)?;
-    let (pending, rekey_wire) = with_thread_rng(|rng| {
+    let (pending, rekey_wire) = with_fast_drbg(|rng| {
         chan.initiate_pq_rekey(rng, &ek, policy)
             .map_err(status_from_error)
     })?;
@@ -1639,7 +1657,7 @@ fn merkle_sign_prepared_typed<S: SessionMerkleSuiteExt>(
     messages: &[&[u8]],
     aad: &[u8],
 ) -> Result<MerkleBatchState, i32> {
-    let batch = with_thread_rng(|rng| {
+    let batch = with_fast_drbg(|rng| {
         sign_merkle_batch_prepared(rng, sk, messages, aad, policy).map_err(status_from_error)
     })?;
     Ok(MerkleBatchState {
@@ -1771,5 +1789,21 @@ mod zeroize_tests {
         assert_zeroize_on_drop::<SessionChannelState>();
         assert_zeroize_on_drop::<SessionPendingRekeyState>();
         assert_zeroize_on_drop::<MerkleBatchState>();
+    }
+
+    #[test]
+    fn drbg_split_isolates_v1_drbg_and_fast_drbg() {
+        let v1_bytes = with_v1_drbg(|rng: &mut CtaiDrbg<OsEntropy>| {
+            let mut out = [0u8; 32];
+            rng.fill_bytes(&mut out).map_err(status_from_error)?;
+            Ok(out)
+        });
+        let fast_bytes = with_fast_drbg(|rng: &mut CtaiFastDrbg<OsEntropy>| {
+            let mut out = [0u8; 32];
+            rng.fill_bytes(&mut out).map_err(status_from_error)?;
+            Ok(out)
+        });
+        assert!(matches!(v1_bytes, Ok(buf) if buf != [0u8; 32]));
+        assert!(matches!(fast_bytes, Ok(buf) if buf != [0u8; 32]));
     }
 }

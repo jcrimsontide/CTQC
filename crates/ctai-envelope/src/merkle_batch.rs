@@ -329,6 +329,9 @@ pub fn sign_merkle_batch_prepared<S: EnvelopeSuite, R: CtaiRng>(
     ext_aad: &[u8],
     policy: &MinimumPolicy,
 ) -> Result<MerkleBatchResult<S>, CtaiError> {
+    if policy.is_production_v1_only() {
+        return Err(CtaiError::PolicyViolation);
+    }
     if messages.is_empty() || messages.len() > MAX_MERKLE_BATCH_ITEMS {
         return Err(CtaiError::MalformedHeader);
     }
@@ -416,6 +419,9 @@ pub fn sign_merkle_batch<S: EnvelopeSuite, R: CtaiRng>(
     ext_aad: &[u8],
     policy: &MinimumPolicy,
 ) -> Result<MerkleBatchResult<S>, CtaiError> {
+    if policy.is_production_v1_only() {
+        return Err(CtaiError::PolicyViolation);
+    }
     if messages.is_empty() || messages.len() > MAX_MERKLE_BATCH_ITEMS {
         return Err(CtaiError::MalformedHeader);
     }
@@ -432,6 +438,9 @@ pub fn verify_merkle_batch_header<S: EnvelopeSuite>(
     ext_aad: &[u8],
     policy: &MinimumPolicy,
 ) -> Result<VerifiedMerkleRoot<S>, CtaiError> {
+    if policy.is_production_v1_only() {
+        return Err(CtaiError::PolicyViolation);
+    }
     if header_wire.len() > policy.max_envelope_bytes {
         return Err(CtaiError::MalformedHeader);
     }

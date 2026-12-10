@@ -4,6 +4,10 @@
 
 use crate::error::CtaiError;
 
+/// Canonical identifier of the narrow v1.0 Production Profile (`0x0102` and `0x0201`,
+/// envelope types `0x01`–`0x04`).
+pub const PRODUCTION_PROFILE_V1_ID: &str = "ctqc.prod.v1";
+
 /// Frozen 16-bit big-endian component algorithm identifiers (`SPEC.md` §2.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u16)]
@@ -117,6 +121,14 @@ mod sealed {
     pub trait Sealed {}
 }
 
+mod sealed_v1 {
+    pub trait Sealed {}
+}
+
+/// Sealed marker trait implemented ONLY by suites approved in the narrow v1.0 Production Profile
+/// (`0x0102 CTAI-Sovereign-Max-Frodo` and `0x0201 CTAI-Interop-XWing`).
+pub trait AuditedV1Suite: Suite + sealed_v1::Sealed {}
+
 /// Compile-time cryptographic suite contract preventing cross-suite key or envelope confusion.
 pub trait Suite: sealed::Sealed + Copy + 'static {
     /// Wire `SuiteId` codepoint.
@@ -177,6 +189,8 @@ impl Suite for CtaiSovereignMaxHqc {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CtaiSovereignMaxFrodo;
 impl sealed::Sealed for CtaiSovereignMaxFrodo {}
+impl sealed_v1::Sealed for CtaiSovereignMaxFrodo {}
+impl AuditedV1Suite for CtaiSovereignMaxFrodo {}
 impl Suite for CtaiSovereignMaxFrodo {
     const ID: SuiteId = SuiteId::CtaiSovereignMaxFrodo;
     const NAME: &'static str = "CTAI-Sovereign-Max-Frodo";
@@ -225,6 +239,8 @@ impl Suite for CtaiSovereignBalanced {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CtaiInteropXWing;
 impl sealed::Sealed for CtaiInteropXWing {}
+impl sealed_v1::Sealed for CtaiInteropXWing {}
+impl AuditedV1Suite for CtaiInteropXWing {}
 impl Suite for CtaiInteropXWing {
     const ID: SuiteId = SuiteId::CtaiInteropXWing;
     const NAME: &'static str = "CTAI-Interop-XWing";
@@ -365,9 +381,77 @@ impl Suite for CtaiArchiveMcElieceHybrid {
     const WRAPPED_DEK_BYTES: usize = 56; // 32 B DEK + 24 B XChaCha20-SIV tag
 }
 
+/// Explicit suite allowlist enforced before capability predicates in [`MinimumPolicy::check_suite`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SuiteAllowlist {
+    /// Evaluate suite eligibility solely via capability predicates (general-purpose presets).
+    PredicateOnly,
+    /// Narrow `ctqc.prod.v1` sovereign profile: permits ONLY `0x0102` (`CTAI-Sovereign-Max-Frodo`).
+    ProductionV1Sovereign,
+    /// Narrow `ctqc.prod.v1` compact interop profile: permits ONLY `0x0201` (`CTAI-Interop-XWing`).
+    ProductionV1Compact,
+    /// Narrow `ctqc.prod.v1` allowlist: permits ONLY `0x0102` and `0x0201`.
+    ProductionV1Any,
+}
+
+/// Zero-sized audit capability token explicitly acknowledging use of suites or envelope
+/// protocols outside the narrow `ctqc.prod.v1` production profile.
+///
+/// Designed to be restricted across enterprise repositories via `clippy::disallowed_methods`
+/// on [`ExperimentalSuiteAccess::acknowledge_non_v1_profile`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExperimentalSuiteAccess {
+    _private: (),
+}
+
+impl ExperimentalSuiteAccess {
+    /// Explicitly acknowledges opt-in access to suites or protocols outside `ctqc.prod.v1`.
+    #[inline]
+    pub const fn acknowledge_non_v1_profile() -> Self {
+        Self { _private: () }
+    }
+}
+
+/// Zero-sized audit capability token explicitly acknowledging cleartext secret-seed export.
+///
+/// Designed to be restricted across enterprise repositories via `clippy::disallowed_methods`
+/// on [`RawSeedExportAccess::acknowledge_cleartext_secret_export`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawSeedExportAccess {
+    _private: (),
+}
+
+impl RawSeedExportAccess {
+    /// Explicitly acknowledges export of raw cleartext secret seed bytes.
+    #[inline]
+    pub const fn acknowledge_cleartext_secret_export() -> Self {
+        Self { _private: () }
+    }
+}
+
+/// Zero-sized audit capability token explicitly acknowledging read access to historical
+/// or archive-only cryptographic suites.
+///
+/// Designed to be restricted across enterprise repositories via `clippy::disallowed_methods`
+/// on [`ArchiveReadCapability::acknowledge_historical_archive_read`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArchiveReadCapability {
+    _private: (),
+}
+
+impl ArchiveReadCapability {
+    /// Explicitly acknowledges historical archive decryption or verification access.
+    #[inline]
+    pub const fn acknowledge_historical_archive_read() -> Self {
+        Self { _private: () }
+    }
+}
+
 /// Symmetric security policy enforced on BOTH seal and open operations (`SPEC.md` §5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MinimumPolicy {
+    /// Explicit suite allowlist enforced prior to capability predicates.
+    pub suite_allowlist: SuiteAllowlist,
     /// Minimum number of distinct post-quantum KEM mathematical families (`1` allows `0x0102` interim; `2` requires non-lattice PQ).
     pub min_pq_kem_families: u8,
     /// Require an unstructured plain-LWE or non-lattice post-quantum KEM hedge (blocks `0x0201` and `0x0301`).
@@ -393,9 +477,43 @@ pub struct MinimumPolicy {
 }
 
 impl MinimumPolicy {
+    /// Strict `ctqc.prod.v1` sovereign production policy accepting ONLY `0x0102`
+    /// (`CTAI-Sovereign-Max-Frodo`) over core envelope types `0x01`–`0x04`.
+    pub const fn production_v1_sovereign(min_key_epoch: u32) -> Self {
+        Self {
+            suite_allowlist: SuiteAllowlist::ProductionV1Sovereign,
+            ..Self::sovereign_max(min_key_epoch)
+        }
+    }
+
+    /// Strict `ctqc.prod.v1` compact interop production policy accepting ONLY `0x0201`
+    /// (`CTAI-Interop-XWing`) over core envelope types `0x01`–`0x04`.
+    pub const fn production_v1_compact(min_key_epoch: u32) -> Self {
+        Self {
+            suite_allowlist: SuiteAllowlist::ProductionV1Compact,
+            ..Self::interop_xwing(min_key_epoch)
+        }
+    }
+
+    /// Strict `ctqc.prod.v1` production policy accepting ONLY `0x0102` (`CTAI-Sovereign-Max-Frodo`)
+    /// or `0x0201` (`CTAI-Interop-XWing`) over core envelope types `0x01`–`0x04`.
+    pub const fn production_v1_any(min_key_epoch: u32) -> Self {
+        Self {
+            suite_allowlist: SuiteAllowlist::ProductionV1Any,
+            ..Self::interop_xwing(min_key_epoch)
+        }
+    }
+
+    /// Returns `true` when this policy enforces the narrow `ctqc.prod.v1` suite and envelope allowlist.
+    #[inline]
+    pub const fn is_production_v1_only(&self) -> bool {
+        !matches!(self.suite_allowlist, SuiteAllowlist::PredicateOnly)
+    }
+
     /// Interim `CTAI-Sovereign-Max` default policy (accepts `0x0101`, `0x0102`, `0x0112`, and `0x0113`; rejects `0x0114`, `0x0201`, `0x0103`, and `0x0301`).
     pub const fn sovereign_max(min_key_epoch: u32) -> Self {
         Self {
+            suite_allowlist: SuiteAllowlist::PredicateOnly,
             min_pq_kem_families: 1,
             require_unstructured_or_non_lattice_pq: true,
             min_pq_sig_families: 2,
@@ -413,6 +531,7 @@ impl MinimumPolicy {
     /// Strict non-lattice PQ diversity policy (accepts `0x0101` / `0x0F01`; rejects `0x0102` structured+unstructured LWE).
     pub const fn sovereign_max_non_lattice(min_key_epoch: u32) -> Self {
         Self {
+            suite_allowlist: SuiteAllowlist::PredicateOnly,
             min_pq_kem_families: 2,
             require_unstructured_or_non_lattice_pq: true,
             min_pq_sig_families: 2,
@@ -430,6 +549,7 @@ impl MinimumPolicy {
     /// Explicit IETF interop policy permitting `CTAI-Interop-XWing (0x0201)` (Category 3, single-PQ family, MRAE + CMT-4).
     pub const fn interop_xwing(min_key_epoch: u32) -> Self {
         Self {
+            suite_allowlist: SuiteAllowlist::PredicateOnly,
             min_pq_kem_families: 1,
             require_unstructured_or_non_lattice_pq: false,
             min_pq_sig_families: 1,
@@ -457,6 +577,7 @@ impl MinimumPolicy {
     /// Explicit opt-in DoD/NSS compliance policy permitting `CNSA-2.0-Strict (0x0301)`.
     pub const fn cnsa2_strict_opt_in(min_key_epoch: u32) -> Self {
         Self {
+            suite_allowlist: SuiteAllowlist::PredicateOnly,
             min_pq_kem_families: 1,
             require_unstructured_or_non_lattice_pq: false,
             min_pq_sig_families: 1,
@@ -479,6 +600,27 @@ impl MinimumPolicy {
     ) -> Result<(), CtaiError> {
         if key_epoch < self.min_key_epoch {
             return Err(CtaiError::KeyEpochExpired);
+        }
+        match self.suite_allowlist {
+            SuiteAllowlist::PredicateOnly => {}
+            SuiteAllowlist::ProductionV1Sovereign => {
+                if !matches!(S::ID, SuiteId::CtaiSovereignMaxFrodo) {
+                    return Err(CtaiError::PolicyViolation);
+                }
+            }
+            SuiteAllowlist::ProductionV1Compact => {
+                if !matches!(S::ID, SuiteId::CtaiInteropXWing) {
+                    return Err(CtaiError::PolicyViolation);
+                }
+            }
+            SuiteAllowlist::ProductionV1Any => {
+                if !matches!(
+                    S::ID,
+                    SuiteId::CtaiSovereignMaxFrodo | SuiteId::CtaiInteropXWing
+                ) {
+                    return Err(CtaiError::PolicyViolation);
+                }
+            }
         }
         if matches!(S::ID, SuiteId::CtaiSovereignStreamAegis) && !self.allow_hft_stream_aegis {
             return Err(CtaiError::PolicyViolation);
@@ -802,6 +944,173 @@ mod tests {
         assert_eq!(
             non_lat.check_suite::<CtaiArchiveMcElieceHybrid>(1, true),
             Ok(())
+        );
+    }
+
+    fn assert_audited_v1_suite<S: AuditedV1Suite>() {}
+
+    #[test]
+    fn production_v1_allowlist_profiles_and_capability_tokens() {
+        assert_eq!(PRODUCTION_PROFILE_V1_ID, "ctqc.prod.v1");
+        assert_audited_v1_suite::<CtaiSovereignMaxFrodo>();
+        assert_audited_v1_suite::<CtaiInteropXWing>();
+
+        // Legacy predicate-only presets preserve existing behavior
+        for legacy in [
+            MinimumPolicy::sovereign_max(1),
+            MinimumPolicy::sovereign_max_non_lattice(1),
+            MinimumPolicy::interop_xwing(1),
+            MinimumPolicy::sovereign_stream_hft(1),
+            MinimumPolicy::cnsa2_strict_opt_in(1),
+        ] {
+            assert_eq!(legacy.suite_allowlist, SuiteAllowlist::PredicateOnly);
+            assert!(!legacy.is_production_v1_only());
+        }
+
+        // 1. production_v1_sovereign accepts ONLY 0x0102
+        let v1_sov = MinimumPolicy::production_v1_sovereign(2);
+        assert_eq!(
+            v1_sov.suite_allowlist,
+            SuiteAllowlist::ProductionV1Sovereign
+        );
+        assert!(v1_sov.is_production_v1_only());
+        assert_eq!(v1_sov.check_suite::<CtaiSovereignMaxFrodo>(2, true), Ok(()));
+        assert_eq!(
+            v1_sov.check_suite::<CtaiSovereignMaxFrodo>(1, false),
+            Err(CtaiError::KeyEpochExpired)
+        );
+        assert_eq!(
+            v1_sov.check_suite::<CtaiSovereignTurboMrae>(2, true),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            v1_sov.check_suite::<CtaiSovereignTurboSwMrae>(2, true),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            v1_sov.check_suite::<CtaiSovereignStreamAegis>(2, false),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            v1_sov.check_suite::<CtaiSovereignMaxHqc>(2, true),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            v1_sov.check_suite::<CtaiSovereignBalanced>(2, false),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            v1_sov.check_suite::<CtaiInteropXWing>(2, true),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            v1_sov.check_suite::<Cnsa2Strict>(2, false),
+            Err(CtaiError::PolicyViolation)
+        );
+
+        // 2. production_v1_compact accepts ONLY 0x0201
+        let v1_compact = MinimumPolicy::production_v1_compact(2);
+        assert_eq!(
+            v1_compact.suite_allowlist,
+            SuiteAllowlist::ProductionV1Compact
+        );
+        assert!(v1_compact.is_production_v1_only());
+        assert_eq!(v1_compact.check_suite::<CtaiInteropXWing>(2, true), Ok(()));
+        assert_eq!(
+            v1_compact.check_suite::<CtaiInteropXWing>(1, false),
+            Err(CtaiError::KeyEpochExpired)
+        );
+        assert_eq!(
+            v1_compact.check_suite::<CtaiSovereignMaxFrodo>(2, true),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            v1_compact.check_suite::<CtaiSovereignMaxHqc>(2, true),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            v1_compact.check_suite::<CtaiSovereignBalanced>(2, false),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            v1_compact.check_suite::<CtaiSovereignTurboMrae>(2, true),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            v1_compact.check_suite::<CtaiSovereignTurboSwMrae>(2, true),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            v1_compact.check_suite::<CtaiSovereignStreamAegis>(2, false),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            v1_compact.check_suite::<Cnsa2Strict>(2, false),
+            Err(CtaiError::PolicyViolation)
+        );
+
+        // 3. production_v1_any accepts ONLY 0x0102 and 0x0201
+        let v1_any = MinimumPolicy::production_v1_any(2);
+        assert_eq!(v1_any.suite_allowlist, SuiteAllowlist::ProductionV1Any);
+        assert!(v1_any.is_production_v1_only());
+        assert_eq!(v1_any.check_suite::<CtaiSovereignMaxFrodo>(2, true), Ok(()));
+        assert_eq!(v1_any.check_suite::<CtaiInteropXWing>(2, true), Ok(()));
+        assert_eq!(
+            v1_any.check_suite::<CtaiSovereignMaxHqc>(2, true),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            v1_any.check_suite::<CtaiSovereignBalanced>(2, false),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            v1_any.check_suite::<CtaiSovereignTurboMrae>(2, true),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            v1_any.check_suite::<CtaiSovereignTurboSwMrae>(2, true),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            v1_any.check_suite::<CtaiSovereignStreamAegis>(2, false),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            v1_any.check_suite::<Cnsa2Strict>(2, false),
+            Err(CtaiError::PolicyViolation)
+        );
+
+        #[cfg(feature = "legacy-mceliece-hybrid-only")]
+        {
+            assert_eq!(
+                v1_sov.check_suite::<CtaiArchiveMcElieceHybrid>(2, true),
+                Err(CtaiError::PolicyViolation)
+            );
+            assert_eq!(
+                v1_compact.check_suite::<CtaiArchiveMcElieceHybrid>(2, true),
+                Err(CtaiError::PolicyViolation)
+            );
+            assert_eq!(
+                v1_any.check_suite::<CtaiArchiveMcElieceHybrid>(2, true),
+                Err(CtaiError::PolicyViolation)
+            );
+        }
+
+        // 4. Zero-sized audit capability tokens
+        let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+        let raw = RawSeedExportAccess::acknowledge_cleartext_secret_export();
+        let arc = ArchiveReadCapability::acknowledge_historical_archive_read();
+        assert_eq!(core::mem::size_of_val(&exp), 0);
+        assert_eq!(core::mem::size_of_val(&raw), 0);
+        assert_eq!(core::mem::size_of_val(&arc), 0);
+        assert_eq!(exp, ExperimentalSuiteAccess::acknowledge_non_v1_profile());
+        assert_eq!(
+            raw,
+            RawSeedExportAccess::acknowledge_cleartext_secret_export()
+        );
+        assert_eq!(
+            arc,
+            ArchiveReadCapability::acknowledge_historical_archive_read()
         );
     }
 }

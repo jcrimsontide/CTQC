@@ -4,8 +4,9 @@
 //! - Mandatory [`verify_after_sign`] recomputes or re-verifies the freshly emitted
 //!   signature before release. Under a **single computational fault during signing**
 //!   (assuming intact verification pass & branch), this catches *Grafting Trees*
-//!   `SLH-DSA` tree-forgery faults (`ePrint 2023/042`) and corrupted `ML-DSA` / `Ed25519`
-//!   outputs.
+//!   `SLH-DSA` tree-forgery faults (Castelnovi, Martinelli, and Prest, `PQCrypto 2018`,
+//!   `ePrint 2018/102`; SPHINCS+ fault countermeasures analyzed by Genêt, `TCHES 2023(2)`,
+//!   `ePrint 2023/042`) and corrupted `ML-DSA` / `Ed25519` outputs.
 //! - [`FaultHardenedDualExec`] executes a deterministic signing routine twice and compares
 //!   both outputs in constant time before verifying, catching transient single-event faults.
 //! - **Explicit Boundary:** Public signature verification cannot detect valid-but-leaking

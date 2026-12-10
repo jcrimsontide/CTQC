@@ -40,6 +40,9 @@ CTAI_POLICY_INTEROP_XWING: int = 2
 CTAI_POLICY_CNSA2_STRICT_OPT_IN: int = 3
 CTAI_POLICY_SOVEREIGN_BALANCED_NON_MRAE: int = 4
 CTAI_POLICY_SOVEREIGN_STREAM_HFT: int = 5
+CTAI_POLICY_PRODUCTION_V1_SOVEREIGN: int = 6
+CTAI_POLICY_PRODUCTION_V1_COMPACT: int = 7
+CTAI_POLICY_PRODUCTION_V1_ANY: int = 8
 
 # ---------------------------------------------------------------------------
 # Multi-Recipient Modes, Envelope Types & Flags

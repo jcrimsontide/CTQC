@@ -1,12 +1,14 @@
 //! Negative abuse and boundary regression tests across the entire CTQC stack.
 
 use ctai_combiners::{
-    ExpandedDecapsulationKey, encapsulate, keygen_from_seed, sig_keygen_from_seed,
+    ExpandedDecapsulationKey, PreparedSigningKey, encapsulate, keygen_from_seed,
+    sig_keygen_from_seed,
 };
 use ctai_envelope::wire::{EnvelopeType, FLAG_SESSION_REKEY, write_header};
 use ctai_envelope::{
     RecipientMode, SessionChannel, StreamOpener, StreamSealer, open_envelope, open_multi_recipient,
-    seal_envelope, seal_multi_recipient, sign_envelope, verify_signed_envelope,
+    seal_envelope, seal_multi_recipient, sign_envelope, sign_merkle_batch,
+    sign_merkle_batch_prepared, verify_merkle_batch_header, verify_signed_envelope,
 };
 use ctai_primitives::drbg::{CtaiDrbg, EntropySource};
 use ctai_primitives::{
@@ -557,6 +559,326 @@ fn negative_abuse_v03_suite_policies_and_session_channel_defenses() -> Result<()
         aegis_server.open_frame(&stale_unopened),
         Err(CtaiError::StreamStateViolation)
     );
+
+    Ok(())
+}
+
+#[test]
+fn negative_abuse_production_v1_profile_boundaries_and_envelope_allowlist() -> Result<(), CtaiError>
+{
+    let mut rng = CtaiDrbg::new_from_entropy(DetEntropy(73))?;
+    let v1_sov = MinimumPolicy::production_v1_sovereign(1);
+    let v1_compact = MinimumPolicy::production_v1_compact(1);
+    let v1_any = MinimumPolicy::production_v1_any(1);
+
+    let sov = MinimumPolicy::sovereign_max(1);
+    let interop = MinimumPolicy::interop_xwing(1);
+    let hft = MinimumPolicy::sovereign_stream_hft(1);
+    let cnsa = MinimumPolicy::cnsa2_strict_opt_in(1);
+    let bal_pol = MinimumPolicy {
+        min_pq_sig_families: 1,
+        require_mrae: false,
+        ..sov
+    };
+
+    // 1. Core envelopes 0x01, 0x02, 0x03, 0x04 MUST succeed for 0x0102 under v1_sov & v1_any,
+    //    and for 0x0201 under v1_compact & v1_any, while cross-profile pairings are rejected.
+    let frodo_sk = DecapsulationSeed::<CtaiSovereignMaxFrodo>::from_seed([0x61u8; 64], 2);
+    let frodo_dk = ExpandedDecapsulationKey::from_seed(&frodo_sk)?;
+    let frodo_ek = frodo_dk.encapsulation_key();
+    let frodo_sig_sk = SigningSeed::<CtaiSovereignMaxFrodo>::from_seed([0x62u8; 64], 2);
+    let frodo_sig_prep = PreparedSigningKey::from_seed(&frodo_sig_sk)?;
+    let frodo_sig_vk = frodo_sig_prep.verifying_key();
+
+    // 0x01 SingleRecip (0x0102)
+    let frodo_01 = seal_envelope(&mut rng, frodo_ek, None, b"v1-frodo-01", b"aad", &v1_sov)?;
+    assert_eq!(
+        open_envelope(&frodo_sk, None, &frodo_01, b"aad", &v1_sov)?.as_slice(),
+        b"v1-frodo-01".as_slice()
+    );
+    assert_eq!(
+        open_envelope(&frodo_sk, None, &frodo_01, b"aad", &v1_any)?.as_slice(),
+        b"v1-frodo-01".as_slice()
+    );
+    assert_eq!(
+        seal_envelope(&mut rng, frodo_ek, None, b"v1-deny", b"aad", &v1_compact),
+        Err(CtaiError::PolicyViolation)
+    );
+    assert_eq!(
+        open_envelope(&frodo_sk, None, &frodo_01, b"aad", &v1_compact),
+        Err(CtaiError::PolicyViolation)
+    );
+
+    // 0x02 MultiRecip (0x0102)
+    let frodo_02 = seal_multi_recipient(
+        &mut rng,
+        &[frodo_ek],
+        RecipientMode::Anonymous,
+        None,
+        b"v1-frodo-02",
+        b"aad",
+        &v1_sov,
+    )?;
+    assert_eq!(
+        open_multi_recipient(&frodo_sk, None, &frodo_02, b"aad", &v1_any)?.as_slice(),
+        b"v1-frodo-02".as_slice()
+    );
+
+    // 0x03 Signed (0x0102)
+    let frodo_03 = sign_envelope(
+        &mut rng,
+        &frodo_sig_sk,
+        b"v1-frodo-03",
+        b"aad",
+        false,
+        &v1_sov,
+    )?;
+    let frodo_03_msg = verify_signed_envelope(frodo_sig_vk, &frodo_03, None, b"aad", &v1_any)?;
+    assert_eq!(frodo_03_msg.as_slice(), b"v1-frodo-03".as_slice());
+
+    // 0x04 Stream (0x0102)
+    let mut frodo_sealer = StreamSealer::new(&mut rng, frodo_ek, b"aad", &v1_sov)?;
+    let frodo_c0 = frodo_sealer.seal_chunk(&mut rng, b"v1-frodo-04", true)?;
+    let mut frodo_opener = StreamOpener::new_expanded(&frodo_dk, b"aad".to_vec(), v1_any)?;
+    assert_eq!(
+        frodo_opener.open_chunk(&frodo_c0)?.as_slice(),
+        b"v1-frodo-04".as_slice()
+    );
+
+    // 0x01..0x04 for 0x0201 (CTAI-Interop-XWing)
+    let xw_sk = DecapsulationSeed::<CtaiInteropXWing>::from_seed([0x63u8; 64], 2);
+    let xw_dk = ExpandedDecapsulationKey::from_seed(&xw_sk)?;
+    let xw_ek = xw_dk.encapsulation_key();
+    let xw_sig_sk = SigningSeed::<CtaiInteropXWing>::from_seed([0x64u8; 64], 2);
+    let xw_sig_prep = PreparedSigningKey::from_seed(&xw_sig_sk)?;
+    let xw_sig_vk = xw_sig_prep.verifying_key();
+
+    let xw_01 = seal_envelope(&mut rng, xw_ek, None, b"v1-xw-01", b"aad", &v1_compact)?;
+    assert_eq!(
+        open_envelope(&xw_sk, None, &xw_01, b"aad", &v1_compact)?.as_slice(),
+        b"v1-xw-01".as_slice()
+    );
+    assert_eq!(
+        open_envelope(&xw_sk, None, &xw_01, b"aad", &v1_any)?.as_slice(),
+        b"v1-xw-01".as_slice()
+    );
+    assert_eq!(
+        seal_envelope(&mut rng, xw_ek, None, b"v1-deny", b"aad", &v1_sov),
+        Err(CtaiError::PolicyViolation)
+    );
+    assert_eq!(
+        open_envelope(&xw_sk, None, &xw_01, b"aad", &v1_sov),
+        Err(CtaiError::PolicyViolation)
+    );
+
+    let xw_02 = seal_multi_recipient(
+        &mut rng,
+        &[xw_ek],
+        RecipientMode::RoutingHint,
+        None,
+        b"v1-xw-02",
+        b"aad",
+        &v1_compact,
+    )?;
+    assert_eq!(
+        open_multi_recipient(&xw_sk, None, &xw_02, b"aad", &v1_any)?.as_slice(),
+        b"v1-xw-02".as_slice()
+    );
+
+    let xw_03 = sign_envelope(
+        &mut rng,
+        &xw_sig_sk,
+        b"v1-xw-03",
+        b"aad",
+        false,
+        &v1_compact,
+    )?;
+    let xw_03_msg = verify_signed_envelope(xw_sig_vk, &xw_03, None, b"aad", &v1_any)?;
+    assert_eq!(xw_03_msg.as_slice(), b"v1-xw-03".as_slice());
+
+    let mut xw_sealer = StreamSealer::new(&mut rng, xw_ek, b"aad", &v1_compact)?;
+    let xw_c0 = xw_sealer.seal_chunk(&mut rng, b"v1-xw-04", true)?;
+    let mut xw_opener = StreamOpener::new_expanded(&xw_dk, b"aad".to_vec(), v1_any)?;
+    assert_eq!(
+        xw_opener.open_chunk(&xw_c0)?.as_slice(),
+        b"v1-xw-04".as_slice()
+    );
+
+    // 2. Non-v1 suites (0x0112, 0x0113, 0x0114, 0x0101, 0x0103, 0x0301) MUST ALL be rejected
+    //    on BOTH seal and open under every production_v1_* policy, even when they pass sovereign_max.
+    let v1_policies = [&v1_sov, &v1_compact, &v1_any];
+
+    let t112_sk = DecapsulationSeed::<CtaiSovereignTurboMrae>::from_seed([0x65u8; 64], 2);
+    let t112_ek = keygen_from_seed(&t112_sk)?;
+    let t112_env = seal_envelope(&mut rng, &t112_ek, None, b"112", b"aad", &sov)?;
+
+    let t113_sk = DecapsulationSeed::<CtaiSovereignTurboSwMrae>::from_seed([0x66u8; 64], 2);
+    let t113_ek = keygen_from_seed(&t113_sk)?;
+    let t113_env = seal_envelope(&mut rng, &t113_ek, None, b"113", b"aad", &sov)?;
+
+    let s114_sk = DecapsulationSeed::<CtaiSovereignStreamAegis>::from_seed([0x67u8; 64], 2);
+    let s114_ek = keygen_from_seed(&s114_sk)?;
+    let s114_env = seal_envelope(&mut rng, &s114_ek, None, b"114", b"aad", &hft)?;
+
+    let hqc_sk = DecapsulationSeed::<CtaiSovereignMaxHqc>::from_seed([0x68u8; 64], 2);
+    let hqc_ek = keygen_from_seed(&hqc_sk)?;
+    let hqc_env = seal_envelope(&mut rng, &hqc_ek, None, b"101", b"aad", &sov)?;
+
+    let bal_sk = DecapsulationSeed::<CtaiSovereignBalanced>::from_seed([0x69u8; 64], 2);
+    let bal_ek = keygen_from_seed(&bal_sk)?;
+    let bal_env = seal_envelope(&mut rng, &bal_ek, None, b"103", b"aad", &bal_pol)?;
+
+    let cnsa_sk = DecapsulationSeed::<Cnsa2Strict>::from_seed([0x6Au8; 64], 2);
+    let cnsa_ek = keygen_from_seed(&cnsa_sk)?;
+    let cnsa_env = seal_envelope(&mut rng, &cnsa_ek, None, b"301", b"aad", &cnsa)?;
+
+    for pol in v1_policies {
+        assert_eq!(
+            seal_envelope(&mut rng, &t112_ek, None, b"x", b"aad", pol),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            open_envelope(&t112_sk, None, &t112_env, b"aad", pol),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            seal_envelope(&mut rng, &t113_ek, None, b"x", b"aad", pol),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            open_envelope(&t113_sk, None, &t113_env, b"aad", pol),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            seal_envelope(&mut rng, &s114_ek, None, b"x", b"aad", pol),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            open_envelope(&s114_sk, None, &s114_env, b"aad", pol),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            seal_envelope(&mut rng, &hqc_ek, None, b"x", b"aad", pol),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            open_envelope(&hqc_sk, None, &hqc_env, b"aad", pol),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            seal_envelope(&mut rng, &bal_ek, None, b"x", b"aad", pol),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            open_envelope(&bal_sk, None, &bal_env, b"aad", pol),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            seal_envelope(&mut rng, &cnsa_ek, None, b"x", b"aad", pol),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            open_envelope(&cnsa_sk, None, &cnsa_env, b"aad", pol),
+            Err(CtaiError::PolicyViolation)
+        );
+    }
+
+    // 3. 0x05 SessionChannel MUST be rejected under production_v1_sovereign / compact / any
+    //    even for approved v1 suites (0x0102 & 0x0201), across handshake AND PQ rekey APIs.
+    let (_pending_frodo, frodo_hello) =
+        SessionChannel::<CtaiSovereignMaxFrodo>::initiate(&mut rng, frodo_ek, b"aad", &sov)?;
+    let (pending_xw, xw_hello) =
+        SessionChannel::<CtaiInteropXWing>::initiate(&mut rng, xw_ek, b"aad", &interop)?;
+    let (mut xw_server, xw_finish) = SessionChannel::<CtaiInteropXWing>::accept_expanded(
+        &mut rng, &xw_dk, &xw_hello, b"aad", &interop,
+    )?;
+    let mut xw_client = pending_xw.finish(&xw_finish)?;
+    let (_pending_rekey, xw_rekey_wire) = xw_client.initiate_pq_rekey(&mut rng, xw_ek, &interop)?;
+    xw_client.cancel_pending_pq_rekey();
+
+    for pol in v1_policies {
+        assert_eq!(
+            SessionChannel::<CtaiSovereignMaxFrodo>::initiate(&mut rng, frodo_ek, b"aad", pol)
+                .err(),
+            Some(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            SessionChannel::<CtaiSovereignMaxFrodo>::accept_expanded(
+                &mut rng,
+                &frodo_dk,
+                &frodo_hello,
+                b"aad",
+                pol,
+            )
+            .err(),
+            Some(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            SessionChannel::<CtaiSovereignMaxFrodo>::accept(
+                &mut rng,
+                &frodo_sk,
+                &frodo_hello,
+                b"aad",
+                pol,
+            )
+            .err(),
+            Some(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            SessionChannel::<CtaiInteropXWing>::initiate(&mut rng, xw_ek, b"aad", pol).err(),
+            Some(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            SessionChannel::<CtaiInteropXWing>::accept_expanded(
+                &mut rng, &xw_dk, &xw_hello, b"aad", pol,
+            )
+            .err(),
+            Some(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            xw_client.initiate_pq_rekey(&mut rng, xw_ek, pol).err(),
+            Some(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            xw_server.apply_pq_rekey_expanded(&xw_dk, &xw_rekey_wire, pol),
+            Err(CtaiError::PolicyViolation)
+        );
+    }
+
+    // 4. 0x07 MerkleBatchSigned MUST be rejected under production_v1_sovereign / compact / any
+    //    even for approved v1 suites (0x0102 & 0x0201), on sign AND verify entrypoints.
+    let batch_msgs: [&[u8]; 2] = [b"item-0", b"item-1"];
+    let frodo_batch =
+        sign_merkle_batch_prepared(&mut rng, &frodo_sig_prep, &batch_msgs, b"aad", &sov)?;
+    let xw_batch =
+        sign_merkle_batch_prepared(&mut rng, &xw_sig_prep, &batch_msgs, b"aad", &interop)?;
+
+    for pol in v1_policies {
+        assert_eq!(
+            sign_merkle_batch_prepared(&mut rng, &frodo_sig_prep, &batch_msgs, b"aad", pol).err(),
+            Some(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            sign_merkle_batch(&mut rng, &frodo_sig_sk, &batch_msgs, b"aad", pol).err(),
+            Some(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            verify_merkle_batch_header(frodo_sig_vk, frodo_batch.header_wire(), b"aad", pol),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            sign_merkle_batch_prepared(&mut rng, &xw_sig_prep, &batch_msgs, b"aad", pol).err(),
+            Some(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            sign_merkle_batch(&mut rng, &xw_sig_sk, &batch_msgs, b"aad", pol).err(),
+            Some(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            verify_merkle_batch_header(xw_sig_vk, xw_batch.header_wire(), b"aad", pol),
+            Err(CtaiError::PolicyViolation)
+        );
+    }
 
     Ok(())
 }

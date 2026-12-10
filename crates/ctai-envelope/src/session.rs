@@ -322,6 +322,9 @@ impl<S: EnvelopeSuite> PendingSessionInitiator<S> {
     /// (`FLAG_SESSION_HANDSHAKE_ACK`, `88 B` fixed) in constant time and activating the
     /// initiator's [`SessionChannel<S>`].
     pub fn finish(mut self, server_finish_wire: &[u8]) -> Result<SessionChannel<S>, CtaiError> {
+        if self.policy.is_production_v1_only() {
+            return Err(CtaiError::PolicyViolation);
+        }
         if server_finish_wire.len() != SESSION_SERVER_FINISH_BYTES
             || server_finish_wire.len() > self.policy.max_envelope_bytes
         {
@@ -445,7 +448,7 @@ impl<S: EnvelopeSuite> SessionChannel<S> {
         ext_aad: &[u8],
         policy: &MinimumPolicy,
     ) -> Result<(PendingSessionInitiator<S>, Vec<u8>), CtaiError> {
-        if policy.require_sender_signature {
+        if policy.is_production_v1_only() || policy.require_sender_signature {
             return Err(CtaiError::PolicyViolation);
         }
         policy.check_suite::<S>(responder_ek.key_epoch(), false)?;
@@ -509,7 +512,7 @@ impl<S: EnvelopeSuite> SessionChannel<S> {
         ext_aad: &[u8],
         policy: &MinimumPolicy,
     ) -> Result<(Self, Vec<u8>), CtaiError> {
-        if policy.require_sender_signature {
+        if policy.is_production_v1_only() || policy.require_sender_signature {
             return Err(CtaiError::PolicyViolation);
         }
         if client_hello_wire.len() > policy.max_envelope_bytes
@@ -595,7 +598,7 @@ impl<S: EnvelopeSuite> SessionChannel<S> {
         ext_aad: &[u8],
         policy: &MinimumPolicy,
     ) -> Result<(Self, Vec<u8>), CtaiError> {
-        if policy.require_sender_signature {
+        if policy.is_production_v1_only() || policy.require_sender_signature {
             return Err(CtaiError::PolicyViolation);
         }
         policy.check_suite::<S>(responder_sk.key_epoch(), false)?;
@@ -1151,6 +1154,9 @@ impl<S: EnvelopeSuite> SessionChannel<S> {
         peer_ek: &EncapsulationKey<S>,
         policy: &MinimumPolicy,
     ) -> Result<(PendingPqRekey<S>, Vec<u8>), CtaiError> {
+        if policy.is_production_v1_only() {
+            return Err(CtaiError::PolicyViolation);
+        }
         if self.tx_dir != DIR_C2S || self.pending_local_rekey_epoch.is_some() {
             return Err(CtaiError::StreamStateViolation);
         }
@@ -1267,6 +1273,9 @@ impl<S: EnvelopeSuite> SessionChannel<S> {
         rekey_wire: &[u8],
         policy: &MinimumPolicy,
     ) -> Result<(), CtaiError> {
+        if policy.is_production_v1_only() {
+            return Err(CtaiError::PolicyViolation);
+        }
         if self.tx_dir != DIR_S2C {
             return Err(CtaiError::StreamStateViolation);
         }
