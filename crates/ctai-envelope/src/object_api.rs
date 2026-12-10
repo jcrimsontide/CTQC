@@ -199,13 +199,10 @@ impl<S: EnvelopeSuite> SteNonRepudiationReceipt<S> {
             .map_err(|_| CtaiError::MalformedHeader)?;
         let sig_len =
             usize::try_from(read_u32_be(&mut cursor)?).map_err(|_| CtaiError::MalformedHeader)?;
-        if sig_len == 0 || sig_len > MAX_RECEIPT_SIG_BUNDLE_BYTES {
+        if sig_len == 0 || sig_len > MAX_RECEIPT_SIG_BUNDLE_BYTES || cursor.len() != sig_len {
             return Err(CtaiError::MalformedHeader);
         }
         let sig_bundle = read_exact(&mut cursor, sig_len)?.to_vec();
-        if !cursor.is_empty() {
-            return Err(CtaiError::MalformedHeader);
-        }
 
         Ok(Self {
             suite_id,

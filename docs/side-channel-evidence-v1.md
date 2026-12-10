@@ -98,14 +98,22 @@ To address all three while retaining full Welch continuity, [`crates/ctai-verify
   3. `ct_analyzer_nan_and_short_inputs_fail_closed`: verifies `NaN`/infinite timings and short inputs (`< 8` samples/class) fail closed.
   4. `ct_analyzer_noisy_underpowered_cannot_claim_equivalence`: verifies high-noise underpowered runs never set `equivalence_established = true`.
   5. `ct_analyzer_catches_upper_tail_p95_spike`: verifies rare 7% upper-tail spikes invisible at the median are caught at `q = 0.95`.
-- **Latest Verified Local Run (`x86_64-pc-windows-msvc`, `rustc 1.100.1 --release`, `portable_scalar = false`):**
-  - **21 / 21** cryptographic timing classes exercised under **both** Welch and SILENT/RTLF (manually invoked local harness — skipped in per-PR CI via `--skip dudect_`), covering:
-    - Core primitives & DH-KEM implicit rejection (`ct_eq`, `X25519`, `X448`)
-    - `0x0101` KEM combiner implicit rejection & `0x0101`/`0x0102` `RtC-384` unconditional verification
-    - `FrodoKEM-1344-SHAKE` decapsulation (seed-only, expanded uncached, and ISO/IEC 18033-2 §9.4 cached Matrix $A$)
-    - `0x0102` and `0x0101` (`[0u8; 32]`-forged) anonymous `MultiRecip` enrolled vs. absent open
-    - v0.3 `0x0112`, `0x0113`, `0x0114` `open_detached` and `AeadSession::open_in_place_detached`
-    - **M2 surfaces:** `SteNonRepudiationReceipt` (`CTAI-RCPT-v1`) digest `ct_eq` (valid vs. tampered@0), `verify_ste_receipt` tampered `canonical_aad_digest` (diff@0 vs. diff@63), and zero-MPC `decapsulate_split_custody` (`0x0201` and `0x0102`, valid vs. implicit rejection).
+- **Latest Verified Local Run (`x86_64-pc-windows-msvc`, `rustc 1.100.1 --release`, `portable_scalar = false`, `2026-12-10`, schema `ctqc.gate4.ct-report.v2`):**
+  - **21 / 21** cryptographic timing classes passed **both** cropped Welch (`|t| < 4.5`) and hardened 10-quantile `SILENT`/`RTLF` (`z_excess <= t_crit`, `alpha_fwer = 0.01`, `all_passed = true`, `equivalence_established = 0` honestly recorded on a non-isolated Windows workstation; manually invoked local harness — skipped in per-PR CI via `--skip dudect_`), plus all **5 / 5** deterministic fail-closed analyzer self-tests (`13/13` test functions in `dudect_suite.rs`).
+  - Representative measured highlights from the archived `ctqc.gate4.ct-report.v2` run:
+    - `ct_eq(64B equal vs diff@0)` (`N = 1,000 × 64` batched): `|t| = 0.409`, `max|δ_q| = 1.6 ns`, `Δ = 2.9 ns`, `max z_excess = 0.000` (`t_crit = 3.745`)
+    - `M2 SteNonRepudiationReceipt digest ct_eq` (`N = 1,000 × 64` batched): `|t| = 0.717`, `max|δ_q| = 1.6 ns`, `Δ = 5.6 ns`, `max z_excess = 0.000` (`t_crit = 3.745`)
+    - `M2 verify_ste_receipt tampered digest (diff@0 vs diff@63)` (`N = 500 × 64` batched): `|t| = 0.219`, `max|δ_q| = 72.8 ns`, `Δ = 17.2 ns`, `max z_excess = 1.758` (`t_crit = 3.745`)
+    - `0x0102 XChaCha20-SIV + RtC-384 open (bad SIV vs bad P)` (`N = 400 × 64` batched): `|t| = 0.756`, `max|δ_q| = 130.6 ns`, `Δ = 53.0 ns`, `max z_excess = 1.224` (`t_crit = 3.883`)
+    - `0x0112 AeadSession::open_in_place_detached (bad T_base vs bad P)` (`N = 500 × 64` batched): `|t| = 0.386`, `max|δ_q| = 11.2 ns`, `Δ = 8.6 ns`, `max z_excess = 0.335` (`t_crit = 3.745`)
+    - `0x0114 AEGIS-256 + CTX-384 open (bad CT vs bad CTX tag)` (`N = 500 × 64` batched): `|t| = 0.086`, `max|δ_q| = 8.0 ns`, `Δ = 7.5 ns`, `max z_excess = 0.039` (`t_crit = 3.745`)
+    - `X25519 DH-KEM decap (valid vs low-order implicit reject)` (`N = 1,000`): `|t| = 0.471`, `max|δ_q| = 2.21 µs`, `Δ = 407.5 ns`, `max z_excess = 0.956` (`t_crit = 3.745`)
+    - `X448 DH-KEM decap (valid vs low-order implicit reject)` (`N = 600`): `|t| = 0.037`, `max|δ_q| = 30.72 µs`, `Δ = 3.99 µs`, `max z_excess = 1.496` (`t_crit = 3.745`)
+    - `Frodo1344ExpandedKey decap (cached Matrix A, valid vs FO implicit-reject)` (`N = 300`): `|t| = 0.340`, `max|δ_q| = 34.32 µs`, `Δ = 6.25 µs`, `max z_excess = 1.150` (`t_crit = 4.141`)
+    - `M2 0x0201 decapsulate_split_custody (valid vs implicit-reject)` (`N = 600`): `|t| = 0.075`, `max|δ_q| = 1.76 µs`, `Δ = 589.0 ns`, `max z_excess = 0.517` (`t_crit = 3.745`)
+    - `M2 0x0102 decapsulate_split_custody (valid vs implicit-reject)` (`N = 250`): `|t| = 1.939`, `max|δ_q| = 91.03 µs`, `Δ = 22.43 µs`, `max z_excess = 1.361` (`t_crit = 4.437`)
+    - `0x0102 MultiRecip anonymous open (enrolled vs absent)` (`N = 200`): `|t| = 1.499`, `max|δ_q| = 233.22 µs`, `Δ = 50.0 µs`, `max z_excess = 1.841` (`t_crit = 4.781`)
+  - All 21 classes also cover `0x0101` KEM combiner/RtC-384/MultiRecip, `FrodoKEM-1344` seed-only & expanded uncached, and `0x0112`/`0x0113`/`0x0114` `open_detached` and `AeadSession::open_in_place_detached`.
 
 ### 3.3 Controlled-Host Execution Checklist & Raw JSON Archival
 
@@ -114,7 +122,7 @@ For audit-grade pre-release runs (as opposed to noisy shared developer laptops o
 1. **Pin CPU Core & Isolate SMT:** Pin execution to an isolated physical core (`taskset -c <core>` on Linux) and avoid sibling hyperthread load.
 2. **Stabilize CPU Frequency & Turbo:** Set the CPU governor to `performance` and disable dynamic turbo boost (`echo 1 > /sys/devices/system/cpu/intel_pstate/no_turbo` on Intel Linux, or `cpupower frequency-set -g performance`).
 3. **Eliminate Background Contention:** Close concurrent builds, browsers, and AV scanners; build and run strictly in `--release` mode. (Note: `dudect_suite.rs` also holds an internal process-wide `timing_bench_lock()` so individual benchmarks never contend with sibling tests.)
-4. **Archive Deterministic Raw JSON Evidence (`CTQC_CT_REPORT_PATH`):** Export schema `ctqc.gate4.ct-report.v1` recording host OS, architecture, build profile, `portable_scalar` flag, `batch_iters`, `t_critical`, `silent_pass`, `equivalence_established`, full Welch stats, and all 10 SILENT/RTLF quantiles (`q0_ns`, `q1_ns`, `diff_ns`, `se_m_dep_ns`, `z_excess`), $\Delta$, $K$, and `lag_m`:
+4. **Archive Deterministic Raw JSON Evidence (`CTQC_CT_REPORT_PATH`):** Export schema `ctqc.gate4.ct-report.v2` recording host OS, architecture, build profile, `portable_scalar` flag, `batch_iters`, `t_critical`, `silent_pass`, `equivalence_established`, full Welch stats, and all 10 SILENT/RTLF quantiles (`q0_ns`, `q1_ns`, `diff_ns`, `se_m_dep_ns`, `z_excess`), $\Delta$, $K$, and `lag_m`:
 
 ```bash
 # Linux controlled-host archival example
@@ -135,9 +143,9 @@ cargo test --release -p ctai-verify --test dudect_suite -- --nocapture
 [`ci/run_timecop_docker.sh`](../ci/run_timecop_docker.sh) mounts the repository read-only (`/work:ro`) into an `ubuntu:24.04` container with pinned `rustc 1.100.1`, compiles `libctai_ffi.a` and [`ci/timecop_harness.c`](../ci/timecop_harness.c) for **both** default and `portable-scalar` + RustCrypto `soft` profiles, and runs [`ci/run_timecop_binsec.sh`](../ci/run_timecop_binsec.sh) `--valgrind-only`:
 
 - **Coverage:** 5 suites (`0x0102`, `0x0201`, `0x0112`, `0x0113`, `0x0114`), covering `ctai_kem_keygen`, `ctai_seal`, `ctai_open`, cached Matrix $A$ `ctai_kem_key_expand_cached_matrix_a`, `ctai_open_expanded`, `ctai_multi_open`, `ctai_multi_open_expanded` (enrolled & absent), `0x04` streaming (`seal_chunk_into` / `open_chunk_into` / `finish`), and `--mode=taint-all` signing (`ctai_sign`).
-- **Verified Evidence (`valgrind-3.22.0`, Ubuntu 24.04, `rustc 1.100.1`):**
-  - **Stage 1 (`--mode=strict-seal`, zero-suppression):** `0 errors from 0 contexts` on both default and `portable-scalar` builds.
-  - **Stage 2 (`--mode=taint-open`) + exhaustive `--mode=taint-all`:** `807/807` (default) and `762/762` (portable-scalar) findings 100% accounted for by the 4 audited public-boundary declassification sites (§5.2), `0` unclassified findings, `0` memory leaks — **zero CTQC secret-dependent branches or secret-indexed memory accesses** along exercised paths.
+- **Verified Evidence (`valgrind-3.24.0`, Debian Trixie `rust:1.100.1-slim-trixie`, `--xml=yes --leak-check=full`, `2026-12-10` — plus prior dual-profile `valgrind-3.22.0` Ubuntu 24.04 run):**
+  - **Stage 1 (`--mode=strict-seal`, zero-suppression):** `ERROR SUMMARY: 0 errors from 0 contexts`, `definitely lost: 0 bytes`, `indirectly lost: 0 bytes`.
+  - **Stage 2 (`--mode=taint-open`, structured XML audit verifying `<status>RUNNING->FINISHED</status>`, zero `<fatal_signal>`, zero memory leaks, and EVERY `<error>` node):** `total=209` (`mlkem_public_matrix_A=134`, `mlkem_public_ek_unpack=0`, `ctai_public_ek_digest=30`, `final_auth_verdict=45` routed through narrowed `ctai_primitives::declassify_auth_verdict`), **`unexpected=0`** — **zero CTQC secret-dependent branches or secret-indexed memory accesses** along exercised paths. *(Prior `valgrind-3.22.0` Ubuntu 24.04 run also verified exhaustive `--mode=taint-all` across both default `807/807` and `portable-scalar` `762/762` with `0` unclassified findings.)*
 
 ### 4.2 Symbolic Binary CT: Linux Docker `BINSEC` & Ledger Donjon `cargo-checkct`
 

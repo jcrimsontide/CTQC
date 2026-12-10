@@ -477,7 +477,7 @@ mod durable_file_store {
     pub enum ReplayStoreError {
         /// Underlying filesystem I/O failure.
         Io(std::io::Error),
-        /// Persisted WAL header is corrupted or unsupported.
+        /// Persisted WAL header or committed history is corrupted or unsupported.
         CorruptWal,
         /// Claimed entry expired below the store's compaction watermark.
         BelowWatermark,
@@ -497,7 +497,7 @@ mod durable_file_store {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             match self {
                 Self::Io(err) => write!(f, "replay store I/O error: {err}"),
-                Self::CorruptWal => f.write_str("corrupt replay WAL header"),
+                Self::CorruptWal => f.write_str("corrupt replay WAL"),
                 Self::BelowWatermark => f.write_str("replay expiry is below compaction watermark"),
                 Self::WatermarkRegression => f.write_str("compaction watermark cannot regress"),
                 Self::Conflict => f.write_str("concurrent replay ID commit conflict"),
@@ -757,77 +757,107 @@ mod durable_file_store {
         let mut valid_end = WAL_HEADER_BYTES;
 
         while let Some(rem) = bytes.get(valid_end..) {
-            if rem.len() < WAL_TX_OVERHEAD_BYTES {
+            if rem.is_empty() {
                 break;
             }
-            let Some(tag) = rem.get(0..4) else {
+            // Trailing all-zero power-loss tail (unallocated zero-filled blocks at EOF):
+            // truncate safely to the last committed batch boundary.
+            if rem.iter().all(|&b| b == 0) {
                 break;
-            };
+            }
+            // Short torn prefix of `TX02` right at EOF (1..3 bytes).
+            if rem.len() < WAL_TX_TAG.len() {
+                if WAL_TX_TAG.starts_with(rem) {
+                    break;
+                }
+                return Err(ReplayStoreError::CorruptWal);
+            }
+            let tag = rem.get(0..4).ok_or(ReplayStoreError::CorruptWal)?;
             if tag != WAL_TX_TAG {
+                // Non-zero invalid framing at a batch boundary indicates corrupted history:
+                // fail closed without modifying the WAL file.
+                return Err(ReplayStoreError::CorruptWal);
+            }
+            // Torn `TX02` header cut off before the 4-byte record count completes at EOF.
+            if rem.len() < 8 {
                 break;
             }
-            let Ok(count_be) = <[u8; 4]>::try_from(rem.get(4..8).unwrap_or(&[])) else {
-                break;
-            };
-            let count = usize::try_from(u32::from_be_bytes(count_be)).unwrap_or(0);
+            let count_be: [u8; 4] = rem
+                .get(4..8)
+                .ok_or(ReplayStoreError::CorruptWal)?
+                .try_into()
+                .map_err(|_| ReplayStoreError::CorruptWal)?;
+            let count = usize::try_from(u32::from_be_bytes(count_be))
+                .map_err(|_| ReplayStoreError::CorruptWal)?;
             if count == 0 {
-                break;
+                return Err(ReplayStoreError::CorruptWal);
             }
-            let Some(records_len) = count.checked_mul(WAL_RECORD_BYTES) else {
-                break;
-            };
-            let Some(csum_start) = 8usize.checked_add(records_len) else {
-                break;
-            };
-            let Some(commit_start) = csum_start.checked_add(WAL_TX_CHECKSUM_BYTES) else {
-                break;
-            };
-            let Some(batch_len) = commit_start.checked_add(4) else {
-                break;
-            };
+            let records_len = count
+                .checked_mul(WAL_RECORD_BYTES)
+                .ok_or(ReplayStoreError::CorruptWal)?;
+            let csum_start = 8usize
+                .checked_add(records_len)
+                .ok_or(ReplayStoreError::CorruptWal)?;
+            let commit_start = csum_start
+                .checked_add(WAL_TX_CHECKSUM_BYTES)
+                .ok_or(ReplayStoreError::CorruptWal)?;
+            let batch_len = commit_start
+                .checked_add(4)
+                .ok_or(ReplayStoreError::CorruptWal)?;
             if batch_len > rem.len() {
+                // Incomplete final `TX02` batch cut off shorter than its declared length at EOF:
+                // truncate safely back to `valid_end`.
                 break;
             }
-            let Some(records_slice) = rem.get(8..csum_start) else {
-                break;
-            };
-            let Some(stored_csum) = rem.get(csum_start..commit_start) else {
-                break;
-            };
-            let Some(commit_tag) = rem.get(commit_start..batch_len) else {
-                break;
-            };
+
+            let records_slice = rem.get(8..csum_start).ok_or(ReplayStoreError::CorruptWal)?;
+            let stored_csum = rem
+                .get(csum_start..commit_start)
+                .ok_or(ReplayStoreError::CorruptWal)?;
+            let commit_tag = rem
+                .get(commit_start..batch_len)
+                .ok_or(ReplayStoreError::CorruptWal)?;
             if commit_tag != WAL_COMMIT_TAG {
-                break;
+                // Permit only an uncommitted zero-filled preallocated tail at EOF; any non-zero
+                // invalid commit marker or non-zero trailing history fails closed unmodified.
+                if rem
+                    .get(commit_start..)
+                    .is_some_and(|tail| tail.iter().all(|&b| b == 0))
+                {
+                    break;
+                }
+                return Err(ReplayStoreError::CorruptWal);
             }
             let expected_csum = compute_tx_checksum(&count_be, records_slice);
             if !ct_eq(&expected_csum, stored_csum) {
-                break;
+                // Complete `TX02..CMT2` committed batch failed checksum validation:
+                // fail closed WITHOUT truncating or modifying the WAL file.
+                return Err(ReplayStoreError::CorruptWal);
             }
 
             // Complete, checksum-verified, committed batch: apply all records.
             let mut rec_cursor = records_slice;
-            let mut batch_ok = true;
             let mut batch_items = Vec::with_capacity(count);
             for _ in 0..count {
                 if rec_cursor.len() < WAL_RECORD_BYTES {
-                    batch_ok = false;
-                    break;
+                    return Err(ReplayStoreError::CorruptWal);
                 }
                 let (rec, rest) = rec_cursor.split_at(WAL_RECORD_BYTES);
                 rec_cursor = rest;
-                let Ok(replay_id) = <[u8; 32]>::try_from(rec.get(0..32).unwrap_or(&[])) else {
-                    batch_ok = false;
-                    break;
-                };
-                let Ok(exp_bytes) = <[u8; 8]>::try_from(rec.get(32..40).unwrap_or(&[])) else {
-                    batch_ok = false;
-                    break;
-                };
+                let replay_id: [u8; 32] = rec
+                    .get(0..32)
+                    .ok_or(ReplayStoreError::CorruptWal)?
+                    .try_into()
+                    .map_err(|_| ReplayStoreError::CorruptWal)?;
+                let exp_bytes: [u8; 8] = rec
+                    .get(32..40)
+                    .ok_or(ReplayStoreError::CorruptWal)?
+                    .try_into()
+                    .map_err(|_| ReplayStoreError::CorruptWal)?;
                 batch_items.push((replay_id, i64::from_be_bytes(exp_bytes)));
             }
-            if !batch_ok || !rec_cursor.is_empty() {
-                break;
+            if !rec_cursor.is_empty() {
+                return Err(ReplayStoreError::CorruptWal);
             }
             for (replay_id, expires_at) in batch_items {
                 entries.insert(replay_id, expires_at);
@@ -843,8 +873,10 @@ mod durable_file_store {
         /// `watermark_unix_s = 0`.
         ///
         /// Acquires an exclusive OS lock on the stable sibling `<path>.lock` file for the entire
-        /// lifetime of the store, cleanly truncating any torn, zero-filled, or checksum-invalid
-        /// uncommitted tail left behind by a power loss or crash.
+        /// lifetime of the store, cleanly truncating any incomplete final write or zero-filled
+        /// power-loss tail at EOF while failing closed with [`ReplayStoreError::CorruptWal`]
+        /// (without modifying the file) if committed WAL history fails checksum or framing
+        /// validation.
         pub fn open(path: impl AsRef<Path>) -> Result<Self, ReplayStoreError> {
             let path = path.as_ref().to_path_buf();
             let lock_path = sibling_lock_path(&path);
@@ -1344,23 +1376,7 @@ mod tests {
             );
         }
 
-        // 3. Append syntactically framed TX02..CMT2 batch with corrupted checksum -> MUST truncate cleanly!
-        {
-            let mut f = std::fs::OpenOptions::new()
-                .append(true)
-                .open(&wal_path)
-                .map_err(|_| CtaiError::StreamStateViolation)?;
-            let mut bad_batch = Vec::new();
-            bad_batch.extend_from_slice(b"TX02");
-            bad_batch.extend_from_slice(&1u32.to_be_bytes());
-            bad_batch.extend_from_slice(&[0xB2u8; 32]);
-            bad_batch.extend_from_slice(&9_000i64.to_be_bytes());
-            bad_batch.extend_from_slice(&[0xFFu8; 16]); // invalid checksum
-            bad_batch.extend_from_slice(b"CMT2");
-            f.write_all(&bad_batch)
-                .map_err(|_| CtaiError::StreamStateViolation)?;
-            f.sync_all().map_err(|_| CtaiError::StreamStateViolation)?;
-        }
+        // 3. Commit id2 and compact to watermark 8_000 -> prunes id1 and persists id2.
         let id2 = [0xC3u8; 32];
         {
             let store = DurableFileReplayStore::open(&wal_path)
@@ -1406,6 +1422,269 @@ mod tests {
                 ReplayDecision::Duplicate
             );
         }
+
+        let _ = std::fs::remove_file(&wal_path);
+        let _ = std::fs::remove_file(&lock_path);
+        Ok(())
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn durable_wal_fails_closed_on_corrupted_committed_history_without_modifying_file()
+    -> Result<(), CtaiError> {
+        let wal_path =
+            std::env::temp_dir().join(format!("ctai-replay-corrupt-{}.wal", std::process::id()));
+        let lock_path = wal_path.with_extension("wal.lock");
+        let _ = std::fs::remove_file(&wal_path);
+        let _ = std::fs::remove_file(&lock_path);
+
+        let id1 = [0x11u8; 32];
+        let id2 = [0x22u8; 32];
+        {
+            let store = DurableFileReplayStore::open(&wal_path)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            let mut tx1 = store.begin_tx();
+            assert_eq!(
+                store
+                    .claim_in_tx(&mut tx1, &id1, 10_000)
+                    .map_err(|_| CtaiError::StreamStateViolation)?,
+                ReplayDecision::Fresh
+            );
+            store
+                .commit_tx(tx1)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+
+            let mut tx2 = store.begin_tx();
+            assert_eq!(
+                store
+                    .claim_in_tx(&mut tx2, &id2, 11_000)
+                    .map_err(|_| CtaiError::StreamStateViolation)?,
+                ReplayDecision::Fresh
+            );
+            store
+                .commit_tx(tx2)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+        }
+
+        let orig_bytes = std::fs::read(&wal_path).map_err(|_| CtaiError::StreamStateViolation)?;
+
+        // Case A: 1-bit flip in the 16-byte checksum of the final CMT2-marked batch
+        let mut flipped_tail_csum = orig_bytes.clone();
+        let csum_idx = flipped_tail_csum
+            .len()
+            .checked_sub(5)
+            .ok_or(CtaiError::MalformedHeader)?;
+        if let Some(b) = flipped_tail_csum.get_mut(csum_idx) {
+            *b ^= 0x01;
+        }
+        std::fs::write(&wal_path, &flipped_tail_csum)
+            .map_err(|_| CtaiError::StreamStateViolation)?;
+        assert!(matches!(
+            DurableFileReplayStore::open(&wal_path),
+            Err(ReplayStoreError::CorruptWal)
+        ));
+        let on_disk = std::fs::read(&wal_path).map_err(|_| CtaiError::StreamStateViolation)?;
+        assert_eq!(on_disk, flipped_tail_csum);
+
+        // Case B: 1-bit flip in the 16-byte checksum of the first committed batch
+        let mut flipped_first_csum = orig_bytes.clone();
+        // Header (24) + TX02 (4) + count (4) + 1 record (40) = 72; checksum at 72..88
+        if let Some(b) = flipped_first_csum.get_mut(72) {
+            *b ^= 0x80;
+        }
+        std::fs::write(&wal_path, &flipped_first_csum)
+            .map_err(|_| CtaiError::StreamStateViolation)?;
+        assert!(matches!(
+            DurableFileReplayStore::open(&wal_path),
+            Err(ReplayStoreError::CorruptWal)
+        ));
+        let on_disk = std::fs::read(&wal_path).map_err(|_| CtaiError::StreamStateViolation)?;
+        assert_eq!(on_disk, flipped_first_csum);
+
+        // Case C: Non-zero invalid commit marker on a complete batch (`CMT2` -> `CMT3`)
+        let mut bad_commit_tag = orig_bytes.clone();
+        if let Some(last) = bad_commit_tag.last_mut() {
+            *last ^= 0x01;
+        }
+        std::fs::write(&wal_path, &bad_commit_tag).map_err(|_| CtaiError::StreamStateViolation)?;
+        assert!(matches!(
+            DurableFileReplayStore::open(&wal_path),
+            Err(ReplayStoreError::CorruptWal)
+        ));
+        let on_disk = std::fs::read(&wal_path).map_err(|_| CtaiError::StreamStateViolation)?;
+        assert_eq!(on_disk, bad_commit_tag);
+
+        // Case D: Non-zero invalid framing bytes appended after valid history
+        let mut non_zero_garbage = orig_bytes;
+        non_zero_garbage.extend_from_slice(b"BAD_FRAMING_BYTES");
+        std::fs::write(&wal_path, &non_zero_garbage)
+            .map_err(|_| CtaiError::StreamStateViolation)?;
+        assert!(matches!(
+            DurableFileReplayStore::open(&wal_path),
+            Err(ReplayStoreError::CorruptWal)
+        ));
+        let on_disk = std::fs::read(&wal_path).map_err(|_| CtaiError::StreamStateViolation)?;
+        assert_eq!(on_disk, non_zero_garbage);
+
+        let _ = std::fs::remove_file(&wal_path);
+        let _ = std::fs::remove_file(&lock_path);
+        Ok(())
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn durable_wal_truncates_incomplete_final_batch_and_zero_tail_recovering_prior_commits()
+    -> Result<(), CtaiError> {
+        use std::io::Write;
+
+        let wal_path =
+            std::env::temp_dir().join(format!("ctai-replay-trunc-{}.wal", std::process::id()));
+        let lock_path = wal_path.with_extension("wal.lock");
+        let _ = std::fs::remove_file(&wal_path);
+        let _ = std::fs::remove_file(&lock_path);
+
+        let id1 = [0x41u8; 32];
+        let id2 = [0x42u8; 32];
+        {
+            let store = DurableFileReplayStore::open(&wal_path)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            let mut tx1 = store.begin_tx();
+            assert_eq!(
+                store
+                    .claim_in_tx(&mut tx1, &id1, 15_000)
+                    .map_err(|_| CtaiError::StreamStateViolation)?,
+                ReplayDecision::Fresh
+            );
+            store
+                .commit_tx(tx1)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+
+            let mut tx2 = store.begin_tx();
+            assert_eq!(
+                store
+                    .claim_in_tx(&mut tx2, &id2, 16_000)
+                    .map_err(|_| CtaiError::StreamStateViolation)?,
+                ReplayDecision::Fresh
+            );
+            store
+                .commit_tx(tx2)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+        }
+
+        let committed_len = std::fs::metadata(&wal_path)
+            .map_err(|_| CtaiError::StreamStateViolation)?
+            .len();
+
+        // 1. Trailing all-zero power-loss tail -> cleanly truncated back to committed_len
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&wal_path)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            f.write_all(&[0u8; 96])
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            f.sync_all().map_err(|_| CtaiError::StreamStateViolation)?;
+        }
+        {
+            let store = DurableFileReplayStore::open(&wal_path)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            assert_eq!(
+                store
+                    .entry_count()
+                    .map_err(|_| CtaiError::StreamStateViolation)?,
+                2
+            );
+            let mut tx = store.begin_tx();
+            assert_eq!(
+                store
+                    .claim_in_tx(&mut tx, &id1, 15_000)
+                    .map_err(|_| CtaiError::StreamStateViolation)?,
+                ReplayDecision::Duplicate
+            );
+            assert_eq!(
+                store
+                    .claim_in_tx(&mut tx, &id2, 16_000)
+                    .map_err(|_| CtaiError::StreamStateViolation)?,
+                ReplayDecision::Duplicate
+            );
+        }
+        assert_eq!(
+            std::fs::metadata(&wal_path)
+                .map_err(|_| CtaiError::StreamStateViolation)?
+                .len(),
+            committed_len
+        );
+
+        // 2. Half-written TX02 batch at EOF -> cleanly truncated back to committed_len
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&wal_path)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            let mut partial = Vec::new();
+            partial.extend_from_slice(b"TX02");
+            partial.extend_from_slice(&1u32.to_be_bytes());
+            partial.extend_from_slice(&[0x77u8; 20]); // shorter than 40B record + 16B csum + 4B CMT2
+            f.write_all(&partial)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            f.sync_all().map_err(|_| CtaiError::StreamStateViolation)?;
+        }
+        {
+            let store = DurableFileReplayStore::open(&wal_path)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            assert_eq!(
+                store
+                    .entry_count()
+                    .map_err(|_| CtaiError::StreamStateViolation)?,
+                2
+            );
+            let mut tx = store.begin_tx();
+            assert_eq!(
+                store
+                    .claim_in_tx(&mut tx, &id1, 15_000)
+                    .map_err(|_| CtaiError::StreamStateViolation)?,
+                ReplayDecision::Duplicate
+            );
+            assert_eq!(
+                store
+                    .claim_in_tx(&mut tx, &id2, 16_000)
+                    .map_err(|_| CtaiError::StreamStateViolation)?,
+                ReplayDecision::Duplicate
+            );
+        }
+        assert_eq!(
+            std::fs::metadata(&wal_path)
+                .map_err(|_| CtaiError::StreamStateViolation)?
+                .len(),
+            committed_len
+        );
+
+        // 3. Partial 2-byte TX02 tag prefix at EOF -> cleanly truncated back to committed_len
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&wal_path)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            f.write_all(b"TX")
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            f.sync_all().map_err(|_| CtaiError::StreamStateViolation)?;
+        }
+        {
+            let store = DurableFileReplayStore::open(&wal_path)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            assert_eq!(
+                store
+                    .entry_count()
+                    .map_err(|_| CtaiError::StreamStateViolation)?,
+                2
+            );
+        }
+        assert_eq!(
+            std::fs::metadata(&wal_path)
+                .map_err(|_| CtaiError::StreamStateViolation)?
+                .len(),
+            committed_len
+        );
 
         let _ = std::fs::remove_file(&wal_path);
         let _ = std::fs::remove_file(&lock_path);

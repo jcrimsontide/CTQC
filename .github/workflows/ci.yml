@@ -200,7 +200,7 @@ jobs:
         run: cargo test --release -p ctai-verify --features portable-scalar --test differential_backend_suite --test fuzz_regression_suite --locked
 
   multi-language-bindings:
-    name: Multi-Language Bindings (C, Python, JS/WASM, Java 22–25, Cross-Interop)
+    name: Multi-Language Bindings (C, Python, JS/WASM, Java 17 LTS + 22–25, Cross-Interop)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -222,6 +222,19 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
+
+      - name: Setup Java 17 LTS (Temurin) for JNI & MR-JAR base runtime
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Record JAVA17_HOME before setting Java 25 as default JDK
+        run: |
+          echo "JAVA17_HOME=${JAVA_HOME}" >> "$GITHUB_ENV"
+          test -x "${JAVA_HOME}/bin/java"
+          test -d "${JAVA_HOME}/include"
+          "${JAVA_HOME}/bin/java" -version
 
       - name: Setup Java 25 (Temurin)
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
@@ -262,18 +275,18 @@ jobs:
           java --enable-native-access=ALL-UNNAMED -cp target/java-classes Quickstart
           python3 bindings/java/build_mrjar.py
 
-      - name: Compile ctai_jni C99 bridge and run Java 17 JNI tests under -Xcheck:jni
+      - name: Compile ctai_jni C99 bridge and run Java 17 LTS JNI & MR-JAR runtime tests under -Xcheck:jni
         run: |
           gcc -std=c99 -Wall -Wextra -Werror -fPIC -shared \
-            -I"$JAVA_HOME/include" \
-            -I"$JAVA_HOME/include/linux" \
+            -I"$JAVA17_HOME/include" \
+            -I"$JAVA17_HOME/include/linux" \
             -Ibindings/c \
             bindings/java/jni/ctai_jni.c \
             -Ltarget/release -lctai_ffi -Wl,-rpath,'$ORIGIN' \
             -o target/release/libctai_jni.so
-          rm -rf target/java17-classes
-          mkdir -p target/java17-classes
-          javac --release 17 -Xlint:all -Werror -d target/java17-classes \
+          rm -rf target/java17-classes target/java17-mrjar-test
+          mkdir -p target/java17-classes target/java17-mrjar-test
+          "$JAVA17_HOME/bin/javac" --release 17 -Xlint:all -Werror -d target/java17-classes \
             bindings/java/src/ai/crimsontide/ctai/BatchOpenResult.java \
             bindings/java/src/ai/crimsontide/ctai/CtaiCleaners.java \
             bindings/java/src/ai/crimsontide/ctai/CtaiException.java \
@@ -293,9 +306,68 @@ jobs:
             bindings/java/src/ai/crimsontide/ctai/Suite.java \
             bindings/java/src-java17/ai/crimsontide/ctai/*.java \
             bindings/java/tests/CtqcJniTest.java
-          java -Xcheck:jni --enable-native-access=ALL-UNNAMED \
+          "$JAVA17_HOME/bin/java" -Xcheck:jni \
             -Dctai.jni.lib="$PWD/target/release/libctai_jni.so" \
             -cp target/java17-classes CtqcJniTest
+          cat > target/java17-mrjar-test/Java17MrJarRuntimeTest.java << 'EOF'
+          import ai.crimsontide.ctai.Ctqc;
+          import ai.crimsontide.ctai.CtqcRuntimeInfo;
+          import ai.crimsontide.ctai.ExpandedKemKey;
+          import ai.crimsontide.ctai.ExpectedContext;
+          import ai.crimsontide.ctai.KemKeypair;
+          import ai.crimsontide.ctai.OpenedAuthenticatedObject;
+          import ai.crimsontide.ctai.Policy;
+          import ai.crimsontide.ctai.PreparedSigKey;
+          import ai.crimsontide.ctai.SigKeypair;
+          import ai.crimsontide.ctai.Suite;
+          import java.nio.charset.StandardCharsets;
+          import java.util.Arrays;
+          import java.util.Map;
+
+          public final class Java17MrJarRuntimeTest {
+            public static void main(String[] args) {
+              if (Runtime.version().feature() != 17) {
+                throw new AssertionError("Expected Java 17 LTS runtime, got: " + Runtime.version());
+              }
+              if (!"jni-lts17".equals(CtqcRuntimeInfo.backend())
+                  || CtqcRuntimeInfo.javaReleaseTarget() != 17
+                  || CtqcRuntimeInfo.supportsPanamaFfm()) {
+                throw new AssertionError("Unexpected MR-JAR runtime info on Java 17: " + CtqcRuntimeInfo.summary());
+              }
+              Ctqc ctqc = Ctqc.load();
+              Suite suite = Suite.INTEROP_XWING;
+              Policy policy = Policy.productionV1Compact(2, false);
+              ExpectedContext ctx = ExpectedContext.standardObjectV1Strings(Map.of(
+                  "tenant", "tenant-j17-mrjar",
+                  "application", "mrjar-runtime-test",
+                  "purpose", "java17-lts-verification",
+                  "record_type", "record",
+                  "object_id", "mrjar-obj-17",
+                  "policy_version", "1"));
+              byte[] pt = "java17-lts-mrjar-live-roundtrip".getBytes(StandardCharsets.UTF_8);
+              try (KemKeypair recip = ctqc.kemKeygen(suite, 2);
+                   SigKeypair sender = ctqc.sigKeygen(suite, 2);
+                   ExpandedKemKey recipDk = ctqc.expandKemKey(suite, recip);
+                   PreparedSigKey senderPrep = ctqc.prepareSigKey(suite, sender)) {
+                byte[] env = ctqc.sealAuthenticatedObjectPrepared(suite, policy, recip.ek(), senderPrep, pt, ctx);
+                OpenedAuthenticatedObject opened = ctqc.openAuthenticatedObjectExpandedWithReceipt(
+                    suite, policy, recipDk, sender.vk(), env, ctx);
+                if (!Arrays.equals(pt, opened.plaintext())) {
+                  throw new AssertionError("Java 17 MR-JAR plaintext mismatch");
+                }
+                ctqc.verifySteReceipt(suite, policy, sender.vk(), recip.ek(), pt, ctx, opened.receipt());
+              }
+              System.out.println("Java 17 LTS MR-JAR live runtime verification OK: " + CtqcRuntimeInfo.summary());
+            }
+          }
+          EOF
+          "$JAVA17_HOME/bin/javac" --release 17 -Xlint:all -Werror \
+            -cp target/ctqc-mrjar.jar \
+            -d target/java17-mrjar-test \
+            target/java17-mrjar-test/Java17MrJarRuntimeTest.java
+          "$JAVA17_HOME/bin/java" -Xcheck:jni \
+            -Dctai.jni.lib="$PWD/target/release/libctai_jni.so" \
+            -cp target/ctqc-mrjar.jar:target/java17-mrjar-test Java17MrJarRuntimeTest
 
       - name: Test offline Dual-PQC release bundle verifier (ctqc_verify_release --self-test)
         env:

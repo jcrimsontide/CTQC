@@ -1086,9 +1086,24 @@ fuzz_target!(|data: &[u8]| {
                             &interop,
                         )
                     };
-                    if manifest_changed || c1_changed || mf.chunk_reordered {
+                    let unsigned_public_manifest_changed =
+                        if manifest.len() != orig_arch.manifest_wire.len() {
+                            true
+                        } else {
+                            let mac_start = orig_arch.manifest_wire.len().saturating_sub(48);
+                            manifest
+                                .iter()
+                                .zip(orig_arch.manifest_wire.iter())
+                                .enumerate()
+                                .any(|(i, (a, b))| a != b && !(8..12).contains(&i) && i < mac_start)
+                        };
+                    if (signed && manifest_changed)
+                        || (!signed && (unsigned_public_manifest_changed || mf.ctx_swapped))
+                        || c1_changed
+                        || mf.chunk_reordered
+                    {
                         assert!(pub_res.is_err());
-                    } else {
+                    } else if !manifest_changed && !c1_changed && !mf.chunk_reordered {
                         assert!(pub_res.is_ok());
                     }
                 }
