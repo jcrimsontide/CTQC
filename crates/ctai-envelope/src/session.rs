@@ -386,6 +386,7 @@ pub struct PendingPqRekey<S: EnvelopeSuite> {
     ss_rekey: SharedSecretMaster,
     session_id: [u8; SESSION_ID_BYTES],
     rekey_epoch: u32,
+    attempt_id: u64,
     rekey_transcript_dig: [u8; 64],
     _marker: core::marker::PhantomData<S>,
 }
@@ -421,6 +422,8 @@ pub struct SessionChannel<S: EnvelopeSuite> {
     pcs_secret: Zeroizing<[u8; 64]>,
     pcs_epoch: u32,
     pending_local_rekey_epoch: Option<u32>,
+    next_rekey_attempt_id: u64,
+    pending_rekey_attempt_id: Option<u64>,
     tx_phase: TrafficPhase<S>,
     tx_seq: u64,
     tx_exhausted: bool,
@@ -632,6 +635,8 @@ impl<S: EnvelopeSuite> SessionChannel<S> {
             pcs_secret,
             pcs_epoch: 0,
             pending_local_rekey_epoch: None,
+            next_rekey_attempt_id: 1,
+            pending_rekey_attempt_id: None,
             tx_phase,
             tx_seq: 0,
             tx_exhausted: false,
@@ -1157,12 +1162,20 @@ impl<S: EnvelopeSuite> SessionChannel<S> {
         if policy.is_production_v1_only() {
             return Err(CtaiError::PolicyViolation);
         }
-        if self.tx_dir != DIR_C2S || self.pending_local_rekey_epoch.is_some() {
+        if self.tx_dir != DIR_C2S
+            || self.pending_local_rekey_epoch.is_some()
+            || self.pending_rekey_attempt_id.is_some()
+        {
             return Err(CtaiError::StreamStateViolation);
         }
         policy.check_suite::<S>(peer_ek.key_epoch(), false)?;
         let next_rekey_epoch = self
             .pcs_epoch
+            .checked_add(1)
+            .ok_or(CtaiError::StreamStateViolation)?;
+        let attempt_id = self.next_rekey_attempt_id;
+        let next_attempt_id = self
+            .next_rekey_attempt_id
             .checked_add(1)
             .ok_or(CtaiError::StreamStateViolation)?;
         let (kem_ct, ss_rekey) = encapsulate(peer_ek, rng)?;
@@ -1215,12 +1228,15 @@ impl<S: EnvelopeSuite> SessionChannel<S> {
             return Err(CtaiError::MalformedHeader);
         }
 
+        self.next_rekey_attempt_id = next_attempt_id;
         self.pending_local_rekey_epoch = Some(next_rekey_epoch);
+        self.pending_rekey_attempt_id = Some(attempt_id);
         Ok((
             PendingPqRekey {
                 ss_rekey,
                 session_id: self.session_id,
                 rekey_epoch: next_rekey_epoch,
+                attempt_id,
                 rekey_transcript_dig,
                 _marker: core::marker::PhantomData,
             },
@@ -1234,6 +1250,7 @@ impl<S: EnvelopeSuite> SessionChannel<S> {
     #[inline]
     pub fn cancel_pending_pq_rekey(&mut self) {
         self.pending_local_rekey_epoch = None;
+        self.pending_rekey_attempt_id = None;
     }
 
     /// Activates a previously prepared [`PendingPqRekey<S>`] on the session initiator, mixing
@@ -1243,6 +1260,7 @@ impl<S: EnvelopeSuite> SessionChannel<S> {
         if self.tx_dir != DIR_C2S
             || pending.session_id != self.session_id
             || self.pending_local_rekey_epoch != Some(pending.rekey_epoch)
+            || self.pending_rekey_attempt_id != Some(pending.attempt_id)
             || Some(pending.rekey_epoch) != self.pcs_epoch.checked_add(1)
         {
             return Err(CtaiError::StreamStateViolation);
@@ -1253,6 +1271,7 @@ impl<S: EnvelopeSuite> SessionChannel<S> {
             &pending.rekey_transcript_dig,
         )?;
         self.pending_local_rekey_epoch = None;
+        self.pending_rekey_attempt_id = None;
         Ok(())
     }
 

@@ -35,7 +35,9 @@ impl<T: HybridKemSuite + CompositeSigSuite> EnvelopeSuite for T {}
 
 #[cfg(feature = "std")]
 pub use atomic_stream::AtomicFileSink;
-pub use atomic_stream::{AtomicStreamOpener, BoundedMemorySink, StagedSink};
+pub use atomic_stream::{
+    AtomicStreamOpener, BoundedMemorySink, MAX_STAGED_MEMORY_CHUNKS, StagedSink,
+};
 pub use context::{
     CTAI_CTX_V1_MAGIC, ExpectedContext, ExpectedContextBuilder, RequiredContextSchema,
     STANDARD_OBJECT_V1_KEYS, STANDARD_RPC_V1_KEYS, UntrustedHeaderHint, inspect_header_untrusted,

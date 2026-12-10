@@ -955,6 +955,16 @@ pub fn verify_chunk_proof_public<S: EnvelopeSuite>(
 /// Rejects manifests whose `merkle_root` does not match `expected_merkle_root` with
 /// [`CtaiError::AuthenticationFailed`], rejects policies with `policy.require_sender_signature`
 /// or `policy.is_production_v1_only()` with [`CtaiError::PolicyViolation`].
+///
+/// # Security boundary
+///
+/// Without a Dual-PQC manifest signature or the recipient's private key, pinning only
+/// `expected_merkle_root` authenticates chunk inclusion, chunk length, and structural/AAD
+/// consistency against the pinned root; it cannot verify the symmetric recipient-keyed
+/// `manifest_mac` or an unsigned `key_epoch` bump that still satisfies `policy.min_key_epoch`.
+/// Full manifest integrity for untrusted verifiers requires a signed archive verified via
+/// [`verify_chunk_proof_public`], and full recipient authentication is always enforced by
+/// [`SeekableArchiveReader::new`].
 pub fn verify_chunk_proof_with_pinned_root<S: EnvelopeSuite>(
     manifest_wire: &[u8],
     expected_merkle_root: &[u8; ARCHIVE_HASH_BYTES],
@@ -1465,6 +1475,54 @@ mod tests {
             &s_proof0,
             &pol,
         )?;
+
+        // Signed archive public verification MUST reject tampering in key_epoch or manifest_mac.
+        let mut bad_signed_epoch = signed.manifest_wire.clone();
+        if let Some(b) = bad_signed_epoch.get_mut(11) {
+            *b ^= 0x02;
+        }
+        assert!(
+            verify_chunk_proof_public(
+                &bad_signed_epoch,
+                &sig_vk,
+                b"archive-aad",
+                0,
+                s_chunk0,
+                &s_proof0,
+                &pol,
+            )
+            .is_err()
+        );
+
+        // Unsigned archive recipient reader MUST reject tampering in key_epoch or manifest_mac.
+        let mut bad_unsigned_epoch = unsigned.manifest_wire.clone();
+        if let Some(b) = bad_unsigned_epoch.get_mut(11) {
+            *b ^= 0x02;
+        }
+        assert!(
+            SeekableArchiveReader::<CtaiInteropXWing>::from_seed(
+                &bad_unsigned_epoch,
+                &sk,
+                None,
+                b"archive-aad",
+                &pol,
+            )
+            .is_err()
+        );
+        let mut bad_unsigned_mac = unsigned.manifest_wire.clone();
+        if let Some(b) = bad_unsigned_mac.last_mut() {
+            *b ^= 0x01;
+        }
+        assert!(
+            SeekableArchiveReader::<CtaiInteropXWing>::from_seed(
+                &bad_unsigned_mac,
+                &sk,
+                None,
+                b"archive-aad",
+                &pol,
+            )
+            .is_err()
+        );
         Ok(())
     }
 }

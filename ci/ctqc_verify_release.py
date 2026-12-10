@@ -19,19 +19,23 @@ Usage:
   # Offline self-test (proves valid bundle PASS + tamper/key/context/epoch FAIL CLOSED)
   PYTHONPATH=bindings/python python3 ci/ctqc_verify_release.py --self-test
 
-  # Verify an offline release directory
+  # Verify an offline release directory using an independently provisioned trust anchor
+  # (and/or pinned --expected-vk-sha256 digest; also verify Sigstore OIDC identity via
+  # `sigstore verify identity --bundle dist/release/SHA256SUMS.sigstore.json ... dist/release/SHA256SUMS`)
   PYTHONPATH=bindings/python python3 ci/ctqc_verify_release.py \\
       --release-dir dist/release \\
-      --vk dist/release/ctqc-release-signing-vk.bin \\
+      --vk /trusted/ctqc-release-signing-vk.bin \\
+      --expected-vk-sha256 <64-hex-sha256> \\
       --tag v0.2.0-alpha.1 \\
       --min-key-epoch 1
 
   # Sign SHA256SUMS in CI release workflow (reads 64-byte hex seed from env var
-  # and mandatorily post-verifies the detached signature against --vk)
+  # and mandatorily post-verifies the detached signature against --vk + --expected-vk-sha256)
   CTQC_RELEASE_SIGNING_SEED_HEX=... PYTHONPATH=bindings/python \\
       python3 ci/ctqc_verify_release.py --sign \\
       --release-dir dist/release \\
       --vk dist/release/ctqc-release-signing-vk.bin \\
+      --expected-vk-sha256 <64-hex-sha256> \\
       --tag v0.2.0-alpha.1 \\
       --signing-epoch 1
 """
@@ -39,7 +43,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
+import hmac
+import io
 import json
 import os
 import re
@@ -105,6 +112,63 @@ def sha256_file(path: Path) -> str:
                 break
             h.update(chunk)
     return h.hexdigest()
+
+
+def load_and_validate_vk(
+    vk_path: Path,
+    release_dir: Path,
+    *,
+    expected_vk_sha256: Optional[str] = None,
+    allow_in_bundle_vk: bool = False,
+) -> bytes:
+    """Load verifying key bytes while enforcing independent trust-anchor provenance.
+
+    Fails closed if:
+      - `vk_path` is missing, non-regular, or a symlink.
+      - `expected_vk_sha256` is supplied and malformed or does not match the exact SHA-256
+        of `vk_path` bytes.
+      - `vk_path` resolves inside `release_dir` and neither `expected_vk_sha256` nor
+        `allow_in_bundle_vk` was explicitly provided.
+    """
+    if vk_path.is_symlink() or not vk_path.is_file():
+        raise ReleaseVerificationError(
+            f"Verifying key file is missing, non-regular, or a symlink: {vk_path}"
+        )
+
+    expected_pin: Optional[str] = None
+    if expected_vk_sha256 is not None:
+        expected_pin = expected_vk_sha256.strip().lower()
+        if not HEX64_RE.fullmatch(expected_pin):
+            raise ReleaseVerificationError(
+                f"--expected-vk-sha256 must be a 64-character hex SHA-256 digest "
+                f"(got {expected_vk_sha256!r})"
+            )
+
+    release_root_resolved = release_dir.resolve()
+    vk_resolved = vk_path.resolve()
+    try:
+        vk_resolved.relative_to(release_root_resolved)
+        vk_inside_bundle = True
+    except ValueError:
+        vk_inside_bundle = False
+
+    if vk_inside_bundle and expected_pin is None and not allow_in_bundle_vk:
+        raise ReleaseVerificationError(
+            f"Refusing unpinned verifying key inside untrusted release directory ({vk_path}): "
+            "--vk MUST be independently provisioned outside --release-dir or pinned via "
+            "--expected-vk-sha256 <64-hex> (use --allow-in-bundle-vk ONLY for internal "
+            "consistency checks or self-tests)"
+        )
+
+    vk_bytes = vk_path.read_bytes()
+    if expected_pin is not None:
+        actual_sha256 = hashlib.sha256(vk_bytes).hexdigest()
+        if not hmac.compare_digest(actual_sha256, expected_pin):
+            raise ReleaseVerificationError(
+                f"Verifying key SHA-256 mismatch for {vk_path}: "
+                f"expected {expected_pin}, got {actual_sha256}"
+            )
+    return vk_bytes
 
 
 def parse_sha256sums(raw_text: str) -> List[Tuple[str, str]]:
@@ -472,6 +536,7 @@ def sign_release_sha256sums(
     signing_epoch: int = 1,
     seed_hex_env: str = "CTQC_RELEASE_SIGNING_SEED_HEX",
     vk_path: Optional[Path] = None,
+    expected_vk_sha256: Optional[str] = None,
     allow_missing_oscal: bool = False,
 ) -> Path:
     """Sign release_dir/SHA256SUMS with a detached 0x03 Dual-PQC (0x0102) signature.
@@ -483,11 +548,12 @@ def sign_release_sha256sums(
         raise ReleaseVerificationError(
             "--sign mode requires --vk <path> for mandatory post-sign verification (fail-closed)"
         )
-    if vk_path.is_symlink() or not vk_path.is_file():
-        raise ReleaseVerificationError(
-            f"--sign mode --vk verifying key file is missing or invalid: {vk_path}"
-        )
-    vk_bytes = vk_path.read_bytes()
+    vk_bytes = load_and_validate_vk(
+        vk_path,
+        release_dir,
+        expected_vk_sha256=expected_vk_sha256,
+        allow_in_bundle_vk=True,
+    )
 
     raw_hex = os.environ.get(seed_hex_env, "").strip()
     if not raw_hex:
@@ -608,7 +674,7 @@ def run_self_test() -> int:
             assert summary["artifacts_verified"] == 4
             assert summary["suite_id"] == "0x0102"
             print(
-                f"[self-test] 1/10 PASS: intact bundle verified "
+                f"[self-test] 1/13 PASS: intact bundle verified "
                 f"(artifacts={summary['artifacts_verified']}, "
                 f"cbom_assets={summary['cbom_crypto_asset_count']}, "
                 f"oscal_findings={summary['oscal_findings_count']}, "
@@ -624,7 +690,7 @@ def run_self_test() -> int:
                 verify_release_dir(bundle_dir, release_signer.vk, tag, min_key_epoch=1)
             except ReleaseVerificationError as exc:
                 assert "SHA-256 mismatch" in str(exc), f"Unexpected error: {exc}"
-                print(f"[self-test] 2/10 PASS: 1-byte artifact tamper rejected ({exc}).")
+                print(f"[self-test] 2/13 PASS: 1-byte artifact tamper rejected ({exc}).")
             else:
                 raise AssertionError("1-byte artifact tamper was NOT rejected!")
             finally:
@@ -637,7 +703,7 @@ def run_self_test() -> int:
             try:
                 verify_release_dir(bundle_dir, release_signer.vk, tag, min_key_epoch=1)
             except ReleaseVerificationError as exc:
-                print(f"[self-test] 3/10 PASS: 1-byte signature tamper rejected ({exc}).")
+                print(f"[self-test] 3/13 PASS: 1-byte signature tamper rejected ({exc}).")
             else:
                 raise AssertionError("1-byte signature tamper was NOT rejected!")
             finally:
@@ -647,7 +713,7 @@ def run_self_test() -> int:
             try:
                 verify_release_dir(bundle_dir, wrong_signer.vk, tag, min_key_epoch=1)
             except ReleaseVerificationError as exc:
-                print(f"[self-test] 4/10 PASS: wrong verifying key rejected ({exc}).")
+                print(f"[self-test] 4/13 PASS: wrong verifying key rejected ({exc}).")
             else:
                 raise AssertionError("Wrong signing key was NOT rejected!")
 
@@ -660,7 +726,7 @@ def run_self_test() -> int:
                     min_key_epoch=1,
                 )
             except ReleaseVerificationError as exc:
-                print(f"[self-test] 5/10 PASS: release-tag CTAI-CTX-v1 swap rejected ({exc}).")
+                print(f"[self-test] 5/13 PASS: release-tag CTAI-CTX-v1 swap rejected ({exc}).")
             else:
                 raise AssertionError("Wrong release tag CTAI-CTX-v1 context was NOT rejected!")
 
@@ -678,7 +744,7 @@ def run_self_test() -> int:
                 verify_release_dir(bundle_dir, release_signer.vk, tag, min_key_epoch=1)
             except ReleaseVerificationError as exc:
                 assert "Unlisted extra unsigned file" in str(exc), f"Unexpected error: {exc}"
-                print(f"[self-test] 6/10 PASS: extra unsigned file rejected ({exc}).")
+                print(f"[self-test] 6/13 PASS: extra unsigned file rejected ({exc}).")
             else:
                 raise AssertionError("Extra unsigned file in release_dir was NOT rejected!")
             finally:
@@ -698,7 +764,7 @@ def run_self_test() -> int:
                     verify_release_dir(bundle_dir, release_signer.vk, tag, min_key_epoch=1)
                 except ReleaseVerificationError as exc:
                     assert "Symlink forbidden" in str(exc), f"Unexpected error: {exc}"
-                    print(f"[self-test] 7/10 PASS: real symlink rejected ({exc}).")
+                    print(f"[self-test] 7/13 PASS: real symlink rejected ({exc}).")
                 else:
                     raise AssertionError("Real symlink in release_dir was NOT rejected!")
                 finally:
@@ -716,7 +782,7 @@ def run_self_test() -> int:
                         verify_release_dir(bundle_dir, release_signer.vk, tag, min_key_epoch=1)
                     except ReleaseVerificationError as exc:
                         assert "Symlink forbidden" in str(exc), f"Unexpected error: {exc}"
-                        print(f"[self-test] 7/10 PASS: symlink rejected (mocked on unprivileged Windows: {exc}).")
+                        print(f"[self-test] 7/13 PASS: symlink rejected (mocked on unprivileged Windows: {exc}).")
                     else:
                         raise AssertionError("Mocked symlink in release_dir was NOT rejected!")
 
@@ -731,7 +797,7 @@ def run_self_test() -> int:
                 except ReleaseVerificationError:
                     continue
                 raise AssertionError(f"Non-canonical / duplicate manifest accepted: {bad_manifest!r}")
-            print("[self-test] 8/10 PASS: non-canonical './' and duplicate SHA256SUMS paths rejected.")
+            print("[self-test] 8/13 PASS: non-canonical './' and duplicate SHA256SUMS paths rejected.")
 
             # 9. Missing mandatory OSCAL assessment -> MUST FAIL CLOSED by default
             with tempfile.TemporaryDirectory(prefix="ctqc-release-no-oscal-") as tmp_no_oscal:
@@ -757,7 +823,7 @@ def run_self_test() -> int:
                     verify_release_dir(no_oscal_dir, release_signer.vk, tag, min_key_epoch=1)
                 except ReleaseVerificationError as exc:
                     assert OSCAL_FILENAME in str(exc), f"Unexpected error: {exc}"
-                    print(f"[self-test] 9/10 PASS: missing mandatory OSCAL rejected ({exc}).")
+                    print(f"[self-test] 9/13 PASS: missing mandatory OSCAL rejected ({exc}).")
                 else:
                     raise AssertionError("Bundle missing OSCAL was NOT rejected by default!")
                 # Explicit opt-out allows verification when OSCAL is intentionally absent
@@ -797,11 +863,118 @@ def run_self_test() -> int:
                     vk_path=vk_file,
                 )
                 assert signed_out.is_file()
-                print("[self-test] 10/10 PASS: --sign fails closed without --vk and post-verifies with --vk.")
+                print("[self-test] 10/13 PASS: --sign fails closed without --vk and post-verifies with --vk.")
+
+                # 11. In-bundle --vk without --expected-vk-sha256 or --allow-in-bundle-vk -> MUST FAIL CLOSED
+                buf_err = io.StringIO()
+                buf_out = io.StringIO()
+                with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+                    rc_unpinned = main(
+                        [
+                            "--release-dir",
+                            str(bundle_dir),
+                            "--vk",
+                            str(vk_file),
+                            "--tag",
+                            tag,
+                            "--min-key-epoch",
+                            "1",
+                        ]
+                    )
+                assert rc_unpinned != 0, "In-bundle --vk without pin or --allow-in-bundle-vk was NOT rejected!"
+                assert "--expected-vk-sha256" in buf_err.getvalue(), f"Unexpected error: {buf_err.getvalue()!r}"
+                print("[self-test] 11/13 PASS: unpinned in-bundle --vk rejected fail-closed.")
+
+                # 12. Wrong (or malformed) --expected-vk-sha256 -> MUST FAIL CLOSED
+                exact_vk_sha256 = hashlib.sha256(release_signer.vk).hexdigest()
+                wrong_first = "0" if exact_vk_sha256[0] != "0" else "1"
+                wrong_vk_sha256 = wrong_first + exact_vk_sha256[1:]
+                for bad_pin in (wrong_vk_sha256, "not-a-sha256"):
+                    buf_err = io.StringIO()
+                    buf_out = io.StringIO()
+                    with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+                        rc_bad_pin = main(
+                            [
+                                "--release-dir",
+                                str(bundle_dir),
+                                "--vk",
+                                str(vk_file),
+                                "--expected-vk-sha256",
+                                bad_pin,
+                                "--tag",
+                                tag,
+                                "--min-key-epoch",
+                                "1",
+                            ]
+                        )
+                    assert rc_bad_pin != 0, f"Invalid --expected-vk-sha256 {bad_pin!r} was NOT rejected!"
+                print("[self-test] 12/13 PASS: mismatched and malformed --expected-vk-sha256 rejected.")
+
+                # 13. Exact matching --expected-vk-sha256 (and out-of-bundle --vk / --allow-in-bundle-vk) -> PASS
+                buf_err = io.StringIO()
+                buf_out = io.StringIO()
+                with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+                    rc_pinned = main(
+                        [
+                            "--release-dir",
+                            str(bundle_dir),
+                            "--vk",
+                            str(vk_file),
+                            "--expected-vk-sha256",
+                            exact_vk_sha256,
+                            "--tag",
+                            tag,
+                            "--min-key-epoch",
+                            "1",
+                        ]
+                    )
+                assert rc_pinned == 0, f"Exact --expected-vk-sha256 failed: {buf_err.getvalue()}"
+
+                with tempfile.TemporaryDirectory(prefix="ctqc-trusted-vk-") as tmp_vk_dir:
+                    trusted_vk = Path(tmp_vk_dir) / "ctqc-release-signing-vk.bin"
+                    trusted_vk.write_bytes(release_signer.vk)
+                    buf_err = io.StringIO()
+                    buf_out = io.StringIO()
+                    with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+                        rc_external = main(
+                            [
+                                "--release-dir",
+                                str(bundle_dir),
+                                "--vk",
+                                str(trusted_vk),
+                                "--tag",
+                                tag,
+                                "--min-key-epoch",
+                                "1",
+                            ]
+                        )
+                    assert rc_external == 0, f"External trusted --vk failed: {buf_err.getvalue()}"
+
+                buf_err = io.StringIO()
+                buf_out = io.StringIO()
+                with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+                    rc_optin = main(
+                        [
+                            "--release-dir",
+                            str(bundle_dir),
+                            "--vk",
+                            str(vk_file),
+                            "--allow-in-bundle-vk",
+                            "--tag",
+                            tag,
+                            "--min-key-epoch",
+                            "1",
+                        ]
+                    )
+                assert rc_optin == 0, f"Explicit --allow-in-bundle-vk failed: {buf_err.getvalue()}"
+                print(
+                    "[self-test] 13/13 PASS: exact --expected-vk-sha256, external --vk, "
+                    "and --allow-in-bundle-vk verified."
+                )
             finally:
                 os.environ.pop(seed_env, None)
 
-    print("[ctqc_verify_release] SELF-TEST PASS (all 10 positive and fail-closed checks succeeded).")
+    print("[ctqc_verify_release] SELF-TEST PASS (all 13 positive and fail-closed checks succeeded).")
     return 0
 
 
@@ -820,7 +993,25 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="Sign release-dir/SHA256SUMS with 0x03 Dual-PQC (0x0102) using CTQC_RELEASE_SIGNING_SEED_HEX.",
     )
     parser.add_argument("--release-dir", type=Path, help="Path to unpacked release bundle directory.")
-    parser.add_argument("--vk", type=Path, help="Path to pinned CTQC 0x0102 release VerifyingKey file.")
+    parser.add_argument(
+        "--vk",
+        type=Path,
+        help=(
+            "Path to independently provisioned CTQC 0x0102 release VerifyingKey file "
+            "(if inside --release-dir, --expected-vk-sha256 is required unless --allow-in-bundle-vk is passed)."
+        ),
+    )
+    parser.add_argument(
+        "--expected-vk-sha256",
+        type=str,
+        default=None,
+        help="Expected 64-hex SHA-256 digest of the --vk file bytes verified before signature verification.",
+    )
+    parser.add_argument(
+        "--allow-in-bundle-vk",
+        action="store_true",
+        help="Explicit opt-in allowing an unpinned --vk inside --release-dir (internal consistency checks/self-tests ONLY).",
+    )
     parser.add_argument("--sig", type=Path, help="Optional override path to detached signature file.")
     parser.add_argument("--tag", type=str, help="Release tag bound into canonical CTAI-CTX-v1 context.")
     parser.add_argument(
@@ -854,6 +1045,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 args.tag,
                 signing_epoch=args.signing_epoch,
                 vk_path=args.vk,
+                expected_vk_sha256=args.expected_vk_sha256,
                 allow_missing_oscal=args.allow_missing_oscal,
             )
             print(f"[ctqc_verify_release] SIGNED & VERIFIED {out_sig} (suite=0x0102, tag={args.tag}).")
@@ -862,9 +1054,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         if not args.release_dir or not args.vk or not args.tag:
             parser.error("Verification requires --release-dir, --vk, and --tag (or pass --self-test)")
 
+        vk_bytes = load_and_validate_vk(
+            args.vk,
+            args.release_dir,
+            expected_vk_sha256=args.expected_vk_sha256,
+            allow_in_bundle_vk=args.allow_in_bundle_vk,
+        )
         summary = verify_release_dir(
             args.release_dir,
-            args.vk.read_bytes(),
+            vk_bytes,
             args.tag,
             min_key_epoch=args.min_key_epoch,
             sig_path=args.sig,

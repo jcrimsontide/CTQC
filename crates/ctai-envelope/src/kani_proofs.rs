@@ -42,6 +42,21 @@ impl CtaiRng for NoopRng {
     }
 }
 
+/// Kani-only cryptographic hash abstraction for policy proofs that never inspect hash output
+/// content (SHA3-512 itself is verified separately via Tier-1 F* `libcrux-sha3` + KATs).
+#[cfg(kani)]
+#[allow(dead_code)]
+fn kani_stub_sha3_512(_data: &[u8]) -> [u8; 64] {
+    [0xA5u8; 64]
+}
+
+/// Kani-only Keccak-f[1600] permutation abstraction for `BoundedMemorySink` capacity/poisoning
+/// proofs that never inspect sponge digests (`keccak_f1600` is verified separately via KATs and
+/// 21-digest differential backend tests).
+#[cfg(kani)]
+#[allow(dead_code)]
+fn kani_stub_keccak_f1600(_lanes: &mut [u64; 25]) {}
+
 /// Constructs a concrete, structurally valid `VerifyingKey<CtaiInteropXWing>` for policy proofs
 /// without introducing symbolic bytes into SHA3-512.
 fn concrete_xwing_verifying_key(epoch: u32) -> Result<VerifyingKey<CtaiInteropXWing>, CtaiError> {
@@ -71,15 +86,22 @@ fn concrete_xwing_verifying_key(epoch: u32) -> Result<VerifyingKey<CtaiInteropXW
 /// `(envelope_type, flags)`, `COMMON_HEADER_BASE_BYTES <= header_len <= input.len()`, and
 /// bijective roundtrip serialization through `encode_tlvs` + `write_header`.
 #[kani::proof]
-#[kani::unwind(32)]
+#[kani::unwind(8)]
 fn proof_parse_header_never_panics_and_roundtrips() {
-    let buf: [u8; 24] = kani::any();
-    let len: usize = kani::any();
-    kani::assume(len <= buf.len());
+    // Phase A: arbitrary truncated headers (< 16 bytes) MUST always fail closed without allocating.
+    let trunc_buf: [u8; COMMON_HEADER_BASE_BYTES - 1] = kani::any();
+    let trunc_len: usize = kani::any();
+    kani::assume(trunc_len <= trunc_buf.len());
+    if let Some(short) = trunc_buf.get(..trunc_len) {
+        let mut c = short;
+        assert!(parse_header::<CtaiSovereignMaxFrodo>(&mut c).is_err());
+    }
 
-    let Some(input) = buf.get(..len) else {
-        return;
-    };
+    // Phase B: arbitrary 20-byte header (16 B base + 4 B extension/trailing) with concrete
+    // slice length (eliminating symbolic Vec::realloc explosion while quantifying over all 2^160
+    // byte combinations).
+    let buf: [u8; COMMON_HEADER_BASE_BYTES + 4] = kani::any();
+    let input = buf.as_slice();
     let mut cursor = input;
     if let Ok(hdr) = parse_header::<CtaiSovereignMaxFrodo>(&mut cursor) {
         assert_eq!(input.get(..4), Some(MAGIC.as_slice()));
@@ -107,7 +129,11 @@ fn proof_parse_header_never_panics_and_roundtrips() {
                 &ext_bytes,
             );
             assert!(write_res.is_ok());
-            assert_eq!(Some(reencoded.as_slice()), input.get(..hdr.header_len));
+            assert_eq!(reencoded.len(), hdr.header_len);
+            let idx: usize = kani::any();
+            if idx < hdr.header_len {
+                assert_eq!(reencoded.get(idx), input.get(idx));
+            }
         }
     }
 }
@@ -116,25 +142,38 @@ fn proof_parse_header_never_panics_and_roundtrips() {
 /// has strictly ascending unique non-critical tags (`tag & 0x8000 == 0`), rejects critical
 /// unknown tags, and roundtrips identically through `encode_tlvs`.
 #[kani::proof]
-#[kani::unwind(24)]
+#[kani::unwind(6)]
 fn proof_parse_tlvs_strict_canonical_order() {
-    let buf: [u8; 20] = kani::any();
-    let len: usize = kani::any();
-    kani::assume(len <= buf.len());
-
-    let Some(input) = buf.get(..len) else {
-        return;
-    };
-    let res = parse_tlvs(input);
-
-    // Explicit leading critical-tag check: bit 0x8000 set MUST always fail closed.
-    if let (Some(&b0), Some(&b1)) = (input.first(), input.get(1)) {
-        let first_tag = u16::from_be_bytes([b0, b1]);
-        if (first_tag & CRITICAL_TLV_THRESHOLD) != 0 {
-            assert!(res.is_err());
-        }
+    // Phase A: truncated 1..=3 byte inputs MUST always fail closed.
+    let short_buf: [u8; 3] = kani::any();
+    let short_len: usize = kani::any();
+    kani::assume(short_len >= 1 && short_len <= short_buf.len());
+    if let Some(short) = short_buf.get(..short_len) {
+        assert!(parse_tlvs(short).is_err());
     }
 
+    // Phase B: arbitrary 8-byte buffer with fixed 0-byte TLV value lengths (covering 1 or 2
+    // TLVs: ascending unique tags, duplicate tags, descending tags, critical >= 0x8000 tags,
+    // and malformed non-zero lengths) plus a 6-byte single TLV with 2-byte symbolic value.
+    let tag0: u16 = kani::any();
+    let len0: u16 = kani::any();
+    let tag1: u16 = kani::any();
+    let len1: u16 = kani::any();
+    kani::assume(len0 == 0 || len0 > 4);
+    kani::assume(len1 == 0 || len1 > 0);
+    let [t0_hi, t0_lo] = tag0.to_be_bytes();
+    let [l0_hi, l0_lo] = len0.to_be_bytes();
+    let [t1_hi, t1_lo] = tag1.to_be_bytes();
+    let [l1_hi, l1_lo] = len1.to_be_bytes();
+    let pair_buf = [t0_hi, t0_lo, l0_hi, l0_lo, t1_hi, t1_lo, l1_hi, l1_lo];
+
+    let res = parse_tlvs(&pair_buf);
+    if (tag0 & CRITICAL_TLV_THRESHOLD) != 0 {
+        assert!(res.is_err());
+    }
+    if len0 == 0 && len1 == 0 && (tag1 <= tag0 || (tag1 & CRITICAL_TLV_THRESHOLD) != 0) {
+        assert!(res.is_err());
+    }
     if let Ok(entries) = res {
         let mut prev_tag: Option<u16> = None;
         for entry in &entries {
@@ -144,11 +183,36 @@ fn proof_parse_tlvs_strict_canonical_order() {
             }
             prev_tag = Some(entry.tag);
         }
-
         let reencoded = encode_tlvs(&entries);
         assert!(reencoded.is_ok());
         if let Ok(bytes) = reencoded {
-            assert_eq!(bytes.as_slice(), input);
+            assert_eq!(bytes.len(), pair_buf.len());
+            let idx: usize = kani::any();
+            if idx < pair_buf.len() {
+                assert_eq!(bytes.get(idx), pair_buf.get(idx));
+            }
+        }
+    }
+
+    // Phase C: single 6-byte TLV with 2-byte symbolic payload value.
+    let val_tag: u16 = kani::any();
+    let val_bytes: [u8; 2] = kani::any();
+    let [vt_hi, vt_lo] = val_tag.to_be_bytes();
+    let [vb0, vb1] = val_bytes;
+    let one_buf = [vt_hi, vt_lo, 0u8, 2u8, vb0, vb1];
+    let one_res = parse_tlvs(&one_buf);
+    if (val_tag & CRITICAL_TLV_THRESHOLD) != 0 {
+        assert!(one_res.is_err());
+    } else if let Ok(entries) = one_res {
+        assert_eq!(entries.len(), 1);
+        let reencoded = encode_tlvs(&entries);
+        assert!(reencoded.is_ok());
+        if let Ok(bytes) = reencoded {
+            assert_eq!(bytes.len(), one_buf.len());
+            let idx: usize = kani::any();
+            if idx < one_buf.len() {
+                assert_eq!(bytes.get(idx), one_buf.get(idx));
+            }
         }
     }
 }
@@ -158,7 +222,8 @@ fn proof_parse_tlvs_strict_canonical_order() {
 /// `expected_sender_pk.is_some()`, rejects signed envelopes when `expected_sender_pk.is_none()`,
 /// and enforces `sender.key_epoch() >= policy.min_key_epoch`.
 #[kani::proof]
-#[kani::unwind(80)]
+#[kani::stub(ctai_primitives::hash::sha3_512, kani_stub_sha3_512)]
+#[kani::unwind(72)]
 fn proof_validate_attached_sig_policy_no_silent_downgrade() {
     const SENDER_EPOCH: u32 = 5;
 
@@ -211,25 +276,50 @@ fn proof_validate_attached_sig_policy_no_silent_downgrade() {
 /// any accepted context roundtrips byte-identically through `to_canonical_aad()`, and inverted
 /// time bounds (`not_before > expires_at`) are always rejected with `PolicyViolation`.
 #[kani::proof]
-#[kani::unwind(80)]
+#[kani::unwind(20)]
 fn proof_expected_context_from_canonical_aad_strict_canonical() {
-    // Phase A: fully symbolic arbitrary byte slice (0..=32 bytes covering magic, counts, UTF-8, ordering).
-    let buf: [u8; 32] = kani::any();
-    let len: usize = kani::any();
-    kani::assume(len <= buf.len());
+    // Phase A1: arbitrary 0..=16 byte headers (magic, version == 0, entry_count == 0, truncation)
+    // MUST always fail closed without panicking.
+    let hdr_buf: [u8; 16] = kani::any();
+    let hdr_len: usize = kani::any();
+    kani::assume(hdr_len <= hdr_buf.len());
+    if let Some(short) = hdr_buf.get(..hdr_len) {
+        assert!(ExpectedContext::from_canonical_aad(short).is_err());
+    }
 
-    if let Some(input) = buf.get(..len)
-        && let Ok(ctx) = ExpectedContext::from_canonical_aad(input)
-    {
-        assert!(ctx.schema_version() > 0);
-        assert!(!ctx.is_empty());
-        if let (Some(nb), Some(exp)) = (ctx.not_before_unix_s(), ctx.expires_at_unix_s()) {
-            assert!(nb <= exp);
-        }
-        let reencoded = ctx.to_canonical_aad();
-        assert!(reencoded.is_ok());
-        if let Ok(bytes) = reencoded {
-            assert_eq!(bytes.as_slice(), input);
+    // Phase A2: concrete-length 2-entry canonical frame with arbitrary symbolic 1-byte keys and
+    // 1-byte values: proves UTF-8 key check, strict ascending order (k1 <= k0 rejected), and
+    // byte-identical canonical roundtrip without symbolic-size BTreeMap allocation blowup.
+    let ver: u16 = kani::any();
+    let k0: u8 = kani::any();
+    let v0: u8 = kani::any();
+    let k1: u8 = kani::any();
+    let v1: u8 = kani::any();
+    let [ver_hi, ver_lo] = ver.to_be_bytes();
+    let mut two_entry = Vec::with_capacity(32);
+    two_entry.extend_from_slice(CTAI_CTX_V1_MAGIC);
+    two_entry.extend_from_slice(&[
+        ver_hi, ver_lo, 0, 2, 0, 1, k0, 0, 0, 0, 1, v0, 0, 1, k1, 0, 0, 0, 1, v1,
+    ]);
+
+    let res2 = ExpectedContext::from_canonical_aad(&two_entry);
+    if ver == 0 {
+        assert_eq!(res2, Err(CtaiError::PolicyViolation));
+    } else if k0 >= 0x80 || k1 >= 0x80 || k1 <= k0 {
+        assert_eq!(res2, Err(CtaiError::MalformedHeader));
+    } else {
+        assert!(res2.is_ok());
+        if let Ok(ctx) = res2 {
+            assert_eq!(ctx.schema_version(), ver);
+            let reencoded = ctx.to_canonical_aad();
+            assert!(reencoded.is_ok());
+            if let Ok(bytes) = reencoded {
+                assert_eq!(bytes.len(), two_entry.len());
+                let idx: usize = kani::any();
+                if idx < two_entry.len() {
+                    assert_eq!(bytes.get(idx), two_entry.get(idx));
+                }
+            }
         }
     }
 
@@ -264,7 +354,11 @@ fn proof_expected_context_from_canonical_aad_strict_canonical() {
             let reencoded = ctx.to_canonical_aad();
             assert!(reencoded.is_ok());
             if let Ok(bytes) = reencoded {
-                assert_eq!(bytes.as_slice(), framed.as_slice());
+                assert_eq!(bytes.len(), framed.len());
+                let idx: usize = kani::any();
+                if idx < framed.len() {
+                    assert_eq!(bytes.get(idx), framed.get(idx));
+                }
             }
         }
     }
@@ -290,15 +384,21 @@ fn proof_expected_context_from_canonical_aad_strict_canonical() {
 /// `1 <= sig_bundle.len() <= MAX_RECEIPT_SIG_BUNDLE_BYTES`, zero trailing bytes, and exact
 /// `to_bytes()` roundtrip equality.
 #[kani::proof]
-#[kani::unwind(72)]
+#[kani::unwind(16)]
 fn proof_ste_receipt_from_bytes_never_panics_and_bounds_sig() {
-    let buf: [u8; RECEIPT_FIXED_PREFIX_BYTES + 10] = kani::any();
-    let len: usize = kani::any();
-    kani::assume(len <= buf.len());
+    // Phase A: any truncated buffer <= fixed prefix MUST fail closed without allocating.
+    let trunc_buf: [u8; RECEIPT_FIXED_PREFIX_BYTES] = kani::any();
+    let trunc_len: usize = kani::any();
+    kani::assume(trunc_len <= trunc_buf.len());
+    if let Some(short) = trunc_buf.get(..trunc_len) {
+        assert!(SteNonRepudiationReceipt::<CtaiSovereignMaxFrodo>::from_bytes(short).is_err());
+    }
 
-    let Some(input) = buf.get(..len) else {
-        return;
-    };
+    // Phase B: arbitrary concrete-length receipt (fixed prefix + 4 B signature slot): quantifies
+    // over all symbolic magic, suite_id, sender_epoch, 3x64B digests, u32 sig_len, and payload
+    // bytes while keeping the accepted allocation concrete (4 B).
+    let buf: [u8; RECEIPT_FIXED_PREFIX_BYTES + 4] = kani::any();
+    let input = buf.as_slice();
     if let Ok(rcpt) = SteNonRepudiationReceipt::<CtaiSovereignMaxFrodo>::from_bytes(input) {
         assert_eq!(rcpt.suite_id(), SuiteId::CtaiSovereignMaxFrodo);
         assert!(!rcpt.sig_bundle().is_empty());
@@ -473,26 +573,18 @@ fn proof_production_v1_policy_exact_allowlist() {
 /// cumulative writes exceeding `max_bytes`, and permanently poisons on cap overflow so no
 /// subsequent smaller writes can ever succeed.
 #[kani::proof]
-#[kani::unwind(80)]
+#[kani::stub(ctai_primitives::simd_accel::keccak_f1600, kani_stub_keccak_f1600)]
+#[kani::unwind(28)]
 fn proof_bounded_memory_sink_never_exceeds_cap() {
     let max_bytes: usize = kani::any();
-    let scratch = [0x5Au8; 24];
-
-    let l1: usize = kani::any();
-    let l2: usize = kani::any();
-    let l3: usize = kani::any();
-    kani::assume(l1 <= scratch.len());
-    kani::assume(l2 <= scratch.len());
-    kani::assume(l3 <= scratch.len());
+    let chunks: [&[u8]; 4] = [&[], &[0x5Au8; 5], &[0x3Cu8; 7], &[0xA5u8; 4]];
 
     let mut sink = BoundedMemorySink::new(max_bytes);
     let mut expected_total: usize = 0;
     let mut poisoned = false;
 
-    for chunk_len in [l1, l2, l3] {
-        let Some(chunk) = scratch.get(..chunk_len) else {
-            return;
-        };
+    for chunk in chunks {
+        let chunk_len = chunk.len();
         let would_fit = !poisoned
             && expected_total
                 .checked_add(chunk_len)

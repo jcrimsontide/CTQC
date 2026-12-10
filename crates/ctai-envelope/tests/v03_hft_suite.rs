@@ -694,6 +694,58 @@ fn session_channel_initiator_owned_single_flight_pcs_rekey() -> Result<(), CtaiE
 }
 
 #[test]
+fn session_channel_stale_cancelled_rekey_handle_rejected_for_same_target_epoch()
+-> Result<(), CtaiError> {
+    let mut rng = CtaiFastDrbg::new_from_entropy(DetEntropy(0xE1))?;
+    let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let policy = MinimumPolicy::sovereign_max(1, &exp);
+    let resp_sk = DecapsulationSeed::<CtaiSovereignTurboMrae>::from_seed([0xE2u8; 64], 2);
+    let resp_dk = ExpandedDecapsulationKey::from_seed(&resp_sk)?;
+    let resp_ek = keygen_from_seed(&resp_sk)?;
+    let aad = b"ctqc:rekey-attempt-generation";
+
+    let (pending_hs, hello) =
+        SessionChannel::<CtaiSovereignTurboMrae>::initiate(&mut rng, &resp_ek, aad, &policy)?;
+    let (mut server, finish) = SessionChannel::<CtaiSovereignTurboMrae>::accept_expanded(
+        &mut rng, &resp_dk, &hello, aad, &policy,
+    )?;
+    let mut client = pending_hs.finish(&finish)?;
+
+    // Attempt A for target epoch 1, then cancel, then initiate Attempt B for the SAME target epoch 1.
+    let (pending_a, _wire_a) = client.initiate_pq_rekey(&mut rng, &resp_ek, &policy)?;
+    assert_eq!(pending_a.rekey_epoch(), 1);
+    client.cancel_pending_pq_rekey();
+
+    let (pending_b, wire_b) = client.initiate_pq_rekey(&mut rng, &resp_ek, &policy)?;
+    assert_eq!(pending_b.rekey_epoch(), 1);
+    server.apply_pq_rekey_expanded(&resp_dk, &wire_b, &policy)?;
+
+    // Stale PendingPqRekey from cancelled Attempt A MUST fail closed without mutating channel state.
+    assert_eq!(
+        client.activate_pq_rekey(pending_a),
+        Err(CtaiError::StreamStateViolation)
+    );
+    assert_eq!(client.pq_rekey_epoch(), 0);
+
+    // Genuine PendingPqRekey from Attempt B MUST still succeed cleanly and keep peers synchronized.
+    client.activate_pq_rekey(pending_b)?;
+    assert_eq!(client.pq_rekey_epoch(), 1);
+    assert_eq!(server.pq_rekey_epoch(), 1);
+
+    let c2s = client.seal_frame(b"epoch-1-attempt-b-c2s")?;
+    assert_eq!(
+        server.open_frame(&c2s)?.as_slice(),
+        b"epoch-1-attempt-b-c2s"
+    );
+    let s2c = server.seal_frame(b"epoch-1-attempt-b-s2c")?;
+    assert_eq!(
+        client.open_frame(&s2c)?.as_slice(),
+        b"epoch-1-attempt-b-s2c"
+    );
+    Ok(())
+}
+
+#[test]
 fn merkle_batch_0x07_odd_even_large_proofs_and_tamper_rejection() -> Result<(), CtaiError> {
     let mut rng = CtaiFastDrbg::new_from_entropy(DetEntropy(0x99))?;
     let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();

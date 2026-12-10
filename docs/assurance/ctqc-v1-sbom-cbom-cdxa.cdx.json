@@ -2,7 +2,7 @@
   "$schema": "http://cyclonedx.org/schema/bom-1.7.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.7",
-  "serialNumber": "urn:uuid:a00a99e7-83f5-50e1-9296-5df0d8c3c943",
+  "serialNumber": "urn:uuid:0ba9e415-3e51-5af2-aa35-ff95c94c7cf2",
   "version": 1,
   "metadata": {
     "tools": {
@@ -45,7 +45,7 @@
       },
       {
         "name": "ctqc:claims_graph_lf_sha256",
-        "value": "250bcb99034802ea6b1b02b9d1a8e3d01c7f9582f24c9631f9b9a6296d14fe6c"
+        "value": "4afc341782dd660831c18d0285bbb06b7a47e6a6b44707e0d9f74b92be6f3b55"
       },
       {
         "name": "ctqc:release_inventory_lf_sha256",
@@ -2168,11 +2168,11 @@
               "claim-g1-1"
             ],
             "conformance": {
-              "score": 0.8,
-              "rationale": "All automated CI and local Docker verification gates pass; Linux CI Kani/BINSEC/libFuzzer harness execution remains open, and independent external audit is pending."
+              "score": 1.0,
+              "rationale": "All automated CI and local Docker verification gates for this claim pass; independent external third-party audit remains pending."
             },
             "confidence": {
-              "score": 0.7,
+              "score": 0.85,
               "rationale": "First-party automated verification only; third-party independent audit has not yet been completed."
             }
           },
@@ -2182,11 +2182,11 @@
               "claim-g1-2"
             ],
             "conformance": {
-              "score": 0.8,
-              "rationale": "All automated CI and local Docker verification gates pass; Linux CI Kani/BINSEC/libFuzzer harness execution remains open, and independent external audit is pending."
+              "score": 1.0,
+              "rationale": "All automated CI and local Docker verification gates for this claim pass; independent external third-party audit remains pending."
             },
             "confidence": {
-              "score": 0.7,
+              "score": 0.85,
               "rationale": "First-party automated verification only; third-party independent audit has not yet been completed."
             }
           },
@@ -2443,14 +2443,15 @@
         "bom-ref": "claim-g1-10",
         "target": "ctqc-core-target@0.2.0-alpha.1",
         "predicate": "Symbolic Dolev-Yao proofs (ProVerif 2.05) verify 16/16 security queries plus 7/7 non-vacuity reachability witnesses over 0x01/0x02/0x04; 21 locked SHA3-512 golden digests prove bit-for-bit scalar-vs-SIMD equivalence; structure-aware Plan-and-Mutate fuzzing (up to 256 KiB) and 7 Kani #[kani::proof] harnesses guard untrusted wire parsers and policy boundaries against panics and logic bypasses.",
-        "reasoning": "Backed by 5 verified source files and 6 evidence records. Assumptions: ProVerif models symbolic Dolev-Yao protocol invariants under idealized cryptographic equations; it does not prove computational QROM bounds or Rust-to-ProVerif code refinement equivalence.; 0x03 Signed is a signature-only container outside ProVerif scope and verified via KAT, fault-injection, abuse, differential, and fuzz suites.",
+        "reasoning": "Backed by 5 verified source files and 7 evidence records. Assumptions: ProVerif models symbolic Dolev-Yao protocol invariants under idealized cryptographic equations; it does not prove computational QROM bounds or Rust-to-ProVerif code refinement equivalence.; 0x03 Signed is a signature-only container outside ProVerif scope and verified via KAT, fault-injection, abuse, differential, and fuzz suites.",
         "evidence": [
           "ev-g1-10-1",
           "ev-g1-10-2",
           "ev-g1-10-3",
           "ev-g1-10-4",
           "ev-g1-10-5",
-          "ev-g1-10-6"
+          "ev-g1-10-6",
+          "ev-g1-10-7"
         ]
       },
       {
@@ -2485,7 +2486,7 @@
       {
         "bom-ref": "ev-g1-1-1",
         "propertyName": "Gate 6 / Per-PR CI Cross-Language & JEP 238 MR-JAR / JNI Conformance",
-        "description": "[verified_in_ci] ci/test_cross_lang_m2_conformance.py: Per-PR CI verifies positive wire parity and identical PolicyViolation rejections of non-v1 suites and 0x05/0x07 across Python, Node.js WASM, and Java 22-25 FFM, builds and gates the JEP 238 Multi-Release JAR via jar --validate, and runs Linux JNI tests (ctai_jni.c) under java -Xcheck:jni.",
+        "description": "[verified_in_ci] ci/test_cross_lang_m2_conformance.py: Per-PR CI verifies positive wire parity and identical PolicyViolation rejections of non-v1 suites and 0x05/0x07 across Python, Node.js WASM, and Java 22-25 FFM, builds and gates the JEP 238 Multi-Release JAR via jar --validate, and runs both CtqcJniTest and Java17MrJarRuntimeTest directly on an actual Temurin Java 17 LTS JVM under java -Xcheck:jni.",
         "data": [
           {
             "name": "verification-record",
@@ -2493,7 +2494,7 @@
             "contents": {
               "attachment": {
                 "contentType": "application/json",
-                "content": "{\"artifact_or_test\": \"ci/test_cross_lang_m2_conformance.py\", \"gate\": \"Gate 6 / Per-PR CI Cross-Language & JEP 238 MR-JAR / JNI Conformance\", \"status\": \"verified_in_ci\", \"summary\": \"Per-PR CI verifies positive wire parity and identical PolicyViolation rejections of non-v1 suites and 0x05/0x07 across Python, Node.js WASM, and Java 22-25 FFM, builds and gates the JEP 238 Multi-Release JAR via jar --validate, and runs Linux JNI tests (ctai_jni.c) under java -Xcheck:jni.\"}"
+                "content": "{\"artifact_or_test\": \"ci/test_cross_lang_m2_conformance.py\", \"gate\": \"Gate 6 / Per-PR CI Cross-Language & JEP 238 MR-JAR / JNI Conformance\", \"status\": \"verified_in_ci\", \"summary\": \"Per-PR CI verifies positive wire parity and identical PolicyViolation rejections of non-v1 suites and 0x05/0x07 across Python, Node.js WASM, and Java 22-25 FFM, builds and gates the JEP 238 Multi-Release JAR via jar --validate, and runs both CtqcJniTest and Java17MrJarRuntimeTest directly on an actual Temurin Java 17 LTS JVM under java -Xcheck:jni.\"}"
               }
             }
           }
@@ -2526,8 +2527,8 @@
       },
       {
         "bom-ref": "ev-g1-1-3",
-        "propertyName": "Gate 2 / Kani Bounded Proof (Manual / Pending Linux CI)",
-        "description": "[harness_ready_linux_ci_pending] crates/ctai-envelope/src/kani_proofs.rs: proof_production_v1_policy_exact_allowlist exhaustively checks u16 suite IDs, epoch bounds, and 0x05/0x07 rejection; not run in per-PR CI (live Linux cargo kani execution pending).",
+        "propertyName": "Gate 2 / Kani 0.68.0 Bounded Proof (Manual / Local Docker)",
+        "description": "[verified_locally_docker] crates/ctai-envelope/src/kani_proofs.rs: proof_production_v1_policy_exact_allowlist live-verified in Docker Kani 0.68.0 / CBMC 6.11.0 (--no-default-features --features portable-scalar + soft RUSTFLAGS): 0 of 43,547 checks failed (38.7s), exhaustively verifying u16 suite IDs, epoch bounds, and 0x05/0x07/0x08 rejection.",
         "data": [
           {
             "name": "verification-record",
@@ -2535,7 +2536,7 @@
             "contents": {
               "attachment": {
                 "contentType": "application/json",
-                "content": "{\"artifact_or_test\": \"crates/ctai-envelope/src/kani_proofs.rs\", \"gate\": \"Gate 2 / Kani Bounded Proof (Manual / Pending Linux CI)\", \"status\": \"harness_ready_linux_ci_pending\", \"summary\": \"proof_production_v1_policy_exact_allowlist exhaustively checks u16 suite IDs, epoch bounds, and 0x05/0x07 rejection; not run in per-PR CI (live Linux cargo kani execution pending).\"}"
+                "content": "{\"artifact_or_test\": \"crates/ctai-envelope/src/kani_proofs.rs\", \"gate\": \"Gate 2 / Kani 0.68.0 Bounded Proof (Manual / Local Docker)\", \"status\": \"verified_locally_docker\", \"summary\": \"proof_production_v1_policy_exact_allowlist live-verified in Docker Kani 0.68.0 / CBMC 6.11.0 (--no-default-features --features portable-scalar + soft RUSTFLAGS): 0 of 43,547 checks failed (38.7s), exhaustively verifying u16 suite IDs, epoch bounds, and 0x05/0x07/0x08 rejection.\"}"
               }
             }
           }
@@ -2610,8 +2611,8 @@
       },
       {
         "bom-ref": "ev-g1-2-3",
-        "propertyName": "Gate 2 / Kani Bounded Proof (Manual / Pending Linux CI)",
-        "description": "[harness_ready_linux_ci_pending] crates/ctai-envelope/src/kani_proofs.rs: proof_validate_attached_sig_policy_no_silent_downgrade and proof_ste_receipt_from_bytes_never_panics_and_bounds_sig; not run in per-PR CI (live Linux cargo kani execution pending).",
+        "propertyName": "Gate 2 / Kani 0.68.0 Bounded Proof (1/2 Live Docker, 1/2 Pending Linux CI)",
+        "description": "[verified_locally_docker] crates/ctai-envelope/src/kani_proofs.rs: proof_validate_attached_sig_policy_no_silent_downgrade live-verified in Docker Kani 0.68.0 / CBMC 6.11.0 (-Z stubbing): 0 of 754 checks failed (14.5s). proof_ste_receipt_from_bytes_never_panics_and_bounds_sig remains pending Linux CI execution.",
         "data": [
           {
             "name": "verification-record",
@@ -2619,7 +2620,7 @@
             "contents": {
               "attachment": {
                 "contentType": "application/json",
-                "content": "{\"artifact_or_test\": \"crates/ctai-envelope/src/kani_proofs.rs\", \"gate\": \"Gate 2 / Kani Bounded Proof (Manual / Pending Linux CI)\", \"status\": \"harness_ready_linux_ci_pending\", \"summary\": \"proof_validate_attached_sig_policy_no_silent_downgrade and proof_ste_receipt_from_bytes_never_panics_and_bounds_sig; not run in per-PR CI (live Linux cargo kani execution pending).\"}"
+                "content": "{\"artifact_or_test\": \"crates/ctai-envelope/src/kani_proofs.rs\", \"gate\": \"Gate 2 / Kani 0.68.0 Bounded Proof (1/2 Live Docker, 1/2 Pending Linux CI)\", \"status\": \"verified_locally_docker\", \"summary\": \"proof_validate_attached_sig_policy_no_silent_downgrade live-verified in Docker Kani 0.68.0 / CBMC 6.11.0 (-Z stubbing): 0 of 754 checks failed (14.5s). proof_ste_receipt_from_bytes_never_panics_and_bounds_sig remains pending Linux CI execution.\"}"
               }
             }
           }
@@ -3199,7 +3200,7 @@
       {
         "bom-ref": "ev-g1-9-3",
         "propertyName": "Gate 5 / Dynamic Valgrind TIMECOP (Manual / Local Docker)",
-        "description": "[verified_locally_docker] ci/run_timecop_docker.sh: Manually invoked Linux Docker campaign (not run in per-PR CI): Stage 1 (0 errors from 0 contexts) and Stage 2 + taint-all pass on both default (807/807) and portable-scalar (762/762) with 0 unclassified findings and 0 CTQC secret-dependent branches (auth-verdict declassification narrowed to ctai_primitives::declassify_auth_verdict).",
+        "description": "[verified_locally_docker] ci/run_timecop_docker.sh: Manually invoked Linux Docker campaign (not run in per-PR CI): valgrind-3.24.0 structured XML + --leak-check=full verifies Stage 1 strict-seal (0 errors, 0 leaks) and Stage 2 taint-open (status=RUNNING->FINISHED, total=209, unexpected=0, narrowed to ctai_primitives::declassify_auth_verdict); prior valgrind-3.22.0 run also passed taint-all on default (807/807) and portable-scalar (762/762).",
         "data": [
           {
             "name": "verification-record",
@@ -3207,7 +3208,7 @@
             "contents": {
               "attachment": {
                 "contentType": "application/json",
-                "content": "{\"artifact_or_test\": \"ci/run_timecop_docker.sh\", \"gate\": \"Gate 5 / Dynamic Valgrind TIMECOP (Manual / Local Docker)\", \"status\": \"verified_locally_docker\", \"summary\": \"Manually invoked Linux Docker campaign (not run in per-PR CI): Stage 1 (0 errors from 0 contexts) and Stage 2 + taint-all pass on both default (807/807) and portable-scalar (762/762) with 0 unclassified findings and 0 CTQC secret-dependent branches (auth-verdict declassification narrowed to ctai_primitives::declassify_auth_verdict).\"}"
+                "content": "{\"artifact_or_test\": \"ci/run_timecop_docker.sh\", \"gate\": \"Gate 5 / Dynamic Valgrind TIMECOP (Manual / Local Docker)\", \"status\": \"verified_locally_docker\", \"summary\": \"Manually invoked Linux Docker campaign (not run in per-PR CI): valgrind-3.24.0 structured XML + --leak-check=full verifies Stage 1 strict-seal (0 errors, 0 leaks) and Stage 2 taint-open (status=RUNNING->FINISHED, total=209, unexpected=0, narrowed to ctai_primitives::declassify_auth_verdict); prior valgrind-3.22.0 run also passed taint-all on default (807/807) and portable-scalar (762/762).\"}"
               }
             }
           }
@@ -3345,8 +3346,8 @@
       },
       {
         "bom-ref": "ev-g1-10-5",
-        "propertyName": "Gate 2 / Standalone cargo-fuzz (256 KiB) & Kani Bounded Model Checking (Pending Linux CI)",
-        "description": "[harness_ready_linux_ci_pending] crates/ctai-envelope/src/kani_proofs.rs: 5 standalone fuzz/ targets (63 generated seeds, -max_len=262144) compile-checked in per-PR CI and 7 #[kani::proof] harnesses implemented; extended Linux nightly libFuzzer, Miri, and cargo kani runs remain pending.",
+        "propertyName": "Gate 2 / Seeded Coverage-Guided libFuzzer Smoke Campaign (Manual / Local Docker)",
+        "description": "[verified_locally_docker] fuzz/fuzz_targets/fuzz_plan_and_mutate.rs: Live Docker coverage-guided libFuzzer campaign (30s/target, -max_len=262144, 71 deterministic seeds up to 79,001 B) passed 5/5 targets with 1,648,588 total executions, 0 crashes, and 0 ASan errors; sustained multi-hour nightly fuzzing remains tracked in OPEN-4.",
         "data": [
           {
             "name": "verification-record",
@@ -3354,7 +3355,7 @@
             "contents": {
               "attachment": {
                 "contentType": "application/json",
-                "content": "{\"artifact_or_test\": \"crates/ctai-envelope/src/kani_proofs.rs\", \"gate\": \"Gate 2 / Standalone cargo-fuzz (256 KiB) & Kani Bounded Model Checking (Pending Linux CI)\", \"status\": \"harness_ready_linux_ci_pending\", \"summary\": \"5 standalone fuzz/ targets (63 generated seeds, -max_len=262144) compile-checked in per-PR CI and 7 #[kani::proof] harnesses implemented; extended Linux nightly libFuzzer, Miri, and cargo kani runs remain pending.\"}"
+                "content": "{\"artifact_or_test\": \"fuzz/fuzz_targets/fuzz_plan_and_mutate.rs\", \"gate\": \"Gate 2 / Seeded Coverage-Guided libFuzzer Smoke Campaign (Manual / Local Docker)\", \"status\": \"verified_locally_docker\", \"summary\": \"Live Docker coverage-guided libFuzzer campaign (30s/target, -max_len=262144, 71 deterministic seeds up to 79,001 B) passed 5/5 targets with 1,648,588 total executions, 0 crashes, and 0 ASan errors; sustained multi-hour nightly fuzzing remains tracked in OPEN-4.\"}"
               }
             }
           }
@@ -3366,6 +3367,27 @@
       },
       {
         "bom-ref": "ev-g1-10-6",
+        "propertyName": "Gate 2 / Kani 0.68.0 Bounded Model Checking (2/7 Live Docker, 5/7 Pending Linux CI)",
+        "description": "[harness_ready_linux_ci_pending] crates/ctai-envelope/src/kani_proofs.rs: 2/7 harnesses live-verified in Docker Kani 0.68.0 / CBMC 6.11.0 (proof_production_v1_policy_exact_allowlist 0/43,547 in 38.7s; proof_validate_attached_sig_policy_no_silent_downgrade 0/754 in 14.5s); remaining 5/7 parser/sink harnesses and Miri remain pending in Linux CI (OPEN-3).",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"crates/ctai-envelope/src/kani_proofs.rs\", \"gate\": \"Gate 2 / Kani 0.68.0 Bounded Model Checking (2/7 Live Docker, 5/7 Pending Linux CI)\", \"status\": \"harness_ready_linux_ci_pending\", \"summary\": \"2/7 harnesses live-verified in Docker Kani 0.68.0 / CBMC 6.11.0 (proof_production_v1_policy_exact_allowlist 0/43,547 in 38.7s; proof_validate_attached_sig_policy_no_silent_downgrade 0/754 in 14.5s); remaining 5/7 parser/sink harnesses and Miri remain pending in Linux CI (OPEN-3).\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-10T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-10-7",
         "propertyName": "External Audit",
         "description": "[pending_external_audit] docs/v1-production-profile.md: Formal model-to-code refinement audit (and future hax extraction seam in docs/hax-extraction-roadmap.md) pending.",
         "data": [

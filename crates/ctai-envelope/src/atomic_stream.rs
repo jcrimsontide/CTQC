@@ -38,10 +38,14 @@ pub trait StagedSink: Sized {
     fn abort(self);
 }
 
-/// `#![no_std]` + `alloc` bounded in-memory [`StagedSink`] storing each authenticated chunk in
-/// an exact-sized `Zeroizing<Vec<u8>>` slab (eliminating plaintext realloc copies), binding a
-/// running `SHAKE256` plaintext digest to [`VerifiedStreamReceipt`], and permanently poisoning on
-/// capacity overflow or error.
+/// Maximum number of non-empty chunk slabs retained simultaneously in [`BoundedMemorySink`].
+pub const MAX_STAGED_MEMORY_CHUNKS: usize = 65_536;
+
+/// `#![no_std]` + `alloc` bounded in-memory [`StagedSink`] storing each non-empty authenticated
+/// chunk in an exact-sized `Zeroizing<Vec<u8>>` slab (eliminating plaintext realloc copies and
+/// zero-byte slab growth), binding a running `SHAKE256` plaintext digest to
+/// [`VerifiedStreamReceipt`], and permanently poisoning on capacity overflow, chunk-slab limit
+/// breach, or allocation failure.
 pub struct BoundedMemorySink {
     chunks: Vec<Zeroizing<Vec<u8>>>,
     max_bytes: usize,
@@ -60,6 +64,9 @@ impl Drop for BoundedMemorySink {
 impl ZeroizeOnDrop for BoundedMemorySink {}
 
 impl BoundedMemorySink {
+    /// Maximum number of non-empty chunk slabs retained simultaneously in this sink.
+    pub const MAX_STAGED_MEMORY_CHUNKS: usize = crate::atomic_stream::MAX_STAGED_MEMORY_CHUNKS;
+
     /// Creates an empty memory sink bounded to at most `max_bytes` total plaintext bytes.
     #[inline]
     pub fn new(max_bytes: usize) -> Self {
@@ -83,6 +90,18 @@ impl BoundedMemorySink {
     #[inline]
     pub const fn max_bytes(&self) -> usize {
         self.max_bytes
+    }
+
+    /// Returns the maximum number of non-empty chunk slabs permitted by this sink.
+    #[inline]
+    pub const fn max_staged_chunks(&self) -> usize {
+        Self::MAX_STAGED_MEMORY_CHUNKS
+    }
+
+    /// Returns the number of non-empty chunk slabs currently staged in memory.
+    #[inline]
+    pub const fn staged_chunk_count(&self) -> usize {
+        self.chunks.len()
     }
 
     fn wipe_and_poison(&mut self) {
@@ -126,7 +145,25 @@ impl StagedSink for BoundedMemorySink {
             return Err(CtaiError::StreamStateViolation);
         };
 
-        let mut slab = Zeroizing::new(Vec::with_capacity(plaintext_chunk.len()));
+        if plaintext_chunk.is_empty() {
+            absorb_stream_pt_chunk(&mut self.hasher, self.chunk_count, &[]);
+            self.chunk_count = next_chunks;
+            return Ok(());
+        }
+
+        if self.chunks.len() >= Self::MAX_STAGED_MEMORY_CHUNKS {
+            self.wipe_and_poison();
+            return Err(CtaiError::StreamStateViolation);
+        }
+        if self.chunks.try_reserve(1).is_err() {
+            self.wipe_and_poison();
+            return Err(CtaiError::StreamStateViolation);
+        }
+        let mut slab = Zeroizing::new(Vec::new());
+        if slab.try_reserve_exact(plaintext_chunk.len()).is_err() {
+            self.wipe_and_poison();
+            return Err(CtaiError::StreamStateViolation);
+        }
         slab.extend_from_slice(plaintext_chunk);
         absorb_stream_pt_chunk(&mut self.hasher, self.chunk_count, plaintext_chunk);
         self.chunks.push(slab);
@@ -150,7 +187,11 @@ impl StagedSink for BoundedMemorySink {
             self.wipe_and_poison();
             return Err(CtaiError::StreamStateViolation);
         };
-        let mut out = Zeroizing::new(Vec::with_capacity(total_len));
+        let mut out = Zeroizing::new(Vec::new());
+        if out.try_reserve_exact(total_len).is_err() {
+            self.wipe_and_poison();
+            return Err(CtaiError::StreamStateViolation);
+        }
         for slab in &self.chunks {
             out.extend_from_slice(slab);
         }
@@ -687,6 +728,88 @@ mod tests {
         let mut sealer = StreamSealer::new(&mut rng, &ek, b"aad", &policy)?;
         let c = sealer.seal_chunk(&mut rng, b"", true)?;
         let mut opener = StreamOpener::new(&sk, b"aad".to_vec(), policy)?;
+        let _ = opener.open_chunk(&c)?;
+        let rcpt = opener.finish_with_receipt()?;
+        assert_eq!(sink.commit(rcpt), Err(CtaiError::StreamStateViolation));
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_memory_sink_empty_chunks_allocate_zero_slabs_and_commit() -> Result<(), CtaiError> {
+        const EMPTY_CHUNKS: usize = 10_000;
+        let mut rng = CtaiDrbg::new_from_entropy(TestEntropy(13))?;
+        let policy = MinimumPolicy::production_v1_compact(1);
+        let sk = DecapsulationSeed::<CtaiInteropXWing>::from_seed([0x63u8; 64], 1);
+        let ek = keygen_from_seed(&sk)?;
+
+        let mut sealer = StreamSealer::new(&mut rng, &ek, b"empty-chunks-aad", &policy)?;
+        let opener = StreamOpener::new(&sk, b"empty-chunks-aad".to_vec(), policy)?;
+        let mut atomic = AtomicStreamOpener::from_opener(opener, BoundedMemorySink::new(64));
+
+        for _ in 0..EMPTY_CHUNKS {
+            let wire = sealer.seal_chunk(&mut rng, b"", false)?;
+            assert_eq!(atomic.push_chunk(&wire)?, 0);
+        }
+
+        // Empty chunks MUST NOT allocate or push slabs into the staged Vec
+        assert_eq!(
+            atomic.sink().map(BoundedMemorySink::staged_chunk_count),
+            Some(0)
+        );
+        assert_eq!(atomic.sink().map(|s| s.chunks.capacity()), Some(0));
+        assert_eq!(atomic.sink().map(BoundedMemorySink::written_bytes), Some(0));
+
+        let final_wire = sealer.seal_chunk(&mut rng, b"final-payload", true)?;
+        assert_eq!(atomic.push_chunk(&final_wire)?, 13);
+        assert_eq!(
+            atomic.sink().map(BoundedMemorySink::staged_chunk_count),
+            Some(1)
+        );
+
+        let (pt, receipt) = atomic.finish_and_commit()?;
+        assert_eq!(pt.as_slice(), b"final-payload");
+        assert_eq!(receipt.total_chunks(), (EMPTY_CHUNKS as u64) + 1);
+        assert_eq!(receipt.total_bytes(), 13);
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_memory_sink_exceeding_max_staged_chunks_fails_closed_and_poisons()
+    -> Result<(), CtaiError> {
+        let mut rng = CtaiDrbg::new_from_entropy(TestEntropy(14))?;
+        let policy = MinimumPolicy::production_v1_compact(1);
+        let sk = DecapsulationSeed::<CtaiInteropXWing>::from_seed([0x64u8; 64], 1);
+        let ek = keygen_from_seed(&sk)?;
+
+        let mut sink = BoundedMemorySink::new(BoundedMemorySink::MAX_STAGED_MEMORY_CHUNKS + 64);
+        assert_eq!(sink.max_staged_chunks(), MAX_STAGED_MEMORY_CHUNKS);
+        for i in 0..BoundedMemorySink::MAX_STAGED_MEMORY_CHUNKS {
+            sink.write_authenticated_chunk(&[(i & 0xFF) as u8])?;
+        }
+        assert_eq!(sink.staged_chunk_count(), MAX_STAGED_MEMORY_CHUNKS);
+        assert_eq!(sink.written_bytes(), MAX_STAGED_MEMORY_CHUNKS as u64);
+
+        // Exceeding MAX_STAGED_MEMORY_CHUNKS MUST fail closed and wipe/poison the sink
+        assert_eq!(
+            sink.write_authenticated_chunk(&[0xEEu8]),
+            Err(CtaiError::StreamStateViolation)
+        );
+        assert_eq!(sink.staged_chunk_count(), 0);
+        assert_eq!(sink.written_bytes(), 0);
+
+        // Subsequent writes (even empty) and commit MUST fail because sink is permanently poisoned
+        assert_eq!(
+            sink.write_authenticated_chunk(b""),
+            Err(CtaiError::StreamStateViolation)
+        );
+        assert_eq!(
+            sink.write_authenticated_chunk(&[0x01u8]),
+            Err(CtaiError::StreamStateViolation)
+        );
+
+        let mut sealer = StreamSealer::new(&mut rng, &ek, b"aad-poison", &policy)?;
+        let c = sealer.seal_chunk(&mut rng, b"", true)?;
+        let mut opener = StreamOpener::new(&sk, b"aad-poison".to_vec(), policy)?;
         let _ = opener.open_chunk(&c)?;
         let rcpt = opener.finish_with_receipt()?;
         assert_eq!(sink.commit(rcpt), Err(CtaiError::StreamStateViolation));
