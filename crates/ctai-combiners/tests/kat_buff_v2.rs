@@ -9,7 +9,8 @@ use ctai_combiners::buff_v2::{
 };
 use ctai_combiners::kem_combiner::{ExpandedDecapsulationKey, HybridKemSuite};
 use ctai_combiners::sig_combiner::{
-    CompositeSigSuite, MAX_SIG_CONTEXT_BYTES, PreparedSigningKey, SigDomain,
+    CompositeSigSuite, MAX_SIG_CONTEXT_BYTES, PreparedSigningKey, SigDomain, sign_message_prepared,
+    verify_message,
 };
 use ctai_primitives::drbg::{CtaiDrbg, EntropySource};
 use ctai_primitives::hash::{kmac256, sha3_512};
@@ -66,6 +67,7 @@ fn ref_buff_components<S: CompositeSigSuite>(
         SigDomain::SignedContainer => 0x03u8,
         SigDomain::RawDetached => 0x05u8,
         SigDomain::MerkleBatch => 0x07u8,
+        SigDomain::BuffSandwich => 0x09u8,
     };
     let ctx_len = u16::try_from(ctx.len()).map_err(|_| CtaiError::InvalidKeyLength)?;
     let msg_len = u64::try_from(message.len()).map_err(|_| CtaiError::MalformedHeader)?;
@@ -1025,9 +1027,141 @@ fn locked_golden_sha3_512_determinism_vector_default_and_portable_scalar() -> Re
         transcript.extend_from_slice(ss_0112_e.as_bytes());
     }
 
-    const EXPECTED_GOLDEN_SHA3_512: &str = "97da1f8ee1d6a543bdd790caa35c2ed596c79bc89fcd1386d4622bccb315a00b731b4ca4e110b36edff643d9db9c75cc40001075d0f74ca07844a7b9bb542879";
+    const EXPECTED_GOLDEN_SHA3_512: &str = "59f11c6db0f7a9b35e9bbbf41d168ff6446037a84a1f9d04def3998da9c34bd8514ebb980116a08484b7caee2ad838e5c5d81629de52c62598a7283602f4ff08";
     let golden = sha3_512(&transcript);
     let golden_hex = hex_encode_64(&golden);
     assert_eq!(golden_hex, EXPECTED_GOLDEN_SHA3_512);
     Ok(())
+}
+
+#[test]
+fn buff_tag_width_is_384_bits_and_prevents_raw_cross_protocol_confusion() -> Result<(), CtaiError> {
+    assert_eq!(BUFF_TAG_BYTES, 48);
+
+    for_each_buff_cross_protocol_check::<CtaiSovereignMaxFrodo>(0x71)?;
+    for_each_buff_cross_protocol_check::<CtaiInteropXWing>(0x72)?;
+    Ok(())
+}
+
+fn for_each_buff_cross_protocol_check<S: CompositeSigSuite>(
+    seed_byte: u8,
+) -> Result<(), CtaiError> {
+    let epoch = 11u32;
+    let seed = SigningSeed::<S>::from_seed([seed_byte; 64], epoch);
+    let sk = PreparedSigningKey::<S>::from_seed(&seed)?;
+    let vk = sk.verifying_key();
+    let ctx = b"cross-proto-ctx";
+    let msg = b"cross-proto-payload";
+    let mut rng = deterministic_rng(seed_byte);
+
+    // 1. Passing SigDomain::BuffSandwich directly as outer caller domain MUST fail closed.
+    assert_eq!(
+        buff_sign_prepared(&sk, SigDomain::BuffSandwich, ctx, msg, &mut rng),
+        Err(CtaiError::PolicyViolation)
+    );
+    assert_eq!(
+        buff_sign_prepared_fault_hardened(&sk, SigDomain::BuffSandwich, ctx, msg, &mut rng),
+        Err(CtaiError::PolicyViolation)
+    );
+
+    // 2. A valid BUFF inner sig_bundle MUST NOT verify as a Raw signature over h_msg.
+    let buff_wire = buff_sign_prepared(&sk, SigDomain::RawDetached, ctx, msg, &mut rng)?;
+    let header_len = BUFF_SANDWICH_MAGIC.len() + 2 + 4 + 4;
+    let sig_bundle_end = buff_wire
+        .len()
+        .checked_sub(BUFF_TAG_BYTES)
+        .ok_or(CtaiError::MalformedHeader)?;
+    let inner_bundle = buff_wire
+        .get(header_len..sig_bundle_end)
+        .ok_or(CtaiError::MalformedHeader)?;
+    let (_, h_msg, _) = ref_buff_components(vk, SigDomain::RawDetached, ctx, msg, inner_bundle)?;
+    assert_eq!(
+        verify_message(vk, SigDomain::RawDetached, ctx, &h_msg, inner_bundle),
+        Err(CtaiError::AuthenticationFailed)
+    );
+    assert_eq!(
+        buff_verify(vk, SigDomain::BuffSandwich, ctx, msg, &buff_wire),
+        Err(CtaiError::AuthenticationFailed)
+    );
+
+    // 3. A Raw signature over h_msg wrapped with a fresh valid buff_mac MUST NOT verify as BUFF.
+    let raw_sig = sign_message_prepared(&sk, SigDomain::RawDetached, ctx, &h_msg, &mut rng)?;
+    let (_, _, forged_mac) = ref_buff_components(vk, SigDomain::RawDetached, ctx, msg, &raw_sig)?;
+    let mut wrapped = Vec::new();
+    wrapped.extend_from_slice(BUFF_SANDWICH_MAGIC);
+    wrapped.extend_from_slice(&S::ID.to_be_bytes());
+    wrapped.extend_from_slice(&epoch.to_be_bytes());
+    wrapped.extend_from_slice(&(raw_sig.len() as u32).to_be_bytes());
+    wrapped.extend_from_slice(&raw_sig);
+    wrapped.extend_from_slice(&forged_mac);
+    assert_eq!(
+        buff_verify(vk, SigDomain::RawDetached, ctx, msg, &wrapped),
+        Err(CtaiError::AuthenticationFailed)
+    );
+    Ok(())
+}
+
+#[test]
+fn combine_kem_v2_rejects_non_kem_and_duplicate_alg_ids() {
+    let ss = [0x11u8; 32];
+    let ct = [0x22u8; 64];
+    let pk = [0x33u8; 64];
+
+    // Non-KEM signature AlgIds MUST be rejected with MalformedHeader
+    for non_kem in [
+        AlgId::Ed25519,
+        AlgId::MlDsa65,
+        AlgId::MlDsa87,
+        AlgId::SlhDsaShake256s,
+        AlgId::SlhDsaShake256f,
+    ] {
+        assert!(matches!(
+            combine_kem_v2(
+                SuiteId::CtaiSovereignMaxFrodo,
+                1,
+                &[(non_kem, ss.as_slice())],
+                &[(non_kem, ct.as_slice())],
+                &[(non_kem, pk)],
+            ),
+            Err(CtaiError::MalformedHeader)
+        ));
+    }
+
+    // Duplicate AlgIds across component_secrets MUST be rejected with MalformedHeader
+    assert!(matches!(
+        combine_kem_v2(
+            SuiteId::CtaiSovereignMaxFrodo,
+            1,
+            &[
+                (AlgId::MlKem1024, ss.as_slice()),
+                (AlgId::MlKem1024, ss.as_slice()),
+            ],
+            &[
+                (AlgId::MlKem1024, ct.as_slice()),
+                (AlgId::MlKem1024, ct.as_slice()),
+            ],
+            &[(AlgId::MlKem1024, pk), (AlgId::MlKem1024, pk)],
+        ),
+        Err(CtaiError::MalformedHeader)
+    ));
+
+    // Non-adjacent duplicate AlgId MUST also be rejected
+    assert!(matches!(
+        combine_kem_v2(
+            SuiteId::CtaiSovereignMaxFrodo,
+            1,
+            &[
+                (AlgId::X448, ss.as_slice()),
+                (AlgId::MlKem1024, ss.as_slice()),
+                (AlgId::X448, ss.as_slice()),
+            ],
+            &[
+                (AlgId::X448, ct.as_slice()),
+                (AlgId::MlKem1024, ct.as_slice()),
+                (AlgId::X448, ct.as_slice()),
+            ],
+            &[(AlgId::X448, pk), (AlgId::MlKem1024, pk), (AlgId::X448, pk)],
+        ),
+        Err(CtaiError::MalformedHeader)
+    ));
 }

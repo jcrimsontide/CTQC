@@ -31,7 +31,7 @@ use ctai_envelope::{EnvelopeSuite, open_envelope, seal_envelope};
 use ctai_primitives::drbg::{CtaiDrbg, CtaiRng, OsEntropy};
 use ctai_primitives::{
     CtaiError, CtaiSovereignMaxHqc, DecapsulationSeed, DefaultSovereignSuite, EncapsulationKey,
-    MinimumPolicy, SigningSeed, Suite, VerifyingKey,
+    ExperimentalSuiteAccess, MinimumPolicy, SigningSeed, Suite, VerifyingKey,
 };
 use zeroize::Zeroizing;
 
@@ -83,7 +83,8 @@ fn main() -> Result<(), CtaiError> {
 
     // 1. Initialize fork-safe dual-PRNG from real OS entropy.
     let mut rng = CtaiDrbg::new_from_entropy(OsEntropy)?;
-    let sovereign_policy = MinimumPolicy::sovereign_max(1);
+    let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let sovereign_policy = MinimumPolicy::sovereign_max(1, &exp);
 
     // 2. Generate recipient KEM keypair and sender signing keypair at epoch 1.
     let (bob_sk, bob_ek) = generate_kem_keypair::<DefaultSovereignSuite>(&mut rng, 1)?;
@@ -195,7 +196,7 @@ fn main() -> Result<(), CtaiError> {
     )?;
 
     // 7. Non-lattice PQ diversity profile (0x0101 CtaiSovereignMaxHqc + MinimumPolicy::sovereign_max_non_lattice)
-    let non_lattice_policy = MinimumPolicy::sovereign_max_non_lattice(1);
+    let non_lattice_policy = MinimumPolicy::sovereign_max_non_lattice(1, &exp);
     let (hqc_bob_sk, hqc_bob_ek) = generate_kem_keypair::<CtaiSovereignMaxHqc>(&mut rng, 1)?;
     let (hqc_alice_sk, hqc_alice_vk) = generate_sig_keypair::<CtaiSovereignMaxHqc>(&mut rng, 1)?;
 

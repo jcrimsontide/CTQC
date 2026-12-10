@@ -17,8 +17,8 @@ use ctai_envelope::{
 };
 use ctai_primitives::drbg::{CtaiFastDrbg, CtaiRng, OsEntropy};
 use ctai_primitives::{
-    CtaiError, CtaiInteropXWing, CtaiSovereignTurboMrae, DecapsulationSeed, MinimumPolicy,
-    SigningSeed,
+    CtaiError, CtaiInteropXWing, CtaiSovereignTurboMrae, DecapsulationSeed,
+    ExperimentalSuiteAccess, MinimumPolicy, SigningSeed,
 };
 
 fn main() -> Result<(), CtaiError> {
@@ -40,7 +40,8 @@ fn main() -> Result<(), CtaiError> {
     let alice_prep = PreparedSigningKey::from_seed(&alice_sk)?;
     let alice_vk = sig_keygen_from_seed(&alice_sk)?;
 
-    let policy_mrae = MinimumPolicy::sovereign_max(1);
+    let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let policy_mrae = MinimumPolicy::sovereign_max(1, &exp);
     let chunk_size = MIN_ARCHIVE_CHUNK_BYTES; // 4 KiB for concise example demo
     let total_bytes = 20 * chunk_size + 512;
     let payload: Vec<u8> = (0..total_bytes)
@@ -66,7 +67,7 @@ fn main() -> Result<(), CtaiError> {
         .ok_or(CtaiError::MalformedHeader)?;
     verify_chunk_proof_public::<CtaiSovereignTurboMrae>(
         &sealed.manifest_wire,
-        Some(&alice_vk),
+        &alice_vk,
         archive_aad,
         17,
         enc_17,
@@ -171,7 +172,7 @@ fn main() -> Result<(), CtaiError> {
     let r1_ek = keygen_from_seed(&r1_sk)?;
     let r2_ek = keygen_from_seed(&r2_sk)?;
 
-    let policy_xwing = MinimumPolicy::interop_xwing(1);
+    let policy_xwing = MinimumPolicy::interop_xwing(1, &exp);
     let decoy_env = seal_multi_recipient_prepared_with_decoys(
         &mut rng,
         &[&r1_ek, &r2_ek],

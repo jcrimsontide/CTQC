@@ -11,15 +11,17 @@ use ctai_primitives::hash::sha3_512;
 use ctai_primitives::{
     AlgId, Cnsa2Strict, CtaiError, CtaiInteropXWing, CtaiSovereignBalanced, CtaiSovereignMaxFrodo,
     CtaiSovereignMaxHqc, CtaiSovereignStreamAegis, CtaiSovereignTurboMrae,
-    CtaiSovereignTurboSwMrae, DecapsulationSeed, MinimumPolicy, SigningSeed, Suite, SuiteId,
-    VerifyingKey,
+    CtaiSovereignTurboSwMrae, DecapsulationSeed, ExperimentalSuiteAccess, MinimumPolicy,
+    SigningSeed, Suite, SuiteId, VerifyingKey,
 };
 
 use crate::atomic_stream::{BoundedMemorySink, StagedSink};
 use crate::context::{CTAI_CTX_V1_MAGIC, ExpectedContext};
 use crate::merkle_batch::sign_merkle_batch;
 use crate::object_api::SteNonRepudiationReceipt;
+use crate::seekable_archive::SeekableArchiveReader;
 use crate::session::SessionChannel;
+use crate::signed::sign_envelope;
 use crate::wire::{
     COMMON_HEADER_BASE_BYTES, CRITICAL_TLV_THRESHOLD, EnvelopeType, FLAG_ATTACHED_SIG, MAGIC,
     VERSION_V1, encode_tlvs, parse_header, parse_tlvs, validate_attached_sig_policy, write_header,
@@ -165,8 +167,9 @@ fn proof_validate_attached_sig_policy_no_silent_downgrade() {
     let require_sender_sig: bool = kani::any();
     let min_key_epoch: u32 = kani::any();
 
-    let mut policy = MinimumPolicy::interop_xwing(min_key_epoch);
-    policy.require_sender_signature = require_sender_sig;
+    let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let policy = MinimumPolicy::interop_xwing(min_key_epoch, &exp)
+        .with_require_sender_signature(require_sender_sig);
 
     let sender_vk = if has_expected_sender {
         let vk_res = concrete_xwing_verifying_key(SENDER_EPOCH);
@@ -265,6 +268,21 @@ fn proof_expected_context_from_canonical_aad_strict_canonical() {
             }
         }
     }
+
+    // Phase C: malformed (non-8-byte) timestamp entry MUST always fail closed with PolicyViolation.
+    let bad_ts_val: [u8; 4] = kani::any();
+    let mut bad_framed = Vec::with_capacity(44);
+    bad_framed.extend_from_slice(CTAI_CTX_V1_MAGIC);
+    bad_framed.extend_from_slice(&1u16.to_be_bytes());
+    bad_framed.extend_from_slice(&1u16.to_be_bytes());
+    bad_framed.extend_from_slice(&(exp_key.len() as u16).to_be_bytes());
+    bad_framed.extend_from_slice(exp_key);
+    bad_framed.extend_from_slice(&(bad_ts_val.len() as u32).to_be_bytes());
+    bad_framed.extend_from_slice(&bad_ts_val);
+    assert_eq!(
+        ExpectedContext::from_canonical_aad(&bad_framed),
+        Err(CtaiError::PolicyViolation)
+    );
 }
 
 /// Proof 5: `SteNonRepudiationReceipt::<CtaiSovereignMaxFrodo>::from_bytes` never panics over
@@ -427,11 +445,33 @@ fn proof_production_v1_policy_exact_allowlist() {
         sign_merkle_batch(&mut rng, &xw_sig_seed, &sample_msgs, &[], &policy).err(),
         Some(CtaiError::PolicyViolation)
     );
+
+    // Explicitly verify 0x08 SeekableArchive and non-prediction-resistant RNG rejection under production_v1_any.
+    assert_eq!(
+        SeekableArchiveReader::<CtaiSovereignMaxFrodo>::from_seed(
+            &[],
+            &frodo_dk_seed,
+            None,
+            &[],
+            &policy
+        )
+        .err(),
+        Some(CtaiError::PolicyViolation)
+    );
+    assert_eq!(
+        SeekableArchiveReader::<CtaiInteropXWing>::from_seed(&[], &xw_dk_seed, None, &[], &policy)
+            .err(),
+        Some(CtaiError::PolicyViolation)
+    );
+    assert_eq!(
+        sign_envelope(&mut rng, &xw_sig_seed, b"msg", b"aad", false, &policy),
+        Err(CtaiError::PolicyViolation)
+    );
 }
 
-/// Proof 7: `BoundedMemorySink::write_authenticated_chunk` never overflows and never accepts
-/// cumulative writes exceeding `max_bytes` across arbitrary caps (`0..=usize::MAX`) and
-/// arbitrary bounded chunk lengths.
+/// Proof 7: `BoundedMemorySink::write_authenticated_chunk` never overflows, never accepts
+/// cumulative writes exceeding `max_bytes`, and permanently poisons on cap overflow so no
+/// subsequent smaller writes can ever succeed.
 #[kani::proof]
 #[kani::unwind(80)]
 fn proof_bounded_memory_sink_never_exceeds_cap() {
@@ -447,14 +487,16 @@ fn proof_bounded_memory_sink_never_exceeds_cap() {
 
     let mut sink = BoundedMemorySink::new(max_bytes);
     let mut expected_total: usize = 0;
+    let mut poisoned = false;
 
     for chunk_len in [l1, l2, l3] {
         let Some(chunk) = scratch.get(..chunk_len) else {
             return;
         };
-        let would_fit = expected_total
-            .checked_add(chunk_len)
-            .is_some_and(|next| next <= max_bytes);
+        let would_fit = !poisoned
+            && expected_total
+                .checked_add(chunk_len)
+                .is_some_and(|next| next <= max_bytes);
 
         let res = sink.write_authenticated_chunk(chunk);
         if would_fit {
@@ -464,9 +506,10 @@ fn proof_bounded_memory_sink_never_exceeds_cap() {
             assert!(sink.written_bytes() <= sink.max_bytes() as u64);
         } else {
             assert_eq!(res, Err(CtaiError::StreamStateViolation));
-            assert_eq!(sink.written_bytes(), expected_total as u64);
+            poisoned = true;
+            expected_total = 0;
+            assert_eq!(sink.written_bytes(), 0);
             assert!(sink.written_bytes() <= sink.max_bytes() as u64);
-            break;
         }
     }
 

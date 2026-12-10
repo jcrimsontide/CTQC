@@ -21,8 +21,8 @@ use ctai_envelope::{
 use ctai_primitives::drbg::{CtaiFastDrbg, EntropySource};
 use ctai_primitives::{
     CtaiError, CtaiInteropXWing, CtaiSovereignMaxFrodo, CtaiSovereignStreamAegis,
-    CtaiSovereignTurboMrae, CtaiSovereignTurboSwMrae, DecapsulationSeed, MinimumPolicy,
-    SigningSeed,
+    CtaiSovereignTurboMrae, CtaiSovereignTurboSwMrae, DecapsulationSeed, ExperimentalSuiteAccess,
+    MinimumPolicy, SigningSeed,
 };
 
 struct DetEntropy(u8);
@@ -199,8 +199,9 @@ fn test_session_channel_suite<S: EnvelopeSuite>(policy: MinimumPolicy) -> Result
 
 #[test]
 fn session_channel_0x05_all_turbo_and_default_suites() -> Result<(), CtaiError> {
-    let sov_max = MinimumPolicy::sovereign_max(1);
-    let hft_pol = MinimumPolicy::sovereign_stream_hft(1);
+    let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let sov_max = MinimumPolicy::sovereign_max(1, &exp);
+    let hft_pol = MinimumPolicy::sovereign_stream_hft(1, &exp);
 
     // 0x0114 MUST be rejected by default sovereign_max (since IS_MRAE == false)
     let mut rng = CtaiFastDrbg::new_from_entropy(DetEntropy(0x55))?;
@@ -225,7 +226,8 @@ fn session_channel_0x05_all_turbo_and_default_suites() -> Result<(), CtaiError> 
 fn session_channel_replayed_client_hello_prevents_s2c_nonce_reuse_on_aegis() -> Result<(), CtaiError>
 {
     let mut rng = CtaiFastDrbg::new_from_entropy(DetEntropy(0x44))?;
-    let policy = MinimumPolicy::sovereign_stream_hft(1);
+    let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let policy = MinimumPolicy::sovereign_stream_hft(1, &exp);
     let resp_sk = DecapsulationSeed::<CtaiSovereignStreamAegis>::from_seed([0x66u8; 64], 2);
     let resp_dk = ExpandedDecapsulationKey::from_seed(&resp_sk)?;
     let resp_ek = keygen_from_seed(&resp_sk)?;
@@ -279,7 +281,8 @@ fn session_channel_replayed_client_hello_prevents_s2c_nonce_reuse_on_aegis() -> 
 fn session_channel_forged_rekey_rejected_without_corrupting_live_session() -> Result<(), CtaiError>
 {
     let mut rng = CtaiFastDrbg::new_from_entropy(DetEntropy(0x71))?;
-    let policy = MinimumPolicy::sovereign_max(1);
+    let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let policy = MinimumPolicy::sovereign_max(1, &exp);
     let resp_sk = DecapsulationSeed::<CtaiSovereignTurboMrae>::from_seed([0x81u8; 64], 2);
     let resp_dk = ExpandedDecapsulationKey::from_seed(&resp_sk)?;
     let resp_ek = keygen_from_seed(&resp_sk)?;
@@ -339,7 +342,8 @@ fn session_channel_forged_rekey_rejected_without_corrupting_live_session() -> Re
 #[test]
 fn session_channel_two_consecutive_pcs_rekeys_on_idle_reverse_direction() -> Result<(), CtaiError> {
     let mut rng = CtaiFastDrbg::new_from_entropy(DetEntropy(0x92))?;
-    let policy = MinimumPolicy::sovereign_stream_hft(1);
+    let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let policy = MinimumPolicy::sovereign_stream_hft(1, &exp);
     let resp_sk = DecapsulationSeed::<CtaiSovereignStreamAegis>::from_seed([0x93u8; 64], 4);
     let resp_dk = ExpandedDecapsulationKey::from_seed(&resp_sk)?;
     let resp_ek = keygen_from_seed(&resp_sk)?;
@@ -388,7 +392,8 @@ fn session_channel_two_consecutive_pcs_rekeys_on_idle_reverse_direction() -> Res
 fn session_channel_rejects_forged_large_pt_len_and_invalid_key_phase_limit() -> Result<(), CtaiError>
 {
     let mut rng = CtaiFastDrbg::new_from_entropy(DetEntropy(0xA4))?;
-    let policy = MinimumPolicy::sovereign_max(1);
+    let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let policy = MinimumPolicy::sovereign_max(1, &exp);
     let resp_sk = DecapsulationSeed::<CtaiSovereignTurboMrae>::from_seed([0xA5u8; 64], 2);
     let resp_dk = ExpandedDecapsulationKey::from_seed(&resp_sk)?;
     let resp_ek = keygen_from_seed(&resp_sk)?;
@@ -451,7 +456,8 @@ fn session_channel_rejects_forged_large_pt_len_and_invalid_key_phase_limit() -> 
 #[test]
 fn session_channel_bounded_forward_phase_catchup_survives_lost_phases() -> Result<(), CtaiError> {
     let mut rng = CtaiFastDrbg::new_from_entropy(DetEntropy(0xB1))?;
-    let policy = MinimumPolicy::sovereign_stream_hft(1);
+    let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let policy = MinimumPolicy::sovereign_stream_hft(1, &exp);
     let resp_sk = DecapsulationSeed::<CtaiSovereignStreamAegis>::from_seed([0xB2u8; 64], 2);
     let resp_dk = ExpandedDecapsulationKey::from_seed(&resp_sk)?;
     let resp_ek = keygen_from_seed(&resp_sk)?;
@@ -556,7 +562,8 @@ fn session_channel_bounded_forward_phase_catchup_survives_lost_phases() -> Resul
 fn session_channel_retained_rx_window_survives_phase_rotation_and_pcs_promotion()
 -> Result<(), CtaiError> {
     let mut rng = CtaiFastDrbg::new_from_entropy(DetEntropy(0xC1))?;
-    let policy = MinimumPolicy::sovereign_stream_hft(1);
+    let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let policy = MinimumPolicy::sovereign_stream_hft(1, &exp);
     let resp_sk = DecapsulationSeed::<CtaiSovereignStreamAegis>::from_seed([0xC2u8; 64], 2);
     let resp_dk = ExpandedDecapsulationKey::from_seed(&resp_sk)?;
     let resp_ek = keygen_from_seed(&resp_sk)?;
@@ -621,7 +628,8 @@ fn session_channel_retained_rx_window_survives_phase_rotation_and_pcs_promotion(
 #[test]
 fn session_channel_initiator_owned_single_flight_pcs_rekey() -> Result<(), CtaiError> {
     let mut rng = CtaiFastDrbg::new_from_entropy(DetEntropy(0xD1))?;
-    let policy = MinimumPolicy::sovereign_max(1);
+    let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let policy = MinimumPolicy::sovereign_max(1, &exp);
     let resp_sk = DecapsulationSeed::<CtaiSovereignTurboMrae>::from_seed([0xD2u8; 64], 2);
     let resp_dk = ExpandedDecapsulationKey::from_seed(&resp_sk)?;
     let resp_ek = keygen_from_seed(&resp_sk)?;
@@ -688,8 +696,9 @@ fn session_channel_initiator_owned_single_flight_pcs_rekey() -> Result<(), CtaiE
 #[test]
 fn merkle_batch_0x07_odd_even_large_proofs_and_tamper_rejection() -> Result<(), CtaiError> {
     let mut rng = CtaiFastDrbg::new_from_entropy(DetEntropy(0x99))?;
-    let pol_xwing = MinimumPolicy::interop_xwing(1);
-    let pol_sov = MinimumPolicy::sovereign_max(1);
+    let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let pol_xwing = MinimumPolicy::interop_xwing(1, &exp);
+    let pol_sov = MinimumPolicy::sovereign_max(1, &exp);
 
     // Fast suite (0x0201) across tricky odd/even/power-of-2 batch sizes
     let x_sk = SigningSeed::<CtaiInteropXWing>::from_seed([0x41u8; 64], 2);
@@ -863,10 +872,7 @@ fn turbo_suites_0112_0113_0114_full_envelope_roundtrips() -> Result<(), CtaiErro
         assert_eq!(mpt.as_slice(), b"turbo-multi-anon");
 
         // 0x04 StreamChunk + next_chunk_wire_len max_stream_bytes enforcement
-        let capped_pol = MinimumPolicy {
-            max_stream_bytes: 16,
-            ..policy
-        };
+        let capped_pol = policy.with_max_stream_bytes(16);
         let mut sealer = StreamSealer::<S>::new(&mut rng, &bob_ek, b"stream-aad", &capped_pol)?;
         let mut opener =
             StreamOpener::<S>::new_expanded(&bob_dk, b"stream-aad".to_vec(), capped_pol)?;
@@ -886,8 +892,9 @@ fn turbo_suites_0112_0113_0114_full_envelope_roundtrips() -> Result<(), CtaiErro
         Ok(())
     }
 
-    check_suite::<CtaiSovereignTurboMrae>(MinimumPolicy::sovereign_max(1))?;
-    check_suite::<CtaiSovereignTurboSwMrae>(MinimumPolicy::sovereign_max(1))?;
-    check_suite::<CtaiSovereignStreamAegis>(MinimumPolicy::sovereign_stream_hft(1))?;
+    let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    check_suite::<CtaiSovereignTurboMrae>(MinimumPolicy::sovereign_max(1, &exp))?;
+    check_suite::<CtaiSovereignTurboSwMrae>(MinimumPolicy::sovereign_max(1, &exp))?;
+    check_suite::<CtaiSovereignStreamAegis>(MinimumPolicy::sovereign_stream_hft(1, &exp))?;
     Ok(())
 }

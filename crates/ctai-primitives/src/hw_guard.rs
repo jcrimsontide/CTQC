@@ -85,6 +85,51 @@ impl Drop for MemoryLockGuard<'_> {
 const GUARDED_CANARY_BYTES: usize = 16;
 
 #[cfg(feature = "std")]
+static GUARDED_CANARY_VIOLATIONS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// Returns the cumulative number of [`GuardedSecretBox`] drops that observed a corrupted
+/// pre-payload canary outside of a POSIX fork-wipe transition.
+#[cfg(feature = "std")]
+#[inline]
+pub fn guarded_canary_violation_count() -> u64 {
+    GUARDED_CANARY_VIOLATIONS.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// Marker trait for secret payload types that can be safely stored inside a fork-wiped
+/// [`GuardedSecretBox`].
+///
+/// # Safety
+/// Implementors MUST guarantee BOTH of the following invariants:
+/// 1. The all-zero bit pattern is a valid, inhabited value of `Self` (so OS fork-wipe pages
+///    such as Linux `MADV_WIPEONFORK` or BSD `INHERIT_ZERO` can never cause undefined behavior
+///    when inspecting the mapping after `fork(2)`).
+/// 2. `!core::mem::needs_drop::<Self>()` holds (enforced statically by the `Copy` supertrait)
+///    so dropping a fork-wiped mapping never executes drop glue on zeroed pointers or handles.
+#[allow(unsafe_code)]
+pub unsafe trait ZeroValidSecret: Zeroize + Copy {}
+
+macro_rules! impl_zero_valid_secret_primitives {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            #[allow(unsafe_code)]
+            // SAFETY: Primitive integer types are `Copy` (`!needs_drop`) and every all-zero bit
+            // pattern is a valid representation of `0`.
+            unsafe impl ZeroValidSecret for $ty {}
+        )+
+    };
+}
+
+impl_zero_valid_secret_primitives!(
+    u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize
+);
+
+#[allow(unsafe_code)]
+// SAFETY: Fixed-size arrays of `ZeroValidSecret` elements are `Copy` (`!needs_drop`) and
+// element-wise all-zero bit patterns remain valid.
+unsafe impl<T: ZeroValidSecret, const N: usize> ZeroValidSecret for [T; N] {}
+
+#[cfg(feature = "std")]
 struct GuardedRegion {
     base: *mut u8,
     total_len: usize,
@@ -126,29 +171,30 @@ impl Drop for GuardedRegion {
 ///
 /// Deliberately omits `Clone` and `Debug` to prevent accidental secret duplication or logging.
 #[cfg(feature = "std")]
-pub struct GuardedSecretBox<T: Zeroize> {
+pub struct GuardedSecretBox<T: ZeroValidSecret> {
     region: GuardedRegion,
     payload_ptr: core::ptr::NonNull<T>,
     canary_ptr: core::ptr::NonNull<[u8; GUARDED_CANARY_BYTES]>,
     canary: [u8; GUARDED_CANARY_BYTES],
+    fork_epoch: (u32, u64),
     _marker: core::marker::PhantomData<T>,
 }
 
 #[cfg(feature = "std")]
 #[allow(unsafe_code)]
 // SAFETY: `GuardedSecretBox<T>` uniquely owns the `T` inside its dedicated private OS mapping.
-unsafe impl<T: Zeroize + Send> Send for GuardedSecretBox<T> {}
+unsafe impl<T: ZeroValidSecret + Send> Send for GuardedSecretBox<T> {}
 
 #[cfg(feature = "std")]
 #[allow(unsafe_code)]
-// SAFETY: Shared references `&GuardedSecretBox<T>` expose only `&T` through `Deref`.
-unsafe impl<T: Zeroize + Sync> Sync for GuardedSecretBox<T> {}
+// SAFETY: Shared references `&GuardedSecretBox<T>` expose only `&T` through `Deref` / `try_as_ref`.
+unsafe impl<T: ZeroValidSecret + Sync> Sync for GuardedSecretBox<T> {}
 
 #[cfg(feature = "std")]
-impl<T: Zeroize> zeroize::ZeroizeOnDrop for GuardedSecretBox<T> {}
+impl<T: ZeroValidSecret> zeroize::ZeroizeOnDrop for GuardedSecretBox<T> {}
 
 #[cfg(feature = "std")]
-impl<T: Zeroize> GuardedSecretBox<T> {
+impl<T: ZeroValidSecret> GuardedSecretBox<T> {
     /// Allocates a dedicated guarded, page-aligned OS memory region holding `val`.
     ///
     /// Fails closed (and zeroizes `val`) if `align_of::<T>()` exceeds the OS page size,
@@ -156,6 +202,14 @@ impl<T: Zeroize> GuardedSecretBox<T> {
     /// If only `mlock`/`VirtualLock` fails due to low quota, allocation succeeds cleanly with
     /// [`Self::is_memory_locked`] returning `false`.
     pub fn try_new(mut val: T) -> Result<Self, CtaiError> {
+        const {
+            assert!(!core::mem::needs_drop::<T>());
+        }
+        if core::mem::needs_drop::<T>() {
+            val.zeroize();
+            return Err(CtaiError::InvalidKeyLength);
+        }
+
         let page_size = os_page_size();
         let align = core::mem::align_of::<T>();
         if !page_size.is_power_of_two()
@@ -198,6 +252,7 @@ impl<T: Zeroize> GuardedSecretBox<T> {
             return Err(CtaiError::EntropyFailure);
         }
 
+        let fork_epoch = current_fork_epoch();
         let region = match os_alloc_guarded_region(page_size, data_len, total_len) {
             Ok(r) => r,
             Err(err) => {
@@ -230,6 +285,7 @@ impl<T: Zeroize> GuardedSecretBox<T> {
             payload_ptr,
             canary_ptr,
             canary,
+            fork_epoch,
             _marker: core::marker::PhantomData,
         })
     }
@@ -238,6 +294,14 @@ impl<T: Zeroize> GuardedSecretBox<T> {
     #[inline]
     pub const fn is_memory_locked(&self) -> bool {
         self.region.is_locked
+    }
+
+    /// Returns `true` if the current process fork epoch differs from the epoch at allocation,
+    /// indicating the backing pages may have been wiped by OS fork-isolation (`MADV_WIPEONFORK`
+    /// / `INHERIT_ZERO`).
+    #[inline]
+    pub fn is_fork_wiped(&self) -> bool {
+        current_fork_epoch() != self.fork_epoch
     }
 
     /// Verifies in constant time that the 16-byte pre-payload canary has not been overwritten.
@@ -249,16 +313,55 @@ impl<T: Zeroize> GuardedSecretBox<T> {
         let observed = unsafe { self.canary_ptr.as_ref() };
         crate::ct_eq(observed, &self.canary)
     }
+
+    /// Returns a shared reference to the secret only if neither a fork wipe nor canary tampering
+    /// has occurred; fails closed with [`CtaiError::FaultDetected`] otherwise.
+    #[inline]
+    pub fn try_as_ref(&self) -> Result<&T, CtaiError> {
+        if self.is_fork_wiped() || !self.canary_intact() {
+            return Err(CtaiError::FaultDetected);
+        }
+        #[allow(unsafe_code)]
+        // SAFETY: `payload_ptr` points to an initialized, aligned `T: ZeroValidSecret` owned by `self`.
+        Ok(unsafe { self.payload_ptr.as_ref() })
+    }
+
+    /// Returns a mutable reference to the secret only if neither a fork wipe nor canary tampering
+    /// has occurred; fails closed with [`CtaiError::FaultDetected`] otherwise.
+    #[inline]
+    pub fn try_as_mut(&mut self) -> Result<&mut T, CtaiError> {
+        if self.is_fork_wiped() || !self.canary_intact() {
+            return Err(CtaiError::FaultDetected);
+        }
+        #[allow(unsafe_code)]
+        // SAFETY: `&mut self` grants exclusive access to the initialized `T: ZeroValidSecret`.
+        Ok(unsafe { self.payload_ptr.as_mut() })
+    }
+
+    /// Verifies canary and fork-epoch integrity before dropping and scrubbing the secret mapping.
+    ///
+    /// Always drops and volatile-wipes `self`, returning `Err(CtaiError::FaultDetected)` if
+    /// canary tampering or a fork-wipe transition was detected.
+    pub fn into_verified_drop(self) -> Result<(), CtaiError> {
+        let intact = !self.is_fork_wiped() && self.canary_intact();
+        drop(self);
+        if intact {
+            Ok(())
+        } else {
+            Err(CtaiError::FaultDetected)
+        }
+    }
 }
 
 #[cfg(feature = "std")]
-impl<T: Zeroize> core::ops::Deref for GuardedSecretBox<T> {
+impl<T: ZeroValidSecret> core::ops::Deref for GuardedSecretBox<T> {
     type Target = T;
 
     #[inline]
     fn deref(&self) -> &Self::Target {
         #[allow(unsafe_code)]
-        // SAFETY: `payload_ptr` points to an initialized, properly aligned `T` owned by `self`.
+        // SAFETY: `payload_ptr` points to an initialized, properly aligned `T: ZeroValidSecret`
+        // (valid even if all-zero after OS fork-wipe) owned by `self`.
         unsafe {
             self.payload_ptr.as_ref()
         }
@@ -266,11 +369,11 @@ impl<T: Zeroize> core::ops::Deref for GuardedSecretBox<T> {
 }
 
 #[cfg(feature = "std")]
-impl<T: Zeroize> core::ops::DerefMut for GuardedSecretBox<T> {
+impl<T: ZeroValidSecret> core::ops::DerefMut for GuardedSecretBox<T> {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         #[allow(unsafe_code)]
-        // SAFETY: `&mut self` grants exclusive access to the initialized `T` owned by `self`.
+        // SAFETY: `&mut self` grants exclusive access to the initialized `T: ZeroValidSecret`.
         unsafe {
             self.payload_ptr.as_mut()
         }
@@ -278,16 +381,18 @@ impl<T: Zeroize> core::ops::DerefMut for GuardedSecretBox<T> {
 }
 
 #[cfg(feature = "std")]
-impl<T: Zeroize> Drop for GuardedSecretBox<T> {
+impl<T: ZeroValidSecret> Drop for GuardedSecretBox<T> {
     fn drop(&mut self) {
-        let _canary_ok = self.canary_intact();
+        let canary_ok = self.canary_intact();
+        if !canary_ok && !self.is_fork_wiped() {
+            GUARDED_CANARY_VIOLATIONS.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        }
         #[allow(unsafe_code)]
-        // SAFETY: `payload_ptr` holds the uniquely owned initialized `T`. Zeroizing leaves `T`
-        // valid for `drop_in_place`; `self.region` drops immediately afterward to volatile-wipe
-        // every byte of the data page range, unlock if locked, and unmap/free the OS pages.
+        // SAFETY: `payload_ptr` holds the uniquely owned initialized `T: ZeroValidSecret`
+        // (`Copy` with `!needs_drop`). Zeroizing scrubs the payload immediately before
+        // `self.region` drops to volatile-wipe the full data page range, unlock, and unmap/free.
         unsafe {
             (*self.payload_ptr.as_ptr()).zeroize();
-            core::ptr::drop_in_place(self.payload_ptr.as_ptr());
         }
         self.canary.zeroize();
     }
@@ -333,12 +438,12 @@ pub fn set_process_undumpable() -> bool {
 ///
 /// Guarded strictly by runtime `FEAT_DIT` detection under `std` (or compile-time
 /// `target_feature = "dit"` under `#![no_std]`) so older ARMv8.0–v8.3 CPUs never trap
-/// with `SIGILL` (`ADR-004`). Zero-cost no-op on non-`aarch64` targets.
+/// with `SIGILL` (`ADR-004`). Strictly `!Send` and `!Sync` so `PSTATE.DIT` is always restored
+/// on the same OS thread that enabled it. Zero-cost no-op on non-`aarch64` targets.
 pub struct DitGuard {
     #[cfg(target_arch = "aarch64")]
     previous_dit: Option<u64>,
-    #[cfg(not(target_arch = "aarch64"))]
-    _private: (),
+    _not_send_sync: core::marker::PhantomData<*mut ()>,
 }
 
 impl DitGuard {
@@ -351,13 +456,19 @@ impl DitGuard {
                 let prev = aarch64_enable_dit();
                 return Self {
                     previous_dit: Some(prev),
+                    _not_send_sync: core::marker::PhantomData,
                 };
             }
-            Self { previous_dit: None }
+            Self {
+                previous_dit: None,
+                _not_send_sync: core::marker::PhantomData,
+            }
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
-            Self { _private: () }
+            Self {
+                _not_send_sync: core::marker::PhantomData,
+            }
         }
     }
 }
@@ -755,10 +866,16 @@ mod tests {
 
     use super::*;
 
+    static CANARY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
 
-    #[derive(Zeroize)]
+    #[derive(Clone, Copy, Zeroize)]
     struct MultiPageSecret([u64; 1024]);
+
+    #[allow(unsafe_code)]
+    // SAFETY: `MultiPageSecret` wraps `[u64; 1024]`, which is `Copy` and all-zero valid.
+    unsafe impl ZeroValidSecret for MultiPageSecret {}
 
     #[test]
     fn guarded_secret_box_roundtrip_mutation_canary_and_zeroize_on_drop() -> Result<(), CtaiError> {
@@ -848,13 +965,22 @@ mod tests {
     #[test]
     fn guarded_secret_box_detects_pre_payload_canary_tamper_and_handles_zst()
     -> Result<(), CtaiError> {
-        #[derive(Zeroize)]
+        let _lock = CANARY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        #[derive(Clone, Copy, Zeroize)]
         struct EmptySecret;
+
+        #[allow(unsafe_code)]
+        // SAFETY: Zero-sized unit struct is `Copy` (`!needs_drop`) and trivially all-zero valid.
+        unsafe impl ZeroValidSecret for EmptySecret {}
 
         let zst_box = GuardedSecretBox::try_new(EmptySecret)?;
         assert!(zst_box.canary_intact());
         drop(zst_box);
 
+        let before = guarded_canary_violation_count();
         let secret = GuardedSecretBox::<[u8; 64]>::try_new([0x33u8; 64])?;
         assert!(secret.canary_intact());
         #[allow(unsafe_code)]
@@ -865,6 +991,73 @@ mod tests {
         }
         assert!(!secret.canary_intact());
         drop(secret);
+        assert_eq!(guarded_canary_violation_count(), before + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn dit_guard_is_neither_send_nor_sync() {
+        trait Fallback {
+            const IS_IMPL: bool = false;
+        }
+        struct CheckSend<T: ?Sized>(core::marker::PhantomData<T>);
+        impl<T: ?Sized> Fallback for CheckSend<T> {}
+        impl<T: Send + ?Sized> CheckSend<T> {
+            const IS_IMPL: bool = true;
+        }
+
+        struct CheckSync<T: ?Sized>(core::marker::PhantomData<T>);
+        impl<T: ?Sized> Fallback for CheckSync<T> {}
+        impl<T: Sync + ?Sized> CheckSync<T> {
+            const IS_IMPL: bool = true;
+        }
+
+        const {
+            assert!(CheckSend::<u8>::IS_IMPL);
+            assert!(CheckSync::<u8>::IS_IMPL);
+            assert!(!CheckSend::<DitGuard>::IS_IMPL);
+            assert!(!CheckSync::<DitGuard>::IS_IMPL);
+        }
+    }
+
+    #[test]
+    fn guarded_secret_box_try_access_fork_epoch_and_canary_violation_counter()
+    -> Result<(), CtaiError> {
+        let _lock = CANARY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let mut secret = GuardedSecretBox::<[u8; 32]>::try_new([0x77u8; 32])?;
+        assert!(!secret.is_fork_wiped());
+        assert_eq!(secret.try_as_ref()?, &[0x77u8; 32]);
+        if let Some(first) = secret.try_as_mut()?.first_mut() {
+            *first = 0x99;
+        }
+        assert_eq!(secret.try_as_ref()?.first().copied(), Some(0x99));
+        assert_eq!(secret.into_verified_drop(), Ok(()));
+
+        // Canary tamper rejects try_as_ref, try_as_mut, into_verified_drop, and increments counter on drop
+        let before = guarded_canary_violation_count();
+        let mut tampered = GuardedSecretBox::<[u8; 32]>::try_new([0x55u8; 32])?;
+        #[allow(unsafe_code)]
+        // SAFETY: `canary_ptr` points to the live 16-byte RW canary inside `tampered.region`.
+        unsafe {
+            *tampered.canary_ptr.as_ptr().cast::<u8>() ^= 0xFF;
+        }
+        assert_eq!(tampered.try_as_ref(), Err(CtaiError::FaultDetected));
+        assert_eq!(tampered.try_as_mut(), Err(CtaiError::FaultDetected));
+        assert_eq!(tampered.into_verified_drop(), Err(CtaiError::FaultDetected));
+        assert_eq!(guarded_canary_violation_count(), before + 1);
+
+        // Simulated fork epoch mismatch fails closed without counting as canary tamper on drop
+        let before_fork = guarded_canary_violation_count();
+        let mut forked = GuardedSecretBox::<[u8; 32]>::try_new([0x22u8; 32])?;
+        forked.fork_epoch = (forked.fork_epoch.0.wrapping_add(1), forked.fork_epoch.1);
+        assert!(forked.is_fork_wiped());
+        assert_eq!(forked.try_as_ref(), Err(CtaiError::FaultDetected));
+        assert_eq!(forked.try_as_mut(), Err(CtaiError::FaultDetected));
+        assert_eq!(forked.into_verified_drop(), Err(CtaiError::FaultDetected));
+        assert_eq!(guarded_canary_violation_count(), before_fork);
         Ok(())
     }
 }

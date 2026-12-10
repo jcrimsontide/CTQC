@@ -122,8 +122,9 @@ fn main() -> Result<(), CtaiError> {
 
     // (b) Key epoch rotation (epoch 1 retired, epoch 2 active)
     println!("\n[2] Key Epoch Rotation & Retirement Enforcement:");
-    let policy_e1 = MinimumPolicy::sovereign_max(1);
-    let policy_e2 = MinimumPolicy::sovereign_max(2);
+    let exp = ctai_primitives::ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let policy_e1 = MinimumPolicy::sovereign_max(1, &exp);
+    let policy_e2 = MinimumPolicy::sovereign_max(2, &exp);
 
     let (sk_e1, ek_e1) = generate_kem_keypair::<DefaultSovereignSuite>(&mut rng, 1)?;
     let (sk_e2, ek_e2) = generate_kem_keypair::<DefaultSovereignSuite>(&mut rng, 2)?;
@@ -156,7 +157,7 @@ fn main() -> Result<(), CtaiError> {
 
     // (c) MinimumPolicy::sovereign_max_non_lattice(1): accepts 0x0101, rejects 0x0102
     println!("\n[3] Non-Lattice Diversity Policy (sovereign_max_non_lattice):");
-    let non_lattice = MinimumPolicy::sovereign_max_non_lattice(1);
+    let non_lattice = MinimumPolicy::sovereign_max_non_lattice(1, &exp);
     let (hqc_sk, hqc_ek) = generate_kem_keypair::<CtaiSovereignMaxHqc>(&mut rng, 1)?;
 
     let hqc_env = seal_envelope(&mut rng, &hqc_ek, None, payload, aad, &non_lattice)?;

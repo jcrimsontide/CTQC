@@ -1329,19 +1329,27 @@ impl FastSlhSigningKey {
     }
 
     /// Recomputes a fresh `SHA3-256` integrity digest over all live DRAM signing key state
-    /// (`SK.seed || SK.prf || PK.seed || PK.root || vk_bytes || cached top XMSS trees`) to
-    /// detect Rowhammer / DRAM bit-flips (`SLasH-DSA arXiv:2509.13048`).
+    /// (`params || SK.seed || SK.prf || PK.seed || PK.root || vk_bytes || cached top XMSS trees`)
+    /// to detect Rowhammer / DRAM bit-flips (`SLasH-DSA arXiv:2509.13048`).
     pub(crate) fn compute_integrity_digest(&self) -> [u8; 32] {
-        let mut total = 24 + 32 * 4 + 64 + self.cache.top_tree.len() * N;
+        let mut total = 20 + 8 * 8 + 32 * 4 + 64 + self.cache.top_tree.len() * N;
         for tr in &self.cache.second_layer_trees {
             total = total.saturating_add(tr.len() * N);
         }
         let mut buf = Zeroizing::new(Vec::with_capacity(total));
         buf.extend_from_slice(b"CTAI-SLH-FAST-KEY-v1");
-        buf.push(self.params.d as u8);
-        buf.push(self.params.h_prime as u8);
-        buf.push(self.params.k as u8);
-        buf.push(self.params.a as u8);
+        for field in [
+            self.params.h,
+            self.params.d,
+            self.params.h_prime,
+            self.params.k,
+            self.params.a,
+            self.params.m,
+            self.params.md,
+            self.params.sig_bytes,
+        ] {
+            buf.extend_from_slice(&(field as u64).to_be_bytes());
+        }
         buf.extend_from_slice(&self.sk_seed);
         buf.extend_from_slice(&self.sk_prf);
         buf.extend_from_slice(&self.pk_seed);
@@ -1907,5 +1915,62 @@ pub(crate) fn verify_fast(
         Ok(())
     } else {
         Err(CtaiError::AuthenticationFailed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_slh_integrity_digest_binds_all_eight_slh_params_fields() {
+        let seed = [0x3Au8; 96];
+        let key = FastSlhSigningKey::from_seed(PARAMS_256F, &seed);
+        let base = key.compute_integrity_digest();
+
+        // Mutating each of the 8 SlhParams fields individually MUST alter the integrity digest.
+        let mut mutated = FastSlhSigningKey::from_seed(PARAMS_256F, &seed);
+        mutated.params.h ^= 1;
+        assert_ne!(mutated.compute_integrity_digest(), base, "h must be hashed");
+
+        mutated.params = PARAMS_256F;
+        mutated.params.d ^= 1;
+        assert_ne!(mutated.compute_integrity_digest(), base, "d must be hashed");
+
+        mutated.params = PARAMS_256F;
+        mutated.params.h_prime ^= 1;
+        assert_ne!(
+            mutated.compute_integrity_digest(),
+            base,
+            "h_prime must be hashed"
+        );
+
+        mutated.params = PARAMS_256F;
+        mutated.params.k ^= 1;
+        assert_ne!(mutated.compute_integrity_digest(), base, "k must be hashed");
+
+        mutated.params = PARAMS_256F;
+        mutated.params.a ^= 1;
+        assert_ne!(mutated.compute_integrity_digest(), base, "a must be hashed");
+
+        mutated.params = PARAMS_256F;
+        mutated.params.m ^= 1;
+        assert_ne!(mutated.compute_integrity_digest(), base, "m must be hashed");
+
+        mutated.params = PARAMS_256F;
+        mutated.params.md ^= 1;
+        assert_ne!(
+            mutated.compute_integrity_digest(),
+            base,
+            "md must be hashed"
+        );
+
+        mutated.params = PARAMS_256F;
+        mutated.params.sig_bytes ^= 1;
+        assert_ne!(
+            mutated.compute_integrity_digest(),
+            base,
+            "sig_bytes must be hashed"
+        );
     }
 }

@@ -16,23 +16,28 @@ use alloc::vec::Vec;
 use ctai_combiners::ExpandedDecapsulationKey;
 #[cfg(feature = "legacy-mceliece-hybrid-only")]
 use ctai_primitives::CtaiArchiveMcElieceHybrid;
-use ctai_primitives::hash::sha3_256;
+use ctai_primitives::hash::{sha3_256, sha3_512};
 use ctai_primitives::{
     Cnsa2Strict, CtaiError, CtaiInteropXWing, CtaiSovereignBalanced, CtaiSovereignMaxFrodo,
     CtaiSovereignMaxHqc, CtaiSovereignStreamAegis, CtaiSovereignTurboMrae,
     CtaiSovereignTurboSwMrae, DecapsulationSeed, MinimumPolicy, Suite, SuiteId, VerifyingKey,
+    ct_eq,
 };
 use zeroize::Zeroizing;
 
 use crate::EnvelopeSuite;
 use crate::context::{ExpectedContext, inspect_header_untrusted};
-use crate::object_api::{open_authenticated_object, open_authenticated_object_expanded};
+use crate::object_api::{
+    SteNonRepudiationReceipt, open_authenticated_object_expanded_with_receipt,
+    open_authenticated_object_with_receipt,
+};
 use crate::wire::{
     EnvelopeType, FLAG_DETACHED_SIG, MAX_RECIPIENTS, MAX_STREAM_CHUNK_BYTES, read_exact, read_u8,
     read_u16_be, read_u32_be, read_u64_be,
 };
 
 const REPLAY_ID_DOMAIN: &[u8] = b"CTAI-REPLAY-ID-v1";
+const STE_REPLAY_ID_DOMAIN: &[u8] = b"CTAI-STE-REPLAY-ID-v1";
 const MULTI_RECIP_TAG_BYTES: usize = 16;
 const STREAM_ID_BYTES: usize = 16;
 
@@ -125,22 +130,27 @@ pub fn compute_replay_id(
                 usize::try_from(kem_ct_len_u32).map_err(|_| CtaiError::MalformedHeader)?;
             let kem_ct = read_exact(&mut cursor, kem_ct_len)?;
             let aead_nonce = read_exact(&mut cursor, nonce_len)?;
-            let ct_len = usize::try_from(read_u64_be(&mut cursor)?)
-                .map_err(|_| CtaiError::MalformedHeader)?;
-            let _ciphertext = read_exact(&mut cursor, ct_len)?;
+            let ct_len_u64 = read_u64_be(&mut cursor)?;
+            let ct_len = usize::try_from(ct_len_u64).map_err(|_| CtaiError::MalformedHeader)?;
+            let ciphertext = read_exact(&mut cursor, ct_len)?;
             let wire_tag = read_exact(&mut cursor, tag_len)?;
             if !cursor.is_empty() {
                 return Err(CtaiError::MalformedHeader);
             }
+            let ct_hash = sha3_256(ciphertext);
             anchor.reserve(
                 4usize
                     .saturating_add(kem_ct.len())
                     .saturating_add(nonce_len)
+                    .saturating_add(8)
+                    .saturating_add(32)
                     .saturating_add(tag_len),
             );
             anchor.extend_from_slice(&kem_ct_len_u32.to_be_bytes());
             anchor.extend_from_slice(kem_ct);
             anchor.extend_from_slice(aead_nonce);
+            anchor.extend_from_slice(&ct_len_u64.to_be_bytes());
+            anchor.extend_from_slice(&ct_hash);
             anchor.extend_from_slice(wire_tag);
         }
         EnvelopeType::MultiRecip => {
@@ -168,23 +178,28 @@ pub fn compute_replay_id(
             let slots_raw = slots_start
                 .get(..slots_len)
                 .ok_or(CtaiError::MalformedHeader)?;
-            let ct_len = usize::try_from(read_u64_be(&mut cursor)?)
-                .map_err(|_| CtaiError::MalformedHeader)?;
-            let _ciphertext = read_exact(&mut cursor, ct_len)?;
+            let ct_len_u64 = read_u64_be(&mut cursor)?;
+            let ct_len = usize::try_from(ct_len_u64).map_err(|_| CtaiError::MalformedHeader)?;
+            let ciphertext = read_exact(&mut cursor, ct_len)?;
             let wire_tag = read_exact(&mut cursor, tag_len)?;
             if !cursor.is_empty() {
                 return Err(CtaiError::MalformedHeader);
             }
             let slots_hash = sha3_256(slots_raw);
+            let ct_hash = sha3_256(ciphertext);
             anchor.reserve(
                 nonce_len
                     .saturating_add(2)
+                    .saturating_add(32)
+                    .saturating_add(8)
                     .saturating_add(32)
                     .saturating_add(tag_len),
             );
             anchor.extend_from_slice(aead_nonce);
             anchor.extend_from_slice(&recip_count_u16.to_be_bytes());
             anchor.extend_from_slice(&slots_hash);
+            anchor.extend_from_slice(&ct_len_u64.to_be_bytes());
+            anchor.extend_from_slice(&ct_hash);
             anchor.extend_from_slice(wire_tag);
         }
         EnvelopeType::Signed => {
@@ -230,16 +245,17 @@ pub fn compute_replay_id(
                 None
             };
             let aead_nonce = read_exact(&mut cursor, nonce_len)?;
-            let ct_len = usize::try_from(read_u64_be(&mut cursor)?)
-                .map_err(|_| CtaiError::MalformedHeader)?;
+            let ct_len_u64 = read_u64_be(&mut cursor)?;
+            let ct_len = usize::try_from(ct_len_u64).map_err(|_| CtaiError::MalformedHeader)?;
             if ct_len > MAX_STREAM_CHUNK_BYTES {
                 return Err(CtaiError::MalformedHeader);
             }
-            let _ciphertext = read_exact(&mut cursor, ct_len)?;
+            let ciphertext = read_exact(&mut cursor, ct_len)?;
             let wire_tag = read_exact(&mut cursor, tag_len)?;
             if !cursor.is_empty() {
                 return Err(CtaiError::MalformedHeader);
             }
+            let ct_hash = sha3_256(ciphertext);
             anchor.extend_from_slice(stream_id);
             anchor.extend_from_slice(&chunk_seq.to_be_bytes());
             anchor.push(is_final);
@@ -248,6 +264,8 @@ pub fn compute_replay_id(
                 anchor.extend_from_slice(kem_ct);
             }
             anchor.extend_from_slice(aead_nonce);
+            anchor.extend_from_slice(&ct_len_u64.to_be_bytes());
+            anchor.extend_from_slice(&ct_hash);
             anchor.extend_from_slice(wire_tag);
         }
         EnvelopeType::SessionChannel
@@ -267,6 +285,44 @@ pub fn compute_replay_id(
     preimage.extend_from_slice(header_prefix);
     preimage.extend_from_slice(&ctx_canonical_hash);
     preimage.extend_from_slice(&anchor);
+    Ok(sha3_256(&preimage))
+}
+
+/// Computes the deterministic 32-byte inner Sign-then-Encrypt (`StE`) replay identifier for an
+/// opened authenticated object, invariant under outer `0x01` KEM/AEAD re-encapsulation:
+///
+/// `SHA3-256("CTAI-STE-REPLAY-ID-v1" || suite_id_be[2] || sender_epoch_be[4] || sender_vk_dig[64] || recip_pk_dig[64] || canonical_aad_digest[64] || sha3_256(sig_bundle)[32] || u64_be(plaintext.len()) || sha3_256(plaintext)[32])`
+pub fn compute_authenticated_object_replay_id<S: EnvelopeSuite>(
+    receipt: &SteNonRepudiationReceipt<S>,
+    plaintext: &[u8],
+    expected_ctx: &ExpectedContext,
+) -> Result<[u8; 32], CtaiError> {
+    if receipt.suite_id() != S::ID {
+        return Err(CtaiError::PolicyViolation);
+    }
+    let canonical_aad = expected_ctx.to_canonical_aad()?;
+    let expected_aad_dig = sha3_512(&canonical_aad);
+    if !ct_eq(receipt.canonical_aad_digest(), &expected_aad_dig) {
+        return Err(CtaiError::AuthenticationFailed);
+    }
+
+    let sig_hash = sha3_256(receipt.sig_bundle());
+    let pt_len_u64 = u64::try_from(plaintext.len()).map_err(|_| CtaiError::MalformedHeader)?;
+    let pt_hash = sha3_256(plaintext);
+
+    let total = STE_REPLAY_ID_DOMAIN
+        .len()
+        .saturating_add(2 + 4 + 64 + 64 + 64 + 32 + 8 + 32);
+    let mut preimage = Vec::with_capacity(total);
+    preimage.extend_from_slice(STE_REPLAY_ID_DOMAIN);
+    preimage.extend_from_slice(&S::ID.to_be_bytes());
+    preimage.extend_from_slice(&receipt.sender_epoch().to_be_bytes());
+    preimage.extend_from_slice(receipt.sender_vk_digest());
+    preimage.extend_from_slice(receipt.recipient_pk_digest());
+    preimage.extend_from_slice(receipt.canonical_aad_digest());
+    preimage.extend_from_slice(&sig_hash);
+    preimage.extend_from_slice(&pt_len_u64.to_be_bytes());
+    preimage.extend_from_slice(&pt_hash);
     Ok(sha3_256(&preimage))
 }
 
@@ -326,7 +382,7 @@ pub fn open_authenticated_object_once<S: EnvelopeSuite, Store: TransactionalRepl
     }
 
     // Authenticate envelope FIRST so unauthenticated traffic can never burn replay entries
-    let plaintext = open_authenticated_object(
+    let (plaintext, receipt) = open_authenticated_object_with_receipt(
         recipient_sk,
         expected_sender_vk,
         envelope,
@@ -334,7 +390,7 @@ pub fn open_authenticated_object_once<S: EnvelopeSuite, Store: TransactionalRepl
         policy,
     )?;
 
-    let replay_id = compute_replay_id(envelope, expected_ctx)?;
+    let replay_id = compute_authenticated_object_replay_id(&receipt, &plaintext, expected_ctx)?;
     match store
         .claim_in_tx(tx, &replay_id, expires_at)
         .map_err(|_| CtaiError::StreamStateViolation)?
@@ -368,7 +424,7 @@ pub fn open_authenticated_object_expanded_once<
         return Err(CtaiError::PolicyViolation);
     }
 
-    let plaintext = open_authenticated_object_expanded(
+    let (plaintext, receipt) = open_authenticated_object_expanded_with_receipt(
         recipient_dk,
         expected_sender_vk,
         envelope,
@@ -376,7 +432,7 @@ pub fn open_authenticated_object_expanded_once<
         policy,
     )?;
 
-    let replay_id = compute_replay_id(envelope, expected_ctx)?;
+    let replay_id = compute_authenticated_object_replay_id(&receipt, &plaintext, expected_ctx)?;
     match store
         .claim_in_tx(tx, &replay_id, expires_at)
         .map_err(|_| CtaiError::StreamStateViolation)?
@@ -393,17 +449,26 @@ mod durable_file_store {
     use alloc::vec::Vec;
     use core::fmt;
     use core::sync::atomic::{AtomicU64, Ordering};
-    use std::fs::{File, OpenOptions};
+    use std::ffi::OsString;
+    use std::fs::{File, OpenOptions, TryLockError};
     use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
+    use ctai_primitives::ct_eq;
+    use ctai_primitives::hash::sha3_256;
+
     use super::{ReplayDecision, TransactionalReplayStore};
 
-    const WAL_MAGIC: &[u8; 12] = b"CTAI-WAL-v1\0";
-    const WAL_VERSION: u32 = 1;
+    const WAL_MAGIC: &[u8; 12] = b"CTAI-RPL-W2\0";
+    const WAL_VERSION: u32 = 2;
     const WAL_HEADER_BYTES: usize = 24;
     const WAL_RECORD_BYTES: usize = 40;
+    const WAL_TX_TAG: &[u8; 4] = b"TX02";
+    const WAL_COMMIT_TAG: &[u8; 4] = b"CMT2";
+    const WAL_TX_HASH_DOMAIN: &[u8] = b"CTAI-WAL-TX-v2";
+    const WAL_TX_CHECKSUM_BYTES: usize = 16;
+    const WAL_TX_OVERHEAD_BYTES: usize = 4 + 4 + WAL_TX_CHECKSUM_BYTES + 4;
 
     static COMPACT_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -412,7 +477,7 @@ mod durable_file_store {
     pub enum ReplayStoreError {
         /// Underlying filesystem I/O failure.
         Io(std::io::Error),
-        /// Persisted WAL header or record framing is corrupted or truncated.
+        /// Persisted WAL header is corrupted or unsupported.
         CorruptWal,
         /// Claimed entry expired below the store's compaction watermark.
         BelowWatermark,
@@ -422,17 +487,23 @@ mod durable_file_store {
         Conflict,
         /// Internal store mutex was poisoned.
         LockPoisoned,
+        /// Another active store instance already holds the exclusive OS lock on this WAL.
+        AlreadyLocked,
+        /// A prior write, fsync, or post-compaction reopen failed; reopen the store to recover.
+        Poisoned,
     }
 
     impl fmt::Display for ReplayStoreError {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             match self {
                 Self::Io(err) => write!(f, "replay store I/O error: {err}"),
-                Self::CorruptWal => f.write_str("corrupt replay WAL framing"),
+                Self::CorruptWal => f.write_str("corrupt replay WAL header"),
                 Self::BelowWatermark => f.write_str("replay expiry is below compaction watermark"),
                 Self::WatermarkRegression => f.write_str("compaction watermark cannot regress"),
                 Self::Conflict => f.write_str("concurrent replay ID commit conflict"),
                 Self::LockPoisoned => f.write_str("replay store mutex poisoned"),
+                Self::AlreadyLocked => f.write_str("replay WAL is already locked exclusively"),
+                Self::Poisoned => f.write_str("replay store is poisoned after I/O failure"),
             }
         }
     }
@@ -466,13 +537,16 @@ mod durable_file_store {
         watermark_unix_s: i64,
         entries: BTreeMap<[u8; 32], i64>,
         wal_file: Option<File>,
+        poisoned: bool,
     }
 
-    /// Zero-dependency crash-safe binary write-ahead log (`[replay_id: 32][expires_at: i64]`)
-    /// implementing [`TransactionalReplayStore`] with durable `sync_all()`, rollback on
-    /// uncommitted transactions, atomic temp+rename watermark compaction, and reload on restart.
+    /// Zero-dependency crash-safe checksummed WAL v2 (`CTAI-RPL-W2`, `TX02..CMT2` framed batches)
+    /// implementing [`TransactionalReplayStore`] with an exclusive lifetime OS lock on a stable
+    /// sibling `.lock` file, durable `sync_all()` + parent directory sync, clean torn/zero-tail
+    /// recovery, atomic compaction, and fail-closed write poisoning.
     pub struct DurableFileReplayStore {
         path: PathBuf,
+        _lock_file: File,
         inner: Mutex<StoreInner>,
     }
 
@@ -491,6 +565,74 @@ mod durable_file_store {
         }
     }
 
+    fn parent_dir_or_dot(path: &Path) -> &Path {
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+    }
+
+    fn sibling_lock_path(wal_path: &Path) -> PathBuf {
+        let mut name = wal_path
+            .file_name()
+            .map(OsString::from)
+            .unwrap_or_else(|| OsString::from("replay.wal"));
+        name.push(".lock");
+        parent_dir_or_dot(wal_path).join(name)
+    }
+
+    fn reject_symlink_if_exists(path: &Path) -> Result<(), ReplayStoreError> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return Err(ReplayStoreError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "replay store path must be a regular non-symlink file",
+                    )));
+                }
+                Ok(())
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(ReplayStoreError::Io(err)),
+        }
+    }
+
+    fn open_and_lock_sibling(lock_path: &Path) -> Result<File, ReplayStoreError> {
+        reject_symlink_if_exists(lock_path)?;
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let lock_file = opts.open(lock_path)?;
+        if lock_file.metadata()?.file_type().is_symlink() {
+            return Err(ReplayStoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "replay lock file must not be a symlink",
+            )));
+        }
+        match lock_file.try_lock() {
+            Ok(()) => Ok(lock_file),
+            Err(TryLockError::WouldBlock) => Err(ReplayStoreError::AlreadyLocked),
+            Err(TryLockError::Error(err)) => Err(ReplayStoreError::Io(err)),
+        }
+    }
+
+    fn sync_parent_dir(path: &Path) -> Result<(), ReplayStoreError> {
+        #[cfg(unix)]
+        {
+            let parent = parent_dir_or_dot(path);
+            let dir = File::open(parent)?;
+            dir.sync_all()?;
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+        }
+        Ok(())
+    }
+
     fn write_wal_header(file: &mut File, watermark_unix_s: i64) -> Result<(), ReplayStoreError> {
         let mut header = [0u8; WAL_HEADER_BYTES];
         if let Some(slot) = header.get_mut(0..12) {
@@ -506,20 +648,56 @@ mod durable_file_store {
         Ok(())
     }
 
-    fn write_wal_record(
-        file: &mut File,
-        replay_id: &[u8; 32],
-        expires_at_unix_s: i64,
-    ) -> Result<(), ReplayStoreError> {
-        let mut rec = [0u8; WAL_RECORD_BYTES];
-        if let Some(slot) = rec.get_mut(0..32) {
-            slot.copy_from_slice(replay_id);
+    fn compute_tx_checksum(
+        count_be: &[u8; 4],
+        records_bytes: &[u8],
+    ) -> [u8; WAL_TX_CHECKSUM_BYTES] {
+        let mut preimage = Vec::with_capacity(
+            WAL_TX_HASH_DOMAIN
+                .len()
+                .saturating_add(4)
+                .saturating_add(records_bytes.len()),
+        );
+        preimage.extend_from_slice(WAL_TX_HASH_DOMAIN);
+        preimage.extend_from_slice(count_be);
+        preimage.extend_from_slice(records_bytes);
+        let full = sha3_256(&preimage);
+        let mut out = [0u8; WAL_TX_CHECKSUM_BYTES];
+        if let Some(prefix) = full.get(..WAL_TX_CHECKSUM_BYTES) {
+            out.copy_from_slice(prefix);
         }
-        if let Some(slot) = rec.get_mut(32..40) {
-            slot.copy_from_slice(&expires_at_unix_s.to_be_bytes());
+        out
+    }
+
+    fn encode_tx_batch(records: &[([u8; 32], i64)]) -> Result<Vec<u8>, ReplayStoreError> {
+        let count_u32 = u32::try_from(records.len()).map_err(|_| ReplayStoreError::CorruptWal)?;
+        if count_u32 == 0 {
+            return Err(ReplayStoreError::CorruptWal);
         }
-        file.write_all(&rec)?;
-        Ok(())
+        let records_len = records
+            .len()
+            .checked_mul(WAL_RECORD_BYTES)
+            .ok_or(ReplayStoreError::CorruptWal)?;
+        let total_len = WAL_TX_OVERHEAD_BYTES
+            .checked_add(records_len)
+            .ok_or(ReplayStoreError::CorruptWal)?;
+
+        let mut batch = Vec::with_capacity(total_len);
+        let count_be = count_u32.to_be_bytes();
+        batch.extend_from_slice(WAL_TX_TAG);
+        batch.extend_from_slice(&count_be);
+        let records_start = batch.len();
+        for &(ref id, expires_at) in records {
+            batch.extend_from_slice(id);
+            batch.extend_from_slice(&expires_at.to_be_bytes());
+        }
+        let records_slice = batch
+            .get(records_start..)
+            .ok_or(ReplayStoreError::CorruptWal)?;
+        let csum = compute_tx_checksum(&count_be, records_slice);
+        batch.extend_from_slice(&csum);
+        batch.extend_from_slice(WAL_COMMIT_TAG);
+        Ok(batch)
     }
 
     fn open_secure_create_new(path: &Path) -> Result<File, std::io::Error> {
@@ -533,17 +711,29 @@ mod durable_file_store {
         opts.open(path)
     }
 
-    fn open_append(path: &Path) -> Result<File, std::io::Error> {
+    fn open_append(path: &Path) -> Result<File, ReplayStoreError> {
+        reject_symlink_if_exists(path)?;
         let mut opts = OpenOptions::new();
         opts.append(true).write(true);
-        opts.open(path)
+        let file = opts.open(path)?;
+        if file.metadata()?.file_type().is_symlink() {
+            return Err(ReplayStoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "replay WAL file must not be a symlink",
+            )));
+        }
+        Ok(file)
     }
 
-    fn parse_wal_bytes(bytes: &[u8]) -> Result<(i64, BTreeMap<[u8; 32], i64>), ReplayStoreError> {
+    type ParsedWal = (i64, BTreeMap<[u8; 32], i64>, usize);
+
+    fn parse_wal_bytes(bytes: &[u8]) -> Result<ParsedWal, ReplayStoreError> {
         if bytes.len() < WAL_HEADER_BYTES {
             return Err(ReplayStoreError::CorruptWal);
         }
-        let (hdr, mut cursor) = bytes.split_at(WAL_HEADER_BYTES);
+        let hdr = bytes
+            .get(..WAL_HEADER_BYTES)
+            .ok_or(ReplayStoreError::CorruptWal)?;
         let magic = hdr.get(0..12).ok_or(ReplayStoreError::CorruptWal)?;
         if magic != WAL_MAGIC {
             return Err(ReplayStoreError::CorruptWal);
@@ -564,51 +754,130 @@ mod durable_file_store {
         let watermark = i64::from_be_bytes(wm_bytes);
 
         let mut entries = BTreeMap::new();
-        while cursor.len() >= WAL_RECORD_BYTES {
-            let (rec, rest) = cursor.split_at(WAL_RECORD_BYTES);
-            cursor = rest;
-            let replay_id: [u8; 32] = rec
-                .get(0..32)
-                .ok_or(ReplayStoreError::CorruptWal)?
-                .try_into()
-                .map_err(|_| ReplayStoreError::CorruptWal)?;
-            let exp_bytes: [u8; 8] = rec
-                .get(32..40)
-                .ok_or(ReplayStoreError::CorruptWal)?
-                .try_into()
-                .map_err(|_| ReplayStoreError::CorruptWal)?;
-            let expires_at = i64::from_be_bytes(exp_bytes);
-            entries.insert(replay_id, expires_at);
-        }
-        if !cursor.is_empty() {
-            return Err(ReplayStoreError::CorruptWal);
+        let mut valid_end = WAL_HEADER_BYTES;
+
+        while let Some(rem) = bytes.get(valid_end..) {
+            if rem.len() < WAL_TX_OVERHEAD_BYTES {
+                break;
+            }
+            let Some(tag) = rem.get(0..4) else {
+                break;
+            };
+            if tag != WAL_TX_TAG {
+                break;
+            }
+            let Ok(count_be) = <[u8; 4]>::try_from(rem.get(4..8).unwrap_or(&[])) else {
+                break;
+            };
+            let count = usize::try_from(u32::from_be_bytes(count_be)).unwrap_or(0);
+            if count == 0 {
+                break;
+            }
+            let Some(records_len) = count.checked_mul(WAL_RECORD_BYTES) else {
+                break;
+            };
+            let Some(csum_start) = 8usize.checked_add(records_len) else {
+                break;
+            };
+            let Some(commit_start) = csum_start.checked_add(WAL_TX_CHECKSUM_BYTES) else {
+                break;
+            };
+            let Some(batch_len) = commit_start.checked_add(4) else {
+                break;
+            };
+            if batch_len > rem.len() {
+                break;
+            }
+            let Some(records_slice) = rem.get(8..csum_start) else {
+                break;
+            };
+            let Some(stored_csum) = rem.get(csum_start..commit_start) else {
+                break;
+            };
+            let Some(commit_tag) = rem.get(commit_start..batch_len) else {
+                break;
+            };
+            if commit_tag != WAL_COMMIT_TAG {
+                break;
+            }
+            let expected_csum = compute_tx_checksum(&count_be, records_slice);
+            if !ct_eq(&expected_csum, stored_csum) {
+                break;
+            }
+
+            // Complete, checksum-verified, committed batch: apply all records.
+            let mut rec_cursor = records_slice;
+            let mut batch_ok = true;
+            let mut batch_items = Vec::with_capacity(count);
+            for _ in 0..count {
+                if rec_cursor.len() < WAL_RECORD_BYTES {
+                    batch_ok = false;
+                    break;
+                }
+                let (rec, rest) = rec_cursor.split_at(WAL_RECORD_BYTES);
+                rec_cursor = rest;
+                let Ok(replay_id) = <[u8; 32]>::try_from(rec.get(0..32).unwrap_or(&[])) else {
+                    batch_ok = false;
+                    break;
+                };
+                let Ok(exp_bytes) = <[u8; 8]>::try_from(rec.get(32..40).unwrap_or(&[])) else {
+                    batch_ok = false;
+                    break;
+                };
+                batch_items.push((replay_id, i64::from_be_bytes(exp_bytes)));
+            }
+            if !batch_ok || !rec_cursor.is_empty() {
+                break;
+            }
+            for (replay_id, expires_at) in batch_items {
+                entries.insert(replay_id, expires_at);
+            }
+            valid_end = valid_end.saturating_add(batch_len);
         }
 
-        Ok((watermark, entries))
+        Ok((watermark, entries, valid_end))
     }
 
     impl DurableFileReplayStore {
-        /// Opens an existing replay WAL at `path` or initializes a new durable WAL file with
+        /// Opens an existing replay WAL at `path` or initializes a new durable WAL v2 file with
         /// `watermark_unix_s = 0`.
+        ///
+        /// Acquires an exclusive OS lock on the stable sibling `<path>.lock` file for the entire
+        /// lifetime of the store, cleanly truncating any torn, zero-filled, or checksum-invalid
+        /// uncommitted tail left behind by a power loss or crash.
         pub fn open(path: impl AsRef<Path>) -> Result<Self, ReplayStoreError> {
             let path = path.as_ref().to_path_buf();
+            let lock_path = sibling_lock_path(&path);
+            let lock_file = open_and_lock_sibling(&lock_path)?;
+
+            reject_symlink_if_exists(&path)?;
             if !path.exists() {
                 let mut file = open_secure_create_new(&path)?;
                 write_wal_header(&mut file, 0)?;
                 file.sync_all()?;
                 drop(file);
+                sync_parent_dir(&path)?;
             }
 
             let raw = std::fs::read(&path)?;
-            let (watermark_unix_s, entries) = parse_wal_bytes(&raw)?;
+            let (watermark_unix_s, entries, valid_end_offset) = parse_wal_bytes(&raw)?;
+            if valid_end_offset < raw.len() {
+                let trunc_len =
+                    u64::try_from(valid_end_offset).map_err(|_| ReplayStoreError::CorruptWal)?;
+                let trunc_file = OpenOptions::new().write(true).open(&path)?;
+                trunc_file.set_len(trunc_len)?;
+                trunc_file.sync_all()?;
+            }
             let wal_file = open_append(&path)?;
 
             Ok(Self {
                 path,
+                _lock_file: lock_file,
                 inner: Mutex::new(StoreInner {
                     watermark_unix_s,
                     entries,
                     wal_file: Some(wal_file),
+                    poisoned: false,
                 }),
             })
         }
@@ -619,8 +888,9 @@ mod durable_file_store {
             DurableReplayTx::default()
         }
 
-        /// Atomically verifies uniqueness, appends all staged claims to the WAL, calls
-        /// `sync_all()` for crash durability, and commits them into the active replay index.
+        /// Atomically verifies uniqueness, writes all staged claims in a single checksummed
+        /// `TX02..CMT2` WAL batch, calls `sync_all()` for crash durability, and commits them into
+        /// the active replay index.
         pub fn commit_tx(&self, tx: DurableReplayTx) -> Result<(), ReplayStoreError> {
             if tx.pending.is_empty() {
                 return Ok(());
@@ -630,6 +900,9 @@ mod durable_file_store {
                 .inner
                 .lock()
                 .map_err(|_| ReplayStoreError::LockPoisoned)?;
+            if guard.poisoned {
+                return Err(ReplayStoreError::Poisoned);
+            }
 
             for &(ref id, expires_at) in &tx.pending {
                 if expires_at < guard.watermark_unix_s {
@@ -640,14 +913,18 @@ mod durable_file_store {
                 }
             }
 
+            let batch_buf = encode_tx_batch(&tx.pending)?;
             if guard.wal_file.is_none() {
                 guard.wal_file = Some(open_append(&self.path)?);
             }
             if let Some(ref mut file) = guard.wal_file {
-                for &(ref id, expires_at) in &tx.pending {
-                    write_wal_record(file, id, expires_at)?;
+                if let Err(err) = file.write_all(&batch_buf).and_then(|()| file.sync_all()) {
+                    guard.poisoned = true;
+                    return Err(ReplayStoreError::Io(err));
                 }
-                file.sync_all()?;
+            } else {
+                guard.poisoned = true;
+                return Err(ReplayStoreError::Poisoned);
             }
 
             for (id, expires_at) in tx.pending {
@@ -656,9 +933,9 @@ mod durable_file_store {
             Ok(())
         }
 
-        /// Compacts the WAL atomically via sibling temp file + `sync_all()` + atomic rename,
-        /// advancing the monotonic watermark to `new_watermark_unix_s` and pruning all entries
-        /// strictly older than `new_watermark_unix_s`. Returns the count of pruned entries.
+        /// Compacts the WAL atomically via a short sibling temp file, `sync_all()`, atomic rename,
+        /// and parent directory sync, advancing the monotonic watermark to `new_watermark_unix_s`
+        /// and pruning all entries strictly older than `new_watermark_unix_s`.
         pub fn compact_to_watermark(
             &self,
             new_watermark_unix_s: i64,
@@ -667,6 +944,9 @@ mod durable_file_store {
                 .inner
                 .lock()
                 .map_err(|_| ReplayStoreError::LockPoisoned)?;
+            if guard.poisoned {
+                return Err(ReplayStoreError::Poisoned);
+            }
 
             if new_watermark_unix_s < guard.watermark_unix_s {
                 return Err(ReplayStoreError::WatermarkRegression);
@@ -674,29 +954,20 @@ mod durable_file_store {
 
             let before_count = guard.entries.len();
             let mut retained = BTreeMap::new();
+            let mut retained_records = Vec::new();
             for (&id, &exp) in &guard.entries {
                 if exp >= new_watermark_unix_s {
                     retained.insert(id, exp);
+                    retained_records.push((id, exp));
                 }
             }
             let pruned = before_count.saturating_sub(retained.len());
 
-            let parent = self
-                .path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            let base_name = self
-                .path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("replay.wal");
+            let parent = parent_dir_or_dot(&self.path);
             let seq = COMPACT_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let mut tmp_name = String::from(".");
-            tmp_name.push_str(base_name);
-            tmp_name.push_str(".compact.");
+            let mut tmp_name = String::from(".ctw-");
             append_u64_hex(&mut tmp_name, u64::from(std::process::id()));
-            tmp_name.push('.');
+            tmp_name.push('-');
             append_u64_hex(&mut tmp_name, seq);
             tmp_name.push_str(".tmp");
             let tmp_path = parent.join(tmp_name);
@@ -704,8 +975,9 @@ mod durable_file_store {
             let write_result: Result<(), ReplayStoreError> = (|| {
                 let mut tmp_file = open_secure_create_new(&tmp_path)?;
                 write_wal_header(&mut tmp_file, new_watermark_unix_s)?;
-                for (id, &exp) in &retained {
-                    write_wal_record(&mut tmp_file, id, exp)?;
+                if !retained_records.is_empty() {
+                    let batch = encode_tx_batch(&retained_records)?;
+                    tmp_file.write_all(&batch)?;
                 }
                 tmp_file.sync_all()?;
                 Ok(())
@@ -720,18 +992,25 @@ mod durable_file_store {
             guard.wal_file = None;
             if let Err(err) = std::fs::rename(&tmp_path, &self.path) {
                 let _ = std::fs::remove_file(&tmp_path);
-                guard.wal_file = open_append(&self.path).ok();
+                match open_append(&self.path) {
+                    Ok(file) => guard.wal_file = Some(file),
+                    Err(_) => guard.poisoned = true,
+                }
                 return Err(ReplayStoreError::Io(err));
             }
 
-            #[cfg(unix)]
-            {
-                if let Ok(dir) = File::open(parent) {
-                    let _ = dir.sync_all();
-                }
+            if let Err(err) = sync_parent_dir(&self.path) {
+                guard.poisoned = true;
+                return Err(err);
             }
 
-            guard.wal_file = Some(open_append(&self.path)?);
+            match open_append(&self.path) {
+                Ok(file) => guard.wal_file = Some(file),
+                Err(err) => {
+                    guard.poisoned = true;
+                    return Err(err);
+                }
+            }
             guard.watermark_unix_s = new_watermark_unix_s;
             guard.entries = retained;
             Ok(pruned)
@@ -743,6 +1022,9 @@ mod durable_file_store {
                 .inner
                 .lock()
                 .map_err(|_| ReplayStoreError::LockPoisoned)?;
+            if guard.poisoned {
+                return Err(ReplayStoreError::Poisoned);
+            }
             Ok(guard.entries.len())
         }
 
@@ -759,8 +1041,8 @@ mod durable_file_store {
 
         fn watermark_unix_s(&self) -> i64 {
             match self.inner.lock() {
-                Ok(guard) => guard.watermark_unix_s,
-                Err(_) => i64::MAX,
+                Ok(guard) if !guard.poisoned => guard.watermark_unix_s,
+                _ => i64::MAX,
             }
         }
 
@@ -774,6 +1056,9 @@ mod durable_file_store {
                 .inner
                 .lock()
                 .map_err(|_| ReplayStoreError::LockPoisoned)?;
+            if guard.poisoned {
+                return Err(ReplayStoreError::Poisoned);
+            }
 
             if expires_at_unix_s < guard.watermark_unix_s {
                 return Err(ReplayStoreError::BelowWatermark);
@@ -793,3 +1078,337 @@ mod durable_file_store {
 
 #[cfg(feature = "std")]
 pub use durable_file_store::{DurableFileReplayStore, DurableReplayTx, ReplayStoreError};
+
+#[cfg(test)]
+mod tests {
+    use alloc::format;
+
+    use ctai_aead::AeadSession;
+    use ctai_combiners::{encapsulate, keygen_from_seed, sig_keygen_from_seed};
+    use ctai_primitives::drbg::{CtaiDrbg, CtaiRng, EntropySource};
+    use ctai_primitives::{CtaiInteropXWing, SigningSeed};
+
+    use super::*;
+    use crate::context::RequiredContextSchema;
+    use crate::object_api::{open_authenticated_object_with_receipt, seal_authenticated_object};
+    use crate::wire::{
+        FLAG_ATTACHED_SIG, append_ste_msg_and_sig, derive_root_aead_material, write_header,
+    };
+
+    struct TestEntropy(u8);
+    impl EntropySource for TestEntropy {
+        fn fill_entropy(&mut self, dest: &mut [u8]) -> Result<(), CtaiError> {
+            for b in dest.iter_mut() {
+                *b = self.0;
+                self.0 = self.0.wrapping_add(29).wrapping_add(1);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn compute_replay_id_binds_ciphertext_bytes() -> Result<(), CtaiError> {
+        let mut rng = CtaiDrbg::new_from_entropy(TestEntropy(1))?;
+        let policy = MinimumPolicy::production_v1_compact(1);
+        let recip_sk = DecapsulationSeed::<CtaiInteropXWing>::from_seed([0x11u8; 64], 1);
+        let recip_ek = keygen_from_seed(&recip_sk)?;
+        let sender_sk = SigningSeed::<CtaiInteropXWing>::from_seed([0x22u8; 64], 1);
+
+        let schema = RequiredContextSchema::new(1, &["purpose"], false);
+        let ctx = ExpectedContext::builder(&schema)
+            .set("purpose", b"ct-binding-test")
+            .expires_at_unix_s(10_000)
+            .build()?;
+
+        let env = seal_authenticated_object(
+            &mut rng,
+            &recip_ek,
+            &sender_sk,
+            b"sensitive-payload-1234",
+            &ctx,
+            &policy,
+        )?;
+        let id1 = compute_replay_id(&env, &ctx)?;
+
+        // Flip one byte inside the ciphertext body (just before the trailing WIRE_TAG_BYTES).
+        let mut mutated = env.clone();
+        let ct_byte_idx = mutated
+            .len()
+            .checked_sub(CtaiInteropXWing::WIRE_TAG_BYTES + 1)
+            .ok_or(CtaiError::MalformedHeader)?;
+        let slot = mutated
+            .get_mut(ct_byte_idx)
+            .ok_or(CtaiError::MalformedHeader)?;
+        *slot ^= 0x01;
+        let id2 = compute_replay_id(&mutated, &ctx)?;
+        assert_ne!(id1, id2);
+        Ok(())
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn open_authenticated_object_once_rejects_reencapsulated_inner_ste() -> Result<(), CtaiError> {
+        let mut rng = CtaiDrbg::new_from_entropy(TestEntropy(2))?;
+        let policy = MinimumPolicy::production_v1_compact(1);
+        let recip_sk = DecapsulationSeed::<CtaiInteropXWing>::from_seed([0x31u8; 64], 1);
+        let recip_ek = keygen_from_seed(&recip_sk)?;
+        let sender_sk = SigningSeed::<CtaiInteropXWing>::from_seed([0x32u8; 64], 1);
+        let sender_vk = sig_keygen_from_seed(&sender_sk)?;
+
+        let schema = RequiredContextSchema::new(1, &["purpose"], false);
+        let ctx = ExpectedContext::builder(&schema)
+            .set("purpose", b"reencap-replay-test")
+            .expires_at_unix_s(20_000)
+            .build()?;
+        let aad = ctx.to_canonical_aad()?;
+
+        let env_original = seal_authenticated_object(
+            &mut rng,
+            &recip_ek,
+            &sender_sk,
+            b"transfer-1000-usd",
+            &ctx,
+            &policy,
+        )?;
+        let (pt, receipt) = open_authenticated_object_with_receipt(
+            &recip_sk,
+            &sender_vk,
+            &env_original,
+            &ctx,
+            &policy,
+        )?;
+
+        // Re-encapsulate the exact same inner (plaintext, sig_bundle) inside a fresh outer 0x01 envelope.
+        let mut inner = Vec::new();
+        append_ste_msg_and_sig(&mut inner, &pt, receipt.sig_bundle())?;
+        let (kem_ct, ss) = encapsulate(&recip_ek, &mut rng)?;
+        let (k_root, _) =
+            derive_root_aead_material(&ss, EnvelopeType::SingleRecip, &recip_ek, &kem_ct)?;
+        let mut nonce = [0u8; CtaiInteropXWing::AEAD_NONCE_BYTES];
+        rng.fill_bytes(&mut nonce)?;
+
+        let mut env_reencap = Vec::new();
+        write_header(
+            &mut env_reencap,
+            EnvelopeType::SingleRecip,
+            CtaiInteropXWing::ID,
+            recip_ek.key_epoch(),
+            FLAG_ATTACHED_SIG,
+            &[],
+        )?;
+        let kem_ct_len = u32::try_from(kem_ct.len()).map_err(|_| CtaiError::MalformedHeader)?;
+        let inner_len = u64::try_from(inner.len()).map_err(|_| CtaiError::MalformedHeader)?;
+        env_reencap.extend_from_slice(&kem_ct_len.to_be_bytes());
+        env_reencap.extend_from_slice(&kem_ct);
+        env_reencap.extend_from_slice(&nonce);
+        env_reencap.extend_from_slice(&inner_len.to_be_bytes());
+        let aead = AeadSession::<CtaiInteropXWing>::new(&k_root)?;
+        let mut ct_and_tag = Vec::new();
+        aead.seal_detached_canonical(&nonce, &env_reencap, &aad, &inner, &mut ct_and_tag)?;
+        env_reencap.extend_from_slice(&ct_and_tag);
+
+        let wal_path =
+            std::env::temp_dir().join(format!("ctai-replay-reencap-{}.wal", std::process::id()));
+        let lock_path = wal_path.with_extension("wal.lock");
+        let _ = std::fs::remove_file(&wal_path);
+        let _ = std::fs::remove_file(&lock_path);
+
+        {
+            let store = DurableFileReplayStore::open(&wal_path)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            let mut tx1 = store.begin_tx();
+            let opened1 = open_authenticated_object_once(
+                &recip_sk,
+                &sender_vk,
+                &env_original,
+                &ctx,
+                &policy,
+                &store,
+                &mut tx1,
+                10_000,
+                30,
+            )?;
+            assert_eq!(opened1.as_slice(), b"transfer-1000-usd");
+            store
+                .commit_tx(tx1)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+
+            // Re-encapsulated outer envelope carrying identical inner StE MUST be rejected as duplicate!
+            let mut tx2 = store.begin_tx();
+            let dup = open_authenticated_object_once(
+                &recip_sk,
+                &sender_vk,
+                &env_reencap,
+                &ctx,
+                &policy,
+                &store,
+                &mut tx2,
+                10_001,
+                30,
+            );
+            assert_eq!(dup, Err(CtaiError::StreamStateViolation));
+        }
+
+        let _ = std::fs::remove_file(&wal_path);
+        let _ = std::fs::remove_file(&lock_path);
+        Ok(())
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn durable_wal_rejects_double_open_and_recovers_torn_and_zero_tails() -> Result<(), CtaiError> {
+        use std::io::Write;
+
+        let wal_path =
+            std::env::temp_dir().join(format!("ctai-replay-crash-{}.wal", std::process::id()));
+        let lock_path = wal_path.with_extension("wal.lock");
+        let _ = std::fs::remove_file(&wal_path);
+        let _ = std::fs::remove_file(&lock_path);
+
+        let id1 = [0xA1u8; 32];
+        {
+            let store = DurableFileReplayStore::open(&wal_path)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+
+            // Concurrent double-open on the same WAL MUST fail with AlreadyLocked!
+            assert!(matches!(
+                DurableFileReplayStore::open(&wal_path),
+                Err(ReplayStoreError::AlreadyLocked)
+            ));
+
+            let mut tx = store.begin_tx();
+            let dec = store
+                .claim_in_tx(&mut tx, &id1, 5_000)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            assert_eq!(dec, ReplayDecision::Fresh);
+            store
+                .commit_tx(tx)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+        }
+
+        // 1. Append zero-filled power-loss tail (80 zero bytes) -> MUST recover cleanly with 1 entry!
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&wal_path)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            f.write_all(&[0u8; 80])
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            f.sync_all().map_err(|_| CtaiError::StreamStateViolation)?;
+        }
+        {
+            let store = DurableFileReplayStore::open(&wal_path)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            assert_eq!(
+                store
+                    .entry_count()
+                    .map_err(|_| CtaiError::StreamStateViolation)?,
+                1
+            );
+            let mut tx = store.begin_tx();
+            assert_eq!(
+                store
+                    .claim_in_tx(&mut tx, &[0u8; 32], 5_000)
+                    .map_err(|_| CtaiError::StreamStateViolation)?,
+                ReplayDecision::Fresh
+            );
+        }
+
+        // 2. Append torn partial bytes (13 bytes) -> MUST truncate cleanly on reopen with 1 entry!
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&wal_path)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            f.write_all(&[
+                0x54, 0x58, 0x30, 0x32, 0x00, 0x00, 0x00, 0x01, 1, 2, 3, 4, 5,
+            ])
+            .map_err(|_| CtaiError::StreamStateViolation)?;
+            f.sync_all().map_err(|_| CtaiError::StreamStateViolation)?;
+        }
+        {
+            let store = DurableFileReplayStore::open(&wal_path)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            assert_eq!(
+                store
+                    .entry_count()
+                    .map_err(|_| CtaiError::StreamStateViolation)?,
+                1
+            );
+            let mut tx = store.begin_tx();
+            assert_eq!(
+                store
+                    .claim_in_tx(&mut tx, &id1, 5_000)
+                    .map_err(|_| CtaiError::StreamStateViolation)?,
+                ReplayDecision::Duplicate
+            );
+        }
+
+        // 3. Append syntactically framed TX02..CMT2 batch with corrupted checksum -> MUST truncate cleanly!
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&wal_path)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            let mut bad_batch = Vec::new();
+            bad_batch.extend_from_slice(b"TX02");
+            bad_batch.extend_from_slice(&1u32.to_be_bytes());
+            bad_batch.extend_from_slice(&[0xB2u8; 32]);
+            bad_batch.extend_from_slice(&9_000i64.to_be_bytes());
+            bad_batch.extend_from_slice(&[0xFFu8; 16]); // invalid checksum
+            bad_batch.extend_from_slice(b"CMT2");
+            f.write_all(&bad_batch)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            f.sync_all().map_err(|_| CtaiError::StreamStateViolation)?;
+        }
+        let id2 = [0xC3u8; 32];
+        {
+            let store = DurableFileReplayStore::open(&wal_path)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            assert_eq!(
+                store
+                    .entry_count()
+                    .map_err(|_| CtaiError::StreamStateViolation)?,
+                1
+            );
+            let mut tx = store.begin_tx();
+            assert_eq!(
+                store
+                    .claim_in_tx(&mut tx, &id2, 12_000)
+                    .map_err(|_| CtaiError::StreamStateViolation)?,
+                ReplayDecision::Fresh
+            );
+            store
+                .commit_tx(tx)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            let pruned = store
+                .compact_to_watermark(8_000)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            assert_eq!(pruned, 1);
+        }
+
+        // 4. Reopen after compaction: watermark and retained id2 persist!
+        {
+            let store = DurableFileReplayStore::open(&wal_path)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            assert_eq!(store.watermark_unix_s(), 8_000);
+            assert_eq!(
+                store
+                    .entry_count()
+                    .map_err(|_| CtaiError::StreamStateViolation)?,
+                1
+            );
+            let mut tx = store.begin_tx();
+            assert_eq!(
+                store
+                    .claim_in_tx(&mut tx, &id2, 12_000)
+                    .map_err(|_| CtaiError::StreamStateViolation)?,
+                ReplayDecision::Duplicate
+            );
+        }
+
+        let _ = std::fs::remove_file(&wal_path);
+        let _ = std::fs::remove_file(&lock_path);
+        Ok(())
+    }
+}

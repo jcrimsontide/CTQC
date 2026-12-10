@@ -8,9 +8,9 @@ use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
 use alloc::vec::Vec;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::drbg::EntropySource;
+use crate::drbg::{CtaiRng, EntropySource};
 use crate::error::CtaiError;
-use crate::hw_guard::DitGuard;
+use crate::hw_guard::{DitGuard, current_fork_epoch};
 
 const KEY_LEN: usize = 32;
 const BLOCK_LEN: usize = 16;
@@ -248,4 +248,61 @@ fn block_cipher_df(input: &[u8]) -> Result<[u8; SEED_LEN], CtaiError> {
     x.zeroize();
 
     Ok(out)
+}
+
+/// Fork-safe [`CtaiRng`] wrapper around [`CnsaCtrDrbg`] enforcing mandatory SP 800-90A
+/// per-draw prediction resistance from an owned [`EntropySource`].
+///
+/// Deliberately omits `Clone` and `Debug` and zeroizes all DRBG state on drop.
+#[derive(ZeroizeOnDrop)]
+pub struct CnsaCtrDrbgRng<E: EntropySource> {
+    inner: CnsaCtrDrbg,
+    #[zeroize(skip)]
+    entropy: E,
+    #[zeroize(skip)]
+    fork_epoch: (u32, u64),
+}
+
+impl<E: EntropySource> CnsaCtrDrbgRng<E> {
+    /// Instantiates a prediction-resistant `CTR_DRBG(AES-256)` [`CtaiRng`] by reading
+    /// `32 B` of entropy and a `16 B` nonce from `entropy`.
+    pub fn new_from_entropy(mut entropy: E, personalization: &[u8]) -> Result<Self, CtaiError> {
+        let _dit = DitGuard::enter();
+        let mut ent = Zeroizing::new([0u8; MIN_ENTROPY_BYTES]);
+        let mut nonce = Zeroizing::new([0u8; MIN_NONCE_BYTES]);
+        entropy.fill_entropy(&mut *ent)?;
+        entropy.fill_entropy(&mut *nonce)?;
+        let inner = CnsaCtrDrbg::instantiate(&*ent, &*nonce, personalization)?;
+        ent.zeroize();
+        nonce.zeroize();
+        Ok(Self {
+            inner,
+            entropy,
+            fork_epoch: current_fork_epoch(),
+        })
+    }
+}
+
+impl<E: EntropySource> CtaiRng for CnsaCtrDrbgRng<E> {
+    const IS_PER_DRAW_PREDICTION_RESISTANT: bool = true;
+
+    fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), CtaiError> {
+        let _dit = DitGuard::enter();
+        if dest.len() > MAX_REQUEST_BYTES {
+            return Err(CtaiError::EntropyFailure);
+        }
+        if dest.is_empty() {
+            return Ok(());
+        }
+        let cur_epoch = current_fork_epoch();
+        if cur_epoch != self.fork_epoch {
+            let mut fork_ent = Zeroizing::new([0u8; MIN_ENTROPY_BYTES]);
+            self.entropy.fill_entropy(&mut *fork_ent)?;
+            self.inner.reseed(&*fork_ent, b"CTAI-CNSA-FORK-RESEED")?;
+            fork_ent.zeroize();
+            self.fork_epoch = cur_epoch;
+        }
+        self.inner
+            .generate_with_prediction_resistance(&mut self.entropy, &[], dest)
+    }
 }

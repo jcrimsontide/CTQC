@@ -166,9 +166,10 @@ fn main() -> Result<(), CtaiError> {
     let aad = b"artifact:manifest|channel:production";
     let ctx = b"release-channel:production|v0.1.1";
 
+    let exp = ctai_primitives::ExperimentalSuiteAccess::acknowledge_non_v1_profile();
     exercise_signed_suite::<DefaultSovereignSuite>(
         &mut rng,
-        MinimumPolicy::sovereign_max(1),
+        MinimumPolicy::sovereign_max(1, &exp),
         payload,
         aad,
         ctx,
@@ -176,7 +177,7 @@ fn main() -> Result<(), CtaiError> {
 
     exercise_signed_suite::<CtaiInteropXWing>(
         &mut rng,
-        MinimumPolicy::interop_xwing(1),
+        MinimumPolicy::interop_xwing(1, &exp),
         payload,
         aad,
         ctx,

@@ -36,14 +36,14 @@ pub mod transcript;
 #[forbid(unsafe_code)]
 pub mod turbo_hash;
 
-pub use cnsa_drbg::CnsaCtrDrbg;
+pub use cnsa_drbg::{CnsaCtrDrbg, CnsaCtrDrbgRng};
 #[cfg(feature = "std")]
 pub use drbg::OsEntropy;
 pub use drbg::{CtaiDrbg, CtaiFastDrbg, CtaiRng, EntropySource};
 pub use error::CtaiError;
-pub use hw_guard::{DitGuard, MemoryLockGuard, MemoryLockPolicy};
+pub use hw_guard::{DitGuard, MemoryLockGuard, MemoryLockPolicy, ZeroValidSecret};
 #[cfg(feature = "std")]
-pub use hw_guard::{GuardedSecretBox, set_process_undumpable};
+pub use hw_guard::{GuardedSecretBox, guarded_canary_violation_count, set_process_undumpable};
 pub use keys::{DecapsulationSeed, EncapsulationKey, SigningSeed, VerifyingKey};
 pub use suite::{
     AlgId, ArchiveReadCapability, AuditedV1Suite, Cnsa2Strict, CtaiInteropXWing,

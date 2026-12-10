@@ -10,7 +10,7 @@
 //! 5. Optional `archive_open_floor` (cold archive decryption gated by [`ArchiveReadCapability`])
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use ctai_combiners::{ExpandedDecapsulationKey, PreparedSigningKey};
@@ -91,37 +91,25 @@ impl LifecyclePolicy {
     /// Returns the derived [`MinimumPolicy`] enforcing `min_seal_epoch`.
     #[inline]
     pub const fn seal_policy(&self) -> MinimumPolicy {
-        MinimumPolicy {
-            min_key_epoch: self.min_seal_epoch,
-            ..self.base_policy
-        }
+        self.base_policy.with_min_key_epoch(self.min_seal_epoch)
     }
 
     /// Returns the derived [`MinimumPolicy`] enforcing `min_open_epoch`.
     #[inline]
     pub const fn open_policy(&self) -> MinimumPolicy {
-        MinimumPolicy {
-            min_key_epoch: self.min_open_epoch,
-            ..self.base_policy
-        }
+        self.base_policy.with_min_key_epoch(self.min_open_epoch)
     }
 
     /// Returns the derived [`MinimumPolicy`] enforcing `min_sign_epoch`.
     #[inline]
     pub const fn sign_policy(&self) -> MinimumPolicy {
-        MinimumPolicy {
-            min_key_epoch: self.min_sign_epoch,
-            ..self.base_policy
-        }
+        self.base_policy.with_min_key_epoch(self.min_sign_epoch)
     }
 
     /// Returns the derived [`MinimumPolicy`] enforcing `min_verify_epoch`.
     #[inline]
     pub const fn verify_policy(&self) -> MinimumPolicy {
-        MinimumPolicy {
-            min_key_epoch: self.min_verify_epoch,
-            ..self.base_policy
-        }
+        self.base_policy.with_min_key_epoch(self.min_verify_epoch)
     }
 
     /// Returns the derived [`MinimumPolicy`] enforcing `archive_open_floor`, or
@@ -129,10 +117,7 @@ impl LifecyclePolicy {
     #[inline]
     pub const fn archive_open_policy(&self) -> Result<MinimumPolicy, CtaiError> {
         match self.archive_open_floor {
-            Some(floor) => Ok(MinimumPolicy {
-                min_key_epoch: floor,
-                ..self.base_policy
-            }),
+            Some(floor) => Ok(self.base_policy.with_min_key_epoch(floor)),
             None => Err(CtaiError::PolicyViolation),
         }
     }
@@ -253,7 +238,9 @@ impl<S: EnvelopeSuite> ZeroizeOnDrop for KeySlot<S> {}
 pub struct CtqcKeyring<S: EnvelopeSuite> {
     policy: LifecyclePolicy,
     entries: BTreeMap<u32, KeySlot<S>>,
-    primary_epoch: Option<u32>,
+    primary_kem_epoch: Option<u32>,
+    primary_sig_epoch: Option<u32>,
+    quarantined_epochs: BTreeSet<u32>,
     destroyed_tombstones: BTreeMap<u32, DestroyedKeyTombstone>,
     observer: Option<Box<dyn TelemetryObserver + Send + Sync>>,
 }
@@ -261,7 +248,8 @@ pub struct CtqcKeyring<S: EnvelopeSuite> {
 impl<S: EnvelopeSuite> Drop for CtqcKeyring<S> {
     fn drop(&mut self) {
         self.entries.clear();
-        self.primary_epoch = None;
+        self.primary_kem_epoch = None;
+        self.primary_sig_epoch = None;
     }
 }
 
@@ -274,7 +262,9 @@ impl<S: EnvelopeSuite> CtqcKeyring<S> {
         Ok(Self {
             policy,
             entries: BTreeMap::new(),
-            primary_epoch: None,
+            primary_kem_epoch: None,
+            primary_sig_epoch: None,
+            quarantined_epochs: BTreeSet::new(),
             destroyed_tombstones: BTreeMap::new(),
             observer: None,
         })
@@ -299,33 +289,67 @@ impl<S: EnvelopeSuite> CtqcKeyring<S> {
         Ok(())
     }
 
-    /// Returns the currently active `Primary` key epoch, if any.
+    /// Returns the currently active `Primary` signing key epoch, falling back to the active
+    /// `Primary` KEM key epoch when no signing primary is promoted.
     #[inline]
     pub const fn primary_epoch(&self) -> Option<u32> {
-        self.primary_epoch
+        match self.primary_sig_epoch {
+            Some(ep) => Some(ep),
+            None => self.primary_kem_epoch,
+        }
+    }
+
+    /// Returns the currently active `Primary` KEM key epoch, if any.
+    #[inline]
+    pub const fn primary_kem_epoch(&self) -> Option<u32> {
+        self.primary_kem_epoch
+    }
+
+    /// Returns the currently active `Primary` signing key epoch, if any.
+    #[inline]
+    pub const fn primary_sig_epoch(&self) -> Option<u32> {
+        self.primary_sig_epoch
     }
 
     /// Returns the [`KeyLifecycleState`] for `epoch`, including [`KeyLifecycleState::Destroyed`]
-    /// tombstones, or `None` if `epoch` has never been registered.
+    /// tombstones and [`KeyLifecycleState::Quarantined`] tombstones, or `None` if `epoch` has
+    /// never been registered.
     pub fn epoch_state(&self, epoch: u32) -> Option<KeyLifecycleState> {
         if self.destroyed_tombstones.contains_key(&epoch) {
             return Some(KeyLifecycleState::Destroyed);
         }
+        if self.quarantined_epochs.contains(&epoch) {
+            return Some(KeyLifecycleState::Quarantined);
+        }
         self.entries.get(&epoch).map(|slot| slot.state)
     }
 
-    /// Returns the cached [`EncapsulationKey<S>`] for an active (non-destroyed) `epoch`.
+    /// Returns the cached [`EncapsulationKey<S>`] for an active, non-quarantined, non-destroyed
+    /// `epoch`.
     pub fn encapsulation_key(&self, epoch: u32) -> Option<&EncapsulationKey<S>> {
+        if self.quarantined_epochs.contains(&epoch) {
+            return None;
+        }
         self.entries.get(&epoch).and_then(|slot| {
+            if slot.state == KeyLifecycleState::Quarantined {
+                return None;
+            }
             slot.kem_key
                 .as_ref()
                 .map(ExpandedDecapsulationKey::encapsulation_key)
         })
     }
 
-    /// Returns the cached [`VerifyingKey<S>`] for an active (non-destroyed) `epoch`.
+    /// Returns the cached [`VerifyingKey<S>`] for an active, non-quarantined, non-destroyed
+    /// `epoch`.
     pub fn verifying_key(&self, epoch: u32) -> Option<&VerifyingKey<S>> {
+        if self.quarantined_epochs.contains(&epoch) {
+            return None;
+        }
         self.entries.get(&epoch).and_then(|slot| {
+            if slot.state == KeyLifecycleState::Quarantined {
+                return None;
+            }
             slot.signing_key
                 .as_ref()
                 .map(PreparedSigningKey::verifying_key)
@@ -380,7 +404,10 @@ impl<S: EnvelopeSuite> CtqcKeyring<S> {
             (None, None) => return Err(CtaiError::PolicyViolation),
         };
 
-        if self.entries.contains_key(&epoch) || self.destroyed_tombstones.contains_key(&epoch) {
+        if self.entries.contains_key(&epoch)
+            || self.destroyed_tombstones.contains_key(&epoch)
+            || self.quarantined_epochs.contains(&epoch)
+        {
             self.emit(
                 CryptoOperation::LifecycleTransition,
                 epoch,
@@ -426,11 +453,13 @@ impl<S: EnvelopeSuite> CtqcKeyring<S> {
     /// [`CtaiError::PolicyViolation`], and enforces `min_seal_epoch` / `min_sign_epoch`.
     pub fn promote_primary(&mut self, epoch: u32) -> Result<(), CtaiError> {
         self.policy.validate()?;
-        if self.destroyed_tombstones.contains_key(&epoch) {
+        if self.destroyed_tombstones.contains_key(&epoch)
+            || self.quarantined_epochs.contains(&epoch)
+        {
             self.emit(
                 CryptoOperation::LifecycleTransition,
                 epoch,
-                Some(KeyLifecycleState::Destroyed),
+                self.epoch_state(epoch),
                 false,
                 0,
             );
@@ -457,7 +486,10 @@ impl<S: EnvelopeSuite> CtqcKeyring<S> {
             return Err(CtaiError::PolicyViolation);
         }
 
-        if slot.kem_key.is_some() && epoch < self.policy.min_seal_epoch {
+        let has_kem = slot.kem_key.is_some();
+        let has_sig = slot.signing_key.is_some();
+
+        if has_kem && epoch < self.policy.min_seal_epoch {
             let st = slot.state;
             self.emit(
                 CryptoOperation::LifecycleTransition,
@@ -468,7 +500,7 @@ impl<S: EnvelopeSuite> CtqcKeyring<S> {
             );
             return Err(CtaiError::KeyEpochExpired);
         }
-        if slot.signing_key.is_some() && epoch < self.policy.min_sign_epoch {
+        if has_sig && epoch < self.policy.min_sign_epoch {
             let st = slot.state;
             self.emit(
                 CryptoOperation::LifecycleTransition,
@@ -480,9 +512,29 @@ impl<S: EnvelopeSuite> CtqcKeyring<S> {
             return Err(CtaiError::KeyEpochExpired);
         }
 
-        if let Some(prev_primary) = self.primary_epoch
-            && prev_primary != epoch
-            && let Some(prev_slot) = self.entries.get_mut(&prev_primary)
+        let prev_kem = self.primary_kem_epoch;
+        let prev_sig = self.primary_sig_epoch;
+        if has_kem {
+            self.primary_kem_epoch = Some(epoch);
+        }
+        if has_sig {
+            self.primary_sig_epoch = Some(epoch);
+        }
+
+        if has_kem
+            && let Some(old_kem) = prev_kem
+            && old_kem != epoch
+            && self.primary_sig_epoch != Some(old_kem)
+            && let Some(prev_slot) = self.entries.get_mut(&old_kem)
+            && prev_slot.state == KeyLifecycleState::Primary
+        {
+            prev_slot.state = KeyLifecycleState::ActiveLegacy;
+        }
+        if has_sig
+            && let Some(old_sig) = prev_sig
+            && old_sig != epoch
+            && self.primary_kem_epoch != Some(old_sig)
+            && let Some(prev_slot) = self.entries.get_mut(&old_sig)
             && prev_slot.state == KeyLifecycleState::Primary
         {
             prev_slot.state = KeyLifecycleState::ActiveLegacy;
@@ -491,7 +543,6 @@ impl<S: EnvelopeSuite> CtqcKeyring<S> {
         if let Some(target_slot) = self.entries.get_mut(&epoch) {
             target_slot.state = KeyLifecycleState::Primary;
         }
-        self.primary_epoch = Some(epoch);
         self.emit(
             CryptoOperation::LifecycleTransition,
             epoch,
@@ -502,10 +553,12 @@ impl<S: EnvelopeSuite> CtqcKeyring<S> {
         Ok(())
     }
 
-    /// Transitions `epoch` to [`KeyLifecycleState::Quarantined`] (scream-test / incident block).
+    /// Transitions `epoch` to [`KeyLifecycleState::Quarantined`] (scream-test / incident block)
+    /// and records `epoch` in the persistent quarantine tombstone set.
     ///
-    /// If `epoch` was `Primary`, clears `primary_epoch` so new seals/signs fail closed until
-    /// another key is promoted. Rejects unknown or destroyed epochs.
+    /// If `epoch` was `Primary` (KEM and/or signing), clears the corresponding primary slot(s) so
+    /// new operations fail closed until another key is promoted. Rejects unknown or destroyed
+    /// epochs.
     pub fn quarantine_epoch(&mut self, epoch: u32) -> Result<(), CtaiError> {
         let Some(slot) = self.entries.get_mut(&epoch) else {
             self.emit(
@@ -518,8 +571,12 @@ impl<S: EnvelopeSuite> CtqcKeyring<S> {
             return Err(CtaiError::PolicyViolation);
         };
         slot.state = KeyLifecycleState::Quarantined;
-        if self.primary_epoch == Some(epoch) {
-            self.primary_epoch = None;
+        self.quarantined_epochs.insert(epoch);
+        if self.primary_kem_epoch == Some(epoch) {
+            self.primary_kem_epoch = None;
+        }
+        if self.primary_sig_epoch == Some(epoch) {
+            self.primary_sig_epoch = None;
         }
         self.emit(
             CryptoOperation::LifecycleTransition,
@@ -533,7 +590,20 @@ impl<S: EnvelopeSuite> CtqcKeyring<S> {
 
     /// Transitions `epoch` to [`KeyLifecycleState::ArchiveOnly`] (rejected on hot path; readable
     /// only via [`Self::open_archive_authenticated`]).
+    ///
+    /// Strictly rejects [`KeyLifecycleState::Quarantined`], [`KeyLifecycleState::Destroyed`], and
+    /// unknown epochs with [`CtaiError::PolicyViolation`].
     pub fn archive_epoch(&mut self, epoch: u32) -> Result<(), CtaiError> {
+        if self.quarantined_epochs.contains(&epoch) {
+            self.emit(
+                CryptoOperation::LifecycleTransition,
+                epoch,
+                Some(KeyLifecycleState::Quarantined),
+                false,
+                0,
+            );
+            return Err(CtaiError::PolicyViolation);
+        }
         let Some(slot) = self.entries.get_mut(&epoch) else {
             self.emit(
                 CryptoOperation::LifecycleTransition,
@@ -544,9 +614,22 @@ impl<S: EnvelopeSuite> CtqcKeyring<S> {
             );
             return Err(CtaiError::PolicyViolation);
         };
+        if slot.state == KeyLifecycleState::Quarantined {
+            self.emit(
+                CryptoOperation::LifecycleTransition,
+                epoch,
+                Some(KeyLifecycleState::Quarantined),
+                false,
+                0,
+            );
+            return Err(CtaiError::PolicyViolation);
+        }
         slot.state = KeyLifecycleState::ArchiveOnly;
-        if self.primary_epoch == Some(epoch) {
-            self.primary_epoch = None;
+        if self.primary_kem_epoch == Some(epoch) {
+            self.primary_kem_epoch = None;
+        }
+        if self.primary_sig_epoch == Some(epoch) {
+            self.primary_sig_epoch = None;
         }
         self.emit(
             CryptoOperation::LifecycleTransition,
@@ -583,8 +666,11 @@ impl<S: EnvelopeSuite> CtqcKeyring<S> {
                 .map(|sk| *sk.verifying_key().sig_pk_digest()),
         };
         drop(slot);
-        if self.primary_epoch == Some(epoch) {
-            self.primary_epoch = None;
+        if self.primary_kem_epoch == Some(epoch) {
+            self.primary_kem_epoch = None;
+        }
+        if self.primary_sig_epoch == Some(epoch) {
+            self.primary_sig_epoch = None;
         }
         self.destroyed_tombstones.insert(epoch, tombstone);
         self.emit(
@@ -611,7 +697,7 @@ impl<S: EnvelopeSuite> CtqcKeyring<S> {
     ) -> Result<Vec<u8>, CtaiError> {
         self.policy.validate()?;
 
-        let Some(primary_epoch) = self.primary_epoch else {
+        let Some(primary_epoch) = self.primary_sig_epoch else {
             self.emit(
                 CryptoOperation::Seal,
                 recipient_pk.key_epoch(),
@@ -667,10 +753,10 @@ impl<S: EnvelopeSuite> CtqcKeyring<S> {
 
         // Individual seal/sign floors were strictly validated above; delegate with their minimum
         // so asymmetric floors (e.g., min_seal_epoch != min_sign_epoch) work seamlessly.
-        let effective_policy = MinimumPolicy {
-            min_key_epoch: self.policy.min_seal_epoch.min(self.policy.min_sign_epoch),
-            ..self.policy.base_policy
-        };
+        let effective_policy = self
+            .policy
+            .base_policy
+            .with_min_key_epoch(self.policy.min_seal_epoch.min(self.policy.min_sign_epoch));
 
         let res = seal_authenticated_object_prepared(
             rng,
@@ -701,7 +787,7 @@ impl<S: EnvelopeSuite> CtqcKeyring<S> {
     ) -> Result<Vec<u8>, CtaiError> {
         self.policy.validate()?;
 
-        let Some(primary_epoch) = self.primary_epoch else {
+        let Some(primary_epoch) = self.primary_sig_epoch else {
             self.emit(CryptoOperation::Sign, 0, None, false, payload.len());
             return Err(CtaiError::PolicyViolation);
         };
@@ -830,6 +916,17 @@ impl<S: EnvelopeSuite> CtqcKeyring<S> {
             return Err(CtaiError::PolicyViolation);
         }
 
+        if self.quarantined_epochs.contains(&epoch) {
+            self.emit(
+                CryptoOperation::OpenHotPath,
+                epoch,
+                Some(KeyLifecycleState::Quarantined),
+                false,
+                wire.len(),
+            );
+            return Err(CtaiError::PolicyViolation);
+        }
+
         let Some(slot) = self.entries.get(&epoch) else {
             self.emit(CryptoOperation::OpenHotPath, epoch, None, false, wire.len());
             return Err(CtaiError::PolicyViolation);
@@ -873,10 +970,10 @@ impl<S: EnvelopeSuite> CtqcKeyring<S> {
             return Err(CtaiError::KeyEpochExpired);
         }
 
-        let effective_policy = MinimumPolicy {
-            min_key_epoch: self.policy.min_open_epoch.min(self.policy.min_verify_epoch),
-            ..self.policy.base_policy
-        };
+        let effective_policy = self
+            .policy
+            .base_policy
+            .with_min_key_epoch(self.policy.min_open_epoch.min(self.policy.min_verify_epoch));
 
         let res = open_authenticated_object_expanded(
             dk,
@@ -944,6 +1041,17 @@ impl<S: EnvelopeSuite> CtqcKeyring<S> {
             return Err(CtaiError::PolicyViolation);
         }
 
+        if self.quarantined_epochs.contains(&epoch) {
+            self.emit(
+                CryptoOperation::OpenArchive,
+                epoch,
+                Some(KeyLifecycleState::Quarantined),
+                false,
+                wire.len(),
+            );
+            return Err(CtaiError::PolicyViolation);
+        }
+
         let Some(slot) = self.entries.get(&epoch) else {
             self.emit(CryptoOperation::OpenArchive, epoch, None, false, wire.len());
             return Err(CtaiError::PolicyViolation);
@@ -985,10 +1093,10 @@ impl<S: EnvelopeSuite> CtqcKeyring<S> {
             return Err(CtaiError::KeyEpochExpired);
         }
 
-        let effective_policy = MinimumPolicy {
-            min_key_epoch: archive_floor.min(self.policy.min_verify_epoch),
-            ..self.policy.base_policy
-        };
+        let effective_policy = self
+            .policy
+            .base_policy
+            .with_min_key_epoch(archive_floor.min(self.policy.min_verify_epoch));
 
         let res = open_authenticated_object_expanded(
             dk,
@@ -1005,5 +1113,100 @@ impl<S: EnvelopeSuite> CtqcKeyring<S> {
             res.as_ref().map_or(wire.len(), |pt| pt.len()),
         );
         res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ctai_primitives::CtaiInteropXWing;
+    use ctai_primitives::drbg::{CtaiDrbg, EntropySource};
+
+    use super::*;
+    use crate::context::RequiredContextSchema;
+
+    struct TestEntropy(u8);
+    impl EntropySource for TestEntropy {
+        fn fill_entropy(&mut self, dest: &mut [u8]) -> Result<(), CtaiError> {
+            for b in dest.iter_mut() {
+                *b = self.0;
+                self.0 = self.0.wrapping_add(19).wrapping_add(1);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn archive_epoch_rejects_quarantined_epoch() -> Result<(), CtaiError> {
+        let base = MinimumPolicy::production_v1_compact(1);
+        let pol = LifecyclePolicy::new(1, 1, 1, 1, Some(1), base)?;
+        let mut ring = CtqcKeyring::<CtaiInteropXWing>::new(pol)?;
+
+        let kem = DecapsulationSeed::<CtaiInteropXWing>::from_seed([0x11u8; 64], 1);
+        let sig = SigningSeed::<CtaiInteropXWing>::from_seed([0x22u8; 64], 1);
+        ring.add_legacy_key(Some(&kem), Some(&sig))?;
+        ring.quarantine_epoch(1)?;
+
+        assert_eq!(ring.archive_epoch(1), Err(CtaiError::PolicyViolation));
+        assert_eq!(ring.epoch_state(1), Some(KeyLifecycleState::Quarantined));
+        Ok(())
+    }
+
+    #[test]
+    fn quarantined_epoch_hides_public_keys_from_accessors() -> Result<(), CtaiError> {
+        let base = MinimumPolicy::production_v1_compact(1);
+        let pol = LifecyclePolicy::new(1, 1, 1, 1, Some(1), base)?;
+        let mut ring = CtqcKeyring::<CtaiInteropXWing>::new(pol)?;
+
+        let kem = DecapsulationSeed::<CtaiInteropXWing>::from_seed([0x31u8; 64], 1);
+        let sig = SigningSeed::<CtaiInteropXWing>::from_seed([0x32u8; 64], 1);
+        ring.add_legacy_key(Some(&kem), Some(&sig))?;
+        assert!(ring.encapsulation_key(1).is_some());
+        assert!(ring.verifying_key(1).is_some());
+
+        ring.quarantine_epoch(1)?;
+        assert!(ring.encapsulation_key(1).is_none());
+        assert!(ring.verifying_key(1).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn independent_primary_kem_and_signing_epochs_coexist() -> Result<(), CtaiError> {
+        let mut rng = CtaiDrbg::new_from_entropy(TestEntropy(5))?;
+        let base = MinimumPolicy::production_v1_compact(1);
+        let pol = LifecyclePolicy::new(2, 1, 3, 1, None, base)?;
+        let mut ring = CtqcKeyring::<CtaiInteropXWing>::new(pol)?;
+
+        let kem_e2 = DecapsulationSeed::<CtaiInteropXWing>::from_seed([0x41u8; 64], 2);
+        let sig_e3 = SigningSeed::<CtaiInteropXWing>::from_seed([0x42u8; 64], 3);
+        ring.add_legacy_key(Some(&kem_e2), None)?;
+        ring.add_legacy_key(None, Some(&sig_e3))?;
+
+        ring.promote_primary(2)?;
+        ring.promote_primary(3)?;
+
+        // Epoch 2 (KEM-only) and Epoch 3 (Sig-only) both remain Primary simultaneously
+        assert_eq!(ring.primary_kem_epoch(), Some(2));
+        assert_eq!(ring.primary_sig_epoch(), Some(3));
+        assert_eq!(ring.epoch_state(2), Some(KeyLifecycleState::Primary));
+        assert_eq!(ring.epoch_state(3), Some(KeyLifecycleState::Primary));
+
+        let ek2 = ring
+            .encapsulation_key(2)
+            .ok_or(CtaiError::PolicyViolation)?
+            .clone();
+        let vk3 = ring
+            .verifying_key(3)
+            .ok_or(CtaiError::PolicyViolation)?
+            .clone();
+
+        let schema = RequiredContextSchema::new(1, &["purpose"], false);
+        let ctx = ExpectedContext::builder(&schema)
+            .set("purpose", b"decoupled-epochs")
+            .build()?;
+
+        let wire = ring.seal_authenticated_to(&mut rng, &ek2, b"payload", &ctx)?;
+        let opened = ring.open_authenticated_routed(&vk3, &wire, &ctx)?;
+        assert_eq!(opened.as_slice(), b"payload");
+        Ok(())
     }
 }

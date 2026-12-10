@@ -123,12 +123,13 @@ fn main() -> Result<(), CtaiError> {
     println!("=== 05: Explicit Opt-In Policies (IETF X-Wing, CNSA 2.0, Balanced) ===");
 
     let mut rng = CtaiDrbg::new_from_entropy(OsEntropy)?;
-    let sovereign_default = MinimumPolicy::sovereign_max(1);
+    let exp = ctai_primitives::ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let sovereign_default = MinimumPolicy::sovereign_max(1, &exp);
     let msg = b"Cross-profile policy enforcement verification payload.";
     let aad = b"policy:explicit-opt-in";
 
     // 1. IETF Interop (CtaiInteropXWing 0x0201)
-    let interop_policy = MinimumPolicy::interop_xwing(1);
+    let interop_policy = MinimumPolicy::interop_xwing(1, &exp);
     let _ = exercise_opt_in_suite::<CtaiInteropXWing>(
         &mut rng,
         &sovereign_default,
@@ -138,7 +139,7 @@ fn main() -> Result<(), CtaiError> {
     )?;
 
     // 2. NSA CNSA 2.0 Strict (Cnsa2Strict 0x0301)
-    let cnsa_policy = MinimumPolicy::cnsa2_strict_opt_in(1);
+    let cnsa_policy = MinimumPolicy::cnsa2_strict_opt_in(1, &exp);
     let (_cnsa_sk, cnsa_ek) =
         exercise_opt_in_suite::<Cnsa2Strict>(&mut rng, &sovereign_default, &cnsa_policy, msg, aad)?;
 
@@ -157,11 +158,9 @@ fn main() -> Result<(), CtaiError> {
     )?;
 
     // 3. Sovereign Balanced (CtaiSovereignBalanced 0x0103, explicitly non-MRAE + 1 PQ sig family)
-    let balanced_opt_in = MinimumPolicy {
-        min_pq_sig_families: 1,
-        require_mrae: false,
-        ..sovereign_default
-    };
+    let balanced_opt_in = sovereign_default
+        .with_min_pq_sig_families(1)
+        .with_require_mrae(false);
     let _ = exercise_opt_in_suite::<CtaiSovereignBalanced>(
         &mut rng,
         &sovereign_default,

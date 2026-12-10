@@ -26,8 +26,9 @@ pub use cnsa_gcm::{
     open_aes256_gcm_detached, seal_aes256_gcm_detached,
 };
 pub use flightdeck::{
-    FLIGHTDECK_KEY_BYTES, FLIGHTDECK_MAX_MESSAGE_BYTES, FLIGHTDECK_NONCE_BYTES,
-    FLIGHTDECK_TAG_BYTES, FlightDeckSession, flightdeck_open_detached, flightdeck_seal_detached,
+    FLIGHTDECK_KEY_BYTES, FLIGHTDECK_MAX_AAD_BYTES, FLIGHTDECK_MAX_MESSAGE_BYTES,
+    FLIGHTDECK_NONCE_BYTES, FLIGHTDECK_TAG_BYTES, FlightDeckSession, flightdeck_open_detached,
+    flightdeck_seal_detached,
 };
 pub use rtc_cmt4::{
     aes_gcm_siv_open_detached, aes_gcm_siv_seal_detached, derive_wrap_nonce, open_detached,

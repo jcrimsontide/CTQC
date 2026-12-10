@@ -31,7 +31,8 @@ use ctai_primitives::kem::ml_kem::{
 use ctai_primitives::{
     AlgId, Cnsa2Strict, CtaiError, CtaiInteropXWing, CtaiSovereignBalanced, CtaiSovereignMaxFrodo,
     CtaiSovereignMaxHqc, CtaiSovereignStreamAegis, CtaiSovereignTurboMrae,
-    CtaiSovereignTurboSwMrae, DecapsulationSeed, DitGuard, EncapsulationKey, Suite, SuiteId,
+    CtaiSovereignTurboSwMrae, DecapsulationSeed, DitGuard, EncapsulationKey, RawSeedExportAccess,
+    Suite, SuiteId,
 };
 
 use crate::xwing::{
@@ -169,13 +170,15 @@ impl<S: HybridKemSuite> ExpandedDecapsulationKey<S> {
     pub fn from_seed(seed: &DecapsulationSeed<S>) -> Result<Self, CtaiError> {
         let _dit = DitGuard::enter();
         let epoch = seed.key_epoch();
-        let dummy_dek_state = Kmac256KeyedState::new(seed.as_seed_bytes(), DUMMY_DEK_DOMAIN)?;
+        let raw_seed =
+            seed.export_raw_seed(&RawSeedExportAccess::acknowledge_cleartext_secret_export());
+        let dummy_dek_state = Kmac256KeyedState::new(raw_seed, DUMMY_DEK_DOMAIN)?;
 
         let (inner, comp_pks) = match S::ID {
             SuiteId::CtaiInteropXWing => {
                 let mut xwing_sk = Zeroizing::new([0u8; XWING_SEED_BYTES]);
                 expand_seed(
-                    seed.as_seed_bytes(),
+                    raw_seed,
                     S::ID,
                     epoch,
                     AlgId::MlKem768,
@@ -192,18 +195,18 @@ impl<S: HybridKemSuite> ExpandedDecapsulationKey<S> {
                 (ExpandedKemInner::XWing(Box::new(expanded)), pks)
             }
             SuiteId::Cnsa2Strict => {
-                let expanded = MlKem1024ExpandedKey::from_seed(seed.as_seed_bytes());
+                let expanded = MlKem1024ExpandedKey::from_seed(raw_seed);
                 let pks = alloc::vec![(AlgId::MlKem1024, expanded.public_key_bytes().to_vec())];
                 (ExpandedKemInner::Cnsa2(expanded), pks)
             }
             _ => {
                 let mut reject_seed = Zeroizing::new([0u8; 32]);
-                expand_reject_seed(seed.as_seed_bytes(), S::ID, epoch, &mut reject_seed)?;
+                expand_reject_seed(raw_seed, S::ID, epoch, &mut reject_seed)?;
                 let mut comps = Vec::with_capacity(S::KEM_ALGS.len());
                 let mut pks = Vec::with_capacity(S::KEM_ALGS.len());
 
                 for &alg in S::KEM_ALGS {
-                    let (comp, pk) = expand_component(seed.as_seed_bytes(), S::ID, epoch, alg)?;
+                    let (comp, pk) = expand_component(raw_seed, S::ID, epoch, alg)?;
                     comps.push(comp);
                     pks.push((alg, pk));
                 }
@@ -558,13 +561,15 @@ pub fn keygen_from_seed<S: HybridKemSuite>(
 ) -> Result<EncapsulationKey<S>, CtaiError> {
     let _dit = DitGuard::enter();
     let epoch = seed.key_epoch();
+    let raw_seed =
+        seed.export_raw_seed(&RawSeedExportAccess::acknowledge_cleartext_secret_export());
     let mut comp_pks: Vec<(AlgId, Vec<u8>)> = Vec::with_capacity(S::KEM_ALGS.len());
 
     match S::ID {
         SuiteId::CtaiInteropXWing => {
             let mut xwing_sk = Zeroizing::new([0u8; XWING_SEED_BYTES]);
             expand_seed(
-                seed.as_seed_bytes(),
+                raw_seed,
                 S::ID,
                 epoch,
                 AlgId::MlKem768,
@@ -579,12 +584,12 @@ pub fn keygen_from_seed<S: HybridKemSuite>(
             comp_pks.push((AlgId::MlKem768, pk_m.to_vec()));
         }
         SuiteId::Cnsa2Strict => {
-            let pk = MlKem1024Kem::public_key_from_seed(seed.as_seed_bytes());
+            let pk = MlKem1024Kem::public_key_from_seed(raw_seed);
             comp_pks.push((AlgId::MlKem1024, pk));
         }
         _ => {
             for &alg in S::KEM_ALGS {
-                let pk = derive_component_pk(seed.as_seed_bytes(), S::ID, epoch, alg)?;
+                let pk = derive_component_pk(raw_seed, S::ID, epoch, alg)?;
                 comp_pks.push((alg, pk));
             }
         }
@@ -774,13 +779,15 @@ pub fn decapsulate<S: HybridKemSuite>(
         return Err(CtaiError::KeyEpochExpired);
     }
     let epoch = seed.key_epoch();
+    let raw_seed =
+        seed.export_raw_seed(&RawSeedExportAccess::acknowledge_cleartext_secret_export());
     let comp_cts = parse_composite_ct::<S>(ct_wire)?;
 
     match S::ID {
         SuiteId::CtaiInteropXWing => {
             let mut xwing_sk = Zeroizing::new([0u8; XWING_SEED_BYTES]);
             expand_seed(
-                seed.as_seed_bytes(),
+                raw_seed,
                 S::ID,
                 epoch,
                 AlgId::MlKem768,
@@ -809,29 +816,20 @@ pub fn decapsulate<S: HybridKemSuite>(
         }
         SuiteId::Cnsa2Strict => {
             let ct_m = comp_cts.first().ok_or(CtaiError::InvalidKeyLength)?;
-            let ss_m = Zeroizing::new(MlKem1024Kem::decapsulate_from_seed(
-                seed.as_seed_bytes(),
-                ct_m,
-            )?);
+            let ss_m = Zeroizing::new(MlKem1024Kem::decapsulate_from_seed(raw_seed, ct_m)?);
             Ok(SharedSecretMaster::from_32(&ss_m))
         }
         _ => {
             let mut reject_seed = Zeroizing::new([0u8; 32]);
-            expand_reject_seed(seed.as_seed_bytes(), S::ID, epoch, &mut reject_seed)?;
+            expand_reject_seed(raw_seed, S::ID, epoch, &mut reject_seed)?;
 
             let mut secrets: Vec<(AlgId, Zeroizing<Vec<u8>>)> =
                 Vec::with_capacity(S::KEM_ALGS.len());
             let mut ct_refs: Vec<(AlgId, &[u8])> = Vec::with_capacity(S::KEM_ALGS.len());
 
             for (&alg, &ct_bytes) in S::KEM_ALGS.iter().zip(comp_cts.iter()) {
-                let ss = decapsulate_component(
-                    seed.as_seed_bytes(),
-                    &reject_seed,
-                    S::ID,
-                    epoch,
-                    alg,
-                    ct_bytes,
-                )?;
+                let ss =
+                    decapsulate_component(raw_seed, &reject_seed, S::ID, epoch, alg, ct_bytes)?;
                 secrets.push((alg, ss));
                 ct_refs.push((alg, ct_bytes));
             }

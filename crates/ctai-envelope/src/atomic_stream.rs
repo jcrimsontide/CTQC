@@ -10,12 +10,15 @@
 use alloc::vec::Vec;
 
 use ctai_combiners::ExpandedDecapsulationKey;
-use ctai_primitives::{CtaiError, DecapsulationSeed, MinimumPolicy};
+use ctai_primitives::hash::Shake256Hasher;
+use ctai_primitives::{CtaiError, DecapsulationSeed, MinimumPolicy, ct_eq};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::EnvelopeSuite;
 use crate::context::ExpectedContext;
-use crate::stream::{StreamOpener, VerifiedStreamReceipt};
+use crate::stream::{
+    StreamOpener, VerifiedStreamReceipt, absorb_stream_pt_chunk, new_stream_pt_hasher,
+};
 
 /// Transactional staging sink that only publishes decrypted output upon receiving a linear
 /// [`VerifiedStreamReceipt`] from a finalized stream.
@@ -35,17 +38,22 @@ pub trait StagedSink: Sized {
     fn abort(self);
 }
 
-/// `#![no_std]` + `alloc` bounded in-memory [`StagedSink`] that zeroizes its buffer on abort/drop
-/// and yields `Zeroizing<Vec<u8>>` strictly upon presenting an unconsumed [`VerifiedStreamReceipt`].
+/// `#![no_std]` + `alloc` bounded in-memory [`StagedSink`] storing each authenticated chunk in
+/// an exact-sized `Zeroizing<Vec<u8>>` slab (eliminating plaintext realloc copies), binding a
+/// running `SHAKE256` plaintext digest to [`VerifiedStreamReceipt`], and permanently poisoning on
+/// capacity overflow or error.
 pub struct BoundedMemorySink {
-    buf: Zeroizing<Vec<u8>>,
+    chunks: Vec<Zeroizing<Vec<u8>>>,
     max_bytes: usize,
     written_bytes: u64,
+    chunk_count: u64,
+    hasher: Shake256Hasher,
+    poisoned: bool,
 }
 
 impl Drop for BoundedMemorySink {
     fn drop(&mut self) {
-        self.buf.zeroize();
+        self.wipe_and_poison();
     }
 }
 
@@ -56,9 +64,12 @@ impl BoundedMemorySink {
     #[inline]
     pub fn new(max_bytes: usize) -> Self {
         Self {
-            buf: Zeroizing::new(Vec::new()),
+            chunks: Vec::new(),
             max_bytes,
             written_bytes: 0,
+            chunk_count: 0,
+            hasher: new_stream_pt_hasher(),
+            poisoned: false,
         }
     }
 
@@ -73,6 +84,17 @@ impl BoundedMemorySink {
     pub const fn max_bytes(&self) -> usize {
         self.max_bytes
     }
+
+    fn wipe_and_poison(&mut self) {
+        self.poisoned = true;
+        for slab in &mut self.chunks {
+            slab.zeroize();
+        }
+        self.chunks.clear();
+        self.hasher.zeroize();
+        self.written_bytes = 0;
+        self.chunk_count = 0;
+    }
 }
 
 impl StagedSink for BoundedMemorySink {
@@ -80,35 +102,64 @@ impl StagedSink for BoundedMemorySink {
     type Error = CtaiError;
 
     fn write_authenticated_chunk(&mut self, plaintext_chunk: &[u8]) -> Result<(), Self::Error> {
-        let next_len = self
-            .buf
-            .len()
-            .checked_add(plaintext_chunk.len())
-            .ok_or(CtaiError::StreamStateViolation)?;
-        if next_len > self.max_bytes {
-            self.buf.zeroize();
+        if self.poisoned {
             return Err(CtaiError::StreamStateViolation);
         }
-        let next_u64 = self
-            .written_bytes
-            .checked_add(plaintext_chunk.len() as u64)
-            .ok_or(CtaiError::StreamStateViolation)?;
-        self.buf.extend_from_slice(plaintext_chunk);
+        let Ok(cur_usize) = usize::try_from(self.written_bytes) else {
+            self.wipe_and_poison();
+            return Err(CtaiError::StreamStateViolation);
+        };
+        let Some(next_len) = cur_usize.checked_add(plaintext_chunk.len()) else {
+            self.wipe_and_poison();
+            return Err(CtaiError::StreamStateViolation);
+        };
+        if next_len > self.max_bytes {
+            self.wipe_and_poison();
+            return Err(CtaiError::StreamStateViolation);
+        }
+        let Some(next_u64) = self.written_bytes.checked_add(plaintext_chunk.len() as u64) else {
+            self.wipe_and_poison();
+            return Err(CtaiError::StreamStateViolation);
+        };
+        let Some(next_chunks) = self.chunk_count.checked_add(1) else {
+            self.wipe_and_poison();
+            return Err(CtaiError::StreamStateViolation);
+        };
+
+        let mut slab = Zeroizing::new(Vec::with_capacity(plaintext_chunk.len()));
+        slab.extend_from_slice(plaintext_chunk);
+        absorb_stream_pt_chunk(&mut self.hasher, self.chunk_count, plaintext_chunk);
+        self.chunks.push(slab);
         self.written_bytes = next_u64;
+        self.chunk_count = next_chunks;
         Ok(())
     }
 
     fn commit(mut self, receipt: VerifiedStreamReceipt) -> Result<Self::Output, Self::Error> {
-        if receipt.is_consumed() || self.written_bytes != receipt.total_bytes() {
-            self.buf.zeroize();
+        let digest = core::mem::take(&mut self.hasher).finalize_array::<32>();
+        if self.poisoned
+            || receipt.is_consumed()
+            || self.written_bytes != receipt.total_bytes()
+            || self.chunk_count != receipt.total_chunks()
+            || !ct_eq(&digest, receipt.plaintext_digest())
+        {
+            self.wipe_and_poison();
             return Err(CtaiError::StreamStateViolation);
         }
-        Ok(core::mem::take(&mut self.buf))
+        let Ok(total_len) = usize::try_from(self.written_bytes) else {
+            self.wipe_and_poison();
+            return Err(CtaiError::StreamStateViolation);
+        };
+        let mut out = Zeroizing::new(Vec::with_capacity(total_len));
+        for slab in &self.chunks {
+            out.extend_from_slice(slab);
+        }
+        self.wipe_and_poison();
+        Ok(out)
     }
 
     fn abort(mut self) {
-        self.buf.zeroize();
-        self.written_bytes = 0;
+        self.wipe_and_poison();
     }
 }
 
@@ -299,8 +350,13 @@ mod atomic_file_sink {
     use std::io::{self, Write};
     use std::path::{Path, PathBuf};
 
+    use ctai_primitives::ct_eq;
+    use ctai_primitives::drbg::{EntropySource, OsEntropy};
+    use ctai_primitives::hash::Shake256Hasher;
+    use zeroize::Zeroize;
+
     use super::StagedSink;
-    use crate::stream::VerifiedStreamReceipt;
+    use crate::stream::{VerifiedStreamReceipt, absorb_stream_pt_chunk, new_stream_pt_hasher};
 
     static STAGE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -319,15 +375,35 @@ mod atomic_file_sink {
         }
     }
 
+    fn next_short_staging_name() -> String {
+        let mut rand_bytes = [0u8; 8];
+        let tag_u64 = if OsEntropy.fill_entropy(&mut rand_bytes).is_ok() {
+            u64::from_be_bytes(rand_bytes)
+        } else {
+            let seq = STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
+            u64::from(std::process::id()).rotate_left(32) ^ seq
+        };
+        // Bounded 26-byte staging name (`.ctqc-<16-hex>.tmp`) independent of target filename length.
+        let mut stage_name = String::with_capacity(26);
+        stage_name.push_str(".ctqc-");
+        append_u64_hex(&mut stage_name, tag_u64);
+        stage_name.push_str(".tmp");
+        stage_name
+    }
+
     /// Crash-safe filesystem [`StagedSink`] that writes authenticated chunks to a private sibling
-    /// temporary file (`0600` on Unix) in the target's parent directory, calls `sync_all()` and
-    /// atomically renames to the target path ONLY on [`StagedSink::commit`], and automatically
-    /// unlinks the staging file on [`StagedSink::abort`] or [`Drop`].
+    /// temporary file (`0600` on Unix) in the target's parent directory, verifies exact chunk
+    /// count, byte count, and running `SHAKE256` plaintext digest against [`VerifiedStreamReceipt`],
+    /// calls `sync_all()` + atomic rename + propagated parent directory sync ONLY on
+    /// [`StagedSink::commit`], and automatically unlinks the staging file on error, abort, or drop.
     pub struct AtomicFileSink {
         target_path: PathBuf,
         staging_path: PathBuf,
         file: Option<File>,
         written_bytes: u64,
+        chunk_count: u64,
+        hasher: Shake256Hasher,
+        poisoned: bool,
         finished: bool,
     }
 
@@ -339,21 +415,7 @@ mod atomic_file_sink {
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
-            let base = target_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("stream");
 
-            let seq = STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let mut stage_name = String::from(".ctqc-stage-");
-            append_u64_hex(&mut stage_name, u64::from(std::process::id()));
-            stage_name.push('-');
-            append_u64_hex(&mut stage_name, seq);
-            stage_name.push('-');
-            stage_name.push_str(base);
-            stage_name.push_str(".tmp");
-
-            let staging_path = parent.join(stage_name);
             let mut opts = OpenOptions::new();
             opts.write(true).create_new(true);
             #[cfg(unix)]
@@ -361,15 +423,36 @@ mod atomic_file_sink {
                 use std::os::unix::fs::OpenOptionsExt;
                 opts.mode(0o600);
             }
-            let file = opts.open(&staging_path)?;
 
-            Ok(Self {
-                target_path,
-                staging_path,
-                file: Some(file),
-                written_bytes: 0,
-                finished: false,
-            })
+            let mut last_err: Option<io::Error> = None;
+            for _ in 0..8 {
+                let staging_path = parent.join(next_short_staging_name());
+                match opts.open(&staging_path) {
+                    Ok(file) => {
+                        return Ok(Self {
+                            target_path,
+                            staging_path,
+                            file: Some(file),
+                            written_bytes: 0,
+                            chunk_count: 0,
+                            hasher: new_stream_pt_hasher(),
+                            poisoned: false,
+                            finished: false,
+                        });
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                        last_err = Some(err);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+
+            Err(last_err.unwrap_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "unable to allocate unique staging file",
+                )
+            }))
         }
 
         /// Returns the temporary sibling staging path currently holding uncommitted bytes.
@@ -391,7 +474,9 @@ mod atomic_file_sink {
         }
 
         fn cleanup_staging(&mut self) {
+            self.poisoned = true;
             self.file = None;
+            self.hasher.zeroize();
             let _ = std::fs::remove_file(&self.staging_path);
             self.finished = true;
         }
@@ -399,6 +484,7 @@ mod atomic_file_sink {
 
     impl Drop for AtomicFileSink {
         fn drop(&mut self) {
+            self.hasher.zeroize();
             if !self.finished {
                 self.cleanup_staging();
             }
@@ -410,29 +496,57 @@ mod atomic_file_sink {
         type Error = io::Error;
 
         fn write_authenticated_chunk(&mut self, plaintext_chunk: &[u8]) -> Result<(), Self::Error> {
-            let Some(ref mut file) = self.file else {
+            if self.poisoned {
                 return Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
-                    "staging file closed",
+                    "staging sink poisoned",
+                ));
+            }
+            let Some(next_bytes) = self.written_bytes.checked_add(plaintext_chunk.len() as u64)
+            else {
+                self.cleanup_staging();
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "stream byte overflow",
                 ));
             };
-            let next_bytes = self
-                .written_bytes
-                .checked_add(plaintext_chunk.len() as u64)
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "stream byte overflow")
-                })?;
-            file.write_all(plaintext_chunk)?;
+            let Some(next_chunks) = self.chunk_count.checked_add(1) else {
+                self.cleanup_staging();
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "stream chunk count overflow",
+                ));
+            };
+            let write_res = if let Some(ref mut file) = self.file {
+                file.write_all(plaintext_chunk)
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "staging file closed",
+                ))
+            };
+            if let Err(err) = write_res {
+                self.cleanup_staging();
+                return Err(err);
+            }
+            absorb_stream_pt_chunk(&mut self.hasher, self.chunk_count, plaintext_chunk);
             self.written_bytes = next_bytes;
+            self.chunk_count = next_chunks;
             Ok(())
         }
 
         fn commit(mut self, receipt: VerifiedStreamReceipt) -> Result<Self::Output, Self::Error> {
-            if receipt.is_consumed() || self.written_bytes != receipt.total_bytes() {
+            let digest = core::mem::take(&mut self.hasher).finalize_array::<32>();
+            if self.poisoned
+                || receipt.is_consumed()
+                || self.written_bytes != receipt.total_bytes()
+                || self.chunk_count != receipt.total_chunks()
+                || !ct_eq(&digest, receipt.plaintext_digest())
+            {
                 self.cleanup_staging();
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "stream receipt mismatch or already consumed",
+                    "stream receipt mismatch, sink poisoned, or already consumed",
                 ));
             }
             if let Some(ref mut file) = self.file {
@@ -453,6 +567,8 @@ mod atomic_file_sink {
                 self.cleanup_staging();
                 return Err(err);
             }
+            // Staging file has been moved into place; do not unlink staging_path on Drop.
+            self.finished = true;
             #[cfg(unix)]
             {
                 let parent = self
@@ -460,11 +576,9 @@ mod atomic_file_sink {
                     .parent()
                     .filter(|p| !p.as_os_str().is_empty())
                     .unwrap_or_else(|| Path::new("."));
-                if let Ok(dir) = File::open(parent) {
-                    let _ = dir.sync_all();
-                }
+                let dir = File::open(parent)?;
+                dir.sync_all()?;
             }
-            self.finished = true;
             Ok(self.target_path.clone())
         }
 
@@ -476,3 +590,106 @@ mod atomic_file_sink {
 
 #[cfg(feature = "std")]
 pub use atomic_file_sink::AtomicFileSink;
+
+#[cfg(test)]
+mod tests {
+    use ctai_combiners::keygen_from_seed;
+    use ctai_primitives::CtaiInteropXWing;
+    use ctai_primitives::drbg::{CtaiDrbg, EntropySource};
+
+    use super::*;
+    use crate::stream::StreamSealer;
+
+    struct TestEntropy(u8);
+    impl EntropySource for TestEntropy {
+        fn fill_entropy(&mut self, dest: &mut [u8]) -> Result<(), CtaiError> {
+            for b in dest.iter_mut() {
+                *b = self.0;
+                self.0 = self.0.wrapping_add(23).wrapping_add(1);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn cross_stream_receipt_substitution_with_identical_length_rejected() -> Result<(), CtaiError> {
+        let mut rng = CtaiDrbg::new_from_entropy(TestEntropy(11))?;
+        let policy = MinimumPolicy::production_v1_compact(1);
+        let sk = DecapsulationSeed::<CtaiInteropXWing>::from_seed([0x61u8; 64], 1);
+        let ek = keygen_from_seed(&sk)?;
+
+        // Stream A and Stream B have identical chunk count (1) and identical byte length (16).
+        let mut sealer_a = StreamSealer::new(&mut rng, &ek, b"aad-a", &policy)?;
+        let chunk_a = sealer_a.seal_chunk(&mut rng, b"AAAA-secret-data", true)?;
+        let mut sealer_b = StreamSealer::new(&mut rng, &ek, b"aad-b", &policy)?;
+        let chunk_b = sealer_b.seal_chunk(&mut rng, b"BBBB-other-bytes", true)?;
+
+        let mut opener_a = StreamOpener::new(&sk, b"aad-a".to_vec(), policy)?;
+        let pt_a = opener_a.open_chunk(&chunk_a)?;
+        let mut sink_a = BoundedMemorySink::new(64);
+        sink_a.write_authenticated_chunk(&pt_a)?;
+        let _receipt_a = opener_a.finish_with_receipt()?;
+
+        let mut opener_b = StreamOpener::new(&sk, b"aad-b".to_vec(), policy)?;
+        let _pt_b = opener_b.open_chunk(&chunk_b)?;
+        let receipt_b = opener_b.finish_with_receipt()?;
+
+        // Presenting Stream B's receipt to Stream A's sink MUST fail!
+        assert_eq!(
+            sink_a.commit(receipt_b),
+            Err(CtaiError::StreamStateViolation)
+        );
+
+        #[cfg(feature = "std")]
+        {
+            let target = std::env::temp_dir().join(alloc::format!(
+                "ctai-atomic-cross-{}.bin",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&target);
+
+            let mut opener_b2 = StreamOpener::new(&sk, b"aad-b".to_vec(), policy)?;
+            let _ = opener_b2.open_chunk(&chunk_b)?;
+            let receipt_b2 = opener_b2.finish_with_receipt()?;
+
+            let mut file_sink =
+                AtomicFileSink::create(&target).map_err(|_| CtaiError::StreamStateViolation)?;
+            file_sink
+                .write_authenticated_chunk(&pt_a)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            assert!(file_sink.commit(receipt_b2).is_err());
+            assert!(!target.exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_memory_sink_cap_overflow_poisons_subsequent_writes_and_commit()
+    -> Result<(), CtaiError> {
+        let mut rng = CtaiDrbg::new_from_entropy(TestEntropy(12))?;
+        let policy = MinimumPolicy::production_v1_compact(1);
+        let sk = DecapsulationSeed::<CtaiInteropXWing>::from_seed([0x62u8; 64], 1);
+        let ek = keygen_from_seed(&sk)?;
+
+        let mut sink = BoundedMemorySink::new(16);
+        sink.write_authenticated_chunk(&[0x11u8; 10])?;
+        // Overflow cap (10 + 10 > 16) -> MUST poison the sink
+        assert_eq!(
+            sink.write_authenticated_chunk(&[0x22u8; 10]),
+            Err(CtaiError::StreamStateViolation)
+        );
+        // Even a smaller subsequent write MUST fail because sink is poisoned
+        assert_eq!(
+            sink.write_authenticated_chunk(&[0x33u8; 2]),
+            Err(CtaiError::StreamStateViolation)
+        );
+
+        let mut sealer = StreamSealer::new(&mut rng, &ek, b"aad", &policy)?;
+        let c = sealer.seal_chunk(&mut rng, b"", true)?;
+        let mut opener = StreamOpener::new(&sk, b"aad".to_vec(), policy)?;
+        let _ = opener.open_chunk(&c)?;
+        let rcpt = opener.finish_with_receipt()?;
+        assert_eq!(sink.commit(rcpt), Err(CtaiError::StreamStateViolation));
+        Ok(())
+    }
+}

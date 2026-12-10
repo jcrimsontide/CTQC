@@ -10,7 +10,7 @@ use ctai_envelope::{
 };
 use ctai_primitives::{
     Cnsa2Strict, CtaiInteropXWing, CtaiSovereignMaxFrodo, CtaiSovereignStreamAegis,
-    DecapsulationSeed, MinimumPolicy, SigningSeed, VerifyingKey,
+    DecapsulationSeed, ExperimentalSuiteAccess, MinimumPolicy, SigningSeed, VerifyingKey,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -84,13 +84,14 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
 
-    let mut interop = MinimumPolicy::interop_xwing(1);
+    let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let mut interop = MinimumPolicy::interop_xwing(1, &exp);
     interop.max_envelope_bytes = 1024 * 1024;
-    let mut cnsa = MinimumPolicy::cnsa2_strict_opt_in(1);
+    let mut cnsa = MinimumPolicy::cnsa2_strict_opt_in(1, &exp);
     cnsa.max_envelope_bytes = 1024 * 1024;
-    let mut sov = MinimumPolicy::sovereign_max(1);
+    let mut sov = MinimumPolicy::sovereign_max(1, &exp);
     sov.max_envelope_bytes = 1024 * 1024;
-    let mut hft = MinimumPolicy::sovereign_stream_hft(1);
+    let mut hft = MinimumPolicy::sovereign_stream_hft(1, &exp);
     hft.max_envelope_bytes = 1024 * 1024;
 
     let aad = b"ctqc-fuzz-aad";

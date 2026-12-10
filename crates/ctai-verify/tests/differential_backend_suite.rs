@@ -467,16 +467,15 @@ fn verify_suite_golden<S: EnvelopeSuite>(
 
 #[test]
 fn differential_all_eight_suites_envelopes() -> Result<(), CtaiError> {
-    let sov_non_lat = MinimumPolicy::sovereign_max_non_lattice(1);
-    let sov = MinimumPolicy::sovereign_max(1);
-    let hft = MinimumPolicy::sovereign_stream_hft(1);
-    let bal = MinimumPolicy {
-        min_pq_sig_families: 1,
-        require_mrae: false,
-        ..MinimumPolicy::sovereign_max(1)
-    };
-    let interop = MinimumPolicy::interop_xwing(1);
-    let cnsa = MinimumPolicy::cnsa2_strict_opt_in(1);
+    let exp = ctai_primitives::ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let sov_non_lat = MinimumPolicy::sovereign_max_non_lattice(1, &exp);
+    let sov = MinimumPolicy::sovereign_max(1, &exp);
+    let hft = MinimumPolicy::sovereign_stream_hft(1, &exp);
+    let bal = MinimumPolicy::sovereign_max(1, &exp)
+        .with_min_pq_sig_families(1)
+        .with_require_mrae(false);
+    let interop = MinimumPolicy::interop_xwing(1, &exp);
+    let cnsa = MinimumPolicy::cnsa2_strict_opt_in(1, &exp);
 
     let mut mismatches = Vec::new();
     verify_suite_golden::<CtaiSovereignMaxHqc>(
@@ -570,15 +569,14 @@ fn verify_session_golden<S: EnvelopeSuite>(
 
 #[test]
 fn differential_session_channel_handshake_frames_and_rekey() -> Result<(), CtaiError> {
-    let sov = MinimumPolicy::sovereign_max(1);
-    let hft = MinimumPolicy::sovereign_stream_hft(1);
-    let bal = MinimumPolicy {
-        min_pq_sig_families: 1,
-        require_mrae: false,
-        ..MinimumPolicy::sovereign_max(1)
-    };
-    let interop = MinimumPolicy::interop_xwing(1);
-    let cnsa = MinimumPolicy::cnsa2_strict_opt_in(1);
+    let exp = ctai_primitives::ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let sov = MinimumPolicy::sovereign_max(1, &exp);
+    let hft = MinimumPolicy::sovereign_stream_hft(1, &exp);
+    let bal = MinimumPolicy::sovereign_max(1, &exp)
+        .with_min_pq_sig_families(1)
+        .with_require_mrae(false);
+    let interop = MinimumPolicy::interop_xwing(1, &exp);
+    let cnsa = MinimumPolicy::cnsa2_strict_opt_in(1, &exp);
 
     let mut mismatches = Vec::new();
     verify_session_golden::<CtaiSovereignMaxFrodo>(sov, 41, GOLDEN_SESSION_0102, &mut mismatches)?;
@@ -647,8 +645,9 @@ fn verify_merkle_golden<S: EnvelopeSuite>(
 
 #[test]
 fn differential_merkle_batch_signed() -> Result<(), CtaiError> {
-    let sov = MinimumPolicy::sovereign_max(1);
-    let interop = MinimumPolicy::interop_xwing(1);
+    let exp = ctai_primitives::ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let sov = MinimumPolicy::sovereign_max(1, &exp);
+    let interop = MinimumPolicy::interop_xwing(1, &exp);
 
     let mut mismatches = Vec::new();
     verify_merkle_golden::<CtaiSovereignMaxFrodo>(sov, 61, GOLDEN_MERKLE_0102, &mut mismatches)?;

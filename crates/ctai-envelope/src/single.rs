@@ -33,6 +33,9 @@ pub fn seal_envelope<S: EnvelopeSuite, R: CtaiRng>(
     aad: &[u8],
     policy: &MinimumPolicy,
 ) -> Result<Vec<u8>, CtaiError> {
+    if policy.is_production_v1_only() && !R::IS_PER_DRAW_PREDICTION_RESISTANT {
+        return Err(CtaiError::PolicyViolation);
+    }
     policy.check_suite::<S>(recipient_pk.key_epoch(), false)?;
     if policy.require_sender_signature && sender_sk.is_none() {
         return Err(CtaiError::PolicyViolation);
@@ -60,6 +63,9 @@ pub fn seal_envelope_prepared<S: EnvelopeSuite, R: CtaiRng>(
     aad: &[u8],
     policy: &MinimumPolicy,
 ) -> Result<Vec<u8>, CtaiError> {
+    if policy.is_production_v1_only() && !R::IS_PER_DRAW_PREDICTION_RESISTANT {
+        return Err(CtaiError::PolicyViolation);
+    }
     policy.check_suite::<S>(recipient_pk.key_epoch(), false)?;
     if policy.require_sender_signature && sender_sk.is_none() {
         return Err(CtaiError::PolicyViolation);
@@ -145,6 +151,9 @@ pub(crate) fn seal_envelope_split_custody_internal<
     aad: &[u8],
     policy: &MinimumPolicy,
 ) -> Result<Vec<u8>, CtaiError> {
+    if policy.is_production_v1_only() && !R::IS_PER_DRAW_PREDICTION_RESISTANT {
+        return Err(CtaiError::PolicyViolation);
+    }
     policy.check_suite::<S>(recipient_pk.key_epoch(), false)?;
     let sender_epoch = sender_custody.key_epoch();
     policy.check_suite::<S>(sender_epoch, false)?;
@@ -398,10 +407,7 @@ pub(crate) fn open_envelope_with_receipt_internal<S: EnvelopeSuite>(
     expected_aad: &[u8],
     policy: &MinimumPolicy,
 ) -> Result<(Zeroizing<Vec<u8>>, OpenedSteProof), CtaiError> {
-    let enforced = MinimumPolicy {
-        require_sender_signature: true,
-        ..*policy
-    };
+    let enforced = policy.with_require_sender_signature(true);
     let parsed = parse_single_wire::<S>(
         recipient_sk.key_epoch(),
         Some(expected_sender_pk),
@@ -431,10 +437,7 @@ pub(crate) fn open_envelope_expanded_with_receipt_internal<S: EnvelopeSuite>(
     expected_aad: &[u8],
     policy: &MinimumPolicy,
 ) -> Result<(Zeroizing<Vec<u8>>, OpenedSteProof), CtaiError> {
-    let enforced = MinimumPolicy {
-        require_sender_signature: true,
-        ..*policy
-    };
+    let enforced = policy.with_require_sender_signature(true);
     let parsed = parse_single_wire::<S>(
         recipient_dk.key_epoch(),
         Some(expected_sender_pk),
@@ -482,10 +485,7 @@ pub(crate) fn open_envelope_split_custody_internal<S: EnvelopeSuite, C: SplitKem
     policy: &MinimumPolicy,
     capture_receipt: bool,
 ) -> Result<(Zeroizing<Vec<u8>>, Option<OpenedSteProof>), CtaiError> {
-    let enforced = MinimumPolicy {
-        require_sender_signature: true,
-        ..*policy
-    };
+    let enforced = policy.with_require_sender_signature(true);
     let recipient_ek = recipient_custody.encapsulation_key();
     let recipient_epoch = recipient_custody.key_epoch();
     if recipient_epoch != recipient_ek.key_epoch() {
@@ -597,4 +597,149 @@ fn open_single_with_ss<S: EnvelopeSuite>(
         None
     };
     Ok((Zeroizing::new(msg_slice.to_vec()), proof))
+}
+
+#[cfg(test)]
+mod tests {
+    use ctai_combiners::keygen_from_seed;
+    use ctai_primitives::drbg::{CtaiDrbg, CtaiFastDrbg, EntropySource};
+    use ctai_primitives::{CtaiInteropXWing, CtaiSovereignMaxFrodo};
+
+    use super::*;
+    use crate::context::{ExpectedContext, RequiredContextSchema};
+    use crate::multi::{
+        DecoyRecipientBucket, RecipientMode, seal_multi_recipient, seal_multi_recipient_prepared,
+        seal_multi_recipient_with_decoys,
+    };
+    use crate::object_api::seal_authenticated_object;
+    use crate::signed::{sign_envelope, sign_envelope_prepared};
+    use crate::stream::StreamSealer;
+
+    struct TestEntropy(u8);
+    impl EntropySource for TestEntropy {
+        fn fill_entropy(&mut self, dest: &mut [u8]) -> Result<(), CtaiError> {
+            for b in dest.iter_mut() {
+                *b = self.0;
+                self.0 = self.0.wrapping_add(31).wrapping_add(1);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn production_v1_policies_reject_non_prediction_resistant_rng_across_entrypoints()
+    -> Result<(), CtaiError> {
+        let mut fast_rng = CtaiFastDrbg::new_from_entropy(TestEntropy(1))?;
+        let mut pr_rng = CtaiDrbg::new_from_entropy(TestEntropy(2))?;
+
+        let ek_xwing = keygen_from_seed(&DecapsulationSeed::<CtaiInteropXWing>::from_seed(
+            [0x11u8; 64],
+            1,
+        ))?;
+        let sig_xwing = SigningSeed::<CtaiInteropXWing>::from_seed([0x22u8; 64], 1);
+        let prep_xwing = PreparedSigningKey::from_seed(&sig_xwing)?;
+
+        let ek_frodo = keygen_from_seed(&DecapsulationSeed::<CtaiSovereignMaxFrodo>::from_seed(
+            [0x33u8; 64],
+            1,
+        ))?;
+
+        let schema = RequiredContextSchema::new(1, &["purpose"], false);
+        let ctx = ExpectedContext::builder(&schema)
+            .set("purpose", b"rng-policy-test")
+            .build()?;
+
+        let pol_compact = MinimumPolicy::production_v1_compact(1);
+        let pol_any = MinimumPolicy::production_v1_any(1);
+        let pol_sov = MinimumPolicy::production_v1_sovereign(1);
+
+        // CtaiFastDrbg MUST be rejected under production_v1_compact / production_v1_any / production_v1_sovereign
+        assert_eq!(
+            seal_envelope(&mut fast_rng, &ek_xwing, None, b"pt", b"aad", &pol_compact),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            seal_envelope_prepared(&mut fast_rng, &ek_xwing, None, b"pt", b"aad", &pol_any),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            seal_envelope(&mut fast_rng, &ek_frodo, None, b"pt", b"aad", &pol_sov),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            seal_multi_recipient(
+                &mut fast_rng,
+                &[&ek_xwing],
+                RecipientMode::Anonymous,
+                None,
+                b"pt",
+                b"aad",
+                &pol_compact
+            ),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            seal_multi_recipient_prepared(
+                &mut fast_rng,
+                &[&ek_xwing],
+                RecipientMode::Anonymous,
+                None,
+                b"pt",
+                b"aad",
+                &pol_any
+            ),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            seal_multi_recipient_with_decoys(
+                &mut fast_rng,
+                &[&ek_xwing],
+                DecoyRecipientBucket::Slots4,
+                RecipientMode::Anonymous,
+                None,
+                b"pt",
+                b"aad",
+                &pol_compact
+            ),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            sign_envelope(
+                &mut fast_rng,
+                &sig_xwing,
+                b"pt",
+                b"aad",
+                false,
+                &pol_compact
+            ),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            sign_envelope_prepared(&mut fast_rng, &prep_xwing, b"pt", b"aad", true, &pol_any),
+            Err(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            StreamSealer::new(&mut fast_rng, &ek_xwing, b"aad", &pol_compact).err(),
+            Some(CtaiError::PolicyViolation)
+        );
+        assert_eq!(
+            seal_authenticated_object(
+                &mut fast_rng,
+                &ek_xwing,
+                &sig_xwing,
+                b"pt",
+                &ctx,
+                &pol_compact
+            ),
+            Err(CtaiError::PolicyViolation)
+        );
+
+        // Per-draw prediction-resistant CtaiDrbg succeeds under production_v1_*
+        let _ = seal_envelope(&mut pr_rng, &ek_xwing, None, b"pt", b"aad", &pol_compact)?;
+        let _ = sign_envelope_prepared(&mut pr_rng, &prep_xwing, b"pt", b"aad", true, &pol_any)?;
+        let _ = StreamSealer::new(&mut pr_rng, &ek_xwing, b"aad", &pol_compact)?;
+        let _ =
+            seal_authenticated_object(&mut pr_rng, &ek_xwing, &sig_xwing, b"pt", &ctx, &pol_any)?;
+        Ok(())
+    }
 }

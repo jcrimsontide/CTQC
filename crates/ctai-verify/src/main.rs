@@ -1137,16 +1137,15 @@ fn run() -> Result<(), CtaiError> {
         println!("- `CtaiFastDrbg` 24 B nonce draw: `{fast_drbg_ns:.1} ns/op` (N={drbg_iters})");
     }
 
-    let sov_non_lat = MinimumPolicy::sovereign_max_non_lattice(1);
-    let sov = MinimumPolicy::sovereign_max(1);
-    let hft_pol = MinimumPolicy::sovereign_stream_hft(1);
-    let bal = MinimumPolicy {
-        min_pq_sig_families: 1,
-        require_mrae: false,
-        ..MinimumPolicy::sovereign_max(1)
-    };
-    let interop = MinimumPolicy::interop_xwing(1);
-    let cnsa = MinimumPolicy::cnsa2_strict_opt_in(1);
+    let exp = ctai_primitives::ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let sov_non_lat = MinimumPolicy::sovereign_max_non_lattice(1, &exp);
+    let sov = MinimumPolicy::sovereign_max(1, &exp);
+    let hft_pol = MinimumPolicy::sovereign_stream_hft(1, &exp);
+    let bal = MinimumPolicy::sovereign_max(1, &exp)
+        .with_min_pq_sig_families(1)
+        .with_require_mrae(false);
+    let interop = MinimumPolicy::interop_xwing(1, &exp);
+    let cnsa = MinimumPolicy::cnsa2_strict_opt_in(1, &exp);
 
     let iters = if bench { 25 } else { 1 };
     let mut suite_rows = Vec::new();

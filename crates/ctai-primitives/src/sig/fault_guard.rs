@@ -22,6 +22,7 @@
 //!   multi-fault adversaries still requires hardware isolation (HSM / dual-core lockstep).
 
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
 use zeroize::Zeroize;
 
 use crate::ct_eq;
@@ -56,16 +57,36 @@ where
     verify_fn(signature).map_err(|_| CtaiError::FaultDetected)
 }
 
-/// Executes two independent verification passes and validates complementary non-trivial
-/// verification tokens (`(tok_a ^ tok_b) == 0x9999_9999`) via `core::hint::black_box`
+/// Non-zero proof token emitted by [`verify_twice_hardened_token`] on redundant dual-pass success.
+///
+/// Carries the complementary XOR invariant [`HARDENED_VERIFIED_TOKEN_XOR`] (`0x9999_9999`) so
+/// callers can assert a non-zero verification witness resistant to zero-discriminant glitch collapse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HardenedVerificationProof {
+    token_xor: u32,
+}
+
+impl HardenedVerificationProof {
+    /// Returns `true` iff the carried token matches [`HARDENED_VERIFIED_TOKEN_XOR`].
+    #[inline]
+    pub const fn is_valid(&self) -> bool {
+        self.token_xor == HARDENED_VERIFIED_TOKEN_XOR
+    }
+}
+
+/// Executes two independent verification passes and returns a [`HardenedVerificationProof`]
+/// carrying the non-zero complementary XOR witness (`0x9999_9999`) through `core::hint::black_box`
 /// (`Bauer & De Santis ePrint 2025/2029`).
 ///
-/// - Returns `Ok(())` only when both passes succeed and all redundant token invariants hold.
+/// - Returns `Ok(proof)` only when both passes succeed and all redundant token invariants hold.
 /// - Returns `Err(CtaiError::FaultDetected)` when the two passes disagree (indicating a
 ///   transient verification fault).
 /// - Returns the rejection error from `check_a` when both passes reject cleanly.
 #[inline(never)]
-pub fn verify_twice_hardened<F1, F2>(check_a: F1, check_b: F2) -> Result<(), CtaiError>
+pub fn verify_twice_hardened_token<F1, F2>(
+    check_a: F1,
+    check_b: F2,
+) -> Result<HardenedVerificationProof, CtaiError>
 where
     F1: FnOnce() -> Result<(), CtaiError>,
     F2: FnOnce() -> Result<(), CtaiError>,
@@ -90,7 +111,7 @@ where
     if ok_combined && ok_a && ok_b {
         let recheck = core::hint::black_box(tok_a ^ tok_b);
         if core::hint::black_box(recheck == HARDENED_VERIFIED_TOKEN_XOR) {
-            return Ok(());
+            return Ok(HardenedVerificationProof { token_xor: recheck });
         }
         return Err(CtaiError::FaultDetected);
     }
@@ -102,14 +123,37 @@ where
     }
 }
 
-/// Latching fault circuit breaker guarding against *Fault+Probe* safe-error oracles.
+/// Executes two independent verification passes and validates complementary non-trivial
+/// verification tokens (`(tok_a ^ tok_b) == 0x9999_9999`) via `core::hint::black_box`
+/// (`Bauer & De Santis ePrint 2025/2029`).
 ///
-/// Once `observed_faults >= max_faults`, the breaker stays permanently tripped so an
-/// attacker cannot iteratively probe a signer or verifier with repeated fault injections.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// - Returns `Ok(())` only when both passes succeed and all redundant token invariants hold.
+/// - Returns `Err(CtaiError::FaultDetected)` when the two passes disagree (indicating a
+///   transient verification fault).
+/// - Returns the rejection error from `check_a` when both passes reject cleanly.
+#[inline(never)]
+pub fn verify_twice_hardened<F1, F2>(check_a: F1, check_b: F2) -> Result<(), CtaiError>
+where
+    F1: FnOnce() -> Result<(), CtaiError>,
+    F2: FnOnce() -> Result<(), CtaiError>,
+{
+    let proof = core::hint::black_box(verify_twice_hardened_token(check_a, check_b)?);
+    if core::hint::black_box(proof.is_valid()) {
+        Ok(())
+    } else {
+        Err(CtaiError::FaultDetected)
+    }
+}
+
+/// Latching atomic fault circuit breaker guarding against *Fault+Probe* safe-error oracles.
+///
+/// Deliberately omits `Clone` and `Copy` so a tripped breaker cannot be reset by copying
+/// an earlier snapshot. Once `observed_faults >= max_faults`, the breaker stays permanently
+/// tripped across all shared references.
+#[derive(Debug)]
 pub struct FaultCircuitBreaker {
     max_faults: u32,
-    observed_faults: u32,
+    observed_faults: AtomicU32,
 }
 
 impl FaultCircuitBreaker {
@@ -123,28 +167,39 @@ impl FaultCircuitBreaker {
     pub const fn new(max_faults: u32) -> Self {
         Self {
             max_faults,
-            observed_faults: 0,
+            observed_faults: AtomicU32::new(0),
         }
     }
 
-    /// Records a detected computational fault using saturating arithmetic.
+    /// Atomically records a detected computational fault using saturating CAS arithmetic.
     ///
     /// Returns `true` if the circuit breaker is now tripped.
     #[inline]
-    pub fn record_fault(&mut self) -> bool {
-        self.observed_faults = self.observed_faults.saturating_add(1);
-        self.is_tripped()
+    pub fn record_fault(&self) -> bool {
+        let mut current = self.observed_faults.load(Ordering::Acquire);
+        loop {
+            let next = current.saturating_add(1);
+            match self.observed_faults.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return next >= self.max_faults,
+                Err(observed) => current = observed,
+            }
+        }
     }
 
     /// Returns `true` once `observed_faults >= max_faults`.
     #[inline]
-    pub const fn is_tripped(&self) -> bool {
-        self.observed_faults >= self.max_faults
+    pub fn is_tripped(&self) -> bool {
+        self.observed_faults.load(Ordering::Acquire) >= self.max_faults
     }
 
     /// Returns `Err(CtaiError::FaultDetected)` immediately when the circuit breaker is tripped.
     #[inline]
-    pub const fn check_ready(&self) -> Result<(), CtaiError> {
+    pub fn check_ready(&self) -> Result<(), CtaiError> {
         if self.is_tripped() {
             Err(CtaiError::FaultDetected)
         } else {
@@ -154,8 +209,8 @@ impl FaultCircuitBreaker {
 
     /// Returns the number of computational faults observed so far.
     #[inline]
-    pub const fn observed_faults(&self) -> u32 {
-        self.observed_faults
+    pub fn observed_faults(&self) -> u32 {
+        self.observed_faults.load(Ordering::Acquire)
     }
 
     /// Returns the configured maximum fault threshold.
@@ -166,7 +221,7 @@ impl FaultCircuitBreaker {
 
     /// Executes `op` only if this circuit breaker is not tripped, automatically recording any
     /// returned [`CtaiError::FaultDetected`].
-    pub fn guard<T, F>(&mut self, op: F) -> Result<T, CtaiError>
+    pub fn guard<T, F>(&self, op: F) -> Result<T, CtaiError>
     where
         F: FnOnce() -> Result<T, CtaiError>,
     {
@@ -262,7 +317,7 @@ mod tests {
 
     #[test]
     fn fault_circuit_breaker_latches_and_guards_operations() {
-        let mut cb = FaultCircuitBreaker::new(2);
+        let cb = FaultCircuitBreaker::new(2);
         assert!(!cb.is_tripped());
         assert_eq!(cb.observed_faults(), 0);
         assert_eq!(cb.max_faults(), 2);
@@ -302,5 +357,63 @@ mod tests {
         let zero_cb = FaultCircuitBreaker::new(0);
         assert!(zero_cb.is_tripped());
         assert_eq!(zero_cb.check_ready(), Err(CtaiError::FaultDetected));
+    }
+
+    #[test]
+    fn fault_circuit_breaker_is_non_copy_non_clone_and_atomic_via_shared_ref() {
+        trait Fallback {
+            const IS_IMPL: bool = false;
+        }
+        struct CheckCopy<T: ?Sized>(core::marker::PhantomData<T>);
+        impl<T: ?Sized> Fallback for CheckCopy<T> {}
+        impl<T: Copy> CheckCopy<T> {
+            const IS_IMPL: bool = true;
+        }
+        struct CheckClone<T: ?Sized>(core::marker::PhantomData<T>);
+        impl<T: ?Sized> Fallback for CheckClone<T> {}
+        impl<T: Clone> CheckClone<T> {
+            const IS_IMPL: bool = true;
+        }
+
+        const {
+            assert!(CheckCopy::<u32>::IS_IMPL);
+            assert!(CheckClone::<u32>::IS_IMPL);
+            assert!(!CheckCopy::<FaultCircuitBreaker>::IS_IMPL);
+            assert!(!CheckClone::<FaultCircuitBreaker>::IS_IMPL);
+        }
+
+        // Shared `&FaultCircuitBreaker` tracks faults atomically without `&mut`
+        let cb = FaultCircuitBreaker::new(2);
+        let shared: &FaultCircuitBreaker = &cb;
+        assert!(!shared.record_fault());
+        assert_eq!(shared.observed_faults(), 1);
+        assert!(shared.record_fault());
+        assert!(shared.is_tripped());
+        assert_eq!(
+            shared.guard(|| -> Result<u8, CtaiError> { Ok(1) }),
+            Err(CtaiError::FaultDetected)
+        );
+    }
+
+    #[test]
+    fn verify_twice_hardened_token_returns_non_zero_proof_token_and_catches_glitches() {
+        let proof = verify_twice_hardened_token(|| Ok(()), || Ok(()));
+        assert!(matches!(proof, Ok(p) if p.is_valid()));
+
+        assert_eq!(
+            verify_twice_hardened_token(
+                || Err(CtaiError::AuthenticationFailed),
+                || Err(CtaiError::AuthenticationFailed),
+            ),
+            Err(CtaiError::AuthenticationFailed)
+        );
+        assert_eq!(
+            verify_twice_hardened_token(|| Ok(()), || Err(CtaiError::AuthenticationFailed)),
+            Err(CtaiError::FaultDetected)
+        );
+        assert_eq!(
+            verify_twice_hardened_token(|| Err(CtaiError::AuthenticationFailed), || Ok(())),
+            Err(CtaiError::FaultDetected)
+        );
     }
 }

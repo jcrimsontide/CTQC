@@ -43,10 +43,7 @@ const MAX_RECEIPT_SIG_BUNDLE_BYTES: usize = 256 * 1024;
 
 #[inline]
 const fn policy_requiring_sender_sig(policy: &MinimumPolicy) -> MinimumPolicy {
-    MinimumPolicy {
-        require_sender_signature: true,
-        ..*policy
-    }
+    policy.with_require_sender_signature(true)
 }
 
 /// Self-contained Malone-Lee third-party verifiable Sign-then-Encrypt (`StE`) non-repudiation
@@ -222,11 +219,13 @@ impl<S: EnvelopeSuite> SteNonRepudiationReceipt<S> {
     }
 }
 
-/// Verifies a third-party Malone-Lee [`SteNonRepudiationReceipt<S>`] over `(plaintext, expected_ctx)`
-/// using ONLY the sender's public [`VerifyingKey<S>`] (no recipient private key required).
-pub fn verify_ste_receipt<S: EnvelopeSuite>(
+/// Verifies a third-party Malone-Lee [`SteNonRepudiationReceipt<S>`] over
+/// `(plaintext, expected_ctx)` using ONLY the sender's public [`VerifyingKey<S>`] and an
+/// expected 64-byte recipient public-key bundle digest (`expected_recipient_pk_digest`).
+pub fn verify_ste_receipt_for_recipient_digest<S: EnvelopeSuite>(
     receipt: &SteNonRepudiationReceipt<S>,
     sender_vk: &VerifyingKey<S>,
+    expected_recipient_pk_digest: &[u8; 64],
     plaintext: &[u8],
     expected_ctx: &ExpectedContext,
     policy: &MinimumPolicy,
@@ -242,6 +241,7 @@ pub fn verify_ste_receipt<S: EnvelopeSuite>(
 
     if receipt.sender_epoch != sender_vk.key_epoch()
         || !ct_eq(&receipt.sender_vk_dig, sender_vk.sig_pk_digest())
+        || !ct_eq(&receipt.recip_pk_dig, expected_recipient_pk_digest)
         || !ct_eq(&receipt.canonical_aad_digest, &expected_aad_dig)
     {
         return Err(CtaiError::AuthenticationFailed);
@@ -252,7 +252,7 @@ pub fn verify_ste_receipt<S: EnvelopeSuite>(
         EnvelopeType::SingleRecip,
         sender_vk.key_epoch(),
         sender_vk.sig_pk_digest(),
-        &receipt.recip_pk_dig,
+        expected_recipient_pk_digest,
         &canonical_aad,
         plaintext,
     ));
@@ -262,6 +262,28 @@ pub fn verify_ste_receipt<S: EnvelopeSuite>(
         &[],
         &*digest,
         &receipt.sig_bundle,
+    )
+}
+
+/// Verifies a third-party Malone-Lee [`SteNonRepudiationReceipt<S>`] over
+/// `(plaintext, expected_ctx)` using ONLY the sender's public [`VerifyingKey<S>`] and the
+/// expected recipient's public [`EncapsulationKey<S>`] (no recipient private key required).
+pub fn verify_ste_receipt<S: EnvelopeSuite>(
+    receipt: &SteNonRepudiationReceipt<S>,
+    sender_vk: &VerifyingKey<S>,
+    expected_recipient_pk: &EncapsulationKey<S>,
+    plaintext: &[u8],
+    expected_ctx: &ExpectedContext,
+    policy: &MinimumPolicy,
+) -> Result<(), CtaiError> {
+    policy.check_suite::<S>(expected_recipient_pk.key_epoch(), false)?;
+    verify_ste_receipt_for_recipient_digest(
+        receipt,
+        sender_vk,
+        expected_recipient_pk.pk_bundle_digest(),
+        plaintext,
+        expected_ctx,
+        policy,
     )
 }
 
@@ -277,6 +299,9 @@ pub fn seal_authenticated_object<S: EnvelopeSuite, R: CtaiRng>(
     expected_ctx: &ExpectedContext,
     policy: &MinimumPolicy,
 ) -> Result<Vec<u8>, CtaiError> {
+    if policy.is_production_v1_only() && !R::IS_PER_DRAW_PREDICTION_RESISTANT {
+        return Err(CtaiError::PolicyViolation);
+    }
     let aad = expected_ctx.to_canonical_aad()?;
     let enforced = policy_requiring_sender_sig(policy);
     seal_envelope(
@@ -301,6 +326,9 @@ pub fn seal_authenticated_object_prepared<S: EnvelopeSuite, R: CtaiRng>(
     expected_ctx: &ExpectedContext,
     policy: &MinimumPolicy,
 ) -> Result<Vec<u8>, CtaiError> {
+    if policy.is_production_v1_only() && !R::IS_PER_DRAW_PREDICTION_RESISTANT {
+        return Err(CtaiError::PolicyViolation);
+    }
     let aad = expected_ctx.to_canonical_aad()?;
     let enforced = policy_requiring_sender_sig(policy);
     seal_envelope_prepared(
@@ -410,6 +438,9 @@ pub fn seal_authenticated_split_custody<S: EnvelopeSuite, C: SplitSigCustody<S>,
     expected_ctx: &ExpectedContext,
     policy: &MinimumPolicy,
 ) -> Result<Vec<u8>, CtaiError> {
+    if policy.is_production_v1_only() && !R::IS_PER_DRAW_PREDICTION_RESISTANT {
+        return Err(CtaiError::PolicyViolation);
+    }
     let aad = expected_ctx.to_canonical_aad()?;
     let enforced = policy_requiring_sender_sig(policy);
     seal_envelope_split_custody_internal(
@@ -480,6 +511,9 @@ pub fn seal_anonymous_object<S: EnvelopeSuite, R: CtaiRng>(
     expected_ctx: &ExpectedContext,
     policy: &MinimumPolicy,
 ) -> Result<Vec<u8>, CtaiError> {
+    if policy.is_production_v1_only() && !R::IS_PER_DRAW_PREDICTION_RESISTANT {
+        return Err(CtaiError::PolicyViolation);
+    }
     let aad = expected_ctx.to_canonical_aad()?;
     seal_envelope(rng, recipient_pk, None, plaintext, &aad, policy)
 }
@@ -509,4 +543,74 @@ pub fn open_anonymous_object_expanded<S: EnvelopeSuite>(
 ) -> Result<Zeroizing<Vec<u8>>, CtaiError> {
     let aad = expected_ctx.to_canonical_aad()?;
     open_envelope_expanded(recipient_dk, None, envelope, &aad, policy)
+}
+
+#[cfg(test)]
+mod tests {
+    use ctai_combiners::{keygen_from_seed, sig_keygen_from_seed};
+    use ctai_primitives::CtaiInteropXWing;
+    use ctai_primitives::drbg::{CtaiDrbg, EntropySource};
+
+    use super::*;
+    use crate::context::RequiredContextSchema;
+
+    struct TestEntropy(u8);
+    impl EntropySource for TestEntropy {
+        fn fill_entropy(&mut self, dest: &mut [u8]) -> Result<(), CtaiError> {
+            for b in dest.iter_mut() {
+                *b = self.0;
+                self.0 = self.0.wrapping_add(13).wrapping_add(1);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn verify_ste_receipt_rejects_mismatched_recipient_encapsulation_key() -> Result<(), CtaiError>
+    {
+        let mut rng = CtaiDrbg::new_from_entropy(TestEntropy(7))?;
+        let policy = MinimumPolicy::production_v1_compact(1);
+
+        let recip_a_sk = DecapsulationSeed::<CtaiInteropXWing>::from_seed([0x11u8; 64], 2);
+        let recip_a_ek = keygen_from_seed(&recip_a_sk)?;
+        let recip_b_sk = DecapsulationSeed::<CtaiInteropXWing>::from_seed([0x22u8; 64], 2);
+        let recip_b_ek = keygen_from_seed(&recip_b_sk)?;
+        let recip_expired_sk = DecapsulationSeed::<CtaiInteropXWing>::from_seed([0x11u8; 64], 0);
+        let recip_expired_ek = keygen_from_seed(&recip_expired_sk)?;
+
+        let sender_sk = SigningSeed::<CtaiInteropXWing>::from_seed([0x33u8; 64], 2);
+        let sender_vk = sig_keygen_from_seed(&sender_sk)?;
+
+        let schema = RequiredContextSchema::new(1, &["purpose"], false);
+        let ctx = ExpectedContext::builder(&schema)
+            .set("purpose", b"receipt-recipient-binding")
+            .build()?;
+
+        let wire = seal_authenticated_object(
+            &mut rng,
+            &recip_a_ek,
+            &sender_sk,
+            b"recipient-a-secret",
+            &ctx,
+            &policy,
+        )?;
+        let (pt, receipt) =
+            open_authenticated_object_with_receipt(&recip_a_sk, &sender_vk, &wire, &ctx, &policy)?;
+
+        // Valid against Recipient A
+        verify_ste_receipt(&receipt, &sender_vk, &recip_a_ek, &pt, &ctx, &policy)?;
+
+        // Rejected against Recipient B
+        assert_eq!(
+            verify_ste_receipt(&receipt, &sender_vk, &recip_b_ek, &pt, &ctx, &policy),
+            Err(CtaiError::AuthenticationFailed)
+        );
+
+        // Rejected against expired recipient epoch
+        assert_eq!(
+            verify_ste_receipt(&receipt, &sender_vk, &recip_expired_ek, &pt, &ctx, &policy),
+            Err(CtaiError::KeyEpochExpired)
+        );
+        Ok(())
+    }
 }

@@ -257,7 +257,7 @@ fn hardened_double_verify_and_circuit_breaker_defeat_single_pass_fault_and_probe
     assert_eq!(asymmetric_b, Err(CtaiError::FaultDetected));
 
     // FaultCircuitBreaker neutralizes repeated Fault+Probe attempts
-    let mut breaker = FaultCircuitBreaker::new(2);
+    let breaker = FaultCircuitBreaker::new(2);
     assert!(!breaker.is_tripped());
     assert_eq!(
         breaker.guard(|| verify_twice_hardened(|| Ok(()), || Err(CtaiError::AuthenticationFailed))),

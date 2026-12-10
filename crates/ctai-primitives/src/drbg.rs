@@ -35,6 +35,13 @@ pub trait EntropySource {
 
 /// Cryptographic random number generator trait consumed by all CTQC crates.
 pub trait CtaiRng {
+    /// Indicates whether every `fill_bytes` draw mixes fresh OS/hardware entropy for
+    /// per-draw prediction resistance (and sub-buffer VM-snapshot divergence).
+    ///
+    /// Defaults to `false` (fail-closed) so callers requiring per-draw prediction resistance
+    /// (such as non-MRAE nonce generation) cannot accidentally accept buffered or unverified RNGs.
+    const IS_PER_DRAW_PREDICTION_RESISTANT: bool = false;
+
     /// Fills `dest` with cryptographically strong pseudorandom bytes.
     fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), CtaiError>;
 }
@@ -238,6 +245,8 @@ impl<E: EntropySource> CtaiDrbg<E> {
 }
 
 impl<E: EntropySource> CtaiRng for CtaiDrbg<E> {
+    const IS_PER_DRAW_PREDICTION_RESISTANT: bool = true;
+
     fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), CtaiError> {
         let _dit = DitGuard::enter();
         if dest.len() > MAX_REQUEST_BYTES {
@@ -413,6 +422,8 @@ impl<E: EntropySource> CtaiFastDrbg<E> {
 }
 
 impl<E: EntropySource> CtaiRng for CtaiFastDrbg<E> {
+    const IS_PER_DRAW_PREDICTION_RESISTANT: bool = false;
+
     #[inline]
     fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), CtaiError> {
         if dest.len() > MAX_REQUEST_BYTES {
@@ -524,4 +535,63 @@ fn sha512_len_prefixed(domain: &[u8], key_part: &[u8], data: &[u8]) -> Zeroizing
     out.copy_from_slice(&digest);
     digest.zeroize();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cnsa_drbg::CnsaCtrDrbgRng;
+
+    struct CounterEntropy<'a> {
+        calls: &'a core::cell::Cell<usize>,
+        byte: u8,
+    }
+
+    impl EntropySource for CounterEntropy<'_> {
+        fn fill_entropy(&mut self, dest: &mut [u8]) -> Result<(), CtaiError> {
+            self.calls.set(self.calls.get().saturating_add(1));
+            for b in dest.iter_mut() {
+                *b = self.byte;
+                self.byte = self.byte.wrapping_add(1);
+            }
+            Ok(())
+        }
+    }
+
+    struct CustomDefaultRng;
+    impl CtaiRng for CustomDefaultRng {
+        fn fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), CtaiError> {
+            dest.fill(0xA5);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn ctai_rng_prediction_resistance_markers_fail_closed_by_default() -> Result<(), CtaiError> {
+        const {
+            assert!(!CustomDefaultRng::IS_PER_DRAW_PREDICTION_RESISTANT);
+            assert!(CtaiDrbg::<CounterEntropy<'_>>::IS_PER_DRAW_PREDICTION_RESISTANT);
+            assert!(CnsaCtrDrbgRng::<CounterEntropy<'_>>::IS_PER_DRAW_PREDICTION_RESISTANT);
+            assert!(!CtaiFastDrbg::<CounterEntropy<'_>>::IS_PER_DRAW_PREDICTION_RESISTANT);
+        }
+
+        let calls = core::cell::Cell::new(0usize);
+        let mut cnsa = CnsaCtrDrbgRng::new_from_entropy(
+            CounterEntropy {
+                calls: &calls,
+                byte: 1,
+            },
+            b"ctai-cnsa-rng",
+        )?;
+        assert_eq!(calls.get(), 2);
+        let mut a = [0u8; 32];
+        let mut b = [0u8; 32];
+        cnsa.fill_bytes(&mut a)?;
+        assert_eq!(calls.get(), 3);
+        cnsa.fill_bytes(&mut b)?;
+        assert_eq!(calls.get(), 4);
+        assert_ne!(a, [0u8; 32]);
+        assert_ne!(a, b);
+        Ok(())
+    }
 }

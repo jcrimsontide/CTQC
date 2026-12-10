@@ -26,8 +26,8 @@ use ctai_combiners::{keygen_from_seed, sig_keygen_from_seed};
 use ctai_envelope::{EnvelopeSuite, RecipientMode, open_multi_recipient, seal_multi_recipient};
 use ctai_primitives::drbg::{CtaiDrbg, CtaiRng, OsEntropy};
 use ctai_primitives::{
-    CtaiError, DecapsulationSeed, DefaultSovereignSuite, EncapsulationKey, MinimumPolicy,
-    SigningSeed, Suite, VerifyingKey,
+    CtaiError, DecapsulationSeed, DefaultSovereignSuite, EncapsulationKey, ExperimentalSuiteAccess,
+    MinimumPolicy, SigningSeed, Suite, VerifyingKey,
 };
 use zeroize::Zeroizing;
 
@@ -102,7 +102,8 @@ fn main() -> Result<(), CtaiError> {
     println!("=== 02: Multi-Recipient Broadcast (RoutingHint & Anonymous Modes) ===");
 
     let mut rng = CtaiDrbg::new_from_entropy(OsEntropy)?;
-    let policy = MinimumPolicy::sovereign_max(1);
+    let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let policy = MinimumPolicy::sovereign_max(1, &exp);
 
     // 1. Provision 3 enrolled recipients (Alice, Bob, Charlie), 1 outsider (Eve), and sender.
     let (alice_sk, alice_ek) = generate_kem_keypair::<DefaultSovereignSuite>(&mut rng, 1)?;

@@ -29,7 +29,8 @@ fn main() -> Result<(), CtaiError> {
     let bob_dk = ExpandedDecapsulationKey::from_seed(&bob_sk)?.with_cached_frodo_matrix_a();
     let bob_ek = keygen_from_seed(&bob_sk)?;
 
-    let policy_mrae = MinimumPolicy::sovereign_max(1);
+    let exp = ctai_primitives::ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let policy_mrae = MinimumPolicy::sovereign_max(1, &exp);
     let aad = b"ctqc:example07:hft-session";
 
     let (pending_client, client_hello) =
@@ -74,7 +75,7 @@ fn main() -> Result<(), CtaiError> {
     let aegis_sk = DecapsulationSeed::<CtaiSovereignStreamAegis>::from_seed(aegis_seed, 1);
     let aegis_dk = ExpandedDecapsulationKey::from_seed(&aegis_sk)?;
     let aegis_ek = keygen_from_seed(&aegis_sk)?;
-    let policy_hft = MinimumPolicy::sovereign_stream_hft(1);
+    let policy_hft = MinimumPolicy::sovereign_stream_hft(1, &exp);
 
     let (hft_pending, hft_hello) = SessionChannel::<CtaiSovereignStreamAegis>::initiate(
         &mut rng,

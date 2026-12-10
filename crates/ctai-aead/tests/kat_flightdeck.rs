@@ -3,11 +3,13 @@
 //! `CTAI-FLIGHTDECK-BO-v1` (`crates/ctai-aead/src/flightdeck.rs`).
 
 use ctai_aead::{
-    FLIGHTDECK_KEY_BYTES, FLIGHTDECK_MAX_MESSAGE_BYTES, FLIGHTDECK_NONCE_BYTES,
-    FLIGHTDECK_TAG_BYTES, FlightDeckSession, flightdeck_open_detached, flightdeck_seal_detached,
+    FLIGHTDECK_KEY_BYTES, FLIGHTDECK_MAX_AAD_BYTES, FLIGHTDECK_MAX_MESSAGE_BYTES,
+    FLIGHTDECK_NONCE_BYTES, FLIGHTDECK_TAG_BYTES, FlightDeckSession, flightdeck_open_detached,
+    flightdeck_seal_detached,
 };
 use ctai_primitives::CtaiError;
 use ctai_primitives::hash::sha3_512;
+use ctai_primitives::turbo_hash::kt256;
 
 fn deterministic_bytes(len: usize, seed: u8) -> Vec<u8> {
     let mut out = Vec::with_capacity(len);
@@ -280,6 +282,52 @@ fn flightdeck_enforces_max_message_cap_and_wipes_on_open_error() {
 }
 
 #[test]
+fn flightdeck_enforces_max_aad_cap_and_feeds_k_root_directly_into_siv_v2() -> Result<(), CtaiError>
+{
+    let key = [0x27u8; FLIGHTDECK_KEY_BYTES];
+    let nonce = [0x93u8; FLIGHTDECK_NONCE_BYTES];
+    let aad = b"direct-k-root-aad";
+    let pt = b"direct-k-root-plaintext";
+    let session = FlightDeckSession::new(&key);
+
+    // Tag MUST match KT256(k_root || nonce || u64_be(|aad|) || aad || u64_be(|pt|) || pt,
+    //                      "CTAI-FLIGHTDECK-BO-SIV-v2") directly with no 256-bit k_auth bottleneck.
+    let (_ct, tag) = session.seal_detached(&nonce, aad, pt)?;
+    let mut frame = Vec::new();
+    frame.extend_from_slice(&key);
+    frame.extend_from_slice(&nonce);
+    frame.extend_from_slice(&(aad.len() as u64).to_be_bytes());
+    frame.extend_from_slice(aad);
+    frame.extend_from_slice(&(pt.len() as u64).to_be_bytes());
+    frame.extend_from_slice(pt);
+    let mut expected_tag = [0u8; FLIGHTDECK_TAG_BYTES];
+    kt256(&frame, b"CTAI-FLIGHTDECK-BO-SIV-v2", &mut expected_tag)?;
+    assert_eq!(tag, expected_tag);
+
+    // Oversized AAD (> FLIGHTDECK_MAX_AAD_BYTES) must fail closed and wipe in-place open buffer
+    let oversized_aad = vec![0x41u8; FLIGHTDECK_MAX_AAD_BYTES + 1];
+    let mut small_buf = [0xCDu8; 32];
+    assert_eq!(
+        session.seal_in_place_detached(&nonce, &oversized_aad, &mut small_buf),
+        Err(CtaiError::MalformedHeader)
+    );
+    assert_eq!(
+        session.seal_detached(&nonce, &oversized_aad, b"msg"),
+        Err(CtaiError::MalformedHeader)
+    );
+    assert_eq!(
+        session.open_detached(&nonce, &oversized_aad, b"msg", &tag),
+        Err(CtaiError::MalformedHeader)
+    );
+    assert_eq!(
+        session.open_in_place_detached(&nonce, &oversized_aad, &mut small_buf, &tag),
+        Err(CtaiError::MalformedHeader)
+    );
+    assert!(small_buf.iter().all(|&b| b == 0));
+    Ok(())
+}
+
+#[test]
 fn flightdeck_locked_golden_sha3_512_determinism_vector() -> Result<(), CtaiError> {
     let corpus_sizes: &[usize] = &[0, 1, 135, 136, 137, 512, 8192, 32 * 1024, 100 * 1024];
     let mut transcript = Vec::new();
@@ -309,7 +357,7 @@ fn flightdeck_locked_golden_sha3_512_determinism_vector() -> Result<(), CtaiErro
         transcript.extend_from_slice(&tag);
     }
 
-    const EXPECTED_GOLDEN_SHA3_512: &str = "ba69974dc24098fb097e28f084a5ea7569814ff3afe72e2f99886c92fa1551a677328a08eef1c49b16dbd00416731d65eb1c00162ea2fdce4f66b194bd0f1e94";
+    const EXPECTED_GOLDEN_SHA3_512: &str = "127a6836a46da8963552d27e9e9dee8ee24ec15bcc4ced12d23a830ab38042af30851372832ba7b0165dbdc6edd03dae4e4602ade67d622b1ecad95852f09142";
 
     let digest = sha3_512(&transcript);
     let hex_digest = bytes_to_hex(&digest);

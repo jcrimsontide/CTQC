@@ -21,7 +21,8 @@ use ctai_envelope::{
     seal_authenticated_object_prepared, seal_envelope, seal_envelope_prepared,
     seal_multi_recipient, seal_multi_recipient_prepared, sign_envelope, sign_envelope_prepared,
     sign_merkle_batch_prepared, verify_merkle_batch_header, verify_merkle_item_proof,
-    verify_signed_envelope, verify_signed_envelope_fault_hardened, verify_ste_receipt, wire,
+    verify_signed_envelope, verify_signed_envelope_fault_hardened,
+    verify_ste_receipt_for_recipient_digest, wire,
 };
 use ctai_primitives::drbg::{CtaiDrbg, CtaiFastDrbg, CtaiRng, OsEntropy};
 use ctai_primitives::{
@@ -1863,16 +1864,14 @@ pub(crate) fn encode_canonical_context_impl(
         if !seen.insert(key_str) {
             return Err(CTAI_ERR_INVALID_ARGUMENT);
         }
-        builder = builder.set(key_str, val_bytes);
-        if key_str == "expires_at_unix"
-            && let Some(ts) = parse_unix_timestamp_entry(val_bytes)
-        {
-            builder = builder.expires_at_unix_s(ts);
-        }
-        if key_str == "not_before_unix"
-            && let Some(ts) = parse_unix_timestamp_entry(val_bytes)
-        {
-            builder = builder.not_before_unix_s(ts);
+        if key_str == "expires_at_unix" {
+            let ts = parse_unix_timestamp_entry(val_bytes).ok_or(CTAI_ERR_POLICY_VIOLATION)?;
+            builder = builder.set(key_str, ts.to_be_bytes()).expires_at_unix_s(ts);
+        } else if key_str == "not_before_unix" {
+            let ts = parse_unix_timestamp_entry(val_bytes).ok_or(CTAI_ERR_POLICY_VIOLATION)?;
+            builder = builder.set(key_str, ts.to_be_bytes()).not_before_unix_s(ts);
+        } else {
+            builder = builder.set(key_str, val_bytes);
         }
     }
 
@@ -2154,7 +2153,16 @@ fn verify_ste_receipt_typed<S: EnvelopeSuite>(
     let vk = parse_verifying_key::<S>(sender_vk).map_err(status_from_error)?;
     let receipt =
         SteNonRepudiationReceipt::<S>::from_bytes(receipt_wire).map_err(status_from_error)?;
-    verify_ste_receipt(&receipt, &vk, plaintext, expected_ctx, policy).map_err(status_from_error)
+    // Compatibility bridge until the C99 FFI ABI adds an explicit `expected_recipient_pk` parameter.
+    verify_ste_receipt_for_recipient_digest(
+        &receipt,
+        &vk,
+        receipt.recipient_pk_digest(),
+        plaintext,
+        expected_ctx,
+        policy,
+    )
+    .map_err(status_from_error)
 }
 
 pub(crate) fn dispatch_verify_ste_receipt(

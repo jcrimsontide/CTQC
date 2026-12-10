@@ -10,6 +10,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+use ctai_primitives::ct_eq;
 use ctai_primitives::drbg::CtaiRng;
 use ctai_primitives::hash::{Kmac256Hasher, sha3_256};
 use ctai_primitives::kem::dh_kem::{X448DhKem, X25519DhKem};
@@ -140,17 +141,18 @@ pub fn decapsulate_split_custody<S: HybridKemSuite, C: SplitKemCustody<S>>(
             let mut ss_x_vec = custody.decapsulate_component(AlgId::X25519, ct_x)?;
             let mut ss_m_vec = custody.decapsulate_component(AlgId::MlKem768, ct_m)?;
 
-            let ss_x: [u8; 32] = match ss_x_vec.as_slice().try_into() {
-                Ok(a) => a,
+            let mut ss_x: Zeroizing<[u8; 32]> = match ss_x_vec.as_slice().try_into() {
+                Ok(a) => Zeroizing::new(a),
                 Err(_) => {
                     ss_x_vec.zeroize();
                     ss_m_vec.zeroize();
                     return Err(CtaiError::InvalidKeyLength);
                 }
             };
-            let ss_m: [u8; 32] = match ss_m_vec.as_slice().try_into() {
-                Ok(a) => a,
+            let mut ss_m: Zeroizing<[u8; 32]> = match ss_m_vec.as_slice().try_into() {
+                Ok(a) => Zeroizing::new(a),
                 Err(_) => {
+                    ss_x.zeroize();
                     ss_x_vec.zeroize();
                     ss_m_vec.zeroize();
                     return Err(CtaiError::InvalidKeyLength);
@@ -162,9 +164,11 @@ pub fn decapsulate_split_custody<S: HybridKemSuite, C: SplitKemCustody<S>>(
             // Exact X-Wing SHA3-256(ss_M || ss_X || ct_X || pk_X || XWingLabel)
             let mut xwing_in = Zeroizing::new([0u8; 32 + 32 + 32 + 32 + 6]);
             let (a, rem) = xwing_in.split_at_mut(32);
-            a.copy_from_slice(&ss_m);
+            a.copy_from_slice(&*ss_m);
             let (b, rem) = rem.split_at_mut(32);
-            b.copy_from_slice(&ss_x);
+            b.copy_from_slice(&*ss_x);
+            ss_m.zeroize();
+            ss_x.zeroize();
             let (c, rem) = rem.split_at_mut(32);
             c.copy_from_slice(&ct_x_arr);
             let (d, label) = rem.split_at_mut(32);
@@ -242,6 +246,46 @@ pub trait SplitSigCustody<S: CompositeSigSuite> {
         ctx: &[u8],
         rng: &mut R,
     ) -> Result<Vec<u8>, CtaiError>;
+
+    /// Fault-hardened component signing hook invoked by [`sign_split_custody_fault_hardened`].
+    ///
+    /// Local backends such as [`LocalSplitSigCustody`] override this method to enforce fixed-hedged-nonce
+    /// dual execution on `ML-DSA-65`/`ML-DSA-87`, deterministic dual execution on `Ed25519`, and
+    /// pre/post DRAM key-integrity verification.
+    ///
+    /// Default implementation for external backends runs deterministic `Ed25519` twice with
+    /// constant-time comparison and delegates other algorithms to [`Self::sign_component`].
+    fn sign_component_fault_hardened<R: CtaiRng>(
+        &self,
+        alg: AlgId,
+        m_prime: &[u8],
+        ctx: &[u8],
+        rng: &mut R,
+    ) -> Result<Vec<u8>, CtaiError> {
+        if alg == AlgId::Ed25519 {
+            let mut s1 = core::hint::black_box(self.sign_component(
+                alg,
+                core::hint::black_box(m_prime),
+                core::hint::black_box(ctx),
+                rng,
+            )?);
+            let mut s2 = core::hint::black_box(self.sign_component(
+                alg,
+                core::hint::black_box(m_prime),
+                core::hint::black_box(ctx),
+                rng,
+            )?);
+            let same = ct_eq(&s1, &s2);
+            s2.zeroize();
+            if !same {
+                s1.zeroize();
+                return Err(CtaiError::FaultDetected);
+            }
+            Ok(s1)
+        } else {
+            self.sign_component(alg, m_prime, ctx, rng)
+        }
+    }
 }
 
 /// Signs `message` under `(domain, ctx)` across split-custody component signers with zero MPC
@@ -291,31 +335,40 @@ fn sign_split_custody_inner<S: CompositeSigSuite, C: SplitSigCustody<S>, R: Ctai
         return Err(CtaiError::InvalidKeyLength);
     }
 
-    let mut comp_sigs: Vec<(AlgId, Vec<u8>)> = Vec::with_capacity(S::SIG_ALGS.len());
+    let mut comp_sigs: Vec<(AlgId, Zeroizing<Vec<u8>>)> = Vec::with_capacity(S::SIG_ALGS.len());
+    let invoke_sign =
+        |alg: AlgId, m_prime: &[u8], comp_ctx: &[u8], rng: &mut R| -> Result<Vec<u8>, CtaiError> {
+            if hardened_verify {
+                custody.sign_component_fault_hardened(alg, m_prime, comp_ctx, rng)
+            } else {
+                custody.sign_component(alg, m_prime, comp_ctx, rng)
+            }
+        };
+
     match S::ID {
         SuiteId::CtaiInteropXWing => {
             let rfc_ctx = build_rfc10073_scoped_ctx(domain, epoch, ctx);
             let m_prime = build_rfc10073_m_prime(message, &rfc_ctx)?;
-            let sig_m = custody.sign_component(
+            let sig_m = Zeroizing::new(invoke_sign(
                 AlgId::MlDsa65,
                 &m_prime,
                 RFC10073_MLDSA65_ED25519_LABEL,
                 rng,
-            )?;
-            let sig_e = custody.sign_component(AlgId::Ed25519, &m_prime, &[], rng)?;
+            )?);
+            let sig_e = Zeroizing::new(invoke_sign(AlgId::Ed25519, &m_prime, &[], rng)?);
             comp_sigs.push((AlgId::MlDsa65, sig_m));
             comp_sigs.push((AlgId::Ed25519, sig_e));
         }
         SuiteId::Cnsa2Strict => {
             let cnsa_ctx = build_cnsa_scoped_ctx(domain, epoch, ctx);
-            let sig_m = custody.sign_component(AlgId::MlDsa87, message, &cnsa_ctx, rng)?;
+            let sig_m = Zeroizing::new(invoke_sign(AlgId::MlDsa87, message, &cnsa_ctx, rng)?);
             comp_sigs.push((AlgId::MlDsa87, sig_m));
         }
         _ => {
             let m_prime = build_ctai_m_prime(S::ID, vk.sig_pk_digest(), domain, ctx, message)?;
             let ctx_alg = build_native_ctx_alg(S::ID);
             for &alg in S::SIG_ALGS {
-                let sig = custody.sign_component(alg, &m_prime, &ctx_alg, rng)?;
+                let sig = Zeroizing::new(invoke_sign(alg, &m_prime, &ctx_alg, rng)?);
                 comp_sigs.push((alg, sig));
             }
         }
@@ -746,15 +799,47 @@ impl LocalSigComponent {
         }
     }
 
+    fn verify_key_integrity(&self) -> Result<(), CtaiError> {
+        match self {
+            Self::Ed25519(k) => k.verify_key_integrity(),
+            Self::MlDsa65(k) => k.verify_key_integrity(),
+            Self::MlDsa87(k) => k.verify_key_integrity(),
+            Self::SlhDsaShake256s(k) => k.verify_key_integrity(),
+            Self::SlhDsaShake256f(k) => k.verify_key_integrity(),
+        }
+    }
+
     fn sign<R: CtaiRng>(
         &self,
         m_prime: &[u8],
         ctx: &[u8],
         rng: &mut R,
         mldsa_dual_exec: bool,
+        ed_dual_exec: bool,
     ) -> Result<Vec<u8>, CtaiError> {
         match self {
-            Self::Ed25519(k) => Ok(k.sign_unverified(m_prime).to_vec()),
+            Self::Ed25519(k) => {
+                if ed_dual_exec {
+                    let mut s1 =
+                        core::hint::black_box(k.sign_unverified(core::hint::black_box(m_prime)));
+                    let mut s2 =
+                        core::hint::black_box(k.sign_unverified(core::hint::black_box(m_prime)));
+                    let same = ct_eq(&s1, &s2);
+                    s2.zeroize();
+                    if !same {
+                        s1.zeroize();
+                        return Err(CtaiError::FaultDetected);
+                    }
+                    let out = s1.to_vec();
+                    s1.zeroize();
+                    Ok(out)
+                } else {
+                    let mut s = k.sign_unverified(m_prime);
+                    let out = s.to_vec();
+                    s.zeroize();
+                    Ok(out)
+                }
+            }
             Self::MlDsa65(k) => {
                 let mut rand = Zeroizing::new([0u8; MLDSA_SIGN_RAND_BYTES]);
                 rng.fill_bytes(&mut *rand)?;
@@ -917,7 +1002,28 @@ impl<S: CompositeSigSuite> SplitSigCustody<S> for LocalSplitSigCustody<S> {
         let mldsa_dual = S::PQ_SIG_FAMILY_COUNT >= 2;
         for comp in &self.components {
             if comp.alg_id() == alg {
-                return comp.sign(m_prime, ctx, rng, mldsa_dual);
+                return comp.sign(m_prime, ctx, rng, mldsa_dual, false);
+            }
+        }
+        Err(CtaiError::MalformedHeader)
+    }
+
+    fn sign_component_fault_hardened<R: CtaiRng>(
+        &self,
+        alg: AlgId,
+        m_prime: &[u8],
+        ctx: &[u8],
+        rng: &mut R,
+    ) -> Result<Vec<u8>, CtaiError> {
+        for comp in &self.components {
+            if comp.alg_id() == alg {
+                comp.verify_key_integrity()?;
+                let mut sig = comp.sign(m_prime, ctx, rng, true, true)?;
+                if let Err(e) = comp.verify_key_integrity() {
+                    sig.zeroize();
+                    return Err(e);
+                }
+                return Ok(sig);
             }
         }
         Err(CtaiError::MalformedHeader)
@@ -1140,6 +1246,165 @@ mod tests {
                 b"hsm",
                 b"tx-payload",
                 &mut rng
+            ),
+            Err(CtaiError::FaultDetected)
+        );
+        Ok(())
+    }
+
+    struct CountingDualExecCustody<S: CompositeSigSuite> {
+        inner: LocalSplitSigCustody<S>,
+        ed_calls: core::cell::Cell<u32>,
+        mldsa_calls: core::cell::Cell<u32>,
+        flip_first_ed: bool,
+    }
+
+    impl<S: CompositeSigSuite> SplitSigCustody<S> for CountingDualExecCustody<S> {
+        fn key_epoch(&self) -> u32 {
+            self.inner.key_epoch()
+        }
+
+        fn verifying_key(&self) -> &VerifyingKey<S> {
+            self.inner.verifying_key()
+        }
+
+        fn sign_component<R: CtaiRng>(
+            &self,
+            alg: AlgId,
+            m_prime: &[u8],
+            ctx: &[u8],
+            rng: &mut R,
+        ) -> Result<Vec<u8>, CtaiError> {
+            let mut sig = self.inner.sign_component(alg, m_prime, ctx, rng)?;
+            if alg == AlgId::Ed25519 {
+                let n = self.ed_calls.get().saturating_add(1);
+                self.ed_calls.set(n);
+                if self.flip_first_ed
+                    && n == 1
+                    && let Some(b) = sig.first_mut()
+                {
+                    *b ^= 0x01;
+                }
+            } else if alg == AlgId::MlDsa65 {
+                self.mldsa_calls
+                    .set(self.mldsa_calls.get().saturating_add(1));
+            }
+            Ok(sig)
+        }
+    }
+
+    #[test]
+    fn split_custody_0201_fault_hardened_enforces_ed25519_and_mldsa65_dual_exec_and_dram_checks()
+    -> Result<(), CtaiError> {
+        let seeds_0201 = [
+            ComponentSeed::new(AlgId::MlDsa65, [0x1Cu8; 64]),
+            ComponentSeed::new(AlgId::Ed25519, [0x2Du8; 64]),
+        ];
+
+        // 1. Custom SplitSigCustody<CtaiInteropXWing>: hardened mode runs Ed25519 twice and
+        // catches transient 1-shot disagreement between executions.
+        let counting = CountingDualExecCustody {
+            inner: LocalSplitSigCustody::<CtaiInteropXWing>::from_independent_seeds(
+                5,
+                &seeds_0201,
+            )?,
+            ed_calls: core::cell::Cell::new(0),
+            mldsa_calls: core::cell::Cell::new(0),
+            flip_first_ed: false,
+        };
+        let mut rng1 = CtaiDrbg::new_from_entropy(TestEntropy(0x44))?;
+        let sig_hard = sign_split_custody_fault_hardened(
+            &counting,
+            SigDomain::RawDetached,
+            b"dual-ctx",
+            b"dual-payload",
+            &mut rng1,
+        )?;
+        assert_eq!(counting.ed_calls.get(), 2);
+        assert_eq!(counting.mldsa_calls.get(), 1);
+        verify_message_fault_hardened(
+            counting.verifying_key(),
+            SigDomain::RawDetached,
+            b"dual-ctx",
+            b"dual-payload",
+            &sig_hard,
+        )?;
+
+        let transient_fault = CountingDualExecCustody {
+            inner: LocalSplitSigCustody::<CtaiInteropXWing>::from_independent_seeds(
+                5,
+                &seeds_0201,
+            )?,
+            ed_calls: core::cell::Cell::new(0),
+            mldsa_calls: core::cell::Cell::new(0),
+            flip_first_ed: true,
+        };
+        assert_eq!(
+            sign_split_custody_fault_hardened(
+                &transient_fault,
+                SigDomain::RawDetached,
+                b"dual-ctx",
+                b"dual-payload",
+                &mut rng1,
+            ),
+            Err(CtaiError::FaultDetected)
+        );
+        assert_eq!(transient_fault.ed_calls.get(), 2);
+
+        // 2. LocalSplitSigCustody<CtaiInteropXWing>: hardened mode matches standard output with
+        // identical deterministic RNG and catches 1-bit DRAM flips in ML-DSA-65 or Ed25519.
+        let mut local =
+            LocalSplitSigCustody::<CtaiInteropXWing>::from_independent_seeds(5, &seeds_0201)?;
+        let mut r_std =
+            CtaiDrbg::from_deterministic_seeds([0x91u8; 64], [0x82u8; 32], TestEntropy(0x11));
+        let mut r_hard =
+            CtaiDrbg::from_deterministic_seeds([0x91u8; 64], [0x82u8; 32], TestEntropy(0x11));
+        let sig_local_std = sign_split_custody(
+            &local,
+            SigDomain::RawDetached,
+            b"local-ctx",
+            b"local-msg",
+            &mut r_std,
+        )?;
+        let sig_local_hard = sign_split_custody_fault_hardened(
+            &local,
+            SigDomain::RawDetached,
+            b"local-ctx",
+            b"local-msg",
+            &mut r_hard,
+        )?;
+        assert_eq!(sig_local_std, sig_local_hard);
+
+        for comp in &mut local.components {
+            if let LocalSigComponent::Ed25519(k) = comp {
+                k.flip_signing_key_bit_for_test(5, 0x08);
+            }
+        }
+        assert_eq!(
+            sign_split_custody_fault_hardened(
+                &local,
+                SigDomain::RawDetached,
+                b"local-ctx",
+                b"local-msg",
+                &mut r_hard,
+            ),
+            Err(CtaiError::FaultDetected)
+        );
+
+        let mut local_mldsa =
+            LocalSplitSigCustody::<CtaiInteropXWing>::from_independent_seeds(5, &seeds_0201)?;
+        for comp in &mut local_mldsa.components {
+            if let LocalSigComponent::MlDsa65(k) = comp {
+                k.flip_signing_key_bit_for_test(19, 0x04);
+            }
+        }
+        assert_eq!(
+            sign_split_custody_fault_hardened(
+                &local_mldsa,
+                SigDomain::RawDetached,
+                b"local-ctx",
+                b"local-msg",
+                &mut r_hard,
             ),
             Err(CtaiError::FaultDetected)
         );

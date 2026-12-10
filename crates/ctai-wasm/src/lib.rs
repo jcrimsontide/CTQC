@@ -45,7 +45,7 @@ use ctai_envelope::{
     seal_envelope, seal_envelope_prepared, seal_multi_recipient, seal_multi_recipient_prepared,
     sign_envelope, sign_envelope_prepared, sign_merkle_batch_prepared, verify_merkle_batch_header,
     verify_merkle_item_proof, verify_signed_envelope, verify_signed_envelope_fault_hardened,
-    verify_ste_receipt,
+    verify_ste_receipt_for_recipient_digest,
 };
 use ctai_primitives::drbg::{CtaiDrbg, CtaiFastDrbg, CtaiRng, EntropySource};
 use ctai_primitives::{
@@ -255,24 +255,22 @@ const fn error_to_code(err: CtaiError) -> i32 {
 }
 
 fn build_policy(preset: u32, min_epoch: u32, req_sig: u8) -> Result<MinimumPolicy, i32> {
-    let mut pol = match preset {
-        0 => MinimumPolicy::sovereign_max(min_epoch),
-        1 => MinimumPolicy::sovereign_max_non_lattice(min_epoch),
-        2 => MinimumPolicy::interop_xwing(min_epoch),
-        3 => MinimumPolicy::cnsa2_strict_opt_in(min_epoch),
-        4 => MinimumPolicy {
-            min_pq_sig_families: 1,
-            require_mrae: false,
-            ..MinimumPolicy::sovereign_max(min_epoch)
-        },
-        5 => MinimumPolicy::sovereign_stream_hft(min_epoch),
+    let exp = ctai_primitives::ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let pol = match preset {
+        0 => MinimumPolicy::sovereign_max(min_epoch, &exp),
+        1 => MinimumPolicy::sovereign_max_non_lattice(min_epoch, &exp),
+        2 => MinimumPolicy::interop_xwing(min_epoch, &exp),
+        3 => MinimumPolicy::cnsa2_strict_opt_in(min_epoch, &exp),
+        4 => MinimumPolicy::sovereign_max(min_epoch, &exp)
+            .with_min_pq_sig_families(1)
+            .with_require_mrae(false),
+        5 => MinimumPolicy::sovereign_stream_hft(min_epoch, &exp),
         6 => MinimumPolicy::production_v1_sovereign(min_epoch),
         7 => MinimumPolicy::production_v1_compact(min_epoch),
         8 => MinimumPolicy::production_v1_any(min_epoch),
         _ => return Err(CTAI_ERR_INVALID_ARGUMENT),
     };
-    pol.require_sender_signature = req_sig != 0;
-    Ok(pol)
+    Ok(pol.with_require_sender_signature(req_sig != 0))
 }
 
 const fn parse_recipient_mode(mode: u32) -> Result<RecipientMode, i32> {
@@ -5018,20 +5016,14 @@ fn context_encode_canonical_impl(
 
     let mut builder = ExpectedContext::builder(&schema);
     for (&k, &v) in &entries {
-        builder = builder.set(k, v);
-    }
-    if let Some(&exp_bytes) = entries.get("expires_at_unix") {
-        if let Some(ts) = parse_unix_ts_bytes(exp_bytes) {
-            builder = builder.expires_at_unix_s(ts);
-        } else if schema.require_expiry_bounds {
-            return Err(CTAI_ERR_POLICY_VIOLATION);
-        }
-    }
-    if let Some(&nb_bytes) = entries.get("not_before_unix") {
-        if let Some(ts) = parse_unix_ts_bytes(nb_bytes) {
-            builder = builder.not_before_unix_s(ts);
-        } else if schema.require_expiry_bounds {
-            return Err(CTAI_ERR_POLICY_VIOLATION);
+        if k == "expires_at_unix" {
+            let ts = parse_unix_ts_bytes(v).ok_or(CTAI_ERR_POLICY_VIOLATION)?;
+            builder = builder.set(k, ts.to_be_bytes()).expires_at_unix_s(ts);
+        } else if k == "not_before_unix" {
+            let ts = parse_unix_ts_bytes(v).ok_or(CTAI_ERR_POLICY_VIOLATION)?;
+            builder = builder.set(k, ts.to_be_bytes()).not_before_unix_s(ts);
+        } else {
+            builder = builder.set(k, v);
         }
     }
 
@@ -5289,7 +5281,16 @@ fn verify_ste_receipt_impl<S: EnvelopeSuite>(
 ) -> Result<(), i32> {
     let sender_vk = parse_verifying_key::<S>(sender_vk_bytes).map_err(error_to_code)?;
     let receipt = SteNonRepudiationReceipt::<S>::from_bytes(rcpt_wire).map_err(error_to_code)?;
-    verify_ste_receipt(&receipt, &sender_vk, pt, expected_ctx, policy).map_err(error_to_code)
+    // Compatibility bridge until the WASM ABI adds an explicit `expected_recipient_pk` parameter.
+    verify_ste_receipt_for_recipient_digest(
+        &receipt,
+        &sender_vk,
+        receipt.recipient_pk_digest(),
+        pt,
+        expected_ctx,
+        policy,
+    )
+    .map_err(error_to_code)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6452,8 +6453,8 @@ mod tests {
         // SAFETY: Valid buffer returned by `ctai_wasm_kem_keygen`.
         let ek = unsafe { take_buf(ek_ptr, ek_len) };
 
-        let mut sig_pol = MinimumPolicy::interop_xwing(1);
-        sig_pol.require_sender_signature = true;
+        let exp = ctai_primitives::ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+        let sig_pol = MinimumPolicy::interop_xwing(1, &exp).with_require_sender_signature(true);
 
         assert_eq!(
             stream_sealer_new_impl::<CtaiInteropXWing>(&sig_pol, &ek, b"aad").err(),
@@ -10865,7 +10866,79 @@ mod tests {
         );
         // SAFETY: Buffer allocated by `ctai_wasm_context_encode_canonical`.
         let rpc_ascii_aad = unsafe { take_buf(p, l) };
-        assert!(ExpectedContext::from_canonical_aad(&rpc_ascii_aad).is_ok());
+        let parsed_rpc_ascii = ExpectedContext::from_canonical_aad(&rpc_ascii_aad);
+        assert!(parsed_rpc_ascii.is_ok());
+        if let Ok(ctx) = parsed_rpc_ascii {
+            assert_eq!(ctx.not_before_unix_s(), Some(10_000_001));
+            assert_eq!(ctx.expires_at_unix_s(), Some(100_000_000));
+            assert_eq!(
+                ctx.get("not_before_unix"),
+                Some(10_000_001i64.to_be_bytes().as_slice())
+            );
+            assert_eq!(
+                ctx.get("expires_at_unix"),
+                Some(100_000_000i64.to_be_bytes().as_slice())
+            );
+        }
+        let rust_rpc_norm = ExpectedContext::builder(&schema_rpc)
+            .set("tenant", b"acme")
+            .set("application", b"rpc")
+            .set("purpose", b"cmd")
+            .set("record_type", b"frame")
+            .set("object_id", b"req-2")
+            .set("policy_version", b"v1")
+            .set("message_id", b"msg-2")
+            .not_before_unix_s(10_000_001)
+            .expires_at_unix_s(100_000_000)
+            .build();
+        assert!(rust_rpc_norm.is_ok());
+        if let Ok(ctx) = rust_rpc_norm {
+            assert_eq!(
+                ctx.to_canonical_aad().as_deref(),
+                Ok(rpc_ascii_aad.as_slice())
+            );
+        }
+
+        // Non-RPC schemas also reject malformed timestamp values
+        let obj_bad_ts = pack_ctx_entries(&[
+            (b"tenant", b"acme"),
+            (b"application", b"vault"),
+            (b"purpose", b"backup"),
+            (b"record_type", b"snapshot"),
+            (b"object_id", b"snap-1"),
+            (b"policy_version", b"v1"),
+            (b"expires_at_unix", b"bad-ts"),
+        ]);
+        // SAFETY: Valid blob and output slots.
+        assert_eq!(
+            unsafe {
+                ctai_wasm_context_encode_canonical(
+                    CTAI_CTX_SCHEMA_STANDARD_OBJECT_V1,
+                    1,
+                    obj_bad_ts.as_ptr(),
+                    obj_bad_ts.len(),
+                    &mut p,
+                    &mut l,
+                )
+            },
+            CTAI_ERR_POLICY_VIOLATION
+        );
+        let custom_bad_ts =
+            pack_ctx_entries(&[(b"custom_key", b"val"), (b"not_before_unix", b"bad-ts")]);
+        // SAFETY: Valid blob and output slots.
+        assert_eq!(
+            unsafe {
+                ctai_wasm_context_encode_canonical(
+                    CTAI_CTX_SCHEMA_CUSTOM,
+                    1,
+                    custom_bad_ts.as_ptr(),
+                    custom_bad_ts.len(),
+                    &mut p,
+                    &mut l,
+                )
+            },
+            CTAI_ERR_POLICY_VIOLATION
+        );
 
         // 4. STANDARD_RPC_V1 rejects not_before > expires_at (ASCII & BE) and non-numeric expiry
         let rpc_inverted_ascii = pack_ctx_entries(&[

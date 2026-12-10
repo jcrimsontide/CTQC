@@ -8,7 +8,8 @@ use ctai_combiners::ExpandedDecapsulationKey;
 use ctai_envelope::{EnvelopeSuite, SessionChannel, inspect_header_untrusted};
 use ctai_fuzz::{SESSION_AAD, det_rng};
 use ctai_primitives::{
-    CtaiError, CtaiInteropXWing, CtaiSovereignStreamAegis, DecapsulationSeed, MinimumPolicy,
+    CtaiError, CtaiInteropXWing, CtaiSovereignStreamAegis, DecapsulationSeed,
+    ExperimentalSuiteAccess, MinimumPolicy,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -327,9 +328,10 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
 
-    let mut interop = MinimumPolicy::interop_xwing(1);
+    let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
+    let mut interop = MinimumPolicy::interop_xwing(1, &exp);
     interop.max_envelope_bytes = 1024 * 1024;
-    let mut hft = MinimumPolicy::sovereign_stream_hft(1);
+    let mut hft = MinimumPolicy::sovereign_stream_hft(1, &exp);
     hft.max_envelope_bytes = 1024 * 1024;
 
     match selector % 4 {
