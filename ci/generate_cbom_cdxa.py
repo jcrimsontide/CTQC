@@ -2145,33 +2145,55 @@ def build_matrix_markdown(
             "",
             "## 3. Claim-to-Evidence Traceability Matrix (`G1.1`–`G1.10`)",
             "",
-            "| Claim | Property Summary | Spec Refs | Code Refs (Live Verified) | Evidence & Status | Key Assumptions | Supported Configurations |",
-            "|---|---|---|---|---|---|---|",
+            "| Claim | Title | Spec Refs | Live Code Files | Gate Status Summary |",
+            "|---|---|---|---|---|",
         ]
     )
 
     for claim in claims_doc["claims"]:
         cid = str(claim["id"])
-        specs = "<br>".join(f"`{_md_escape(s)}`" for s in claim["spec_refs"])
-        codes = "<br>".join(
+        specs = ", ".join(f"`{_md_escape(s)}`" for s in claim["spec_refs"])
+        total_syms = sum(len(cr["symbols"]) for cr in claim["code_refs"])
+        code_summary = f"{len(claim['code_refs'])} files ({total_syms} syms)"
+        status_counts: dict[str, int] = {}
+        for er in claim["evidence_refs"]:
+            st = str(er["status"])
+            status_counts[st] = status_counts.get(st, 0) + 1
+        status_str = ", ".join(f"`{k}` x{v}" for k, v in status_counts.items())
+        lines.append(
+            f"| **`{cid}`** "
+            f"| {_md_escape(claim['title'])} "
+            f"| {specs} "
+            f"| {code_summary} "
+            f"| {status_str} |"
+        )
+
+    lines.extend(["", "### Detailed Claim Cards (`G1.1`–`G1.10`)", ""])
+    for claim in claims_doc["claims"]:
+        cid = str(claim["id"])
+        lines.append(f"#### `{cid}` — {_md_escape(claim['title'])}")
+        lines.append("")
+        lines.append(f"- **Property:** {_md_escape(claim['property'])}")
+        specs = ", ".join(f"`{_md_escape(s)}`" for s in claim["spec_refs"])
+        lines.append(f"- **Spec Refs:** {specs}")
+        codes = ", ".join(
             f"`{_md_escape(cr['path'])}` ({len(cr['symbols'])} syms)"
             for cr in claim["code_refs"]
         )
-        evs = "<br>".join(
-            f"**{_md_escape(er['gate'])}**: `{_md_escape(er['status'])}` (`{_md_escape(er['artifact_or_test'])}`)"
-            for er in claim["evidence_refs"]
-        )
-        assumps = "<br>".join(_md_escape(a) for a in claim["assumptions"])
-        configs = "<br>".join(_md_escape(c) for c in claim["supported_configurations"])
-        lines.append(
-            f"| **`{cid}`**<br>{_md_escape(claim['title'])} "
-            f"| {_md_escape(claim['property'])} "
-            f"| {specs} "
-            f"| {codes} "
-            f"| {evs} "
-            f"| {assumps} "
-            f"| {configs} |"
-        )
+        lines.append(f"- **Live Code Refs:** {codes}")
+        lines.append("- **Evidence & Status:**")
+        for er in claim["evidence_refs"]:
+            lines.append(
+                f"  - **{_md_escape(er['gate'])}**: `{_md_escape(er['status'])}` "
+                f"(`{_md_escape(er['artifact_or_test'])}`)"
+            )
+        lines.append("- **Key Assumptions:**")
+        for a in claim["assumptions"]:
+            lines.append(f"  - {_md_escape(a)}")
+        lines.append("- **Supported Configurations:**")
+        for c in claim["supported_configurations"]:
+            lines.append(f"  - {_md_escape(c)}")
+        lines.append("")
 
     lines.extend(
         [
@@ -2229,8 +2251,13 @@ def build_matrix_markdown(
     for item in claims_doc.get("open_audit_items", []):
         lines.append(
             f"| **`{item['id']}`** | `{item['category']}` | `{item['status']}` | "
-            f"**{_md_escape(item['title'])}** — {_md_escape(item['description'])} | "
+            f"**{_md_escape(item['title'])}** | "
             f"`{item['tracking_ref']}` |"
+        )
+    lines.extend(["", "### Open Exit Criteria Details", ""])
+    for item in claims_doc.get("open_audit_items", []):
+        lines.append(
+            f"- **`{item['id']}` ({_md_escape(item['title'])}):** {_md_escape(item['description'])}"
         )
 
     lines.append("")

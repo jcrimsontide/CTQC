@@ -70,6 +70,18 @@ export declare const Policy: Readonly<{
 
 export type PolicyPreset = (typeof Policy)[keyof typeof Policy];
 
+export type ProductionV1PolicyPreset =
+  | typeof Policy.PRODUCTION_V1_SOVEREIGN
+  | typeof Policy.PRODUCTION_V1_COMPACT
+  | typeof Policy.PRODUCTION_V1_ANY;
+
+/** Strict `ctqc.prod.v1` allowlist policy presets (`0x0102` and/or `0x0201` over `0x01`–`0x04`). */
+export declare const PRODUCTION_V1_PRESETS: readonly [
+  typeof Policy.PRODUCTION_V1_SOVEREIGN,
+  typeof Policy.PRODUCTION_V1_COMPACT,
+  typeof Policy.PRODUCTION_V1_ANY,
+];
+
 /** Recipient slot identification mode for `0x02 MultiRecip` envelopes. */
 export declare const RecipientMode: Readonly<{
   readonly ROUTING_HINT: 0;
@@ -217,6 +229,12 @@ export interface OpenAtomicStreamExpandedOptions {
   suite?: SuiteId;
   policy?: PolicyPreset;
   minEpoch?: number;
+  /**
+   * Must be `false` or omitted. `0x04 StreamChunk` / atomic streams authenticate complete-stream
+   * integrity under `ExpectedContext` rather than asymmetric sender identity, so setting
+   * `requireSenderSignature: true` fails closed with `Status.POLICY_VIOLATION`.
+   */
+  requireSenderSignature?: boolean;
   recipientKey: ExpandedKemKey;
   expectedContext: ExpectedContextInput;
   /** Maximum staged plaintext bytes (`0` defaults to `64 MiB`; values `> 256 MiB` fail closed with `INVALID_ARGUMENT`). */
@@ -714,3 +732,54 @@ export type WasmSource = Uint8Array | ArrayBuffer | ArrayBufferView | URL | stri
  * `ctai_wasm.wasm`). In browsers, pass a `URL`, path string, `ArrayBuffer`, or `Uint8Array`.
  */
 export declare function initCtai(source?: WasmSource): Promise<CtaiClient>;
+
+export interface CreateProductionV1ClientOptions {
+  /** Reuse an already-initialized `CtaiClient` instead of calling `initCtai(wasm)`. */
+  client?: CtaiClient;
+  /** Optional WASM module source passed to `initCtai(wasm)` when `client` is omitted. */
+  wasm?: WasmSource;
+  /** Pinned `ctqc.prod.v1` policy preset (defaults to `Policy.PRODUCTION_V1_SOVEREIGN`). */
+  policy?: ProductionV1PolicyPreset;
+  /** Minimum accepted key rotation epoch bound to all operations (defaults to `1`). */
+  minEpoch?: number;
+}
+
+export interface ProductionV1Client {
+  readonly version: string;
+  readonly policy: ProductionV1PolicyPreset;
+  readonly minEpoch: number;
+  readonly defaultSuite: SuiteId;
+  readonly client: CtaiClient;
+  kemKeygen(options?: KeygenOptions): KemKeypair;
+  sigKeygen(options?: KeygenOptions): SigKeypair;
+  expandKemKey(options: ExpandKemKeyOptions): ExpandedKemKey;
+  prepareSigKey(options: PrepareSigKeyOptions): PreparedSigKey;
+  encodeCanonicalContext(
+    entries: ExpectedContext | ContextEntriesInput,
+    options?: EncodeCanonicalContextOptions,
+  ): Uint8Array;
+  encodeCanonicalContext(options: EncodeCanonicalContextObjectOptions): Uint8Array;
+  inspectHeader(envelope: Uint8Array): HeaderInfo;
+  sealAuthenticatedObject(options: Omit<SealAuthenticatedObjectPreparedOptions, 'policy' | 'minEpoch'>): Uint8Array;
+  openAuthenticatedObject(options: Omit<OpenAuthenticatedObjectExpandedOptions, 'policy' | 'minEpoch'>): Uint8Array;
+  openAuthenticatedObjectWithReceipt(
+    options: Omit<OpenAuthenticatedObjectExpandedOptions, 'policy' | 'minEpoch'>,
+  ): OpenedAuthenticatedObjectWithReceipt;
+  verifySteReceipt(options: Omit<VerifySteReceiptOptions, 'policy' | 'minEpoch'>): void;
+  seal(options: Omit<SealOptions, 'policy' | 'minEpoch'>): Uint8Array;
+  open(options: Omit<OpenOptions, 'policy' | 'minEpoch'>): Uint8Array;
+  sign(options: Omit<SignOptions, 'policy' | 'minEpoch'>): Uint8Array;
+  verify(options: Omit<VerifyOptions, 'policy' | 'minEpoch'>): Uint8Array;
+  verifySignedFaultHardened(options: Omit<VerifySignedFaultHardenedOptions, 'policy' | 'minEpoch'>): Uint8Array;
+  createStreamSealer(options: Omit<StreamSealerOptions, 'policy' | 'minEpoch'>): StreamSealer;
+  openAtomicStreamExpanded(options: Omit<OpenAtomicStreamExpandedOptions, 'policy' | 'minEpoch'>): AtomicStreamOpener;
+}
+
+/**
+ * Creates a production-first `ctqc.prod.v1` client pinned to a `Policy.PRODUCTION_V1_*` preset
+ * (defaulting to `Policy.PRODUCTION_V1_SOVEREIGN`). Throws `CtaiError(Status.POLICY_VIOLATION)`
+ * if a non-`PRODUCTION_V1_*` policy preset is passed.
+ */
+export declare function createProductionV1Client(
+  options?: CreateProductionV1ClientOptions,
+): Promise<ProductionV1Client>;

@@ -154,10 +154,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Verify machine-generated v1.0 release inventory & CycloneDX 1.7 CBOM/CDXA + OSCAL graph
+      - name: Verify machine-generated v1.0 release inventory, CBOM/CDXA + OSCAL graph & Markdown tables
         run: |
           python3 ci/generate_release_inventory.py --verify --check-code-bindings
           python3 ci/generate_cbom_cdxa.py --verify
+          python3 ci/check_markdown_tables.py --strict
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
@@ -318,10 +319,14 @@ jobs:
           import ai.crimsontide.ctai.OpenedAuthenticatedObject;
           import ai.crimsontide.ctai.Policy;
           import ai.crimsontide.ctai.PreparedSigKey;
+          import ai.crimsontide.ctai.RecipientMode;
           import ai.crimsontide.ctai.SigKeypair;
+          import ai.crimsontide.ctai.StreamOpener;
+          import ai.crimsontide.ctai.StreamSealer;
           import ai.crimsontide.ctai.Suite;
           import java.nio.charset.StandardCharsets;
           import java.util.Arrays;
+          import java.util.List;
           import java.util.Map;
 
           public final class Java17MrJarRuntimeTest {
@@ -331,7 +336,10 @@ jobs:
               }
               if (!"jni-lts17".equals(CtqcRuntimeInfo.backend())
                   || CtqcRuntimeInfo.javaReleaseTarget() != 17
-                  || CtqcRuntimeInfo.supportsPanamaFfm()) {
+                  || CtqcRuntimeInfo.supportsPanamaFfm()
+                  || !CtqcRuntimeInfo.supportsProductionV1()
+                  || CtqcRuntimeInfo.supportsSessionChannel()
+                  || CtqcRuntimeInfo.supportsMerkleBatch()) {
                 throw new AssertionError("Unexpected MR-JAR runtime info on Java 17: " + CtqcRuntimeInfo.summary());
               }
               Ctqc ctqc = Ctqc.load();
@@ -345,7 +353,9 @@ jobs:
                   "object_id", "mrjar-obj-17",
                   "policy_version", "1"));
               byte[] pt = "java17-lts-mrjar-live-roundtrip".getBytes(StandardCharsets.UTF_8);
+              byte[] aad = "j17:prod-v1:aad".getBytes(StandardCharsets.UTF_8);
               try (KemKeypair recip = ctqc.kemKeygen(suite, 2);
+                   KemKeypair recip2 = ctqc.kemKeygen(suite, 2);
                    SigKeypair sender = ctqc.sigKeygen(suite, 2);
                    ExpandedKemKey recipDk = ctqc.expandKemKey(suite, recip);
                    PreparedSigKey senderPrep = ctqc.prepareSigKey(suite, sender)) {
@@ -353,9 +363,33 @@ jobs:
                 OpenedAuthenticatedObject opened = ctqc.openAuthenticatedObjectExpandedWithReceipt(
                     suite, policy, recipDk, sender.vk(), env, ctx);
                 if (!Arrays.equals(pt, opened.plaintext())) {
-                  throw new AssertionError("Java 17 MR-JAR plaintext mismatch");
+                  throw new AssertionError("Java 17 MR-JAR authenticated plaintext mismatch");
                 }
                 ctqc.verifySteReceipt(suite, policy, sender.vk(), recip.ek(), pt, ctx, opened.receipt());
+
+                // Full ctqc.prod.v1 JNI parity checks: 0x01, 0x02, 0x03, 0x04
+                byte[] sEnv = ctqc.seal(suite, policy, recip.ek(), sender, pt, aad);
+                if (!Arrays.equals(pt, ctqc.open(suite, policy, recip, sender.vk(), sEnv, aad))) {
+                  throw new AssertionError("Java 17 MR-JAR 0x01 seal/open mismatch");
+                }
+                byte[] mEnv = ctqc.multiSeal(
+                    suite, policy, List.of(recip.ek(), recip2.ek()), RecipientMode.ANONYMOUS, sender, pt, aad);
+                if (!Arrays.equals(pt, ctqc.multiOpen(suite, policy, recip2, sender.vk(), mEnv, aad))) {
+                  throw new AssertionError("Java 17 MR-JAR 0x02 multiSeal/multiOpen mismatch");
+                }
+                byte[] sigEnv = ctqc.sign(suite, policy, sender, pt, aad, false);
+                if (!Arrays.equals(pt, ctqc.verify(suite, policy, sender.vk(), sigEnv, aad))) {
+                  throw new AssertionError("Java 17 MR-JAR 0x03 sign/verify mismatch");
+                }
+                try (StreamSealer sealer = ctqc.createStreamSealer(suite, policy, recip.ek(), aad);
+                     StreamOpener opener = ctqc.createStreamOpener(suite, policy, recip, aad)) {
+                  byte[] c0 = sealer.sealChunk(pt, true);
+                  byte[] p0 = opener.openChunk(c0);
+                  opener.finish();
+                  if (!Arrays.equals(pt, p0)) {
+                    throw new AssertionError("Java 17 MR-JAR 0x04 stream mismatch");
+                  }
+                }
               }
               System.out.println("Java 17 LTS MR-JAR live runtime verification OK: " + CtqcRuntimeInfo.summary());
             }

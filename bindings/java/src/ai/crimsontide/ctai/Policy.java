@@ -83,7 +83,16 @@ public record Policy(Preset preset, int minKeyEpoch, boolean requireSenderSignat
     /** Strict {@code ctqc.prod.v1} allowlist ({@code {0x0102, 0x0201}} only, {@code 0x01}–{@code 0x04}) with epoch {@code 1} and {@code requireSenderSignature = false}. */
     public static final Policy PRODUCTION_V1_ANY = new Policy(Preset.PRODUCTION_V1_ANY, 1, false);
 
-    /** Alias for {@link #SOVEREIGN_MAX}. */
+    /** Recommended default {@code ctqc.prod.v1} production policy ({@link #PRODUCTION_V1_SOVEREIGN}: {@code 0x0102} only, {@code 0x01}–{@code 0x04}). */
+    public static final Policy PRODUCTION_V1_DEFAULT = PRODUCTION_V1_SOVEREIGN;
+
+    /**
+     * Alias for {@link #SOVEREIGN_MAX} retained for legacy and experimental ({@code 0x05}/{@code 0x07}) compatibility.
+     *
+     * <p>New production deployments targeting the {@code ctqc.prod.v1} profile should prefer
+     * {@link #PRODUCTION_V1_DEFAULT} ({@link #PRODUCTION_V1_SOVEREIGN}) or
+     * {@link #productionV1Sovereign(int, boolean)}.
+     */
     public static final Policy DEFAULT = SOVEREIGN_MAX;
 
     /** Validates non-null {@code preset} and non-negative {@code minKeyEpoch}. */

@@ -26,7 +26,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * Ctqc ctai = Ctqc.load();
  * try (KemKeypair bob = ctai.kemKeygen(Suite.DEFAULT, 1);
  *      SigKeypair alice = ctai.sigKeygen(Suite.DEFAULT, 1)) {
- *     Policy policy = Policy.sovereignMax(1, true);
+ *     Policy policy = Policy.productionV1Sovereign(1, true);
  *     byte[] env = ctai.seal(Suite.DEFAULT, policy, bob.ek(), alice, plaintext, aad);
  *     byte[] pt = ctai.open(Suite.DEFAULT, policy, bob, alice.vk(), env, aad);
  * }

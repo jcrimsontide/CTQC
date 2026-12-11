@@ -41,17 +41,54 @@ public final class CtqcRuntimeInfo {
         return true;
     }
 
+    /** Returns {@code true}: the Java 22+ Panama FFM backend supports the complete {@code ctqc.prod.v1} ({@code 0x01}–{@code 0x04}) surface. */
+    public static boolean supportsProductionV1() {
+        return true;
+    }
+
+    /** Returns {@code true}: single-recipient ({@code 0x01}) and multi-recipient ({@code 0x02}) envelopes are supported. */
+    public static boolean supportsSingleAndMultiEnvelope() {
+        return true;
+    }
+
+    /** Returns {@code true}: stateful ({@code StreamSealer}/{@code StreamOpener}) and atomic ({@code AtomicStreamOpener}) {@code 0x04} streaming are supported. */
+    public static boolean supportsStreaming() {
+        return true;
+    }
+
+    /** Returns {@code true}: {@code 0x05 SessionChannel} is supported on the Java 22+ Panama FFM runtime. */
+    public static boolean supportsSessionChannel() {
+        return true;
+    }
+
+    /** Returns {@code true}: {@code 0x07 MerkleBatchSigned} is supported on the Java 22+ Panama FFM runtime. */
+    public static boolean supportsMerkleBatch() {
+        return true;
+    }
+
+    /** Returns {@code true}: multi-core batch FFM ({@code openBatchExpanded}, {@code verifyBatch}) is supported on the Java 22+ Panama FFM runtime. */
+    public static boolean supportsParallelBatch() {
+        return true;
+    }
+
     /** Returns the active JVM feature version ({@link Runtime.Version#feature()}). */
     public static int runtimeJavaFeatureVersion() {
         return Runtime.version().feature();
     }
 
-    /** Returns a concise diagnostic summary of the active CTQC Java runtime backend. */
+    /** Returns a concise diagnostic summary of the active CTQC Java runtime backend and capabilities. */
     public static String summary() {
         return "backend=" + backend()
+                + ", scope=full-ffm(0x01-0x07)"
                 + ", javaReleaseTarget=" + javaReleaseTarget()
                 + ", runtimeJava=" + runtimeJavaFeatureVersion()
                 + ", supportsPanamaFfm=" + supportsPanamaFfm()
-                + ", supportsCriticalDowncalls=" + supportsCriticalDowncalls();
+                + ", supportsCriticalDowncalls=" + supportsCriticalDowncalls()
+                + ", supportsProductionV1=" + supportsProductionV1()
+                + ", supportsSingleAndMultiEnvelope=" + supportsSingleAndMultiEnvelope()
+                + ", supportsStreaming=" + supportsStreaming()
+                + ", supportsSessionChannel=" + supportsSessionChannel()
+                + ", supportsMerkleBatch=" + supportsMerkleBatch()
+                + ", supportsParallelBatch=" + supportsParallelBatch();
     }
 }

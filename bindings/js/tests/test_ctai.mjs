@@ -10,6 +10,7 @@ import {
   EnvelopeFlags,
   EnvelopeType,
   ExpectedContext,
+  PRODUCTION_V1_PRESETS,
   Policy,
   RecipientMode,
   SEED_BYTES,
@@ -17,6 +18,7 @@ import {
   STANDARD_RPC_V1_KEYS,
   Status,
   Suite,
+  createProductionV1Client,
   initCtai,
   statusMessage,
   zeroize,
@@ -3719,6 +3721,42 @@ describe('CTQC WebAssembly SDK', async () => {
             Status.MALFORMED_HEADER,
             `${name} atomic stream rejects raw non-canonical AAD`,
           );
+          assertCtaiStatus(
+            () =>
+              ctai.openAtomicStreamExpanded({
+                suite,
+                policy,
+                minEpoch: 1,
+                requireSenderSignature: true,
+                recipientKey: dk2,
+                expectedContext: ctx,
+              }),
+            Status.POLICY_VIOLATION,
+            `${name} atomic stream options requireSenderSignature: true fails closed with POLICY_VIOLATION`,
+          );
+          assertCtaiStatus(
+            () =>
+              ctai.openAtomicStreamExpanded(suite, dk2, ctx, {
+                policy,
+                minEpoch: 1,
+                requireSenderSignature: true,
+              }),
+            Status.POLICY_VIOLATION,
+            `${name} atomic stream positional requireSenderSignature: true fails closed with POLICY_VIOLATION`,
+          );
+          assertCtaiStatus(
+            () =>
+              ctai.openAtomicStreamExpanded({
+                suite,
+                policy,
+                minEpoch: 1,
+                requireSenderSignature: 'yes',
+                recipientKey: dk2,
+                expectedContext: ctx,
+              }),
+            Status.INVALID_ARGUMENT,
+            `${name} atomic stream rejects non-boolean requireSenderSignature`,
+          );
         } finally {
           dk2.close();
         }
@@ -4051,6 +4089,191 @@ describe('CTQC WebAssembly SDK', async () => {
       liveSig.close();
       kemKp.zeroize();
       sigKp.zeroize();
+    }
+  });
+
+  it('enforces ctqc.prod.v1 presets in createProductionV1Client and roundtrips 0x0102/0x0201', async () => {
+    assert.deepEqual(PRODUCTION_V1_PRESETS, [
+      Policy.PRODUCTION_V1_SOVEREIGN,
+      Policy.PRODUCTION_V1_COMPACT,
+      Policy.PRODUCTION_V1_ANY,
+    ]);
+
+    for (const badPolicy of [
+      Policy.SOVEREIGN_MAX,
+      Policy.SOVEREIGN_MAX_NON_LATTICE,
+      Policy.INTEROP_XWING,
+      Policy.CNSA2_STRICT_OPT_IN,
+      Policy.SOVEREIGN_BALANCED_NON_MRAE,
+      Policy.SOVEREIGN_STREAM_HFT,
+    ]) {
+      await assert.rejects(
+        () => createProductionV1Client({ client: ctai, policy: badPolicy }),
+        (err) => err instanceof CtaiError && err.code === Status.POLICY_VIOLATION,
+        `createProductionV1Client must reject non-PRODUCTION_V1 policy ${badPolicy}`,
+      );
+    }
+
+    const defaultClient = await createProductionV1Client({ client: ctai });
+    assert.equal(defaultClient.policy, Policy.PRODUCTION_V1_SOVEREIGN);
+    assert.equal(defaultClient.defaultSuite, Suite.SOVEREIGN_MAX_FRODO);
+
+    const matrix = [
+      {
+        policy: Policy.PRODUCTION_V1_SOVEREIGN,
+        suite: Suite.SOVEREIGN_MAX_FRODO,
+        disallowedSuite: Suite.INTEROP_XWING,
+        name: '0x0102',
+      },
+      {
+        policy: Policy.PRODUCTION_V1_COMPACT,
+        suite: Suite.INTEROP_XWING,
+        disallowedSuite: Suite.SOVEREIGN_MAX_FRODO,
+        name: '0x0201',
+      },
+    ];
+
+    for (const { policy, suite, disallowedSuite, name } of matrix) {
+      const prod = await createProductionV1Client({ client: ctai, policy, minEpoch: 2 });
+      const recip = prod.kemKeygen();
+      const sender = prod.sigKeygen();
+      const recipDk = prod.expandKemKey({ seed: recip.seed });
+      const senderPrep = prod.prepareSigKey({ seed: sender.seed });
+      const ctx = ExpectedContext.standardObjectV1({
+        tenant: 'prod-v1-tenant',
+        application: 'sdk-ergonomics',
+        purpose: 'roundtrip',
+        record_type: 'record',
+        object_id: `prod-${name}`,
+        policy_version: '1',
+      });
+      const pt = encoder.encode(`prod-v1-client-${name}`);
+
+      try {
+        assert.equal(recip.suite, suite);
+        assert.equal(recip.epoch, 2);
+
+        // Authenticated object + receipt
+        const authEnv = prod.sealAuthenticatedObject({
+          recipientEk: recip.ek,
+          senderKey: senderPrep,
+          plaintext: pt,
+          expectedContext: ctx,
+        });
+        assert.deepEqual(
+          prod.openAuthenticatedObject({
+            recipientKey: recipDk,
+            expectedSenderVk: sender.vk,
+            envelope: authEnv,
+            expectedContext: ctx,
+          }),
+          pt,
+        );
+        const openedWithReceipt = prod.openAuthenticatedObjectWithReceipt({
+          recipientKey: recipDk,
+          expectedSenderVk: sender.vk,
+          envelope: authEnv,
+          expectedContext: ctx,
+        });
+        assert.deepEqual(openedWithReceipt.plaintext, pt);
+        prod.verifySteReceipt({
+          senderVk: sender.vk,
+          expectedRecipientEk: recip.ek,
+          plaintext: openedWithReceipt.plaintext,
+          expectedContext: ctx,
+          receipt: openedWithReceipt.receipt,
+        });
+
+        // 0x01 seal/open + 0x03 sign/verify/verifySignedFaultHardened + 0x04 atomic stream
+        const sealed = prod.seal({
+          recipientEk: recip.ek,
+          senderSeed: sender.seed,
+          senderEpoch: 2,
+          requireSenderSignature: true,
+          plaintext: pt,
+          aad: 'prod-aad',
+        });
+        assert.deepEqual(
+          prod.open({
+            recipientSeed: recip.seed,
+            recipientEpoch: 2,
+            expectedSenderVk: sender.vk,
+            requireSenderSignature: true,
+            envelope: sealed,
+            aad: 'prod-aad',
+          }),
+          pt,
+        );
+        const signed = prod.sign({
+          senderSeed: sender.seed,
+          senderEpoch: 2,
+          message: pt,
+          aad: 'prod-sig-aad',
+        });
+        assert.deepEqual(
+          prod.verify({ senderVk: sender.vk, envelope: signed, aad: 'prod-sig-aad' }),
+          pt,
+        );
+        assert.deepEqual(
+          prod.verifySignedFaultHardened({
+            senderVk: sender.vk,
+            envelope: signed,
+            aad: 'prod-sig-aad',
+          }),
+          pt,
+        );
+
+        const ctxAad = prod.encodeCanonicalContext(ctx);
+        const sealer = prod.createStreamSealer({ recipientEk: recip.ek, aad: ctxAad });
+        let chunk;
+        try {
+          chunk = sealer.sealChunk(pt, true);
+        } finally {
+          sealer.close();
+        }
+        const atomic = prod.openAtomicStreamExpanded({
+          recipientKey: recipDk,
+          expectedContext: ctx,
+        });
+        try {
+          assert.equal(atomic.pushChunk(chunk), true);
+          assert.deepEqual(atomic.finishAndCommit(), pt);
+        } finally {
+          atomic.close();
+        }
+
+        // Cross-suite & policy-downgrade attempts rejected
+        const wrongRecip = ctai.kemKeygen({ suite: disallowedSuite, epoch: 2 });
+        try {
+          assertCtaiStatus(
+            () =>
+              prod.seal({
+                suite: disallowedSuite,
+                recipientEk: wrongRecip.ek,
+                plaintext: pt,
+              }),
+            Status.POLICY_VIOLATION,
+            `${name} ProductionV1Client rejects disallowed suite`,
+          );
+          assertCtaiStatus(
+            () =>
+              prod.seal({
+                policy: Policy.SOVEREIGN_MAX,
+                recipientEk: recip.ek,
+                plaintext: pt,
+              }),
+            Status.POLICY_VIOLATION,
+            `${name} ProductionV1Client rejects caller policy override`,
+          );
+        } finally {
+          wrongRecip.zeroize();
+        }
+      } finally {
+        recipDk.close();
+        senderPrep.close();
+        recip.zeroize();
+        sender.zeroize();
+      }
     }
   });
 });

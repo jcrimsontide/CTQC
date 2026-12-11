@@ -1,9 +1,11 @@
 # CTQC Java Multi-Release SDK (`ai.crimsontide.ctai`, `0.2.0-alpha.1`)
 
-Zero-dependency **JEP 238 Multi-Release JAR** bindings for **CTQC** (`CTAI-PQ-ENV v1`):
+One zero-dependency **JEP 238 Multi-Release JAR** that works seamlessly on both **Java 17/21 LTS** and **Java 22–25+**:
 
-- **Java 22–25+ (Primary Fast Path):** Pure Foreign Function & Memory (`java.lang.foreign`, JEP 454) SDK with **zero JNI C compilation**, **zero third-party runtime dependencies**, and safepoint-safe downcalls (`Linker.Option.critical(false)` restricted strictly to the 2 $O(1)$ zero-allocation static metadata helpers `ctai_version` and `ctai_status_message`).
-- **Java 17 LTS / Java 21 LTS (Compatibility Layer):** JEP 238 Multi-Release JAR base layer (`src-java17/`, passing `jar --validate`) exposing the full `Ctqc` API, `CtqcRuntimeInfo`, and `CtqcJniBridge`, backed by a thin, zero-cryptography-duplication C99 JNI wrapper (`bindings/java/jni/ctai_jni.c`) over `bindings/c/ctai.h` verified in Linux CI under `java -Xcheck:jni`.
+- **Java 17 LTS / Java 21 LTS (JNI Backend — Full `ctqc.prod.v1` Parity):** Runs the full `ctqc.prod.v1` API (`0x01`–`0x04`: `seal`, `open`, `openExpanded`, `multiSeal`, `multiOpen`, `sign`, `verify`, streams, authenticated objects, StE receipts, atomic streams, and fault-hardened verify) through a thin C99 JNI wrapper (`bindings/java/jni/ctai_jni.c`) verified in Linux CI under `java -Xcheck:jni`.
+- **Java 22–25+ (Panama FFM Fast Path):** Automatically loads the `META-INF/versions/22/` Foreign Function & Memory (`java.lang.foreign`, JEP 454) overlay with **zero JNI C compilation**, adding `0x05 SessionChannel`, `0x07 MerkleBatchSigned`, and multi-core batch APIs (`openBatchExpanded`, `verifyBatch`). `Linker.Option.critical(false)` is restricted strictly to the 2 $O(1)$ zero-allocation static metadata helpers (`ctai_version`, `ctai_status_message`).
+
+Start with `Policy.PRODUCTION_V1_SOVEREIGN` (or `Policy.PRODUCTION_V1_DEFAULT`) and check backend capabilities at runtime with `CtqcRuntimeInfo`.
 
 - Maven descriptor: [`pom.xml`](./pom.xml) (`ai.crimsontide:ctqc:0.2.0-alpha.1`, `Multi-Release: true`)
 - Multi-Release JAR builder & verifier: [`build_mrjar.py`](./build_mrjar.py)
@@ -17,17 +19,45 @@ Zero-dependency **JEP 238 Multi-Release JAR** bindings for **CTQC** (`CTAI-PQ-EN
 
 ---
 
-## 1. Supported-JDK Policy
+## 1. Supported-JDK Policy & Method-by-Method Parity
 
-Inspect the active runtime backend at any time via `CtqcRuntimeInfo.backend()` (available on both Java 17/21 LTS and Java 22–25+ from the same JEP 238 Multi-Release JAR):
+### Runtime Support Tiers
 
-| JDK Version | Support Tier | MR-JAR Entry | `CtqcRuntimeInfo.backend()` | Native Transport | Capabilities & Notes |
+| JDK Version | Support Tier | MR-JAR Entry | `CtqcRuntimeInfo.backend()` | Native Transport | Supported Surface |
 | --- | --- | --- | --- | --- | --- |
-| **Java 25 LTS** | **Primary (Recommended)** | `META-INF/versions/22/` | `"panama-ffm-22"` | Panama FFM (`java.lang.foreign`) | Full SDK (`0x01`–`0x05`, `0x07`, `0x08` header inspection, M2 objects/recipient-bound receipts/atomic streams `<= 256 MiB`/fault-hardened verify), zero JNI C compilation (`critical(false)` restricted strictly to `ctai_version` & `ctai_status_message`) |
-| **Java 22–24** | **Primary** | `META-INF/versions/22/` | `"panama-ffm-22"` | Panama FFM (`java.lang.foreign`) | Identical `--release 22` Panama FFM bytecode (`13` version-overridden overlay classes); pass `--enable-native-access=ALL-UNNAMED` |
-| **Java 21 LTS** | **LTS Compatibility** | JAR root (`--release 17`) | `"jni-lts17"` | Thin C99 JNI (`jni/ctai_jni.c`) | Maintained `Ctqc` + `CtqcJniBridge` covering `ctqc.prod.v1` keygen, `CTAI-CTX-v1`, authenticated objects, recipient-bound `StE` receipts, atomic streams (`<= 256 MiB`), and fault-hardened verify (verified under `java -Xcheck:jni`) |
-| **Java 17 LTS** | **LTS Compatibility** | JAR root (`--release 17`) | `"jni-lts17"` | Thin C99 JNI (`jni/ctai_jni.c`) | Maintained `Ctqc` + `CtqcJniBridge` + `CtqcRuntimeInfo` targeting `--release 17` (`17` shared base classes + JNI layer); zero third-party dependencies |
+| **Java 25 LTS** | **Primary (Recommended)** | `META-INF/versions/22/` | `"panama-ffm-22"` | Panama FFM (`java.lang.foreign`) | Full `ctqc.prod.v1` (`0x01`–`0x04`) + `0x05 SessionChannel` + `0x07 MerkleBatchSigned` + multi-core batch APIs |
+| **Java 22–24** | **Primary** | `META-INF/versions/22/` | `"panama-ffm-22"` | Panama FFM (`java.lang.foreign`) | Identical `--release 22` Panama FFM overlay (`13` classes); pass `--enable-native-access=ALL-UNNAMED` |
+| **Java 21 LTS** | **LTS Full `ctqc.prod.v1`** | JAR root (`--release 17`) | `"jni-lts17"` | Thin C99 JNI (`ctai_jni.c`) | Full `ctqc.prod.v1` (`0x01`–`0x04`, M2 objects, receipts, atomic streams, fault-hardened verify); `-Xcheck:jni` verified |
+| **Java 17 LTS** | **LTS Full `ctqc.prod.v1`** | JAR root (`--release 17`) | `"jni-lts17"` | Thin C99 JNI (`ctai_jni.c`) | Identical `--release 17` JNI base (`17` shared classes + JNI bridge); zero third-party deps |
 | **Java < 17** | **Unsupported** | — | — | — | Not supported (EOL runtimes lack `record` value types and modern `Cleaner` guarantees) |
+
+### Method-by-Method Java 17/21 (JNI) vs. Java 22–25 (Panama FFM)
+
+| `Ctqc` Method / Feature Group | Java 17/21 LTS (JNI) | Java 22–25 (Panama FFM) | `CtqcRuntimeInfo` Capability Check |
+| --- | --- | --- | --- |
+| `version()`, `statusMessage(...)`, `inspectHeader(...)` (incl. `0x08`) | **Yes** | **Yes** | `supportsProductionV1()` -> `true` |
+| `kemKeygen`, `sigKeygen`, `expandKemKey`, `prepareSigKey` | **Yes** | **Yes** | `supportsProductionV1()` -> `true` |
+| `expandKemKeyCachedMatrixA` (opt-in `~3.45 MiB` Frodo Matrix $A$ cache) | No (`UnsupportedOperationException`) | **Yes** | `supportsPanamaFfm()` |
+| `0x01 SingleRecip`: `seal`, `sealPrepared`, `open`, `openExpanded` | **Yes** | **Yes** | `supportsSingleAndMultiEnvelope()` -> `true` |
+| `0x02 MultiRecip`: `multiSeal`, `multiSealPrepared`, `multiOpen`, `multiOpenExpanded` | **Yes** | **Yes** | `supportsSingleAndMultiEnvelope()` -> `true` |
+| `0x03 Signed`: `sign`, `signPrepared`, `verify`, `verifySignedFaultHardened` | **Yes** | **Yes** | `supportsProductionV1()` -> `true` |
+| `0x04 StreamChunk`: `createStreamSealer`, `createStreamOpener`, `streamOpenerNewExpanded`, `atomicStreamOpenerNewExpanded` | **Yes** *(allocating `sealChunk`/`openChunk`)* | **Yes** *(+ zero-copy `sealChunkInto`/`openChunkInto`)* | `supportsStreaming()` -> `true` |
+| M2 App Layer: `encodeCanonicalContext`, `sealAuthenticatedObjectPrepared`, `openAuthenticatedObjectExpanded`, `openAuthenticatedObjectExpandedWithReceipt`, `verifySteReceipt` | **Yes** | **Yes** | `supportsProductionV1()` -> `true` |
+| `0x05 SessionChannel`: `sessionInitiate`, `sessionAcceptExpanded` | No (`UnsupportedOperationException`) | **Yes** | `supportsSessionChannel()` |
+| `0x07 MerkleBatchSigned`: `merkleSignBatchPrepared`, `merkleVerifyHeader` | No (`UnsupportedOperationException`) | **Yes** | `supportsMerkleBatch()` |
+| Multi-core batch APIs: `openBatchExpanded`, `verifyBatch` | No (`UnsupportedOperationException`) | **Yes** | `supportsParallelBatch()` |
+
+### Runtime Capability Discovery (`CtqcRuntimeInfo`)
+
+```java
+import ai.crimsontide.ctai.CtqcRuntimeInfo;
+
+System.out.println("Backend: " + CtqcRuntimeInfo.backend()); // "jni-lts17" or "panama-ffm-22"
+boolean hasV1      = CtqcRuntimeInfo.supportsProductionV1();   // true on Java 17–25
+boolean hasSession = CtqcRuntimeInfo.supportsSessionChannel(); // true on Java 22–25 FFM
+boolean hasMerkle  = CtqcRuntimeInfo.supportsMerkleBatch();    // true on Java 22–25 FFM
+boolean hasBatch   = CtqcRuntimeInfo.supportsParallelBatch();  // true on Java 22–25 FFM
+```
 
 ---
 
@@ -189,19 +219,21 @@ In JEP 454, `Linker.Option.critical(false)` elides the JVM thread-state transiti
 
 ## 6. Usage Examples
 
-### Single-Recipient Sign-then-Encrypt (`0x01 SingleRecip`, Java 22–25 FFM)
+### Single-Recipient Sign-then-Encrypt (`0x01 SingleRecip`, Java 17–25)
+
+Works identically on both Java 17/21 LTS (JNI) and Java 22–25 (Panama FFM) using the strict `PRODUCTION_V1_SOVEREIGN` allowlist (or `Policy.PRODUCTION_V1_DEFAULT`):
 
 ```java
 import ai.crimsontide.ctai.*;
 import java.nio.charset.StandardCharsets;
 
 Ctqc ctai = Ctqc.load();
-System.out.println("Backend: " + CtqcRuntimeInfo.backend()); // panama-ffm-22
+System.out.println("Backend: " + CtqcRuntimeInfo.backend());
 
 try (KemKeypair bob = ctai.kemKeygen(Suite.DEFAULT, 1);
      SigKeypair alice = ctai.sigKeygen(Suite.DEFAULT, 1)) {
 
-    Policy policy = Policy.sovereignMax(1, true);
+    Policy policy = Policy.productionV1Sovereign(1, true); // or Policy.PRODUCTION_V1_DEFAULT.withRequireSenderSignature(true)
     byte[] aad = "tenant:kingston|v1".getBytes(StandardCharsets.UTF_8);
     byte[] plaintext = "Confidential payload".getBytes(StandardCharsets.UTF_8);
 
@@ -283,9 +315,10 @@ try (CtqcJniBridge.Keypair bob = jni.kemKeygen(CtqcJniBridge.SUITE_SOVEREIGN_MAX
 ### Multi-Recipient Broadcast (`0x02 MultiRecip`)
 
 ```java
+Policy stePolicy = Policy.productionV1Sovereign(1, true);
 byte[] broadcast = ctai.multiSeal(
         Suite.DEFAULT,
-        Policy.sovereignMax(1, true),
+        stePolicy,
         List.of(bob.ek(), charlie.ek()),
         RecipientMode.ANONYMOUS, // or RecipientMode.ROUTING_HINT
         alice,
@@ -294,7 +327,7 @@ byte[] broadcast = ctai.multiSeal(
 
 byte[] opened = ctai.multiOpen(
         Suite.DEFAULT,
-        Policy.sovereignMax(1, true),
+        stePolicy,
         charlie,
         alice.vk(),
         broadcast,
@@ -304,7 +337,7 @@ byte[] opened = ctai.multiOpen(
 ### Attached & Detached Signatures (`0x03 Signed`)
 
 ```java
-Policy sigPolicy = Policy.sovereignMax(1, false);
+Policy sigPolicy = Policy.PRODUCTION_V1_SOVEREIGN; // or Policy.PRODUCTION_V1_DEFAULT
 byte[] msg = "release-0.2.0-alpha.1-manifest".getBytes(StandardCharsets.UTF_8);
 byte[] aad = "channel:release".getBytes(StandardCharsets.UTF_8);
 
@@ -320,7 +353,7 @@ byte[] recoveredMsg = ctai.verify(Suite.DEFAULT, sigPolicy, alice.vk(), attached
 ### Stateful Streaming AEAD (`0x04 StreamChunk`)
 
 ```java
-Policy streamPolicy = Policy.sovereignMax(1, false);
+Policy streamPolicy = Policy.PRODUCTION_V1_SOVEREIGN; // requireSenderSignature = false
 byte[] streamAad = "stream:telemetry".getBytes(StandardCharsets.UTF_8);
 
 byte[] c0, c1;
@@ -403,7 +436,7 @@ tasks.withType<JavaExec>().configureEach {
 | --- | --- | --- |
 | **Rust Heap Outputs (`CtaiBuffer`)** | Copied into a Java `byte[]` and immediately released inside `finally` via `ctai_buffer_free`, which zeroizes `[0..cap]` before deallocating. | Copied via `SetByteArrayRegion` and unconditionally released inside `buffer_to_jbytes_free` via `ctai_buffer_free`, zeroizing `[0..cap]` before deallocating (including on OOM/exception paths). |
 | **Transient Native Inputs (Seeds, Plaintext, AAD)** | Allocated in a thread-local 64 KiB off-heap `ScratchArena` (or confined overflow `Arena` for >64 KiB / virtual threads). Every used byte is unconditionally zeroized on `ScratchArena.close()`. | Copied via `GetByteArrayRegion` (never `GetPrimitiveArrayCritical`, preventing GC pinning) into transient C buffers and unconditionally wiped via `SecureZeroMemory` (Windows), `memset_s` (macOS/Annex K), or `explicit_bzero` (Linux/BSD) before `free()`. |
-| **Private Seeds (`KemKeypair`, `SigKeypair`, `CtqcJniBridge.Keypair`)** | `AutoCloseable` with private lock synchronization and a shared `Cleaner` fallback. `.close()` wipes the 64-byte `seed` array in place via `Arrays.fill(seed, (byte) 0)`; direct `Ctqc` overloads copy under lock and wipe the copy in `finally`. | `AutoCloseable` `CtqcJniBridge.Keypair` with private lock synchronization and `Cleaner` fallback; `.close()` wipes the 64-byte `seed` in place and key-expansion helpers wipe transient copies in `finally`. |
+| **Private Seeds (`KemKeypair`, `SigKeypair`, `CtqcJniBridge.Keypair`)** | `AutoCloseable` with private lock synchronization and a shared `Cleaner` fallback. `.close()` wipes the 64-byte `seed` array in place via `Arrays.fill(seed, (byte) 0)`; direct `Ctqc` overloads copy under lock and wipe the copy in `finally`. | `AutoCloseable` `Keypair` with lock synchronization and `Cleaner` fallback; `.close()` wipes the 64-byte `seed` in place, key-expansion wipes transient copies in `finally`, and JNI `keygen_common` scrubs `jseed` if result allocation fails after copying the seed. |
 | **Opaque Native Handles** | `ExpandedKemKey`, `PreparedSigKey`, `SessionChannel`, `MerkleBatch`, `VerifiedMerkleRoot`, `StreamSealer`, `StreamOpener`, `AtomicStreamOpener` use `StampedLock` or synchronized close guards + `Cleaner` fallback preventing leaks and use-after-free. | `ExpandedKemKeyHandle`, `PreparedSigKeyHandle` (`StampedLock`), `StreamSealerHandle`, and `AtomicStreamOpenerHandle` (synchronized) use idempotent close guards + `Cleaner` fallback calling native `*_free`. |
 | **Empty & Optional Slices** | Empty `byte[]` data slices pass `(MemorySegment.NULL, 0L)`; required key slices pass non-null pointers; `null` vs `new byte[0]` preserves `None` vs `Some(&[])`. | Matches `bindings/c/ctai.h` exactly using a static non-null sentinel for 0-length required/optional slices (`Some(&[])`) vs `NULL` (`None`). |
 
@@ -411,13 +444,13 @@ tasks.withType<JavaExec>().configureEach {
 
 ## 9. Suite, Policy & Status Code Reference
 
-| `Suite` Enum | Codepoint | Matching `Policy` Preset | Notes |
+| `Suite` Enum | Codepoint | Recommended `Policy` Preset | Notes |
 | --- | --- | --- | --- |
-| `Suite.SOVEREIGN_MAX_HQC` | `0x0101` | `Policy.Preset.SOVEREIGN_MAX_NON_LATTICE` | Non-lattice PQ hedge (`ML-KEM-1024 + HQC-256 + X448`) |
-| `Suite.SOVEREIGN_MAX_FRODO` / `Suite.DEFAULT` | `0x0102` | `Policy.Preset.SOVEREIGN_MAX` / `PRODUCTION_V1_SOVEREIGN` | Interim default (`ML-KEM-1024 + FrodoKEM-1344 + X448`) |
-| `Suite.SOVEREIGN_BALANCED` | `0x0103` | `Policy.Preset.SOVEREIGN_BALANCED_NON_MRAE` | Opt-in non-MRAE high-throughput suite |
-| `Suite.INTEROP_XWING` | `0x0201` | `Policy.Preset.INTEROP_XWING` / `PRODUCTION_V1_COMPACT` | IETF X-Wing + RFC 10073 `ML-DSA-65 + Ed25519` |
-| `Suite.CNSA2_STRICT` | `0x0301` | `Policy.Preset.CNSA2_STRICT_OPT_IN` | Opt-in NSA CNSA 2.0 (`MultiRecip` forbidden) |
+| `Suite.SOVEREIGN_MAX_FRODO` / `Suite.DEFAULT` | `0x0102` | `Policy.PRODUCTION_V1_SOVEREIGN` / `Policy.PRODUCTION_V1_DEFAULT` | **v1.0 Production Profile** — maximum long-term protection (`X448 + ML-KEM-1024 + FrodoKEM-1344`) |
+| `Suite.INTEROP_XWING` | `0x0201` | `Policy.PRODUCTION_V1_COMPACT` | **v1.0 Production Profile** — fast, compact (`X-Wing` + `RFC 10073` `ML-DSA-65 + Ed25519`) |
+| `Suite.SOVEREIGN_MAX_HQC` | `0x0101` | `Policy.Preset.SOVEREIGN_MAX_NON_LATTICE` | Pre-FIPS-207 non-lattice PQ hedge (blocked from v1.0) |
+| `Suite.SOVEREIGN_BALANCED` | `0x0103` | `Policy.Preset.SOVEREIGN_BALANCED_NON_MRAE` | Pre-FIPS-207 opt-in non-MRAE suite (blocked from v1.0) |
+| `Suite.CNSA2_STRICT` | `0x0301` | `Policy.Preset.CNSA2_STRICT_OPT_IN` | Opt-in NSA CNSA 2.0 alignment (`MultiRecip` forbidden) |
 
 | `Status` / `CtaiException` / `CtqcJniBridge.StatusException` Constant | Code | Meaning |
 | --- | --- | --- |

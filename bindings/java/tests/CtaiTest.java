@@ -3617,15 +3617,29 @@ public final class CtaiTest {
     }
 
     private static void testRuntimeInfoAndCriticalDowncallGcStress(Ctqc ctai) {
-        // 1. Verify Java 22+ runtime backend metadata
+        // 1. Verify Java 22+ runtime backend metadata & capability discovery
         assertEquals("panama-ffm-22", CtqcRuntimeInfo.backend(), "CtqcRuntimeInfo.backend()");
         assertEquals(22, CtqcRuntimeInfo.javaReleaseTarget(), "CtqcRuntimeInfo.javaReleaseTarget()");
         assertTrue(CtqcRuntimeInfo.supportsPanamaFfm(), "CtqcRuntimeInfo.supportsPanamaFfm()");
         assertTrue(CtqcRuntimeInfo.supportsCriticalDowncalls(), "CtqcRuntimeInfo.supportsCriticalDowncalls()");
+        assertTrue(CtqcRuntimeInfo.supportsProductionV1(), "CtqcRuntimeInfo.supportsProductionV1()");
+        assertTrue(CtqcRuntimeInfo.supportsSingleAndMultiEnvelope(), "CtqcRuntimeInfo.supportsSingleAndMultiEnvelope()");
+        assertTrue(CtqcRuntimeInfo.supportsStreaming(), "CtqcRuntimeInfo.supportsStreaming()");
+        assertTrue(CtqcRuntimeInfo.supportsSessionChannel(), "CtqcRuntimeInfo.supportsSessionChannel()");
+        assertTrue(CtqcRuntimeInfo.supportsMerkleBatch(), "CtqcRuntimeInfo.supportsMerkleBatch()");
+        assertTrue(CtqcRuntimeInfo.supportsParallelBatch(), "CtqcRuntimeInfo.supportsParallelBatch()");
         assertTrue(CtqcRuntimeInfo.runtimeJavaFeatureVersion() >= 22,
                 "CtqcRuntimeInfo.runtimeJavaFeatureVersion() >= 22");
         assertTrue(CtqcRuntimeInfo.summary().contains("panama-ffm-22"),
                 "CtqcRuntimeInfo.summary() includes backend");
+        assertTrue(CtqcRuntimeInfo.summary().contains("full-ffm"),
+                "CtqcRuntimeInfo.summary() includes full-ffm scope");
+        assertEquals(Policy.PRODUCTION_V1_SOVEREIGN, Policy.PRODUCTION_V1_DEFAULT,
+                "Policy.PRODUCTION_V1_DEFAULT aliases PRODUCTION_V1_SOVEREIGN");
+        Policy prodSte = Policy.productionV1Sovereign(1, true);
+        assertEquals(Policy.Preset.PRODUCTION_V1_SOVEREIGN, prodSte.preset(), "productionV1Sovereign preset");
+        assertEquals(1, prodSte.minKeyEpoch(), "productionV1Sovereign minKeyEpoch");
+        assertTrue(prodSte.requireSenderSignature(), "productionV1Sovereign requireSenderSignature");
 
         // 2. High-iteration virtual-thread + concurrent GC safepoint stress across the O(1)
         //    critical(false) metadata lookups (version, statusMessage) and safepoint-safe

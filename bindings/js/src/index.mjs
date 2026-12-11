@@ -65,6 +65,15 @@ export const Policy = Object.freeze({
   PRODUCTION_V1_ANY: 8,
 });
 
+/** Strict `ctqc.prod.v1` allowlist policy presets (`0x0102` and/or `0x0201` over `0x01`–`0x04`). */
+export const PRODUCTION_V1_PRESETS = Object.freeze([
+  Policy.PRODUCTION_V1_SOVEREIGN,
+  Policy.PRODUCTION_V1_COMPACT,
+  Policy.PRODUCTION_V1_ANY,
+]);
+
+const PRODUCTION_V1_POLICY_SET = new Set(PRODUCTION_V1_PRESETS);
+
 /** Recipient slot identification mode for `0x02 MultiRecip` envelopes. */
 export const RecipientMode = Object.freeze({
   ROUTING_HINT: 0,
@@ -3876,6 +3885,7 @@ export async function initCtai(source) {
       let suite;
       let policy;
       let minEpoch;
+      let reqSig = 0;
       let recipientKey;
       let expectedCtx;
       let maxOutputBytes;
@@ -3884,6 +3894,19 @@ export async function initCtai(source) {
         recipientKey = recipientExpandedKeyArg;
         expectedCtx = expectedCtxArg;
         ({ policy, minEpoch } = parsePolicyParam(policyArg));
+        if (
+          policyArg &&
+          typeof policyArg === 'object' &&
+          policyArg.requireSenderSignature !== undefined
+        ) {
+          if (typeof policyArg.requireSenderSignature !== 'boolean') {
+            throw new CtaiError(
+              Status.INVALID_ARGUMENT,
+              'requireSenderSignature must be a boolean',
+            );
+          }
+          reqSig = policyArg.requireSenderSignature ? 1 : 0;
+        }
         maxOutputBytes = assertU32(maxOutputBytesArg ?? 0, 'maxOutputBytes');
       } else {
         if (!suiteOrOptions || typeof suiteOrOptions !== 'object') {
@@ -3899,6 +3922,16 @@ export async function initCtai(source) {
         );
         policy = assertPolicy(suiteOrOptions.policy ?? Policy.SOVEREIGN_MAX);
         minEpoch = assertU32(suiteOrOptions.minEpoch ?? 1, 'minEpoch');
+        if (
+          suiteOrOptions.requireSenderSignature !== undefined &&
+          typeof suiteOrOptions.requireSenderSignature !== 'boolean'
+        ) {
+          throw new CtaiError(
+            Status.INVALID_ARGUMENT,
+            'requireSenderSignature must be a boolean',
+          );
+        }
+        reqSig = suiteOrOptions.requireSenderSignature ? 1 : 0;
         expectedCtx = suiteOrOptions.expectedContext;
         maxOutputBytes = assertU32(suiteOrOptions.maxOutputBytes ?? 0, 'maxOutputBytes');
       }
@@ -3918,6 +3951,7 @@ export async function initCtai(source) {
           suite,
           policy,
           minEpoch,
+          reqSig,
           keyHandle,
           ctxMem.ptr,
           ctxMem.len,
@@ -3933,6 +3967,213 @@ export async function initCtai(source) {
         handle,
         exports.ctai_wasm_atomic_stream_opener_free,
         (h) => new AtomicStreamOpener(h),
+      );
+    },
+  });
+}
+
+/**
+ * Creates a production-first `ctqc.prod.v1` client pinned to one of
+ * `Policy.PRODUCTION_V1_SOVEREIGN`, `Policy.PRODUCTION_V1_COMPACT`, or
+ * `Policy.PRODUCTION_V1_ANY` (defaulting to `Policy.PRODUCTION_V1_SOVEREIGN`).
+ *
+ * Rejects any non-`PRODUCTION_V1_*` policy preset immediately with `CtaiError(Status.POLICY_VIOLATION)`.
+ *
+ * @param {{
+ *   client?: ReturnType<typeof initCtai> extends Promise<infer C> ? C : never,
+ *   wasm?: Uint8Array | ArrayBuffer | ArrayBufferView | URL | string,
+ *   policy?: number,
+ *   minEpoch?: number,
+ * }} [options]
+ */
+export async function createProductionV1Client(options = {}) {
+  if (options === null || typeof options !== 'object') {
+    throw new CtaiError(
+      Status.INVALID_ARGUMENT,
+      'createProductionV1Client(options) requires an options object when provided',
+    );
+  }
+  const policy = assertPolicy(options.policy ?? Policy.PRODUCTION_V1_SOVEREIGN);
+  if (!PRODUCTION_V1_POLICY_SET.has(policy)) {
+    throw new CtaiError(
+      Status.POLICY_VIOLATION,
+      `createProductionV1Client requires Policy.PRODUCTION_V1_SOVEREIGN, Policy.PRODUCTION_V1_COMPACT, or Policy.PRODUCTION_V1_ANY (got ${policy})`,
+    );
+  }
+  const minEpoch = assertU32(options.minEpoch ?? 1, 'minEpoch');
+  let client;
+  if (options.client !== undefined) {
+    if (
+      !options.client ||
+      typeof options.client !== 'object' ||
+      typeof options.client.sealAuthenticatedObjectPrepared !== 'function'
+    ) {
+      throw new CtaiError(
+        Status.INVALID_ARGUMENT,
+        'createProductionV1Client options.client must be a CtaiClient returned by initCtai()',
+      );
+    }
+    client = options.client;
+  } else {
+    client = await initCtai(options.wasm);
+  }
+
+  const defaultSuite =
+    policy === Policy.PRODUCTION_V1_COMPACT
+      ? Suite.INTEROP_XWING
+      : Suite.SOVEREIGN_MAX_FRODO;
+
+  function requirePinnedOptions(opts, label) {
+    if (!opts || typeof opts !== 'object') {
+      throw new CtaiError(Status.INVALID_ARGUMENT, `${label}(options) requires an options object`);
+    }
+    if (opts.policy !== undefined && opts.policy !== policy) {
+      throw new CtaiError(
+        Status.POLICY_VIOLATION,
+        `${label}: policy is pinned to ${policy} on this ProductionV1Client`,
+      );
+    }
+    if (opts.minEpoch !== undefined && opts.minEpoch !== minEpoch) {
+      throw new CtaiError(
+        Status.POLICY_VIOLATION,
+        `${label}: minEpoch is pinned to ${minEpoch} on this ProductionV1Client`,
+      );
+    }
+    return opts;
+  }
+
+  function withSuiteDefault(opts, inferredSuite) {
+    if (opts.suite !== undefined || opts.suiteId !== undefined) {
+      return { ...opts, policy, minEpoch };
+    }
+    return { ...opts, suite: inferredSuite ?? defaultSuite, policy, minEpoch };
+  }
+
+  return Object.freeze({
+    version: client.version,
+    policy,
+    minEpoch,
+    defaultSuite,
+    client,
+    kemKeygen(opts = {}) {
+      if (opts === null || typeof opts !== 'object') {
+        throw new CtaiError(Status.INVALID_ARGUMENT, 'kemKeygen(options) requires an options object');
+      }
+      return client.kemKeygen({
+        suite: opts.suite ?? defaultSuite,
+        epoch: opts.epoch ?? minEpoch,
+      });
+    },
+    sigKeygen(opts = {}) {
+      if (opts === null || typeof opts !== 'object') {
+        throw new CtaiError(Status.INVALID_ARGUMENT, 'sigKeygen(options) requires an options object');
+      }
+      return client.sigKeygen({
+        suite: opts.suite ?? defaultSuite,
+        epoch: opts.epoch ?? minEpoch,
+      });
+    },
+    expandKemKey(opts) {
+      if (!opts || typeof opts !== 'object') {
+        throw new CtaiError(Status.INVALID_ARGUMENT, 'expandKemKey(options) requires an options object');
+      }
+      return client.expandKemKey({
+        ...opts,
+        suite: opts.suite ?? defaultSuite,
+        epoch: opts.epoch ?? minEpoch,
+      });
+    },
+    prepareSigKey(opts) {
+      if (!opts || typeof opts !== 'object') {
+        throw new CtaiError(Status.INVALID_ARGUMENT, 'prepareSigKey(options) requires an options object');
+      }
+      return client.prepareSigKey({
+        ...opts,
+        suite: opts.suite ?? defaultSuite,
+        epoch: opts.epoch ?? minEpoch,
+      });
+    },
+    encodeCanonicalContext(entriesOrOptions, opts) {
+      return client.encodeCanonicalContext(entriesOrOptions, opts);
+    },
+    inspectHeader(envelope) {
+      return client.inspectHeader(envelope);
+    },
+    sealAuthenticatedObject(opts) {
+      const checked = requirePinnedOptions(opts, 'sealAuthenticatedObject');
+      return client.sealAuthenticatedObjectPrepared(
+        withSuiteDefault(checked, checked.senderKey?.suite),
+      );
+    },
+    openAuthenticatedObject(opts) {
+      const checked = requirePinnedOptions(opts, 'openAuthenticatedObject');
+      return client.openAuthenticatedObjectExpanded(
+        withSuiteDefault(checked, checked.recipientKey?.suite),
+      );
+    },
+    openAuthenticatedObjectWithReceipt(opts) {
+      const checked = requirePinnedOptions(opts, 'openAuthenticatedObjectWithReceipt');
+      return client.openAuthenticatedObjectExpandedWithReceipt(
+        withSuiteDefault(checked, checked.recipientKey?.suite),
+      );
+    },
+    verifySteReceipt(opts) {
+      const checked = requirePinnedOptions(opts, 'verifySteReceipt');
+      return client.verifySteReceipt(withSuiteDefault(checked, defaultSuite));
+    },
+    seal(opts) {
+      const checked = requirePinnedOptions(opts, 'seal');
+      return client.seal({
+        ...checked,
+        suite: checked.suite ?? defaultSuite,
+        policy,
+        minEpoch,
+      });
+    },
+    open(opts) {
+      const checked = requirePinnedOptions(opts, 'open');
+      return client.open({
+        ...checked,
+        suite: checked.suite ?? defaultSuite,
+        policy,
+        minEpoch,
+      });
+    },
+    sign(opts) {
+      const checked = requirePinnedOptions(opts, 'sign');
+      return client.sign({
+        ...checked,
+        suite: checked.suite ?? defaultSuite,
+        policy,
+        minEpoch,
+      });
+    },
+    verify(opts) {
+      const checked = requirePinnedOptions(opts, 'verify');
+      return client.verify({
+        ...checked,
+        suite: checked.suite ?? defaultSuite,
+        policy,
+        minEpoch,
+      });
+    },
+    verifySignedFaultHardened(opts) {
+      const checked = requirePinnedOptions(opts, 'verifySignedFaultHardened');
+      return client.verifySignedFaultHardened(withSuiteDefault(checked, defaultSuite));
+    },
+    createStreamSealer(opts) {
+      const checked = requirePinnedOptions(opts, 'createStreamSealer');
+      return client.createStreamSealer({
+        ...checked,
+        suite: checked.suite ?? defaultSuite,
+        policy,
+        minEpoch,
+      });
+    },
+    openAtomicStreamExpanded(opts) {
+      const checked = requirePinnedOptions(opts, 'openAtomicStreamExpanded');
+      return client.openAtomicStreamExpanded(
+        withSuiteDefault(checked, checked.recipientKey?.suite),
       );
     },
   });

@@ -163,15 +163,63 @@ Fixes the UtC MRAE privacy break by binding **`T_base` (the message-dependent sy
 `magic ("CTPQ", 4 B) || version (0x01, 1 B) || envelope_type (1 B) || suite_id (u16be) || key_epoch (u32be) || flags (u16be) || header_ext_len (u16be <= 4096) || header_ext (sorted unique TLV: u16be tag || u16be len || val; reject unknown tag >= 0x8000)`
 
 #### Permissible `(envelope_type, flags)` Matrix (All Other Bits/Combinations REJECTED; Zero Trailing Bytes!)
-| `envelope_type` | Allowed `flags` | Exact Body Layout |
+| `envelope_type` | Allowed `flags` | Body Layout Summary |
 |---|---|---|
-| `0x01 = SingleRecip` | `bit2=attached_sig` (`0x0004`, optional `StE`) | `kem_ct_len (u32be) || kem_ct || aead_nonce (12/24/32 B) || ciphertext_len (u64be) || ciphertext || auth_and_cmt_tag (16/48/64/72/80 B)` *(ZERO outer trailing bytes; when `bit2=1`, `ciphertext` encrypts inner `StE` payload below)* |
-| `0x02 = MultiRecip` *(FORBIDDEN for `0x0301`)* | `bit2=attached_sig` (`0x0004`, recommended `StE`) | `aead_nonce (12/24/32 B) || recip_count (u16be, 1..=64) || recip_slot[0..recip_count] || ciphertext_len (u64be) || ciphertext || auth_and_cmt_tag (48/64/72/80 B)` *(ZERO outer trailing bytes; when `bit2=1`, `ciphertext` encrypts inner `StE` payload below)* |
-| `0x03 = Signed` | `bit0=detached_sig` (`0x0001`, optional) | `payload_len (u64be, 0 if bit0=1) || payload || sig_len (u32be) || sig_bundle` |
-| `0x04 = StreamChunk` | `0x0000` only (`bit2` FORBIDDEN) | `stream_id (16 B) || chunk_seq (u64be) || is_final (u8 ∈ {0,1}) || [if chunk_seq==0: kem_ct_len (u32be) || kem_ct] || aead_nonce (12/24/32 B) || ciphertext_len (u64be <= 16 MiB) || ciphertext || auth_and_cmt_tag (16/48/64/72/80 B)` |
-| `0x05 = SessionChannel` *(v0.3 Additive)* | `0x000F` mask: `FLAG_SESSION_KEY_PHASE (0x0001)`, `FLAG_SESSION_HANDSHAKE (0x0002)`, `FLAG_SESSION_REKEY (0x0004)`, `FLAG_SESSION_HANDSHAKE_ACK (0x0008)` | **Flight 1 `client_hello` (`0x0002`):** `common_header[16] || session_id[8] || client_nonce[32] || kem_ct_len (u32be) || kem_ct`<br>**Flight 2 `server_finish` (`0x0008`, fixed `88 B`):** `common_header[16] || session_id[8] || responder_nonce[32] || confirm_mac[32]`<br>**Data Frame (`0x0000` / `0x0001`, `40 B` fixed header):** `common_header[16] || session_id[8] || rekey_epoch (u32be) || seq (u64be) || pt_len (u32be) || ciphertext[pt_len] || wire_tag`<br>**PQ PCS Rekey (`0x0004`):** `common_header[16] || session_id[8] || next_rekey_epoch (u32be) || kem_ct_len (u32be) || kem_ct || rekey_mac[32]` *(all `0x05` frames require `header_ext_len == 0` and zero trailing bytes; see normative subsection below)* |
-| `0x07 = MerkleBatchSigned` *(v0.3 Additive)* | `0x0000` only | `common_header[16+ext] || leaf_count (u32be, 1..=65536) || merkle_root (64 B RFC 9162 blinded TurboSHAKE256) || sig_len (u32be) || sig_bundle (SigDomain::MerkleBatch)` + canonical `$O(\log_2 N)$` `MerkleInclusionProof` (`u32be(leaf_index) || u32be(leaf_count) || blind[32] || u16be(\|siblings\|) || siblings[*]`; see normative subsection below) |
-| `0x08 = SeekableArchive` *(Opt-In M5 Frontier · Outside `ctqc.prod.v1`)* | `0x0000` or `bit2=attached_sig` (`0x0004`, optional Dual-PQC manifest sig) | `common_header[16+ext] || kem_ct_len (u32be) || kem_ct || root_salt[32] || chunk_size (u32be, power-of-two 4 KiB..=1 MiB) || total_plaintext_bytes (u64be) || total_chunks (u64be) || merkle_root[64] || manifest_mac[48] (mandatory KMAC256) || [if bit2=1: sig_len (u32be) || sig_bundle]` + RFC 9162 `TurboSHAKE256` outboard tree & per-chunk `FLOE` encrypted chunks (strictly rejected with `PolicyViolation` under `production_v1_*` policies) |
+| `0x01 = SingleRecip` | `bit2=attached_sig` (`0x0004`, optional `StE`) | Single KEM ciphertext, AEAD nonce (`12/24/32 B`), ciphertext, and `16/48/64/72/80 B` tag; when `bit2=1`, ciphertext encrypts inner `StE` payload. |
+| `0x02 = MultiRecip` *(FORBIDDEN for `0x0301`)* | `bit2=attached_sig` (`0x0004`, recommended `StE`) | AEAD nonce, `1..=64` recipient slots, ciphertext, and `48/64/72/80 B` tag; when `bit2=1`, ciphertext encrypts inner `StE` payload. |
+| `0x03 = Signed` | `bit0=detached_sig` (`0x0001`, optional) | Length-prefixed payload (`0` when `bit0=1`) followed by length-prefixed `sig_bundle`. |
+| `0x04 = StreamChunk` | `0x0000` only (`bit2` FORBIDDEN) | `stream_id`, `chunk_seq`, `is_final`, chunk-0 KEM ciphertext, AEAD nonce, ciphertext (`<= 16 MiB`), and `16/48/64/72/80 B` tag. |
+| `0x05 = SessionChannel` *(v0.3 Additive)* | `0x000F` mask (`0x0001` key phase, `0x0002` handshake, `0x0004` rekey, `0x0008` ack) | 2-flight handshake (`client_hello`, `88 B` `server_finish`), `40 B`-header data frames, and PQ PCS rekey frames (`header_ext_len == 0`). |
+| `0x07 = MerkleBatchSigned` *(v0.3 Additive)* | `0x0000` only | `leaf_count` (`1..=65536`), `64 B` blinded RFC 9162 `TurboSHAKE256` root, `SigDomain::MerkleBatch` signature, and $O(\log_2 N)$ `MerkleInclusionProof`. |
+| `0x08 = SeekableArchive` *(Opt-In M5 Frontier · Outside `ctqc.prod.v1`)* | `0x0000` or `bit2=attached_sig` (`0x0004`, optional Dual-PQC manifest sig) | Archive manifest (`kem_ct`, `root_salt`, chunk params, `merkle_root`, mandatory `48 B` `KMAC256` `manifest_mac`, optional sig) + outboard tree & `FLOE` chunks. |
+
+Exact normative body layouts (zero outer trailing bytes on every envelope type):
+
+```text
+0x01 SingleRecip:
+  kem_ct_len (u32be) || kem_ct || aead_nonce (12/24/32 B)
+  || ciphertext_len (u64be) || ciphertext || auth_and_cmt_tag (16/48/64/72/80 B)
+
+0x02 MultiRecip (FORBIDDEN for 0x0301):
+  aead_nonce (12/24/32 B) || recip_count (u16be, 1..=64) || recip_slot[0..recip_count]
+  || ciphertext_len (u64be) || ciphertext || auth_and_cmt_tag (48/64/72/80 B)
+
+0x03 Signed:
+  payload_len (u64be, 0 if bit0=1) || payload || sig_len (u32be) || sig_bundle
+
+0x04 StreamChunk:
+  stream_id (16 B) || chunk_seq (u64be) || is_final (u8 in {0,1})
+  || [if chunk_seq==0: kem_ct_len (u32be) || kem_ct]
+  || aead_nonce (12/24/32 B) || ciphertext_len (u64be <= 16 MiB)
+  || ciphertext || auth_and_cmt_tag (16/48/64/72/80 B)
+
+0x05 SessionChannel (all frames require header_ext_len == 0; see subsection below):
+  Flight 1 client_hello (0x0002):
+    common_header[16] || session_id[8] || client_nonce[32] || kem_ct_len (u32be) || kem_ct
+  Flight 2 server_finish (0x0008, fixed 88 B):
+    common_header[16] || session_id[8] || responder_nonce[32] || confirm_mac[32]
+  Data Frame (0x0000 / 0x0001, 40 B fixed header):
+    common_header[16] || session_id[8] || rekey_epoch (u32be) || seq (u64be)
+    || pt_len (u32be) || ciphertext[pt_len] || wire_tag
+  PQ PCS Rekey (0x0004):
+    common_header[16] || session_id[8] || next_rekey_epoch (u32be)
+    || kem_ct_len (u32be) || kem_ct || rekey_mac[32]
+
+0x07 MerkleBatchSigned (see subsection below):
+  Header: common_header[16+ext] || leaf_count (u32be, 1..=65536)
+          || merkle_root (64 B RFC 9162 blinded TurboSHAKE256)
+          || sig_len (u32be) || sig_bundle (SigDomain::MerkleBatch)
+  Proof : u32be(leaf_index) || u32be(leaf_count) || blind[32]
+          || u16be(|siblings|) || siblings[*]
+
+0x08 SeekableArchive (rejected with PolicyViolation under production_v1_*):
+  common_header[16+ext] || kem_ct_len (u32be) || kem_ct || root_salt[32]
+  || chunk_size (u32be, power-of-two 4 KiB..=1 MiB)
+  || total_plaintext_bytes (u64be) || total_chunks (u64be) || merkle_root[64]
+  || manifest_mac[48] (mandatory KMAC256)
+  || [if bit2=1: sig_len (u32be) || sig_bundle]
+  + RFC 9162 TurboSHAKE256 outboard tree & per-chunk FLOE encrypted chunks
+```
 
 - **`MultiRecip` `recip_slot` Normative Spec:**
   - `recip_id_tag (16 B) || kem_ct_len (u32be) || kem_ct || wrapped_dek (56 B XChaCha20-SIV across all ALLOWS_MULTI_RECIPIENT suites)`.
@@ -299,7 +347,9 @@ See [docs/tier2-audit-checklist.md](docs/tier2-audit-checklist.md) for the exact
 | **`0x07 MerkleBatchSigned`** | Owned `crates/ctai-envelope/src/merkle_batch.rs` | **Tier 2 (No External Third-Party Audit Yet — v0.3 High-Frequency Track, 5-Language Parity)** | Outside narrow `ctqc.prod.v1` audit scope; blinded RFC 9162 `TurboSHAKE256` Merkle tree, `SigDomain::MerkleBatch` root signing, canonical `MerkleInclusionProof` |
 | **`CtaiFastDrbg`** | Owned `crates/ctai-primitives/src/drbg.rs` | **Tier 2 (No External Third-Party Audit Yet — Isolated to `v0.3-track`)** | `4 KiB` forward-secure buffered variant of `CTAI-DRBG-v1` (amortized `32 B` entropy refill per `4 KiB` vs `CtaiDrbg` per-draw prediction resistance); all `ctqc.prod.v1` (`0x01`–`0x04`) paths across Rust, `ctai-ffi`, and `ctai-wasm` use `CtaiDrbg` |
 | **`HQC-256`, `X448`** | `hqc-kem 0.1.0-rc.0`, `x448 0.14.0-pre.12` | **Tier 2 (No External Third-Party Audit Yet)** | **`hqc-kem` pre-v1.0 blocker:** `pke.rs:147-150` regenerates secret `y` on every decrypt and `sampling.rs:78-83,135-154` has secret-dependent loop stop, rejection branch, and secret-indexed reads/writes; await FIPS 207 (`0x0111`/`0x0115`). Zero `liboqs`/`tiny-keccak`/`memsec` (`deny.toml`) |
-| **Secret Hygiene & Hardware Guards** | `subtle`, `zeroize`, `crates/ctai-primitives/src/hw_guard.rs` (`GuardedSecretBox<T: ZeroValidSecret>`, `DitGuard`, `libc`/`windows-sys`) | **Tier 1 (`subtle`/`zeroize`) · Tier 2 (`hw_guard.rs` `#[allow(unsafe_code)]`, IN-SCOPE for `ctqc.prod.v1`)** | Opt-in `feature = "std"` application-layer custody container `GuardedSecretBox<T: ZeroValidSecret>` (`ZeroValidSecret: Zeroize + Copy`, `fork_epoch` tracking via `is_fork_wiped()`, distinct from internal `#![no_std]` `ZeroizeOnDrop`/`Zeroizing` buffers in `ExpandedDecapsulationKey`/`PreparedSigningKey`) allocates page-aligned `mmap`/`VirtualAlloc` secret pages bracketed by `PROT_NONE` guard pages with `mlock`/`VirtualLock`, `MADV_DONTDUMP`, and `MADV_WIPEONFORK`. `DitGuard::enter()` (`PSTATE.DIT` behind `FEAT_DIT`) covers all KEM/sig/AEAD/DRBG secret entrypoints; mitigates Apple M3/M4 DMP (`GoFetch`) & helps curb `FLOP` (*USENIX Security 2025*), NOT Apple M1/M2 DMP or `SLAP` (*IEEE S&P 2025*), while Intel `DOITM` (`IA32_UARCH_MISC_CTL`, `MSR 0x1B01`) is Ring-0 privileged (OS/hypervisor-controlled) |
+| **Secret Hygiene & Hardware Guards** | `subtle`, `zeroize`, `crates/ctai-primitives/src/hw_guard.rs` (`GuardedSecretBox<T: ZeroValidSecret>`, `DitGuard`, `libc`/`windows-sys`) | **Tier 1 (`subtle`/`zeroize`) · Tier 2 (`hw_guard.rs` `#[allow(unsafe_code)]`, IN-SCOPE for `ctqc.prod.v1`)** | Opt-in `std` `GuardedSecretBox<T: ZeroValidSecret>` (`PROT_NONE` guard pages, `mlock`/`VirtualLock`, `MADV_DONTDUMP`/`MADV_WIPEONFORK`, `fork_epoch` tracking) plus `DitGuard::enter()` (`PSTATE.DIT` behind `FEAT_DIT`) across KEM/sig/AEAD/DRBG entrypoints; see boundary note below. |
+
+*Hardware-guard boundary note (`hw_guard.rs`):* `GuardedSecretBox<T: ZeroValidSecret>` (`ZeroValidSecret: Zeroize + Copy`, `feature = "std"`) is an opt-in application-layer custody container distinct from internal `#![no_std]` `ZeroizeOnDrop`/`Zeroizing` buffers in `ExpandedDecapsulationKey`/`PreparedSigningKey`. On AArch64, `PSTATE.DIT` mitigates Apple M3/M4 DMP (`GoFetch`) and helps curb `FLOP` (*USENIX Security 2025*), NOT Apple M1/M2 DMP or `SLAP` (*IEEE S&P 2025*); on x86-64, Intel `DOITM` (`IA32_UARCH_MISC_CTL`, `MSR 0x1B01`) is Ring-0 privileged (OS/hypervisor-controlled).
 
 ---
 

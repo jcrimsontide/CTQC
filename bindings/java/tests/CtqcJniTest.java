@@ -6,11 +6,14 @@ import ai.crimsontide.ctai.CtqcRuntimeInfo;
 import ai.crimsontide.ctai.EnvelopeType;
 import ai.crimsontide.ctai.ExpandedKemKey;
 import ai.crimsontide.ctai.ExpectedContext;
+import ai.crimsontide.ctai.HeaderInfo;
 import ai.crimsontide.ctai.KemKeypair;
 import ai.crimsontide.ctai.OpenedAuthenticatedObject;
 import ai.crimsontide.ctai.Policy;
 import ai.crimsontide.ctai.PreparedSigKey;
+import ai.crimsontide.ctai.RecipientMode;
 import ai.crimsontide.ctai.SigKeypair;
+import ai.crimsontide.ctai.StreamOpener;
 import ai.crimsontide.ctai.StreamSealer;
 import ai.crimsontide.ctai.Suite;
 
@@ -324,6 +327,15 @@ public final class CtqcJniTest {
         assertEquals(17, CtqcRuntimeInfo.javaReleaseTarget(), "Java 17 release target");
         assertTrue(!CtqcRuntimeInfo.supportsPanamaFfm(), "Java 17 supportsPanamaFfm is false");
         assertTrue(!CtqcRuntimeInfo.supportsCriticalDowncalls(), "Java 17 supportsCriticalDowncalls is false");
+        assertTrue(CtqcRuntimeInfo.supportsProductionV1(), "Java 17 supportsProductionV1 is true");
+        assertTrue(CtqcRuntimeInfo.supportsSingleAndMultiEnvelope(), "Java 17 supportsSingleAndMultiEnvelope is true");
+        assertTrue(CtqcRuntimeInfo.supportsStreaming(), "Java 17 supportsStreaming is true");
+        assertTrue(!CtqcRuntimeInfo.supportsSessionChannel(), "Java 17 supportsSessionChannel is false");
+        assertTrue(!CtqcRuntimeInfo.supportsMerkleBatch(), "Java 17 supportsMerkleBatch is false");
+        assertTrue(!CtqcRuntimeInfo.supportsParallelBatch(), "Java 17 supportsParallelBatch is false");
+        assertTrue(CtqcRuntimeInfo.summary().contains("ctqc.prod.v1"), "Java 17 summary includes ctqc.prod.v1 scope");
+        assertTrue(Policy.PRODUCTION_V1_DEFAULT.equals(Policy.PRODUCTION_V1_SOVEREIGN),
+                "Policy.PRODUCTION_V1_DEFAULT aliases PRODUCTION_V1_SOVEREIGN");
         assertTrue(EnvelopeType.fromCode(0x08) == EnvelopeType.SEEKABLE_ARCHIVE, "EnvelopeType.SEEKABLE_ARCHIVE present in base17");
 
         Ctqc ctqc = Ctqc.load();
@@ -389,16 +401,115 @@ public final class CtqcJniTest {
                         trunc::finishAndCommit);
             }
 
-            // 0x03 sign + verifySignedFaultHardened
+            // 0x01 SingleRecip: seal, inspectHeader, open, openExpanded, sealPrepared + negative checks
+            Policy stePolicy = Policy.productionV1Compact(2, true);
+            byte[] aad = "jni:single-multi:aad".getBytes(StandardCharsets.UTF_8);
+            byte[] singleEnv = ctqc.seal(suite, stePolicy, recipA.ek(), sender, pt, aad);
+            HeaderInfo singleHdr = ctqc.inspectHeader(singleEnv);
+            assertTrue(singleHdr.suite() == suite, "base Ctqc inspectHeader suite");
+            assertTrue(singleHdr.envelopeType() == EnvelopeType.SINGLE_RECIP, "base Ctqc inspectHeader type");
+            assertTrue(singleHdr.hasAttachedSignature(), "base Ctqc inspectHeader attached sig");
+            assertTrue(singleHdr.keyEpochUnsigned() == 2L, "base Ctqc inspectHeader keyEpoch");
+            assertArrayEquals(pt, ctqc.open(suite, stePolicy, recipA, sender.vk(), singleEnv, aad),
+                    "base Ctqc open(KemKeypair)");
+            assertArrayEquals(pt, ctqc.openExpanded(recipADk, stePolicy, sender.vk(), singleEnv, aad),
+                    "base Ctqc openExpanded(ExpandedKemKey)");
+
+            byte[] unsignedEnv = ctqc.seal(suite, policy, recipA.ek(), pt, null);
+            assertArrayEquals(pt, ctqc.open(suite, policy, recipA, unsignedEnv, null),
+                    "base Ctqc unsigned open");
+            assertArrayEquals(pt, ctqc.openExpanded(recipADk, policy, unsignedEnv, null),
+                    "base Ctqc unsigned openExpanded");
+            assertCtaiStatus(
+                    CtaiException.ERR_POLICY_VIOLATION,
+                    "base Ctqc open rejects unsigned downgrade under StE policy",
+                    () -> ctqc.open(suite, stePolicy, recipA, sender.vk(), unsignedEnv, null));
+
+            byte[] prepEnv = ctqc.sealPrepared(senderPrep, stePolicy, recipA.ek(), pt, aad);
+            assertArrayEquals(pt, ctqc.openExpanded(recipADk, stePolicy, sender.vk(), prepEnv, aad),
+                    "base Ctqc sealPrepared + openExpanded");
+
+            // 0x02 MultiRecip: multiSeal, multiOpen, multiOpenExpanded, multiSealPrepared + outsider & empty check
+            try (KemKeypair outsider = ctqc.kemKeygen(suite, 2);
+                 ExpandedKemKey recipBDk = ctqc.expandKemKey(suite, recipB)) {
+                byte[] multiEnv = ctqc.multiSeal(
+                        suite, stePolicy, List.of(recipA.ek(), recipB.ek()), RecipientMode.ANONYMOUS, sender, pt, aad);
+                HeaderInfo multiHdr = ctqc.inspectHeader(multiEnv);
+                assertTrue(multiHdr.envelopeType() == EnvelopeType.MULTI_RECIP, "base Ctqc multiSeal header type");
+                assertArrayEquals(pt, ctqc.multiOpen(suite, stePolicy, recipA, sender.vk(), multiEnv, aad),
+                        "base Ctqc multiOpen recipient A");
+                assertArrayEquals(pt, ctqc.multiOpenExpanded(recipBDk, stePolicy, sender.vk(), multiEnv, aad),
+                        "base Ctqc multiOpenExpanded recipient B");
+                assertCtaiStatus(
+                        CtaiException.ERR_AUTHENTICATION_FAILED,
+                        "base Ctqc multiOpen rejects outsider",
+                        () -> ctqc.multiOpen(suite, stePolicy, outsider, sender.vk(), multiEnv, aad));
+                assertCtaiStatus(
+                        CtaiException.ERR_MALFORMED_HEADER,
+                        "base Ctqc multiSeal rejects empty recipients",
+                        () -> ctqc.multiSeal(suite, policy, List.of(), RecipientMode.ROUTING_HINT, pt, aad));
+
+                byte[] multiPrepEnv = ctqc.multiSealPrepared(
+                        senderPrep, stePolicy, List.of(recipA.ek(), recipB.ek()), RecipientMode.ROUTING_HINT, pt, aad);
+                assertArrayEquals(pt, ctqc.multiOpenExpanded(recipADk, stePolicy, sender.vk(), multiPrepEnv, aad),
+                        "base Ctqc multiSealPrepared + multiOpenExpanded");
+            }
+
+            // 0x03 sign + verify (attached & detached) + signPrepared + verifySignedFaultHardened
             byte[] signed = ctqc.sign(suite, policy, sender, pt, canonicalAad, false);
-            byte[] verified = ctqc.verifySignedFaultHardened(suite, policy, sender.vk(), signed, canonicalAad);
-            assertArrayEquals(pt, verified, "base Ctqc sign + verifySignedFaultHardened");
+            byte[] verified = ctqc.verify(suite, policy, sender.vk(), signed, canonicalAad);
+            assertArrayEquals(pt, verified, "base Ctqc sign + verify (attached)");
+            byte[] verifiedFh = ctqc.verifySignedFaultHardened(suite, policy, sender.vk(), signed, canonicalAad);
+            assertArrayEquals(pt, verifiedFh, "base Ctqc sign + verifySignedFaultHardened");
+
+            byte[] detached = ctqc.signPrepared(senderPrep, policy, pt, aad, true);
+            byte[] detOut = ctqc.verify(suite, policy, sender.vk(), detached, pt, aad);
+            assertEquals(0, detOut.length, "base Ctqc signPrepared + verify (detached)");
+            byte[] emptyDet = ctqc.sign(suite, policy, sender, new byte[0], null, true);
+            assertEquals(0, ctqc.verify(suite, policy, sender.vk(), emptyDet, new byte[0], null).length,
+                    "base Ctqc verify 0-byte detached message");
+
+            // 0x04 stateful StreamOpener (KemKeypair + ExpandedKemKey) + truncation check + FFM-only openChunkInto
+            try (StreamOpener opener = ctqc.createStreamOpener(suite, policy, recipA, canonicalAad)) {
+                String reassembled = new String(opener.openChunk(c0), StandardCharsets.UTF_8)
+                        + new String(opener.openChunk(c1), StandardCharsets.UTF_8);
+                opener.finish();
+                assertTrue("base17-part0|base17-part1".equals(reassembled), "base Ctqc StreamOpener reassembly");
+                assertThrows(UnsupportedOperationException.class, "Java 17 openChunkInto throws UnsupportedOperationException",
+                        () -> opener.openChunkInto(c0, new byte[64]));
+            }
+            try (StreamOpener expOpener = ctqc.streamOpenerNewExpanded(recipADk, policy, canonicalAad)) {
+                String reassembled = new String(expOpener.openChunk(c0), StandardCharsets.UTF_8)
+                        + new String(expOpener.openChunk(c1), StandardCharsets.UTF_8);
+                expOpener.finish();
+                assertTrue("base17-part0|base17-part1".equals(reassembled), "base Ctqc streamOpenerNewExpanded reassembly");
+            }
+            try (StreamOpener truncOpener = ctqc.createStreamOpener(suite, policy, recipA, canonicalAad)) {
+                truncOpener.openChunk(c0);
+                assertCtaiStatus(
+                        CtaiException.ERR_STREAM_STATE_VIOLATION,
+                        "base Ctqc StreamOpener premature finish rejected",
+                        truncOpener::finish);
+            }
+
+            // Sovereign 0x0102 + Policy.PRODUCTION_V1_SOVEREIGN quick smoke on Java 17 JNI
+            Policy sovPolicy = Policy.productionV1Sovereign(1, true);
+            try (KemKeypair sovBob = ctqc.kemKeygen(Suite.SOVEREIGN_MAX_FRODO, 1);
+                 SigKeypair sovAlice = ctqc.sigKeygen(Suite.SOVEREIGN_MAX_FRODO, 1)) {
+                byte[] sovEnv = ctqc.seal(Suite.SOVEREIGN_MAX_FRODO, sovPolicy, sovBob.ek(), sovAlice, pt, aad);
+                byte[] sovPt = ctqc.open(Suite.SOVEREIGN_MAX_FRODO, sovPolicy, sovBob, sovAlice.vk(), sovEnv, aad);
+                assertArrayEquals(pt, sovPt, "base Ctqc 0x0102 PRODUCTION_V1_SOVEREIGN roundtrip");
+            }
 
             // Java 22+ FFM-only APIs throw UnsupportedOperationException cleanly
-            assertThrows(UnsupportedOperationException.class, "base Ctqc inspectHeader requires Java 22+",
-                    () -> ctqc.inspectHeader(env));
             assertThrows(UnsupportedOperationException.class, "base Ctqc sessionInitiate requires Java 22+",
                     () -> ctqc.sessionInitiate(suite, policy, recipA.ek(), canonicalAad));
+            assertThrows(UnsupportedOperationException.class, "base Ctqc merkleSignBatchPrepared requires Java 22+",
+                    () -> ctqc.merkleSignBatchPrepared(suite, policy, senderPrep, List.of(pt), canonicalAad));
+            assertThrows(UnsupportedOperationException.class, "base Ctqc openBatchExpanded requires Java 22+",
+                    () -> ctqc.openBatchExpanded(recipADk, policy, List.of(env), null));
+            assertThrows(UnsupportedOperationException.class, "base Ctqc verifyBatch requires Java 22+",
+                    () -> ctqc.verifyBatch(suite, policy, sender.vk(), List.of(signed), null));
         }
     }
 

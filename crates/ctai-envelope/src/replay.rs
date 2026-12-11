@@ -451,7 +451,7 @@ mod durable_file_store {
     use core::sync::atomic::{AtomicU64, Ordering};
     use std::ffi::OsString;
     use std::fs::{File, OpenOptions, TryLockError};
-    use std::io::Write;
+    use std::io::{Seek, SeekFrom, Write};
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
@@ -460,15 +460,22 @@ mod durable_file_store {
 
     use super::{ReplayDecision, TransactionalReplayStore};
 
-    const WAL_MAGIC: &[u8; 12] = b"CTAI-RPL-W2\0";
-    const WAL_VERSION: u32 = 2;
-    const WAL_HEADER_BYTES: usize = 24;
+    const WAL_MAGIC: &[u8; 12] = b"CTAI-RPL-W3\0";
+    const WAL_VERSION: u32 = 3;
+    const WAL_SLOT_BYTES: usize = 128;
+    const WAL_HEADER_BYTES: usize = 256;
     const WAL_RECORD_BYTES: usize = 40;
-    const WAL_TX_TAG: &[u8; 4] = b"TX02";
-    const WAL_COMMIT_TAG: &[u8; 4] = b"CMT2";
-    const WAL_TX_HASH_DOMAIN: &[u8] = b"CTAI-WAL-TX-v2";
-    const WAL_TX_CHECKSUM_BYTES: usize = 16;
-    const WAL_TX_OVERHEAD_BYTES: usize = 4 + 4 + WAL_TX_CHECKSUM_BYTES + 4;
+    const WAL_TX_TAG: &[u8; 4] = b"TX03";
+    const WAL_COMMIT_TAG: &[u8; 4] = b"CMT3";
+    const WAL_FRAME_HDR_HASH_BYTES: usize = 16;
+    const WAL_CHAIN_HASH_BYTES: usize = 32;
+    const WAL_FRAME_HDR_BYTES: usize = 32;
+    const WAL_TX_OVERHEAD_BYTES: usize = WAL_FRAME_HDR_BYTES + WAL_CHAIN_HASH_BYTES + 4;
+
+    const WAL_SLOT_HASH_DOMAIN: &[u8] = b"CTAI-RPL-W3-SLOT";
+    const WAL_GENESIS_HASH_DOMAIN: &[u8] = b"CTAI-RPL-W3-GENESIS";
+    const WAL_FRAME_HDR_HASH_DOMAIN: &[u8] = b"CTAI-RPL-W3-FHDR";
+    const WAL_BATCH_HASH_DOMAIN: &[u8] = b"CTAI-RPL-W3-BATCH";
 
     static COMPACT_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -533,17 +540,77 @@ mod durable_file_store {
         }
     }
 
+    #[derive(Clone, Copy)]
+    struct SuperblockSlot {
+        commit_epoch: u64,
+        generation: u64,
+        watermark_unix_s: i64,
+        last_seq: u64,
+        committed_offset: u64,
+        tip_chain_hash: [u8; WAL_CHAIN_HASH_BYTES],
+    }
+
+    impl SuperblockSlot {
+        fn genesis(watermark_unix_s: i64) -> Self {
+            Self {
+                commit_epoch: 0,
+                generation: 1,
+                watermark_unix_s,
+                last_seq: 0,
+                committed_offset: WAL_HEADER_BYTES as u64,
+                tip_chain_hash: compute_genesis_hash(1, watermark_unix_s),
+            }
+        }
+    }
+
+    enum RecoveryAction {
+        Clean,
+        TruncateTo(u64),
+        RollForward {
+            slot_offset: u64,
+            slot_bytes: [u8; WAL_SLOT_BYTES],
+            truncate_to: Option<u64>,
+        },
+    }
+
+    struct RecoveredWal {
+        state: SuperblockSlot,
+        entries: BTreeMap<[u8; 32], i64>,
+        action: RecoveryAction,
+    }
+
     struct StoreInner {
         watermark_unix_s: i64,
+        commit_epoch: u64,
+        generation: u64,
+        last_seq: u64,
+        committed_offset: u64,
+        tip_chain_hash: [u8; WAL_CHAIN_HASH_BYTES],
         entries: BTreeMap<[u8; 32], i64>,
         wal_file: Option<File>,
         poisoned: bool,
     }
 
-    /// Zero-dependency crash-safe checksummed WAL v2 (`CTAI-RPL-W2`, `TX02..CMT2` framed batches)
-    /// implementing [`TransactionalReplayStore`] with an exclusive lifetime OS lock on a stable
-    /// sibling `.lock` file, durable `sync_all()` + parent directory sync, clean torn/zero-tail
-    /// recovery, atomic compaction, and fail-closed write poisoning.
+    /// Zero-dependency crash-safe WAL v3 (`CTAI-RPL-W3\0`) implementing
+    /// [`TransactionalReplayStore`] with an embedded dual-slot (A/B) 128-byte SHA3-256
+    /// authenticated commit superblock, hash-chained `TX03..CMT3` batches with authenticated
+    /// frame headers, an exclusive lifetime OS lock on a stable sibling `.lock` file, two-phase
+    /// `sync_all()` commits, fail-closed corruption detection, single-rename atomic compaction,
+    /// and write poisoning.
+    ///
+    /// # Durability Guarantees
+    /// Every commit executes a two-phase flush (`sync_all()` on the hash-chained batch followed by
+    /// `sync_all()` on the alternating superblock slot). During initial WAL creation and
+    /// [`Self::compact_to_watermark`], the internal `sync_parent_dir` helper executes directory
+    /// `sync_all()` on Unix (`#[cfg(unix)]`); on non-Unix platforms (including Windows), no
+    /// equivalent parent-directory flush is performed, so power-loss durability of newly created
+    /// or renamed directory entries depends on the underlying OS and filesystem contract.
+    ///
+    /// # Transaction Scope
+    /// [`Self::commit_tx`] atomically persists replay records only — it does **not** atomically
+    /// coordinate external application database mutations. Applications requiring atomic
+    /// replay-claim and business-state commits should implement [`TransactionalReplayStore`]
+    /// inside their shared database transaction or use an inbox/outbox pattern.
     pub struct DurableFileReplayStore {
         path: PathBuf,
         _lock_file: File,
@@ -619,6 +686,9 @@ mod durable_file_store {
         }
     }
 
+    /// Flushes parent directory metadata via `sync_all()` on Unix (`#[cfg(unix)]`).
+    /// On non-Unix platforms (including Windows), this is a no-op and power-loss directory-entry
+    /// durability relies on the OS/filesystem contract.
     fn sync_parent_dir(path: &Path) -> Result<(), ReplayStoreError> {
         #[cfg(unix)]
         {
@@ -633,43 +703,183 @@ mod durable_file_store {
         Ok(())
     }
 
-    fn write_wal_header(file: &mut File, watermark_unix_s: i64) -> Result<(), ReplayStoreError> {
+    fn compute_genesis_hash(generation: u64, watermark_unix_s: i64) -> [u8; WAL_CHAIN_HASH_BYTES] {
+        let mut preimage = Vec::with_capacity(WAL_GENESIS_HASH_DOMAIN.len().saturating_add(16));
+        preimage.extend_from_slice(WAL_GENESIS_HASH_DOMAIN);
+        preimage.extend_from_slice(&generation.to_be_bytes());
+        preimage.extend_from_slice(&watermark_unix_s.to_be_bytes());
+        sha3_256(&preimage)
+    }
+
+    fn compute_slot_hash(slot_prefix: &[u8]) -> [u8; WAL_CHAIN_HASH_BYTES] {
+        let mut preimage =
+            Vec::with_capacity(WAL_SLOT_HASH_DOMAIN.len().saturating_add(slot_prefix.len()));
+        preimage.extend_from_slice(WAL_SLOT_HASH_DOMAIN);
+        preimage.extend_from_slice(slot_prefix);
+        sha3_256(&preimage)
+    }
+
+    fn encode_superblock_slot(slot: &SuperblockSlot) -> [u8; WAL_SLOT_BYTES] {
+        let mut buf = [0u8; WAL_SLOT_BYTES];
+        if let Some(s) = buf.get_mut(0..12) {
+            s.copy_from_slice(WAL_MAGIC);
+        }
+        if let Some(s) = buf.get_mut(12..16) {
+            s.copy_from_slice(&WAL_VERSION.to_be_bytes());
+        }
+        if let Some(s) = buf.get_mut(16..24) {
+            s.copy_from_slice(&slot.commit_epoch.to_be_bytes());
+        }
+        if let Some(s) = buf.get_mut(24..32) {
+            s.copy_from_slice(&slot.generation.to_be_bytes());
+        }
+        if let Some(s) = buf.get_mut(32..40) {
+            s.copy_from_slice(&slot.watermark_unix_s.to_be_bytes());
+        }
+        if let Some(s) = buf.get_mut(40..48) {
+            s.copy_from_slice(&slot.last_seq.to_be_bytes());
+        }
+        if let Some(s) = buf.get_mut(48..56) {
+            s.copy_from_slice(&slot.committed_offset.to_be_bytes());
+        }
+        if let Some(s) = buf.get_mut(56..88) {
+            s.copy_from_slice(&slot.tip_chain_hash);
+        }
+        // bytes 88..96 remain all-zero reserved.
+        if let Some(prefix) = buf.get(0..96) {
+            let hash = compute_slot_hash(prefix);
+            if let Some(s) = buf.get_mut(96..128) {
+                s.copy_from_slice(&hash);
+            }
+        }
+        buf
+    }
+
+    fn parse_superblock_slot(bytes: &[u8]) -> Option<SuperblockSlot> {
+        if bytes.len() != WAL_SLOT_BYTES {
+            return None;
+        }
+        if bytes.get(0..12)? != WAL_MAGIC {
+            return None;
+        }
+        let ver_bytes: [u8; 4] = bytes.get(12..16)?.try_into().ok()?;
+        if u32::from_be_bytes(ver_bytes) != WAL_VERSION {
+            return None;
+        }
+        if bytes.get(88..96)? != [0u8; 8] {
+            return None;
+        }
+        let expected_hash = compute_slot_hash(bytes.get(0..96)?);
+        if !ct_eq(&expected_hash, bytes.get(96..128)?) {
+            return None;
+        }
+
+        let commit_epoch = u64::from_be_bytes(bytes.get(16..24)?.try_into().ok()?);
+        let generation = u64::from_be_bytes(bytes.get(24..32)?.try_into().ok()?);
+        let watermark_unix_s = i64::from_be_bytes(bytes.get(32..40)?.try_into().ok()?);
+        let last_seq = u64::from_be_bytes(bytes.get(40..48)?.try_into().ok()?);
+        let committed_offset = u64::from_be_bytes(bytes.get(48..56)?.try_into().ok()?);
+        let tip_chain_hash: [u8; 32] = bytes.get(56..88)?.try_into().ok()?;
+
+        if generation == 0 || committed_offset < WAL_HEADER_BYTES as u64 {
+            return None;
+        }
+        if (last_seq == 0) != (committed_offset == WAL_HEADER_BYTES as u64) {
+            return None;
+        }
+        if usize::try_from(committed_offset).is_err() {
+            return None;
+        }
+        if last_seq == 0
+            && !ct_eq(
+                &tip_chain_hash,
+                &compute_genesis_hash(generation, watermark_unix_s),
+            )
+        {
+            return None;
+        }
+
+        Some(SuperblockSlot {
+            commit_epoch,
+            generation,
+            watermark_unix_s,
+            last_seq,
+            committed_offset,
+            tip_chain_hash,
+        })
+    }
+
+    fn write_dual_superblock(
+        file: &mut File,
+        slot: &SuperblockSlot,
+    ) -> Result<(), ReplayStoreError> {
+        let encoded = encode_superblock_slot(slot);
         let mut header = [0u8; WAL_HEADER_BYTES];
-        if let Some(slot) = header.get_mut(0..12) {
-            slot.copy_from_slice(WAL_MAGIC);
+        if let Some(slot_a) = header.get_mut(0..WAL_SLOT_BYTES) {
+            slot_a.copy_from_slice(&encoded);
         }
-        if let Some(slot) = header.get_mut(12..16) {
-            slot.copy_from_slice(&WAL_VERSION.to_be_bytes());
-        }
-        if let Some(slot) = header.get_mut(16..24) {
-            slot.copy_from_slice(&watermark_unix_s.to_be_bytes());
+        if let Some(slot_b) = header.get_mut(WAL_SLOT_BYTES..WAL_HEADER_BYTES) {
+            slot_b.copy_from_slice(&encoded);
         }
         file.write_all(&header)?;
         Ok(())
     }
 
-    fn compute_tx_checksum(
-        count_be: &[u8; 4],
-        records_bytes: &[u8],
-    ) -> [u8; WAL_TX_CHECKSUM_BYTES] {
+    fn slot_offset_for_epoch(commit_epoch: u64) -> u64 {
+        if commit_epoch.is_multiple_of(2) {
+            0
+        } else {
+            WAL_SLOT_BYTES as u64
+        }
+    }
+
+    fn compute_frame_hdr_hash(
+        prev_chain_hash: &[u8; WAL_CHAIN_HASH_BYTES],
+        seq: u64,
+        count: u32,
+    ) -> [u8; WAL_FRAME_HDR_HASH_BYTES] {
         let mut preimage = Vec::with_capacity(
-            WAL_TX_HASH_DOMAIN
+            WAL_FRAME_HDR_HASH_DOMAIN
                 .len()
-                .saturating_add(4)
-                .saturating_add(records_bytes.len()),
+                .saturating_add(WAL_CHAIN_HASH_BYTES + 8 + 4),
         );
-        preimage.extend_from_slice(WAL_TX_HASH_DOMAIN);
-        preimage.extend_from_slice(count_be);
-        preimage.extend_from_slice(records_bytes);
+        preimage.extend_from_slice(WAL_FRAME_HDR_HASH_DOMAIN);
+        preimage.extend_from_slice(prev_chain_hash);
+        preimage.extend_from_slice(&seq.to_be_bytes());
+        preimage.extend_from_slice(&count.to_be_bytes());
         let full = sha3_256(&preimage);
-        let mut out = [0u8; WAL_TX_CHECKSUM_BYTES];
-        if let Some(prefix) = full.get(..WAL_TX_CHECKSUM_BYTES) {
+        let mut out = [0u8; WAL_FRAME_HDR_HASH_BYTES];
+        if let Some(prefix) = full.get(..WAL_FRAME_HDR_HASH_BYTES) {
             out.copy_from_slice(prefix);
         }
         out
     }
 
-    fn encode_tx_batch(records: &[([u8; 32], i64)]) -> Result<Vec<u8>, ReplayStoreError> {
+    fn compute_batch_chain_hash(
+        prev_chain_hash: &[u8; WAL_CHAIN_HASH_BYTES],
+        seq: u64,
+        count: u32,
+        records_bytes: &[u8],
+    ) -> [u8; WAL_CHAIN_HASH_BYTES] {
+        let mut preimage = Vec::with_capacity(
+            WAL_BATCH_HASH_DOMAIN
+                .len()
+                .saturating_add(WAL_CHAIN_HASH_BYTES + 8 + 4)
+                .saturating_add(records_bytes.len()),
+        );
+        preimage.extend_from_slice(WAL_BATCH_HASH_DOMAIN);
+        preimage.extend_from_slice(prev_chain_hash);
+        preimage.extend_from_slice(&seq.to_be_bytes());
+        preimage.extend_from_slice(&count.to_be_bytes());
+        preimage.extend_from_slice(records_bytes);
+        sha3_256(&preimage)
+    }
+
+    fn encode_tx_batch(
+        prev_chain_hash: &[u8; WAL_CHAIN_HASH_BYTES],
+        seq: u64,
+        records: &[([u8; 32], i64)],
+    ) -> Result<(Vec<u8>, [u8; WAL_CHAIN_HASH_BYTES]), ReplayStoreError> {
         let count_u32 = u32::try_from(records.len()).map_err(|_| ReplayStoreError::CorruptWal)?;
         if count_u32 == 0 {
             return Err(ReplayStoreError::CorruptWal);
@@ -683,9 +893,11 @@ mod durable_file_store {
             .ok_or(ReplayStoreError::CorruptWal)?;
 
         let mut batch = Vec::with_capacity(total_len);
-        let count_be = count_u32.to_be_bytes();
+        let frame_hdr_hash = compute_frame_hdr_hash(prev_chain_hash, seq, count_u32);
         batch.extend_from_slice(WAL_TX_TAG);
-        batch.extend_from_slice(&count_be);
+        batch.extend_from_slice(&seq.to_be_bytes());
+        batch.extend_from_slice(&count_u32.to_be_bytes());
+        batch.extend_from_slice(&frame_hdr_hash);
         let records_start = batch.len();
         for &(ref id, expires_at) in records {
             batch.extend_from_slice(id);
@@ -694,10 +906,10 @@ mod durable_file_store {
         let records_slice = batch
             .get(records_start..)
             .ok_or(ReplayStoreError::CorruptWal)?;
-        let csum = compute_tx_checksum(&count_be, records_slice);
-        batch.extend_from_slice(&csum);
+        let chain_hash = compute_batch_chain_hash(prev_chain_hash, seq, count_u32, records_slice);
+        batch.extend_from_slice(&chain_hash);
         batch.extend_from_slice(WAL_COMMIT_TAG);
-        Ok(batch)
+        Ok((batch, chain_hash))
     }
 
     fn open_secure_create_new(path: &Path) -> Result<File, std::io::Error> {
@@ -711,10 +923,10 @@ mod durable_file_store {
         opts.open(path)
     }
 
-    fn open_append(path: &Path) -> Result<File, ReplayStoreError> {
+    fn open_rw(path: &Path) -> Result<File, ReplayStoreError> {
         reject_symlink_if_exists(path)?;
         let mut opts = OpenOptions::new();
-        opts.append(true).write(true);
+        opts.read(true).write(true);
         let file = opts.open(path)?;
         if file.metadata()?.file_type().is_symlink() {
             return Err(ReplayStoreError::Io(std::io::Error::new(
@@ -725,158 +937,430 @@ mod durable_file_store {
         Ok(file)
     }
 
-    type ParsedWal = (i64, BTreeMap<[u8; 32], i64>, usize);
+    struct VerifiedFrameHeader {
+        count_u32: u32,
+        count: usize,
+        chain_start: usize,
+        commit_start: usize,
+        batch_len: usize,
+    }
 
-    fn parse_wal_bytes(bytes: &[u8]) -> Result<ParsedWal, ReplayStoreError> {
-        if bytes.len() < WAL_HEADER_BYTES {
+    fn parse_verified_frame_header(
+        rem: &[u8],
+        prev_chain_hash: &[u8; WAL_CHAIN_HASH_BYTES],
+        expected_seq: u64,
+    ) -> Result<VerifiedFrameHeader, ReplayStoreError> {
+        if rem.len() < WAL_FRAME_HDR_BYTES {
             return Err(ReplayStoreError::CorruptWal);
         }
-        let hdr = bytes
-            .get(..WAL_HEADER_BYTES)
-            .ok_or(ReplayStoreError::CorruptWal)?;
-        let magic = hdr.get(0..12).ok_or(ReplayStoreError::CorruptWal)?;
-        if magic != WAL_MAGIC {
+        let tag = rem.get(0..4).ok_or(ReplayStoreError::CorruptWal)?;
+        if tag != WAL_TX_TAG {
             return Err(ReplayStoreError::CorruptWal);
         }
-        let ver_bytes: [u8; 4] = hdr
+        let seq_be: [u8; 8] = rem
+            .get(4..12)
+            .ok_or(ReplayStoreError::CorruptWal)?
+            .try_into()
+            .map_err(|_| ReplayStoreError::CorruptWal)?;
+        let seq = u64::from_be_bytes(seq_be);
+        if seq != expected_seq {
+            return Err(ReplayStoreError::CorruptWal);
+        }
+        let count_be: [u8; 4] = rem
             .get(12..16)
             .ok_or(ReplayStoreError::CorruptWal)?
             .try_into()
             .map_err(|_| ReplayStoreError::CorruptWal)?;
-        if u32::from_be_bytes(ver_bytes) != WAL_VERSION {
+        let count_u32 = u32::from_be_bytes(count_be);
+        if count_u32 == 0 {
             return Err(ReplayStoreError::CorruptWal);
         }
-        let wm_bytes: [u8; 8] = hdr
-            .get(16..24)
-            .ok_or(ReplayStoreError::CorruptWal)?
-            .try_into()
-            .map_err(|_| ReplayStoreError::CorruptWal)?;
-        let watermark = i64::from_be_bytes(wm_bytes);
+        // Authenticate `(prev_chain_hash, seq, count)` BEFORE trusting `count` or computing `batch_len`.
+        let stored_hdr_hash = rem
+            .get(16..WAL_FRAME_HDR_BYTES)
+            .ok_or(ReplayStoreError::CorruptWal)?;
+        let expected_hdr_hash = compute_frame_hdr_hash(prev_chain_hash, seq, count_u32);
+        if !ct_eq(&expected_hdr_hash, stored_hdr_hash) {
+            return Err(ReplayStoreError::CorruptWal);
+        }
 
-        let mut entries = BTreeMap::new();
-        let mut valid_end = WAL_HEADER_BYTES;
+        let count = usize::try_from(count_u32).map_err(|_| ReplayStoreError::CorruptWal)?;
+        let records_len = count
+            .checked_mul(WAL_RECORD_BYTES)
+            .ok_or(ReplayStoreError::CorruptWal)?;
+        let chain_start = WAL_FRAME_HDR_BYTES
+            .checked_add(records_len)
+            .ok_or(ReplayStoreError::CorruptWal)?;
+        let commit_start = chain_start
+            .checked_add(WAL_CHAIN_HASH_BYTES)
+            .ok_or(ReplayStoreError::CorruptWal)?;
+        let batch_len = commit_start
+            .checked_add(WAL_COMMIT_TAG.len())
+            .ok_or(ReplayStoreError::CorruptWal)?;
 
-        while let Some(rem) = bytes.get(valid_end..) {
-            if rem.is_empty() {
-                break;
-            }
-            // Trailing all-zero power-loss tail (unallocated zero-filled blocks at EOF):
-            // truncate safely to the last committed batch boundary.
-            if rem.iter().all(|&b| b == 0) {
-                break;
-            }
-            // Short torn prefix of `TX02` right at EOF (1..3 bytes).
-            if rem.len() < WAL_TX_TAG.len() {
-                if WAL_TX_TAG.starts_with(rem) {
-                    break;
-                }
+        Ok(VerifiedFrameHeader {
+            count_u32,
+            count,
+            chain_start,
+            commit_start,
+            batch_len,
+        })
+    }
+
+    fn decode_batch_records(
+        records_slice: &[u8],
+        count: usize,
+    ) -> Result<Vec<([u8; 32], i64)>, ReplayStoreError> {
+        let mut rec_cursor = records_slice;
+        let mut batch_items = Vec::with_capacity(count);
+        for _ in 0..count {
+            if rec_cursor.len() < WAL_RECORD_BYTES {
                 return Err(ReplayStoreError::CorruptWal);
             }
-            let tag = rem.get(0..4).ok_or(ReplayStoreError::CorruptWal)?;
-            if tag != WAL_TX_TAG {
-                // Non-zero invalid framing at a batch boundary indicates corrupted history:
-                // fail closed without modifying the WAL file.
-                return Err(ReplayStoreError::CorruptWal);
-            }
-            // Torn `TX02` header cut off before the 4-byte record count completes at EOF.
-            if rem.len() < 8 {
-                break;
-            }
-            let count_be: [u8; 4] = rem
-                .get(4..8)
+            let (rec, rest) = rec_cursor.split_at(WAL_RECORD_BYTES);
+            rec_cursor = rest;
+            let replay_id: [u8; 32] = rec
+                .get(0..32)
                 .ok_or(ReplayStoreError::CorruptWal)?
                 .try_into()
                 .map_err(|_| ReplayStoreError::CorruptWal)?;
-            let count = usize::try_from(u32::from_be_bytes(count_be))
+            let exp_bytes: [u8; 8] = rec
+                .get(32..40)
+                .ok_or(ReplayStoreError::CorruptWal)?
+                .try_into()
                 .map_err(|_| ReplayStoreError::CorruptWal)?;
-            if count == 0 {
-                return Err(ReplayStoreError::CorruptWal);
-            }
-            let records_len = count
-                .checked_mul(WAL_RECORD_BYTES)
-                .ok_or(ReplayStoreError::CorruptWal)?;
-            let csum_start = 8usize
-                .checked_add(records_len)
-                .ok_or(ReplayStoreError::CorruptWal)?;
-            let commit_start = csum_start
-                .checked_add(WAL_TX_CHECKSUM_BYTES)
-                .ok_or(ReplayStoreError::CorruptWal)?;
-            let batch_len = commit_start
-                .checked_add(4)
-                .ok_or(ReplayStoreError::CorruptWal)?;
-            if batch_len > rem.len() {
-                // Incomplete final `TX02` batch cut off shorter than its declared length at EOF:
-                // truncate safely back to `valid_end`.
-                break;
-            }
+            batch_items.push((replay_id, i64::from_be_bytes(exp_bytes)));
+        }
+        if !rec_cursor.is_empty() {
+            return Err(ReplayStoreError::CorruptWal);
+        }
+        Ok(batch_items)
+    }
 
-            let records_slice = rem.get(8..csum_start).ok_or(ReplayStoreError::CorruptWal)?;
-            let stored_csum = rem
-                .get(csum_start..commit_start)
-                .ok_or(ReplayStoreError::CorruptWal)?;
-            let commit_tag = rem
-                .get(commit_start..batch_len)
-                .ok_or(ReplayStoreError::CorruptWal)?;
-            if commit_tag != WAL_COMMIT_TAG {
-                // Permit only an uncommitted zero-filled preallocated tail at EOF; any non-zero
-                // invalid commit marker or non-zero trailing history fails closed unmodified.
-                if rem
-                    .get(commit_start..)
-                    .is_some_and(|tail| tail.iter().all(|&b| b == 0))
-                {
-                    break;
-                }
-                return Err(ReplayStoreError::CorruptWal);
-            }
-            let expected_csum = compute_tx_checksum(&count_be, records_slice);
-            if !ct_eq(&expected_csum, stored_csum) {
-                // Complete `TX02..CMT2` committed batch failed checksum validation:
-                // fail closed WITHOUT truncating or modifying the WAL file.
-                return Err(ReplayStoreError::CorruptWal);
-            }
+    type VerifiedBatch = (Vec<([u8; 32], i64)>, [u8; WAL_CHAIN_HASH_BYTES], usize);
 
-            // Complete, checksum-verified, committed batch: apply all records.
-            let mut rec_cursor = records_slice;
-            let mut batch_items = Vec::with_capacity(count);
-            for _ in 0..count {
-                if rec_cursor.len() < WAL_RECORD_BYTES {
-                    return Err(ReplayStoreError::CorruptWal);
+    fn parse_complete_batch(
+        rem: &[u8],
+        prev_chain_hash: &[u8; WAL_CHAIN_HASH_BYTES],
+        expected_seq: u64,
+    ) -> Result<VerifiedBatch, ReplayStoreError> {
+        let hdr = parse_verified_frame_header(rem, prev_chain_hash, expected_seq)?;
+        if hdr.batch_len > rem.len() {
+            return Err(ReplayStoreError::CorruptWal);
+        }
+        let records_slice = rem
+            .get(WAL_FRAME_HDR_BYTES..hdr.chain_start)
+            .ok_or(ReplayStoreError::CorruptWal)?;
+        let stored_chain = rem
+            .get(hdr.chain_start..hdr.commit_start)
+            .ok_or(ReplayStoreError::CorruptWal)?;
+        let commit_tag = rem
+            .get(hdr.commit_start..hdr.batch_len)
+            .ok_or(ReplayStoreError::CorruptWal)?;
+        if commit_tag != WAL_COMMIT_TAG {
+            return Err(ReplayStoreError::CorruptWal);
+        }
+        let expected_chain =
+            compute_batch_chain_hash(prev_chain_hash, expected_seq, hdr.count_u32, records_slice);
+        if !ct_eq(&expected_chain, stored_chain) {
+            return Err(ReplayStoreError::CorruptWal);
+        }
+        let items = decode_batch_records(records_slice, hdr.count)?;
+        Ok((items, expected_chain, hdr.batch_len))
+    }
+
+    fn parse_wal_v3(raw: &[u8]) -> Result<RecoveredWal, ReplayStoreError> {
+        if raw.len() < WAL_HEADER_BYTES {
+            return Err(ReplayStoreError::CorruptWal);
+        }
+        let slot_a_bytes = raw
+            .get(0..WAL_SLOT_BYTES)
+            .ok_or(ReplayStoreError::CorruptWal)?;
+        let slot_b_bytes = raw
+            .get(WAL_SLOT_BYTES..WAL_HEADER_BYTES)
+            .ok_or(ReplayStoreError::CorruptWal)?;
+        let slot_a = parse_superblock_slot(slot_a_bytes);
+        let slot_b = parse_superblock_slot(slot_b_bytes);
+
+        let (active, corrupt_slot_idx) = match (slot_a, slot_b) {
+            (None, None) => return Err(ReplayStoreError::CorruptWal),
+            (Some(a), Some(b)) => {
+                if a.commit_epoch == b.commit_epoch {
+                    if !ct_eq(slot_a_bytes, slot_b_bytes) {
+                        return Err(ReplayStoreError::CorruptWal);
+                    }
+                    (a, None)
+                } else if a.commit_epoch > b.commit_epoch {
+                    if b.commit_epoch.checked_add(1) != Some(a.commit_epoch)
+                        || !a.commit_epoch.is_multiple_of(2)
+                        || a.generation != b.generation
+                        || a.watermark_unix_s != b.watermark_unix_s
+                        || b.last_seq.checked_add(1) != Some(a.last_seq)
+                        || a.committed_offset <= b.committed_offset
+                    {
+                        return Err(ReplayStoreError::CorruptWal);
+                    }
+                    (a, None)
+                } else {
+                    if a.commit_epoch.checked_add(1) != Some(b.commit_epoch)
+                        || b.commit_epoch.is_multiple_of(2)
+                        || b.generation != a.generation
+                        || b.watermark_unix_s != a.watermark_unix_s
+                        || a.last_seq.checked_add(1) != Some(b.last_seq)
+                        || b.committed_offset <= a.committed_offset
+                    {
+                        return Err(ReplayStoreError::CorruptWal);
+                    }
+                    (b, None)
                 }
-                let (rec, rest) = rec_cursor.split_at(WAL_RECORD_BYTES);
-                rec_cursor = rest;
-                let replay_id: [u8; 32] = rec
-                    .get(0..32)
-                    .ok_or(ReplayStoreError::CorruptWal)?
-                    .try_into()
-                    .map_err(|_| ReplayStoreError::CorruptWal)?;
-                let exp_bytes: [u8; 8] = rec
-                    .get(32..40)
-                    .ok_or(ReplayStoreError::CorruptWal)?
-                    .try_into()
-                    .map_err(|_| ReplayStoreError::CorruptWal)?;
-                batch_items.push((replay_id, i64::from_be_bytes(exp_bytes)));
             }
-            if !rec_cursor.is_empty() {
+            (Some(a), None) => (a, Some(1usize)),
+            (None, Some(b)) => (b, Some(0usize)),
+        };
+
+        let committed_offset =
+            usize::try_from(active.committed_offset).map_err(|_| ReplayStoreError::CorruptWal)?;
+        if committed_offset < WAL_HEADER_BYTES || raw.len() < committed_offset {
+            return Err(ReplayStoreError::CorruptWal);
+        }
+
+        // Strictly verify the entire committed prefix `256..active.committed_offset`.
+        let mut entries = BTreeMap::new();
+        let mut cur_seq: u64 = 0;
+        let mut cur_chain_hash = compute_genesis_hash(active.generation, active.watermark_unix_s);
+        let mut cursor = WAL_HEADER_BYTES;
+        while cursor < committed_offset {
+            let expected_seq = cur_seq.checked_add(1).ok_or(ReplayStoreError::CorruptWal)?;
+            let rem = raw
+                .get(cursor..committed_offset)
+                .ok_or(ReplayStoreError::CorruptWal)?;
+            let (batch_items, next_chain, batch_len) =
+                parse_complete_batch(rem, &cur_chain_hash, expected_seq)?;
+            for (replay_id, expires_at) in batch_items {
+                entries.insert(replay_id, expires_at);
+            }
+            cur_seq = expected_seq;
+            cur_chain_hash = next_chain;
+            cursor = cursor
+                .checked_add(batch_len)
+                .ok_or(ReplayStoreError::CorruptWal)?;
+        }
+        if cur_seq != active.last_seq || !ct_eq(&cur_chain_hash, &active.tip_chain_hash) {
+            return Err(ReplayStoreError::CorruptWal);
+        }
+
+        let tail = raw
+            .get(committed_offset..)
+            .ok_or(ReplayStoreError::CorruptWal)?;
+
+        // Case 1: One superblock slot is damaged; permit recovery ONLY when `tail` holds a single
+        // complete, cryptographically verified `TX03..CMT3` batch for `active.last_seq + 1`
+        // matching a crash mid-Step-2 superblock update.
+        if let Some(bad_idx) = corrupt_slot_idx {
+            let new_epoch = active
+                .commit_epoch
+                .checked_add(1)
+                .ok_or(ReplayStoreError::CorruptWal)?;
+            let expected_slot_idx =
+                usize::try_from(new_epoch % 2).map_err(|_| ReplayStoreError::CorruptWal)?;
+            if bad_idx != expected_slot_idx || tail.is_empty() {
+                return Err(ReplayStoreError::CorruptWal);
+            }
+            let expected_seq = active
+                .last_seq
+                .checked_add(1)
+                .ok_or(ReplayStoreError::CorruptWal)?;
+            let (batch_items, new_chain_hash, batch_len) =
+                parse_complete_batch(tail, &active.tip_chain_hash, expected_seq)?;
+            let after = tail.get(batch_len..).ok_or(ReplayStoreError::CorruptWal)?;
+            if !after.is_empty() && !after.iter().all(|&b| b == 0) {
                 return Err(ReplayStoreError::CorruptWal);
             }
             for (replay_id, expires_at) in batch_items {
                 entries.insert(replay_id, expires_at);
             }
-            valid_end = valid_end.saturating_add(batch_len);
+            let batch_len_u64 =
+                u64::try_from(batch_len).map_err(|_| ReplayStoreError::CorruptWal)?;
+            let new_committed_offset = active
+                .committed_offset
+                .checked_add(batch_len_u64)
+                .ok_or(ReplayStoreError::CorruptWal)?;
+            let new_slot = SuperblockSlot {
+                commit_epoch: new_epoch,
+                generation: active.generation,
+                watermark_unix_s: active.watermark_unix_s,
+                last_seq: expected_seq,
+                committed_offset: new_committed_offset,
+                tip_chain_hash: new_chain_hash,
+            };
+            let truncate_to = if after.is_empty() {
+                None
+            } else {
+                Some(new_committed_offset)
+            };
+            return Ok(RecoveredWal {
+                state: new_slot,
+                entries,
+                action: RecoveryAction::RollForward {
+                    slot_offset: slot_offset_for_epoch(new_epoch),
+                    slot_bytes: encode_superblock_slot(&new_slot),
+                    truncate_to,
+                },
+            });
         }
 
-        Ok((watermark, entries, valid_end))
+        // Case 2: Both superblock slots are valid.
+        if tail.is_empty() {
+            return Ok(RecoveredWal {
+                state: active,
+                entries,
+                action: RecoveryAction::Clean,
+            });
+        }
+
+        if tail.iter().all(|&b| b == 0) {
+            return Ok(RecoveredWal {
+                state: active,
+                entries,
+                action: RecoveryAction::TruncateTo(active.committed_offset),
+            });
+        }
+
+        let expected_seq = active
+            .last_seq
+            .checked_add(1)
+            .ok_or(ReplayStoreError::CorruptWal)?;
+        let expected_seq_be = expected_seq.to_be_bytes();
+
+        if tail.len() < WAL_TX_TAG.len() {
+            if WAL_TX_TAG.starts_with(tail) {
+                return Ok(RecoveredWal {
+                    state: active,
+                    entries,
+                    action: RecoveryAction::TruncateTo(active.committed_offset),
+                });
+            }
+            return Err(ReplayStoreError::CorruptWal);
+        }
+
+        if tail.len() < WAL_FRAME_HDR_BYTES {
+            let tag = tail.get(0..4).ok_or(ReplayStoreError::CorruptWal)?;
+            if tag != WAL_TX_TAG {
+                return Err(ReplayStoreError::CorruptWal);
+            }
+            let seq_end = tail.len().min(12);
+            let seq_prefix_len = seq_end.saturating_sub(4);
+            if tail.get(4..seq_end) != expected_seq_be.get(..seq_prefix_len) {
+                return Err(ReplayStoreError::CorruptWal);
+            }
+            return Ok(RecoveredWal {
+                state: active,
+                entries,
+                action: RecoveryAction::TruncateTo(active.committed_offset),
+            });
+        }
+
+        // `tail.len() >= 32`: MUST authenticate `frame_hdr_hash` BEFORE trusting `count` or `batch_len`.
+        let hdr = parse_verified_frame_header(tail, &active.tip_chain_hash, expected_seq)?;
+        if tail.len() < hdr.batch_len {
+            // Genuine torn uncommitted append strictly beyond verified `committed_offset`.
+            return Ok(RecoveredWal {
+                state: active,
+                entries,
+                action: RecoveryAction::TruncateTo(active.committed_offset),
+            });
+        }
+
+        if tail
+            .get(hdr.commit_start..)
+            .is_some_and(|s| s.iter().all(|&b| b == 0))
+        {
+            return Ok(RecoveredWal {
+                state: active,
+                entries,
+                action: RecoveryAction::TruncateTo(active.committed_offset),
+            });
+        }
+
+        // Check for a complete, verified uncommitted batch (crash between Step 1 and Step 2).
+        let commit_tag = tail
+            .get(hdr.commit_start..hdr.batch_len)
+            .ok_or(ReplayStoreError::CorruptWal)?;
+        let records_slice = tail
+            .get(WAL_FRAME_HDR_BYTES..hdr.chain_start)
+            .ok_or(ReplayStoreError::CorruptWal)?;
+        let stored_chain = tail
+            .get(hdr.chain_start..hdr.commit_start)
+            .ok_or(ReplayStoreError::CorruptWal)?;
+        let expected_chain = compute_batch_chain_hash(
+            &active.tip_chain_hash,
+            expected_seq,
+            hdr.count_u32,
+            records_slice,
+        );
+        let after = tail
+            .get(hdr.batch_len..)
+            .ok_or(ReplayStoreError::CorruptWal)?;
+        if commit_tag == WAL_COMMIT_TAG
+            && ct_eq(&expected_chain, stored_chain)
+            && (after.is_empty() || after.iter().all(|&b| b == 0))
+        {
+            let batch_items = decode_batch_records(records_slice, hdr.count)?;
+            for (replay_id, expires_at) in batch_items {
+                entries.insert(replay_id, expires_at);
+            }
+            let new_epoch = active
+                .commit_epoch
+                .checked_add(1)
+                .ok_or(ReplayStoreError::CorruptWal)?;
+            let batch_len_u64 =
+                u64::try_from(hdr.batch_len).map_err(|_| ReplayStoreError::CorruptWal)?;
+            let new_committed_offset = active
+                .committed_offset
+                .checked_add(batch_len_u64)
+                .ok_or(ReplayStoreError::CorruptWal)?;
+            let new_slot = SuperblockSlot {
+                commit_epoch: new_epoch,
+                generation: active.generation,
+                watermark_unix_s: active.watermark_unix_s,
+                last_seq: expected_seq,
+                committed_offset: new_committed_offset,
+                tip_chain_hash: expected_chain,
+            };
+            let truncate_to = if after.is_empty() {
+                None
+            } else {
+                Some(new_committed_offset)
+            };
+            return Ok(RecoveredWal {
+                state: new_slot,
+                entries,
+                action: RecoveryAction::RollForward {
+                    slot_offset: slot_offset_for_epoch(new_epoch),
+                    slot_bytes: encode_superblock_slot(&new_slot),
+                    truncate_to,
+                },
+            });
+        }
+
+        Err(ReplayStoreError::CorruptWal)
     }
 
     impl DurableFileReplayStore {
-        /// Opens an existing replay WAL at `path` or initializes a new durable WAL v2 file with
-        /// `watermark_unix_s = 0`.
+        /// Opens an existing replay WAL v3 (`CTAI-RPL-W3\0`) at `path` or initializes a new
+        /// durable WAL v3 file with `watermark_unix_s = 0` and dual A/B genesis superblocks.
         ///
         /// Acquires an exclusive OS lock on the stable sibling `<path>.lock` file for the entire
-        /// lifetime of the store, cleanly truncating any incomplete final write or zero-filled
-        /// power-loss tail at EOF while failing closed with [`ReplayStoreError::CorruptWal`]
-        /// (without modifying the file) if committed WAL history fails checksum or framing
-        /// validation.
+        /// lifetime of the store, verifies the dual-slot authenticated superblock and the complete
+        /// hash-chained committed prefix `256..committed_offset`, cleanly truncates only verified
+        /// uncommitted torn/zero tails strictly beyond `committed_offset` (or rolls forward a
+        /// complete verified Step-1 batch on Step-2 crash), and fails closed with
+        /// [`ReplayStoreError::CorruptWal`] WITHOUT modifying the file on any superblock,
+        /// framing, sequence, truncation, or chain-hash integrity failure.
+        ///
+        /// Note: initial creation calls `sync_parent_dir`, which syncs parent directory metadata
+        /// on Unix (`#[cfg(unix)]`); on non-Unix platforms (including Windows), directory-entry
+        /// power-loss durability depends on the OS/filesystem contract.
         pub fn open(path: impl AsRef<Path>) -> Result<Self, ReplayStoreError> {
             let path = path.as_ref().to_path_buf();
             let lock_path = sibling_lock_path(&path);
@@ -885,29 +1369,49 @@ mod durable_file_store {
             reject_symlink_if_exists(&path)?;
             if !path.exists() {
                 let mut file = open_secure_create_new(&path)?;
-                write_wal_header(&mut file, 0)?;
+                let genesis = SuperblockSlot::genesis(0);
+                write_dual_superblock(&mut file, &genesis)?;
                 file.sync_all()?;
                 drop(file);
                 sync_parent_dir(&path)?;
             }
 
             let raw = std::fs::read(&path)?;
-            let (watermark_unix_s, entries, valid_end_offset) = parse_wal_bytes(&raw)?;
-            if valid_end_offset < raw.len() {
-                let trunc_len =
-                    u64::try_from(valid_end_offset).map_err(|_| ReplayStoreError::CorruptWal)?;
-                let trunc_file = OpenOptions::new().write(true).open(&path)?;
-                trunc_file.set_len(trunc_len)?;
-                trunc_file.sync_all()?;
+            let recovered = parse_wal_v3(&raw)?;
+            let mut wal_file = open_rw(&path)?;
+            match recovered.action {
+                RecoveryAction::Clean => {}
+                RecoveryAction::TruncateTo(trunc_len) => {
+                    wal_file.set_len(trunc_len)?;
+                    wal_file.sync_all()?;
+                }
+                RecoveryAction::RollForward {
+                    slot_offset,
+                    slot_bytes,
+                    truncate_to,
+                } => {
+                    wal_file.seek(SeekFrom::Start(slot_offset))?;
+                    wal_file.write_all(&slot_bytes)?;
+                    wal_file.sync_all()?;
+                    if let Some(trunc_len) = truncate_to {
+                        wal_file.set_len(trunc_len)?;
+                        wal_file.sync_all()?;
+                    }
+                }
             }
-            let wal_file = open_append(&path)?;
 
+            let st = recovered.state;
             Ok(Self {
                 path,
                 _lock_file: lock_file,
                 inner: Mutex::new(StoreInner {
-                    watermark_unix_s,
-                    entries,
+                    watermark_unix_s: st.watermark_unix_s,
+                    commit_epoch: st.commit_epoch,
+                    generation: st.generation,
+                    last_seq: st.last_seq,
+                    committed_offset: st.committed_offset,
+                    tip_chain_hash: st.tip_chain_hash,
+                    entries: recovered.entries,
                     wal_file: Some(wal_file),
                     poisoned: false,
                 }),
@@ -920,9 +1424,16 @@ mod durable_file_store {
             DurableReplayTx::default()
         }
 
-        /// Atomically verifies uniqueness, writes all staged claims in a single checksummed
-        /// `TX02..CMT2` WAL batch, calls `sync_all()` for crash durability, and commits them into
-        /// the active replay index.
+        /// Atomically verifies uniqueness, writes all staged claims as a hash-chained
+        /// `TX03..CMT3` WAL batch at `committed_offset` (`sync_all()`), advances the alternating
+        /// 128-byte superblock slot (`sync_all()`), and commits the claims into the active replay
+        /// index.
+        ///
+        /// # Transaction Scope
+        /// This commits replay claims to the WAL only; it does **not** atomically coordinate
+        /// external application database writes. Callers requiring atomic replay + business-state
+        /// commits should implement [`TransactionalReplayStore`] inside their shared database
+        /// transaction or use an inbox/outbox pattern.
         pub fn commit_tx(&self, tx: DurableReplayTx) -> Result<(), ReplayStoreError> {
             if tx.pending.is_empty() {
                 return Ok(());
@@ -945,12 +1456,51 @@ mod durable_file_store {
                 }
             }
 
-            let batch_buf = encode_tx_batch(&tx.pending)?;
+            let next_epoch = guard
+                .commit_epoch
+                .checked_add(1)
+                .ok_or(ReplayStoreError::CorruptWal)?;
+            let next_seq = guard
+                .last_seq
+                .checked_add(1)
+                .ok_or(ReplayStoreError::CorruptWal)?;
+            let (batch_buf, next_chain_hash) =
+                encode_tx_batch(&guard.tip_chain_hash, next_seq, &tx.pending)?;
+            let batch_len_u64 =
+                u64::try_from(batch_buf.len()).map_err(|_| ReplayStoreError::CorruptWal)?;
+            let next_committed_offset = guard
+                .committed_offset
+                .checked_add(batch_len_u64)
+                .ok_or(ReplayStoreError::CorruptWal)?;
+            let next_slot = SuperblockSlot {
+                commit_epoch: next_epoch,
+                generation: guard.generation,
+                watermark_unix_s: guard.watermark_unix_s,
+                last_seq: next_seq,
+                committed_offset: next_committed_offset,
+                tip_chain_hash: next_chain_hash,
+            };
+            let next_slot_bytes = encode_superblock_slot(&next_slot);
+            let inactive_slot_offset = slot_offset_for_epoch(next_epoch);
+            let write_offset = guard.committed_offset;
+
             if guard.wal_file.is_none() {
-                guard.wal_file = Some(open_append(&self.path)?);
+                guard.wal_file = Some(open_rw(&self.path)?);
             }
             if let Some(ref mut file) = guard.wal_file {
-                if let Err(err) = file.write_all(&batch_buf).and_then(|()| file.sync_all()) {
+                let step1 = file
+                    .seek(SeekFrom::Start(write_offset))
+                    .and_then(|_| file.write_all(&batch_buf))
+                    .and_then(|()| file.sync_all());
+                if let Err(err) = step1 {
+                    guard.poisoned = true;
+                    return Err(ReplayStoreError::Io(err));
+                }
+                let step2 = file
+                    .seek(SeekFrom::Start(inactive_slot_offset))
+                    .and_then(|_| file.write_all(&next_slot_bytes))
+                    .and_then(|()| file.sync_all());
+                if let Err(err) = step2 {
                     guard.poisoned = true;
                     return Err(ReplayStoreError::Io(err));
                 }
@@ -959,15 +1509,25 @@ mod durable_file_store {
                 return Err(ReplayStoreError::Poisoned);
             }
 
+            guard.commit_epoch = next_epoch;
+            guard.last_seq = next_seq;
+            guard.committed_offset = next_committed_offset;
+            guard.tip_chain_hash = next_chain_hash;
             for (id, expires_at) in tx.pending {
                 guard.entries.insert(id, expires_at);
             }
             Ok(())
         }
 
-        /// Compacts the WAL atomically via a short sibling temp file, `sync_all()`, atomic rename,
-        /// and parent directory sync, advancing the monotonic watermark to `new_watermark_unix_s`
-        /// and pruning all entries strictly older than `new_watermark_unix_s`.
+        /// Compacts the WAL atomically via a short sibling temp file initialized with dual A/B
+        /// superblocks (`commit_epoch + 1`, `generation + 1`) and a single retained `TX03..CMT3`
+        /// batch (if non-empty), `sync_all()`, single-rename replacement, and `sync_parent_dir`,
+        /// advancing the monotonic watermark to `new_watermark_unix_s` and pruning all entries
+        /// strictly older than `new_watermark_unix_s`.
+        ///
+        /// Note: `sync_parent_dir` performs directory `sync_all()` on Unix (`#[cfg(unix)]`); on
+        /// non-Unix platforms (including Windows), no equivalent parent-directory flush is
+        /// executed so rename durability across power loss depends on the OS/filesystem contract.
         pub fn compact_to_watermark(
             &self,
             new_watermark_unix_s: i64,
@@ -984,6 +1544,15 @@ mod durable_file_store {
                 return Err(ReplayStoreError::WatermarkRegression);
             }
 
+            let new_epoch = guard
+                .commit_epoch
+                .checked_add(1)
+                .ok_or(ReplayStoreError::CorruptWal)?;
+            let new_generation = guard
+                .generation
+                .checked_add(1)
+                .ok_or(ReplayStoreError::CorruptWal)?;
+
             let before_count = guard.entries.len();
             let mut retained = BTreeMap::new();
             let mut retained_records = Vec::new();
@@ -994,6 +1563,29 @@ mod durable_file_store {
                 }
             }
             let pruned = before_count.saturating_sub(retained.len());
+
+            let genesis_hash = compute_genesis_hash(new_generation, new_watermark_unix_s);
+            let (new_last_seq, new_committed_offset, new_tip_chain_hash, batch_opt) =
+                if retained_records.is_empty() {
+                    (0u64, WAL_HEADER_BYTES as u64, genesis_hash, None)
+                } else {
+                    let (batch, chain_hash) = encode_tx_batch(&genesis_hash, 1, &retained_records)?;
+                    let batch_len_u64 =
+                        u64::try_from(batch.len()).map_err(|_| ReplayStoreError::CorruptWal)?;
+                    let end_offset = (WAL_HEADER_BYTES as u64)
+                        .checked_add(batch_len_u64)
+                        .ok_or(ReplayStoreError::CorruptWal)?;
+                    (1u64, end_offset, chain_hash, Some(batch))
+                };
+
+            let compacted_slot = SuperblockSlot {
+                commit_epoch: new_epoch,
+                generation: new_generation,
+                watermark_unix_s: new_watermark_unix_s,
+                last_seq: new_last_seq,
+                committed_offset: new_committed_offset,
+                tip_chain_hash: new_tip_chain_hash,
+            };
 
             let parent = parent_dir_or_dot(&self.path);
             let seq = COMPACT_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -1006,10 +1598,9 @@ mod durable_file_store {
 
             let write_result: Result<(), ReplayStoreError> = (|| {
                 let mut tmp_file = open_secure_create_new(&tmp_path)?;
-                write_wal_header(&mut tmp_file, new_watermark_unix_s)?;
-                if !retained_records.is_empty() {
-                    let batch = encode_tx_batch(&retained_records)?;
-                    tmp_file.write_all(&batch)?;
+                write_dual_superblock(&mut tmp_file, &compacted_slot)?;
+                if let Some(ref batch) = batch_opt {
+                    tmp_file.write_all(batch)?;
                 }
                 tmp_file.sync_all()?;
                 Ok(())
@@ -1024,7 +1615,7 @@ mod durable_file_store {
             guard.wal_file = None;
             if let Err(err) = std::fs::rename(&tmp_path, &self.path) {
                 let _ = std::fs::remove_file(&tmp_path);
-                match open_append(&self.path) {
+                match open_rw(&self.path) {
                     Ok(file) => guard.wal_file = Some(file),
                     Err(_) => guard.poisoned = true,
                 }
@@ -1036,7 +1627,7 @@ mod durable_file_store {
                 return Err(err);
             }
 
-            match open_append(&self.path) {
+            match open_rw(&self.path) {
                 Ok(file) => guard.wal_file = Some(file),
                 Err(err) => {
                     guard.poisoned = true;
@@ -1044,6 +1635,11 @@ mod durable_file_store {
                 }
             }
             guard.watermark_unix_s = new_watermark_unix_s;
+            guard.commit_epoch = new_epoch;
+            guard.generation = new_generation;
+            guard.last_seq = new_last_seq;
+            guard.committed_offset = new_committed_offset;
+            guard.tip_chain_hash = new_tip_chain_hash;
             guard.entries = retained;
             Ok(pruned)
         }
@@ -1346,16 +1942,21 @@ mod tests {
             );
         }
 
-        // 2. Append torn partial bytes (13 bytes) -> MUST truncate cleanly on reopen with 1 entry!
+        // 2. Append torn partial TX03 prefix (10 bytes: "TX03" + first 6 bytes of seq=2 BE) ->
+        // MUST truncate cleanly on reopen with 1 entry!
         {
             let mut f = std::fs::OpenOptions::new()
                 .append(true)
                 .open(&wal_path)
                 .map_err(|_| CtaiError::StreamStateViolation)?;
-            f.write_all(&[
-                0x54, 0x58, 0x30, 0x32, 0x00, 0x00, 0x00, 0x01, 1, 2, 3, 4, 5,
-            ])
-            .map_err(|_| CtaiError::StreamStateViolation)?;
+            let mut partial = Vec::new();
+            partial.extend_from_slice(b"TX03");
+            let seq2_be = 2u64.to_be_bytes();
+            if let Some(prefix) = seq2_be.get(..6) {
+                partial.extend_from_slice(prefix);
+            }
+            f.write_all(&partial)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
             f.sync_all().map_err(|_| CtaiError::StreamStateViolation)?;
         }
         {
@@ -1429,6 +2030,21 @@ mod tests {
     }
 
     #[cfg(feature = "std")]
+    fn test_compute_frame_hdr_hash(prev_chain_hash: &[u8; 32], seq: u64, count: u32) -> [u8; 16] {
+        let mut preimage = Vec::with_capacity(16 + 32 + 8 + 4);
+        preimage.extend_from_slice(b"CTAI-RPL-W3-FHDR");
+        preimage.extend_from_slice(prev_chain_hash);
+        preimage.extend_from_slice(&seq.to_be_bytes());
+        preimage.extend_from_slice(&count.to_be_bytes());
+        let full = sha3_256(&preimage);
+        let mut out = [0u8; 16];
+        if let Some(p) = full.get(..16) {
+            out.copy_from_slice(p);
+        }
+        out
+    }
+
+    #[cfg(feature = "std")]
     #[test]
     fn durable_wal_fails_closed_on_corrupted_committed_history_without_modifying_file()
     -> Result<(), CtaiError> {
@@ -1467,8 +2083,23 @@ mod tests {
         }
 
         let orig_bytes = std::fs::read(&wal_path).map_err(|_| CtaiError::StreamStateViolation)?;
+        // WAL v3 layout: 256B dual superblock + 108B batch #1 + 108B batch #2 = 472B.
+        assert_eq!(orig_bytes.len(), 256 + 108 + 108);
+        assert_eq!(orig_bytes.get(0..12), Some(b"CTAI-RPL-W3\0".as_slice()));
+        assert_eq!(orig_bytes.get(128..140), Some(b"CTAI-RPL-W3\0".as_slice()));
 
-        // Case A: 1-bit flip in the 16-byte checksum of the final CMT2-marked batch
+        let assert_corrupt_unmodified = |mutated: &[u8]| -> Result<(), CtaiError> {
+            std::fs::write(&wal_path, mutated).map_err(|_| CtaiError::StreamStateViolation)?;
+            assert!(matches!(
+                DurableFileReplayStore::open(&wal_path),
+                Err(ReplayStoreError::CorruptWal)
+            ));
+            let on_disk = std::fs::read(&wal_path).map_err(|_| CtaiError::StreamStateViolation)?;
+            assert_eq!(on_disk, mutated);
+            Ok(())
+        };
+
+        // Case A: 1-bit flip in the 32-byte chain_hash of the final CMT3-marked batch
         let mut flipped_tail_csum = orig_bytes.clone();
         let csum_idx = flipped_tail_csum
             .len()
@@ -1477,54 +2108,141 @@ mod tests {
         if let Some(b) = flipped_tail_csum.get_mut(csum_idx) {
             *b ^= 0x01;
         }
-        std::fs::write(&wal_path, &flipped_tail_csum)
-            .map_err(|_| CtaiError::StreamStateViolation)?;
-        assert!(matches!(
-            DurableFileReplayStore::open(&wal_path),
-            Err(ReplayStoreError::CorruptWal)
-        ));
-        let on_disk = std::fs::read(&wal_path).map_err(|_| CtaiError::StreamStateViolation)?;
-        assert_eq!(on_disk, flipped_tail_csum);
+        assert_corrupt_unmodified(&flipped_tail_csum)?;
 
-        // Case B: 1-bit flip in the 16-byte checksum of the first committed batch
+        // Case B: 1-bit flip in the 32-byte chain_hash of committed batch #1 (offset 328..360)
         let mut flipped_first_csum = orig_bytes.clone();
-        // Header (24) + TX02 (4) + count (4) + 1 record (40) = 72; checksum at 72..88
-        if let Some(b) = flipped_first_csum.get_mut(72) {
+        if let Some(b) = flipped_first_csum.get_mut(328) {
             *b ^= 0x80;
         }
-        std::fs::write(&wal_path, &flipped_first_csum)
-            .map_err(|_| CtaiError::StreamStateViolation)?;
-        assert!(matches!(
-            DurableFileReplayStore::open(&wal_path),
-            Err(ReplayStoreError::CorruptWal)
-        ));
-        let on_disk = std::fs::read(&wal_path).map_err(|_| CtaiError::StreamStateViolation)?;
-        assert_eq!(on_disk, flipped_first_csum);
+        assert_corrupt_unmodified(&flipped_first_csum)?;
 
-        // Case C: Non-zero invalid commit marker on a complete batch (`CMT2` -> `CMT3`)
+        // Case C: Non-zero invalid commit marker on a complete batch (`CMT3` -> `CMT2`)
         let mut bad_commit_tag = orig_bytes.clone();
         if let Some(last) = bad_commit_tag.last_mut() {
             *last ^= 0x01;
         }
-        std::fs::write(&wal_path, &bad_commit_tag).map_err(|_| CtaiError::StreamStateViolation)?;
-        assert!(matches!(
-            DurableFileReplayStore::open(&wal_path),
-            Err(ReplayStoreError::CorruptWal)
-        ));
-        let on_disk = std::fs::read(&wal_path).map_err(|_| CtaiError::StreamStateViolation)?;
-        assert_eq!(on_disk, bad_commit_tag);
+        assert_corrupt_unmodified(&bad_commit_tag)?;
 
         // Case D: Non-zero invalid framing bytes appended after valid history
-        let mut non_zero_garbage = orig_bytes;
+        let mut non_zero_garbage = orig_bytes.clone();
         non_zero_garbage.extend_from_slice(b"BAD_FRAMING_BYTES");
-        std::fs::write(&wal_path, &non_zero_garbage)
-            .map_err(|_| CtaiError::StreamStateViolation)?;
-        assert!(matches!(
-            DurableFileReplayStore::open(&wal_path),
-            Err(ReplayStoreError::CorruptWal)
-        ));
-        let on_disk = std::fs::read(&wal_path).map_err(|_| CtaiError::StreamStateViolation)?;
-        assert_eq!(on_disk, non_zero_garbage);
+        assert_corrupt_unmodified(&non_zero_garbage)?;
+
+        // Case E: Bit-flip in `watermark_unix_s` (single slot: Slot B at 128 + 32 = 160,
+        // and both slots: Slot A at 32 & Slot B at 160)
+        let mut flipped_wm_slot_b = orig_bytes.clone();
+        if let Some(b) = flipped_wm_slot_b.get_mut(128 + 39) {
+            *b ^= 0x01;
+        }
+        assert_corrupt_unmodified(&flipped_wm_slot_b)?;
+
+        let mut flipped_wm_both = flipped_wm_slot_b;
+        if let Some(b) = flipped_wm_both.get_mut(39) {
+            *b ^= 0x01;
+        }
+        assert_corrupt_unmodified(&flipped_wm_both)?;
+
+        // Case F: Bit-flip in `count` of committed batch #1 (offset 256 + 12 = 268) making
+        // `batch_len > rem.len()` (exact external-review finding: MUST NOT truncate history!)
+        let mut flipped_count_b1 = orig_bytes.clone();
+        if let Some(b) = flipped_count_b1.get_mut(268) {
+            *b ^= 0x01; // bumps count from 1 to 16_777_217 >> file length
+        }
+        assert_corrupt_unmodified(&flipped_count_b1)?;
+
+        // Case G: File truncated shorter than `committed_offset`
+        let truncated_short = orig_bytes
+            .get(..orig_bytes.len().saturating_sub(10))
+            .ok_or(CtaiError::MalformedHeader)?
+            .to_vec();
+        assert_corrupt_unmodified(&truncated_short)?;
+
+        // Case H: Committed batch #2 zero-overwritten (offset 364..472)
+        let mut zeroed_batch_2 = orig_bytes.clone();
+        if let Some(slice) = zeroed_batch_2.get_mut(364..472) {
+            slice.fill(0);
+        }
+        assert_corrupt_unmodified(&zeroed_batch_2)?;
+
+        // Case I: Corrupted `frame_hdr_hash` (offset 272) or `seq` (offset 267) in batch #1
+        let mut bad_fhdr_b1 = orig_bytes.clone();
+        if let Some(b) = bad_fhdr_b1.get_mut(272) {
+            *b ^= 0x40;
+        }
+        assert_corrupt_unmodified(&bad_fhdr_b1)?;
+
+        let mut bad_seq_b1 = orig_bytes.clone();
+        if let Some(b) = bad_seq_b1.get_mut(267) {
+            *b ^= 0x02;
+        }
+        assert_corrupt_unmodified(&bad_seq_b1)?;
+
+        // Case J: Corrupted non-torn `TX03` frame appended after `committed_offset`
+        // (J1: wrong `seq`, J2: right `seq=3` & `count=1` but wrong `frame_hdr_hash`)
+        let mut bad_tail_seq = orig_bytes.clone();
+        bad_tail_seq.extend_from_slice(b"TX03");
+        bad_tail_seq.extend_from_slice(&99u64.to_be_bytes());
+        bad_tail_seq.extend_from_slice(&1u32.to_be_bytes());
+        bad_tail_seq.extend_from_slice(&[0xAAu8; 16]);
+        assert_corrupt_unmodified(&bad_tail_seq)?;
+
+        let mut bad_tail_fhdr = orig_bytes.clone();
+        bad_tail_fhdr.extend_from_slice(b"TX03");
+        bad_tail_fhdr.extend_from_slice(&3u64.to_be_bytes());
+        bad_tail_fhdr.extend_from_slice(&1u32.to_be_bytes());
+        bad_tail_fhdr.extend_from_slice(&[0xBBu8; 16]);
+        assert_corrupt_unmodified(&bad_tail_fhdr)?;
+
+        // Case K: Both superblock slots corrupted
+        let mut both_slots_corrupt = orig_bytes.clone();
+        if let Some(b) = both_slots_corrupt.get_mut(100) {
+            *b ^= 0xFF;
+        }
+        if let Some(b) = both_slots_corrupt.get_mut(228) {
+            *b ^= 0xFF;
+        }
+        assert_corrupt_unmodified(&both_slots_corrupt)?;
+
+        // Case L: File shorter than 256-byte dual superblock
+        let tiny = orig_bytes
+            .get(..128)
+            .ok_or(CtaiError::MalformedHeader)?
+            .to_vec();
+        assert_corrupt_unmodified(&tiny)?;
+
+        // Case M: After compaction (both slots hold identical epoch & non-zero watermark),
+        // a 1-bit flip in `watermark_unix_s` in Slot A alone, Slot B alone, or both slots
+        // MUST fail closed with `CorruptWal` without modifying the file.
+        std::fs::write(&wal_path, &orig_bytes).map_err(|_| CtaiError::StreamStateViolation)?;
+        {
+            let store = DurableFileReplayStore::open(&wal_path)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            let pruned = store
+                .compact_to_watermark(10_500)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            assert_eq!(pruned, 1);
+        }
+        let compacted_bytes =
+            std::fs::read(&wal_path).map_err(|_| CtaiError::StreamStateViolation)?;
+
+        let mut wm_flip_a = compacted_bytes.clone();
+        if let Some(b) = wm_flip_a.get_mut(39) {
+            *b ^= 0x01;
+        }
+        assert_corrupt_unmodified(&wm_flip_a)?;
+
+        let mut wm_flip_b = compacted_bytes.clone();
+        if let Some(b) = wm_flip_b.get_mut(128 + 39) {
+            *b ^= 0x01;
+        }
+        assert_corrupt_unmodified(&wm_flip_b)?;
+
+        let mut wm_flip_ab = wm_flip_a;
+        if let Some(b) = wm_flip_ab.get_mut(128 + 39) {
+            *b ^= 0x01;
+        }
+        assert_corrupt_unmodified(&wm_flip_ab)?;
 
         let _ = std::fs::remove_file(&wal_path);
         let _ = std::fs::remove_file(&lock_path);
@@ -1571,9 +2289,15 @@ mod tests {
                 .map_err(|_| CtaiError::StreamStateViolation)?;
         }
 
-        let committed_len = std::fs::metadata(&wal_path)
-            .map_err(|_| CtaiError::StreamStateViolation)?
-            .len();
+        let committed_bytes =
+            std::fs::read(&wal_path).map_err(|_| CtaiError::StreamStateViolation)?;
+        let committed_len = committed_bytes.len() as u64;
+        // After 2 commits: commit_epoch=2 is in Slot A (0..128), tip_chain_hash at 56..88.
+        let tip_chain_hash: [u8; 32] = committed_bytes
+            .get(56..88)
+            .ok_or(CtaiError::MalformedHeader)?
+            .try_into()
+            .map_err(|_| CtaiError::MalformedHeader)?;
 
         // 1. Trailing all-zero power-loss tail -> cleanly truncated back to committed_len
         {
@@ -1615,16 +2339,19 @@ mod tests {
             committed_len
         );
 
-        // 2. Half-written TX02 batch at EOF -> cleanly truncated back to committed_len
+        // 2. Torn partial `TX03` frame >=32B with valid `frame_hdr_hash` for seq=3 -> cleanly truncated
         {
             let mut f = std::fs::OpenOptions::new()
                 .append(true)
                 .open(&wal_path)
                 .map_err(|_| CtaiError::StreamStateViolation)?;
             let mut partial = Vec::new();
-            partial.extend_from_slice(b"TX02");
+            partial.extend_from_slice(b"TX03");
+            partial.extend_from_slice(&3u64.to_be_bytes());
             partial.extend_from_slice(&1u32.to_be_bytes());
-            partial.extend_from_slice(&[0x77u8; 20]); // shorter than 40B record + 16B csum + 4B CMT2
+            let fhdr = test_compute_frame_hdr_hash(&tip_chain_hash, 3, 1);
+            partial.extend_from_slice(&fhdr);
+            partial.extend_from_slice(&[0x77u8; 20]); // shorter than 40B record + 32B chain + 4B CMT3
             f.write_all(&partial)
                 .map_err(|_| CtaiError::StreamStateViolation)?;
             f.sync_all().map_err(|_| CtaiError::StreamStateViolation)?;
@@ -1659,7 +2386,40 @@ mod tests {
             committed_len
         );
 
-        // 3. Partial 2-byte TX02 tag prefix at EOF -> cleanly truncated back to committed_len
+        // 3. Torn 10-byte prefix (`TX03` + first 6 bytes of seq=3 BE) -> cleanly truncated
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&wal_path)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            let mut partial_10 = Vec::new();
+            partial_10.extend_from_slice(b"TX03");
+            let seq3_be = 3u64.to_be_bytes();
+            if let Some(p) = seq3_be.get(..6) {
+                partial_10.extend_from_slice(p);
+            }
+            f.write_all(&partial_10)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            f.sync_all().map_err(|_| CtaiError::StreamStateViolation)?;
+        }
+        {
+            let store = DurableFileReplayStore::open(&wal_path)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            assert_eq!(
+                store
+                    .entry_count()
+                    .map_err(|_| CtaiError::StreamStateViolation)?,
+                2
+            );
+        }
+        assert_eq!(
+            std::fs::metadata(&wal_path)
+                .map_err(|_| CtaiError::StreamStateViolation)?
+                .len(),
+            committed_len
+        );
+
+        // 4. Partial 2-byte `TX03` tag prefix at EOF -> cleanly truncated back to committed_len
         {
             let mut f = std::fs::OpenOptions::new()
                 .append(true)
@@ -1688,6 +2448,213 @@ mod tests {
 
         let _ = std::fs::remove_file(&wal_path);
         let _ = std::fs::remove_file(&lock_path);
+        Ok(())
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn durable_wal_recovers_step2_torn_superblock_write_without_discarding_batch()
+    -> Result<(), CtaiError> {
+        let wal_path =
+            std::env::temp_dir().join(format!("ctai-replay-step2-{}.wal", std::process::id()));
+        let lock_path = wal_path.with_extension("wal.lock");
+        let _ = std::fs::remove_file(&wal_path);
+        let _ = std::fs::remove_file(&lock_path);
+
+        let id1 = [0x51u8; 32];
+        let id2 = [0x52u8; 32];
+        let id3 = [0x53u8; 32];
+        {
+            let store = DurableFileReplayStore::open(&wal_path)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            let mut tx1 = store.begin_tx();
+            let _ = store
+                .claim_in_tx(&mut tx1, &id1, 20_000)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            store
+                .commit_tx(tx1)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+
+            let mut tx2 = store.begin_tx();
+            let _ = store
+                .claim_in_tx(&mut tx2, &id2, 21_000)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            store
+                .commit_tx(tx2)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+        }
+
+        // After commit #2:
+        // - Slot A (0..128) holds epoch 2 (last_seq=2, committed_offset=472)
+        // - Slot B (128..256) holds epoch 1 (last_seq=1, committed_offset=364)
+        // Simulate a Step-2 crash mid-superblock-write for commit #2 by corrupting Slot A
+        // (the newer slot) and appending trailing zeros after batch #2.
+        let mut torn_step2 =
+            std::fs::read(&wal_path).map_err(|_| CtaiError::StreamStateViolation)?;
+        if let Some(slot_a_mid) = torn_step2.get_mut(40..100) {
+            slot_a_mid.fill(0xDE);
+        }
+        torn_step2.extend_from_slice(&[0u8; 64]);
+        std::fs::write(&wal_path, &torn_step2).map_err(|_| CtaiError::StreamStateViolation)?;
+
+        // Reopen MUST roll forward batch #2, repair Slot A, truncate trailing zeros, and retain id1 + id2!
+        {
+            let store = DurableFileReplayStore::open(&wal_path)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            assert_eq!(
+                store
+                    .entry_count()
+                    .map_err(|_| CtaiError::StreamStateViolation)?,
+                2
+            );
+            let mut tx = store.begin_tx();
+            assert_eq!(
+                store
+                    .claim_in_tx(&mut tx, &id1, 20_000)
+                    .map_err(|_| CtaiError::StreamStateViolation)?,
+                ReplayDecision::Duplicate
+            );
+            assert_eq!(
+                store
+                    .claim_in_tx(&mut tx, &id2, 21_000)
+                    .map_err(|_| CtaiError::StreamStateViolation)?,
+                ReplayDecision::Duplicate
+            );
+            // Subsequent commit #3 must succeed on the repaired WAL (writing epoch 3 into Slot B).
+            assert_eq!(
+                store
+                    .claim_in_tx(&mut tx, &id3, 22_000)
+                    .map_err(|_| CtaiError::StreamStateViolation)?,
+                ReplayDecision::Fresh
+            );
+            store
+                .commit_tx(tx)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+        }
+
+        // Clean reopen after repair + commit #3 verifies all 3 entries and exact length (256 + 3*108).
+        {
+            let store = DurableFileReplayStore::open(&wal_path)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            assert_eq!(
+                store
+                    .entry_count()
+                    .map_err(|_| CtaiError::StreamStateViolation)?,
+                3
+            );
+            let final_len = std::fs::metadata(&wal_path)
+                .map_err(|_| CtaiError::StreamStateViolation)?
+                .len();
+            assert_eq!(final_len, 256 + 3 * 108);
+        }
+
+        // Also test Step-1-done / Step-2-not-started crash: revert Slot B to epoch 1 while keeping
+        // batch #3 intact (Wait: epoch 2 is in Slot A, epoch 3 is in Slot B; replace Slot B with
+        // epoch 1 saved earlier so both slots are valid at (A=2, B=1) and batch #3 is in tail!).
+        // Even simpler: start fresh, save file after commit #1, commit #2, restore Slot A from pre-commit-#2!
+        let wal_step1 =
+            std::env::temp_dir().join(format!("ctai-replay-step1-{}.wal", std::process::id()));
+        let lock_step1 = wal_step1.with_extension("wal.lock");
+        let _ = std::fs::remove_file(&wal_step1);
+        let _ = std::fs::remove_file(&lock_step1);
+        let slot_a_epoch0: [u8; 128];
+        {
+            let store = DurableFileReplayStore::open(&wal_step1)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            let mut tx1 = store.begin_tx();
+            let _ = store
+                .claim_in_tx(&mut tx1, &id1, 20_000)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            store
+                .commit_tx(tx1)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            let after_c1 =
+                std::fs::read(&wal_step1).map_err(|_| CtaiError::StreamStateViolation)?;
+            slot_a_epoch0 = after_c1
+                .get(0..128)
+                .ok_or(CtaiError::MalformedHeader)?
+                .try_into()
+                .map_err(|_| CtaiError::MalformedHeader)?;
+
+            let mut tx2 = store.begin_tx();
+            let _ = store
+                .claim_in_tx(&mut tx2, &id2, 21_000)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            store
+                .commit_tx(tx2)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+        }
+        // Restore Slot A to epoch 0 while leaving Slot B=epoch 1 and batch #2 completely written on disk.
+        let mut step1_only =
+            std::fs::read(&wal_step1).map_err(|_| CtaiError::StreamStateViolation)?;
+        if let Some(slot_a) = step1_only.get_mut(0..128) {
+            slot_a.copy_from_slice(&slot_a_epoch0);
+        }
+        std::fs::write(&wal_step1, &step1_only).map_err(|_| CtaiError::StreamStateViolation)?;
+        {
+            let store = DurableFileReplayStore::open(&wal_step1)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            assert_eq!(
+                store
+                    .entry_count()
+                    .map_err(|_| CtaiError::StreamStateViolation)?,
+                2
+            );
+            let mut tx = store.begin_tx();
+            assert_eq!(
+                store
+                    .claim_in_tx(&mut tx, &id2, 21_000)
+                    .map_err(|_| CtaiError::StreamStateViolation)?,
+                ReplayDecision::Duplicate
+            );
+        }
+
+        // Also test full-prune compaction (last_seq == 0, committed_offset == 256) + subsequent commit.
+        {
+            let store = DurableFileReplayStore::open(&wal_step1)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            let pruned = store
+                .compact_to_watermark(30_000)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            assert_eq!(pruned, 2);
+            assert_eq!(
+                store
+                    .entry_count()
+                    .map_err(|_| CtaiError::StreamStateViolation)?,
+                0
+            );
+            let compacted_len = std::fs::metadata(&wal_step1)
+                .map_err(|_| CtaiError::StreamStateViolation)?
+                .len();
+            assert_eq!(compacted_len, 256);
+
+            let mut tx = store.begin_tx();
+            assert_eq!(
+                store
+                    .claim_in_tx(&mut tx, &id3, 40_000)
+                    .map_err(|_| CtaiError::StreamStateViolation)?,
+                ReplayDecision::Fresh
+            );
+            store
+                .commit_tx(tx)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+        }
+        {
+            let store = DurableFileReplayStore::open(&wal_step1)
+                .map_err(|_| CtaiError::StreamStateViolation)?;
+            assert_eq!(store.watermark_unix_s(), 30_000);
+            assert_eq!(
+                store
+                    .entry_count()
+                    .map_err(|_| CtaiError::StreamStateViolation)?,
+                1
+            );
+        }
+
+        let _ = std::fs::remove_file(&wal_path);
+        let _ = std::fs::remove_file(&lock_path);
+        let _ = std::fs::remove_file(&wal_step1);
+        let _ = std::fs::remove_file(&lock_step1);
         Ok(())
     }
 }

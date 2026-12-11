@@ -305,7 +305,7 @@ claims:
       - "UntrustedHeaderHint / inspect_header fields are treated as unauthenticated routing hints until open/verify succeeds."
     supported_configurations:
       - "Schemas: STANDARD_OBJECT_V1, STANDARD_RPC_V1, CUSTOM (schema_version >= 1)"
-      - "Suites: 0x0102, 0x0201 across Rust, C99, Python, JS/WASM, Java 22-25 FFM"
+      - "Suites: 0x0102, 0x0201 across Rust, C99, Python, JS/WASM, Java 17/21 JNI + Java 22-25 FFM"
 
   - id: "G1.4"
     title: "Complete-Stream Truncation Immunity via Linear Receipts and Atomic Sinks"
@@ -609,13 +609,13 @@ claims:
       - "Split-custody component compromise resilience requires placing each ComponentSeed in an actually independent trust domain (e.g., HSM/KMS vs. enclave)."
     supported_configurations:
       - "Suites: 0x0102 and 0x0201"
-      - "verifySignedFaultHardened: Rust, C99, Python, JS/WASM, Java 22-25 FFM"
+      - "verifySignedFaultHardened: Rust, C99, Python, JS/WASM, Java 17/21 JNI + Java 22-25 FFM"
       - "SplitKemCustody / SplitSigCustody: Rust #![no_std] + alloc core API"
 
   - id: "G1.9"
     title: "Controlled Secret-Dependent Execution and Opt-In Guarded Memory Custody"
     parent: "S3"
-    property: "Owned CTQC crates maintain zero variable-time hardware division opcodes in per-PR CI (Gate 3), zero forbidden hardware crypto SIMD instructions in portable-scalar + soft builds, 21/21 passing empirical Welch + SILENT/RTLF timing classes in manual local runs (Gate 4, skipped in per-PR CI), zero CTQC secret-dependent branches or secret-indexed memory accesses under manually invoked Linux Docker Valgrind TIMECOP (Gate 5), opt-in application-layer page-isolated GuardedSecretBox<T: ZeroValidSecret> allocations with fork_epoch tracking, and runtime-guarded AArch64 FEAT_DIT (DitGuard::enter())."
+    property: "Owned CTQC crates maintain zero variable-time hardware division opcodes in per-PR CI (Gate 3), zero forbidden hardware crypto SIMD instructions in portable-scalar + soft builds, 21/21 passing empirical Welch + SILENT/RTLF timing classes in manual local runs (Gate 4, skipped in per-PR CI), zero CTQC secret-dependent branches or secret-indexed memory accesses under manually invoked Linux Docker Valgrind TIMECOP (Gate 5), opt-in application-layer page-isolated GuardedSecretBox<T: ZeroValidSecret> allocations (checked-only try_as_ref/try_as_mut with no unchecked Deref, in-place try_new_with, source-scrubbing try_from_mut, fork_epoch tracking), and runtime-guarded AArch64 FEAT_DIT (DitGuard::enter())."
     spec_refs:
       - "SPEC.md §3"
       - "docs/side-channel-evidence-v1.md §1-§5"
