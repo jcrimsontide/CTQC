@@ -435,8 +435,15 @@ mod atomic_file_sink {
     /// Crash-safe filesystem [`StagedSink`] that writes authenticated chunks to a private sibling
     /// temporary file (`0600` on Unix) in the target's parent directory, verifies exact chunk
     /// count, byte count, and running `SHAKE256` plaintext digest against [`VerifiedStreamReceipt`],
-    /// calls `sync_all()` + atomic rename + propagated parent directory sync ONLY on
-    /// [`StagedSink::commit`], and automatically unlinks the staging file on error, abort, or drop.
+    /// calls `sync_all()` + atomic rename ONLY on [`StagedSink::commit`], and automatically
+    /// unlinks the staging file on error, abort, or drop.
+    ///
+    /// # Durability Guarantees
+    /// [`StagedSink::commit`] flushes staged file data via `sync_all()` before renaming into place.
+    /// After the rename, parent-directory metadata is synced via `sync_all()` on Unix
+    /// (`#[cfg(unix)]`); on non-Unix platforms (including Windows), no equivalent parent-directory
+    /// flush is executed, so power-loss durability of the renamed directory entry depends on the
+    /// underlying OS and filesystem contract.
     pub struct AtomicFileSink {
         target_path: PathBuf,
         staging_path: PathBuf,
@@ -576,6 +583,13 @@ mod atomic_file_sink {
             Ok(())
         }
 
+        /// Verifies the linear [`VerifiedStreamReceipt`], flushes the staging file via
+        /// `sync_all()`, atomically renames it to `target_path`, and flushes the parent directory
+        /// via `sync_all()` on Unix (`#[cfg(unix)]`).
+        ///
+        /// On non-Unix platforms (including Windows), no equivalent parent-directory flush is
+        /// executed after rename, so power-loss durability of the directory entry depends on the
+        /// OS and filesystem contract.
         fn commit(mut self, receipt: VerifiedStreamReceipt) -> Result<Self::Output, Self::Error> {
             let digest = core::mem::take(&mut self.hasher).finalize_array::<32>();
             if self.poisoned

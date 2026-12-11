@@ -3,7 +3,7 @@
 # CTQC
 ### Crimsontide Quantum Cryptographic
 
-**Anti-monoculture post-quantum encryption and signatures in pure Rust — usable from Rust, C/C++, Python, JavaScript/TypeScript, and Java 17/21 LTS (JNI) + Java 22–25 (Panama FFM).**
+**Post-quantum encryption and digital signatures in pure Rust — usable from Rust, C/C++, Python, JavaScript/TypeScript, and Java 17–25.**
 
 *Built in Kingston, Jamaica 🇯🇲 by [CrimsontideAI Limited](https://crimsontide.ai)*
 
@@ -19,8 +19,8 @@
 <p>
   <a href="#why-ctqc">Why CTQC</a> &nbsp;·&nbsp;
   <a href="#how-it-works">How It Works</a> &nbsp;·&nbsp;
-  <a href="#operation-level-security-contract">Security Contract</a> &nbsp;·&nbsp;
-  <a href="#choose-a-suite">Suites</a> &nbsp;·&nbsp;
+  <a href="#what-you-get-and-what-you-still-need">Security Contract</a> &nbsp;·&nbsp;
+  <a href="#which-option-should-i-pick">Suites</a> &nbsp;·&nbsp;
   <a href="#quick-start">Quick Start</a> &nbsp;·&nbsp;
   <a href="#use-from-any-language">Languages</a> &nbsp;·&nbsp;
   <a href="#verification--benchmarks">Benchmarks</a> &nbsp;·&nbsp;
@@ -30,96 +30,128 @@
 </div>
 
 > [!IMPORTANT]
-> **Release Status: `0.2.0-alpha.1` (Pre-v1.0 Alpha — Narrow v1.0 Production Profile Defined)**
+> **Status at a Glance (`0.2.0-alpha.1`)**
 >
-> **Per-PR CI gates** verify all 8 cryptographic suites (`0x0101`–`0x0301`), canonical wire envelopes (`0x01`–`0x04`, `0x05 SessionChannel`, `0x07 MerkleBatchSigned`, and opt-in M5 frontier surfaces including `0x08 SeekableArchive`), C/Python/JS-WASM/Java JEP 238 Multi-Release JAR (Java 17/21 LTS JNI under Linux `-Xcheck:jni` + Java 22–25 Panama FFM passing `jar --validate`), Gate 3 zero-division & `--forbid-hw-simd` disassembly checks (`1,164` in-scope symbols linking M2 + M5), 21-digest scalar-vs-SIMD differential equivalence tests, deterministic CI fuzz regression tests + `5`-target `fuzz/` compile check, `independent_vectors_suite`, fault/abuse suites, release inventory & CycloneDX 1.7 CBOM/OSCAL `--verify`, and `cargo-deny`. **Manually invoked local/Docker assurance harnesses** additionally cover **`16/16` + `7/7` non-vacuity ProVerif 2.05** proofs on `0x01`–`0x04`, **`20/20` + `9/9` non-vacuity ProVerif 2.05** proofs on `0x05 SessionChannel` (`0x0102`), **4-lineage Docker independent oracles** (`OpenSSL 3.5.10` + `Botan 3.12.0` + `slh-dsa`), **`21/21` local Gate 4 CT classes** (paired/batched 10-quantile `SILENT`/`RTLF` + Welch), and **Linux Docker Valgrind TIMECOP** across both default and `portable-scalar` builds (`0` CTQC secret-dependent branches; auth-verdict declassification narrowed to `ctai_primitives::declassify_auth_verdict`).
+> **What CTQC is:** CTQC is an open-source library for post-quantum encryption and digital signatures across Rust, C/C++, Python, JavaScript/TypeScript, and Java. It wraps modern cryptography in a single, strict binary format so ordinary applications cannot easily downgrade algorithms, drop signatures, reuse nonces catastrophically, or truncate encrypted streams.
 >
-> For production evaluation, start with the narrow, audit-first **[`docs/v1-production-profile.md`](docs/v1-production-profile.md)** (`ctqc.prod.v1`: `0x01`–`0x04` over `0x0102` and `0x0201` with full 5-language parity, code-enforced `PRODUCTION_V1_*` allowlist presets, compile-time `ExperimentalSuiteAccess`/`RawSeedExportAccess`, `CtaiRng::IS_PER_DRAW_PREDICTION_RESISTANT` enforcing `CtaiDrbg`, Shared-Failure analysis, and Per-SDK Memory Ownership contract) and the machine-generated **[`docs/release-inventory-v1.md`](docs/release-inventory-v1.md)** ([JSON](docs/release-inventory-v1.json)); `0x05`, `0x07`, `0x0112`–`0x0114`, pre-FIPS-207 `0x0101`/`0x0103`, and opt-in M5 frontier surfaces (`0x08 SeekableArchive` with mandatory 48 B symmetric manifest MAC, branchless full-bucket `PADMÉ`, Decoy Anonymous `0x02`, `FlightDeck` direct-`k_root` `CTAI-FLIGHTDECK-BO-SIV-v2`, Sandwich `BUFF` with `SigDomain::BuffSandwich` & 48 B tag, and rate-aligned `CTAI-KEM-COMB-v2`) are explicitly firewalled outside `ctqc.prod.v1`. Independent third-party audit of all Tier-2 crates and modules is required before `v1.0` and scoped in the **[`docs/external-audit-handoff-v1.md`](docs/external-audit-handoff-v1.md)** handoff pack and [`docs/tier2-audit-checklist.md`](docs/tier2-audit-checklist.md). See [`SECURITY.md`](SECURITY.md) for disclosure.
+> **Where it stands today:** CTQC is ready for development, integration testing, and independent third-party security review. It remains labeled **alpha** (and is **not** FIPS 140-3 validated) while independent cryptographic and implementation audits, upstream `libcrux-sha3` zeroization fixes, and remaining automated verification campaigns (`Kani`, `Miri`, `BINSEC`, sustained fuzzing) complete.
+>
+> **Start here for evaluation:** [`docs/v1-production-profile.md`](docs/v1-production-profile.md) (narrow `ctqc.prod.v1` scope) · [`docs/external-audit-handoff-v1.md`](docs/external-audit-handoff-v1.md) (auditor pack) · [`docs/release-inventory-v1.md`](docs/release-inventory-v1.md) (machine-verified inventory) · [`SECURITY.md`](SECURITY.md) (vulnerability disclosure).
 
 ---
 
-## Why CTQC
+## Why CTQC?
 
-Today's internet relies on RSA and Elliptic Curve Cryptography — both broken by a future quantum computer. Attackers do not need to wait: under **Harvest Now, Decrypt Later**, encrypted traffic and backups captured today can be decrypted years from now.
+Most internet encryption today relies on RSA and Elliptic Curve Cryptography — both breakable by a future large-scale quantum computer. Attackers do not have to wait for that computer to exist: under **Harvest Now, Decrypt Later**, encrypted backups, records, and messages captured today can be stored and decrypted years from now.
 
-Baseline standards like **NSA CNSA 2.0** (`ML-KEM-1024`, `ML-DSA-87`, `AES-256-GCM`) are a good first step, but leave three major real-world gaps:
+Baseline post-quantum standards like **NSA CNSA 2.0** (`ML-KEM-1024`, `ML-DSA-87`, `AES-256-GCM`) are a good start, but they leave three real-world gaps that break systems in practice:
 
-| Gap in Traditional PQC | What Goes Wrong | How CTQC Solves It |
+| Real-World Problem | What Goes Wrong | How CTQC Solves It |
 |---|---|---|
-| **Single-family math** | CNSA 2.0 uses structured module lattices for both key exchange and signatures. One structural break compromises both. | Default **`0x0102`** pairs classical ECC (`X448`) + structured lattice (`ML-KEM-1024`) + unstructured generic lattice (`FrodoKEM-1344`, eliminating ring/module structure while counted as `1` PQ math family in `MinimumPolicy`), plus dual-family PQ signatures (`ML-DSA-87` + hash-based `SLH-DSA`). **`0x0101`** adds genuine cross-family PQ KEM diversity (lattice + code-based `HQC-256`, tracked for final **FIPS 207** and sampler remediation). |
-| **Fragile symmetric ciphers** | `AES-256-GCM` collapses on nonce reuse (VM snapshots, forks) and is not key-committing. | Uses **nonce-reuse-resistant AEAD** (`XChaCha20-SIV` / `AES-256-GCM-SIV`) with a **`KMAC256` / `TurboSHAKE256` key commitment (`CMT-4`)**. |
-| **Insecure protocol glue** | Raw algorithms leave wire framing, downgrade checks, stream truncation, and memory safety to each app. | Provides one canonical, zero-`panic!()`, `#![no_std]` + `alloc` Rust **wire envelope** (`CTAI-PQ-ENV v1`) — plus opt-in CNSA 2.0 algorithm-suite alignment (`0x0301`, distinct from FIPS 140-3 module validation). |
+| **Betting on one math family** | Baseline PQC relies on structured module lattices for both encryption and signatures. A breakthrough in that one math structure breaks everything at once. | Default Sovereign (`0x0102`) combines classical ECC (`X448`), a structured lattice (`ML-KEM-1024`), and an unstructured lattice (`FrodoKEM-1344`), plus dual lattice + hash signatures (`ML-DSA-87` + `SLH-DSA-256f`). |
+| **Fragile symmetric ciphers** | `AES-256-GCM` collapses completely if a nonce ever repeats (for example after a VM snapshot, rollback, or fork) and does not bind ciphertexts to a single key. | Uses nonce-reuse-resistant encryption (`XChaCha20-SIV` or `AES-256-GCM-SIV`) paired with a 384-bit key commitment (`KMAC256` `RtC-384` `CMT-4`). |
+| **DIY protocol glue** | Raw crypto libraries leave framing, downgrade blocking, stream truncation checks, and secret cleanup to every app team — where most real bugs happen. | Ships one strict, zero-`panic!()`, `#![no_std]` + `alloc` Rust envelope format (`CTAI-PQ-ENV v1`) shared across all 5 languages, with opt-in CNSA 2.0 alignment (`0x0301`). |
+
+*(For cross-family post-quantum key exchange, opt-in suite `0x0101` adds code-based `HQC-256`, which is held outside the v1.0 profile until upstream sampler timing fixes and final NIST FIPS 207 land.)*
 
 ---
 
 ## How It Works
 
-Every `seal` and `open` operation passes through five strict layers in order:
+Every `seal` and `open` call passes through five layers in strict order:
 
 ```mermaid
 flowchart LR
-    A["1. Policy Gate"] --> B["2. Hybrid KEM"] --> C["3. Inner Signature"] --> D["4. Hardened AEAD"] --> E["5. Wire Envelope"]
+    A["1. Policy Gate"] --> B["2. Hybrid Key Exchange"] --> C["3. Inner Signature"] --> D["4. Hardened Encryption"] --> E["5. Wire Envelope"]
 ```
 
-1. **Policy & Epoch Gate (`MinimumPolicy`)** — Blocks weak suites, expired `key_epoch`s, and unsigned downgrades before touching secret keys.
-2. **Hybrid KEM Combiner (`CTAI-KEM-COMB-v1` / `X-Wing`)** — Combines classical ECC (`X448`) with two post-quantum KEMs (`ML-KEM-1024` + unstructured `FrodoKEM-1344-SHAKE` in `0x0102`, or code-based `HQC-256` in `0x0101`). Confidentiality is **designed to survive cryptanalytic failure of component algorithms whenever at least one component remains secure**, subject to combiner, authentic key-management, CSPRNG/entropy, and implementation assumptions.
-3. **Optional Inner Signature (`CTAI-STE-v2`)** — Sender signatures on `0x01`/`0x02` are **opt-in by default** (`require_sender_signature: false`) and become **mandatory** when enforced by `MinimumPolicy` or when `expected_sender_vk` is supplied (`expected_sender_vk.is_some() == has_sig`). When enabled, CTQC signs the payload, AAD, and full recipient list with dual PQ families (`ML-DSA-87` + hash-based `SLH-DSA`), re-verifies immediately to catch single transient CPU faults, and encrypts the signature *inside* the AEAD ciphertext. Standalone attached/detached signatures use `0x03 Signed`; `0x04 StreamChunk` and `0x05 SessionChannel` forbid attached signatures and rely on symmetric AEAD authentication.
-4. **Hardened AEAD (`RtC CMT-4`)** — Encrypts with `XChaCha20-SIV` (designed for constant-time software execution — empirically tested via 21-class paired/batched 10-quantile `SILENT`/`RTLF` + `dudect`, Gate 3 zero-div, and Docker Valgrind TIMECOP) or `AES-256-GCM-SIV`, binding every ciphertext to one unique key, nonce, header, and message.
-5. **Canonical Wire Envelope (`CTAI-PQ-ENV v1`)** — Strict binary format supporting single-recipient (`0x01`), named or anonymous group broadcast (`0x02`), attached/detached signatures (`0x03`), truncation-proof streams (`0x04`), persistent sessions (`0x05`, v0.3 track), blinded Merkle batch signatures (`0x07`, v0.3 track) — all with full 5-language SDK parity — plus opt-in experimental M5 frontier `0x08 SeekableArchive` (Rust core, rejected under `ctqc.prod.v1`).
+1. **Policy & Key-Age Gate (`MinimumPolicy`)** — Blocks weak algorithms, retired key epochs (`key_epoch`), and missing signatures before touching private keys. Production policies (`PRODUCTION_V1_*`) lock apps to audited-scope v1.0 suites and reject experimental protocols.
+2. **Hybrid Key Exchange (`CTAI-KEM-COMB-v1` / `X-Wing`)** — Combines classical and post-quantum key encapsulation so secrecy is designed to hold whenever at least one component algorithm stays unbroken (subject to combiner, authentic key distribution, RNG, and implementation assumptions).
+3. **Optional Encrypted Inner Signature (`CTAI-STE-v2`)** — Sender signatures are opt-in for anonymous encrypted boxes and mandatory when enforced by policy or when `expected_sender_vk` is passed. When enabled, CTQC signs the payload, context (`ext_aad`), and recipient list, immediately re-verifies the signature to catch transient CPU glitches, and encrypts the signature *inside* the message.
+4. **Hardened Encryption (`MRAE` + `RtC CMT-4`)** — Uses nonce-reuse-resistant AEAD (`XChaCha20-SIV` or `AES-256-GCM-SIV`) with a 384-bit key commitment so every ciphertext is cryptographically tied to one exact key, nonce, header, and message.
+5. **Strict Binary Wire Format (`CTAI-PQ-ENV v1`)** — Rejects unknown critical extensions, invalid flags, and trailing bytes across single-recipient (`0x01`), group broadcast (`0x02`), standalone signature (`0x03`), and streaming (`0x04`) envelopes — plus experimental sessions (`0x05`), Merkle batches (`0x07`), and seekable archives (`0x08`).
 
-### Misuse-Resistant Application Layer, Split Custody & Fault Defense
+### Built-In Application Safety Controls
 
-Layered strictly **above** the frozen `CTAI-PQ-ENV v1` wire format (zero wire changes to `0x01`–`0x04` and unchanged protocol semantics in [`formal/ctai_envelope_v1.pv`](formal/ctai_envelope_v1.pv)):
+Layered directly above `CTAI-PQ-ENV v1` without changing the wire format of `0x01`–`0x04`:
 
-- **Zero-MPC Split Custody (`SplitKemCustody` / `SplitSigCustody`):** Places independent `ComponentSeed` keys across distinct trust boundaries (e.g., HSM/KMS + enclave) with zero shared root seed, zero interactive rounds, and wire-identical `CTAI-PQ-ENV v1` output.
-- **Signature Fault Defense:** Combines mandatory recomputed-$M'$ verify-after-sign with fixed-hedged-nonce `ML-DSA` dual execution, `PreparedSigningKey` `SHA3-256` DRAM integrity digests, complementary-token `verify_twice_hardened` double verification (exposed across all 5 SDKs), and a latching `FaultCircuitBreaker`.
-- **Canonical Required Context (`CTAI-CTX-v1`) & Mandatory-Sender Objects:** `ExpectedContext` (`STANDARD_OBJECT_V1`, `STANDARD_RPC_V1`, `CUSTOM`) deterministically encodes required application metadata into `ext_aad` (never emitted in cleartext wire headers) using strict canonical **8-byte big-endian `i64`** timestamps for `expires_at_unix` / `not_before_unix` (with FFI/WASM ASCII-decimal normalization), paired with distinct Authenticated vs. Anonymous object APIs and third-party verifiable Malone-Lee `SteNonRepudiationReceipt` (`CTAI-RCPT-v1`) proofs whose `verify_ste_receipt` mandatorily binds **both** `sender_vk` and `expected_recipient_pk`/`expected_recipient_ek` across all 5 SDKs (requiring no recipient private key).
-- **Lifecycle, Replay & Atomic Streams:** Four-floor `CtqcKeyring` (`min_seal`, `min_open`, `min_sign`, `min_verify`, capability-gated `archive_open_floor`, quarantine/destruction tombstones, zero-leakage telemetry), crash-safe checksummed **WAL v2 (`CTAI-RPL-W2\0`) + sibling `.lock`** `DurableFileReplayStore` (`TransactionalReplayStore` with authenticate-before-claim and atomic watermark compaction), and linear `VerifiedStreamReceipt` adapters (`AtomicStreamOpener` backed by chunked `BoundedMemorySink` across all 5 SDKs + crash-safe `AtomicFileSink` in Rust `std`).
-- **Opt-In M5 Experimental Frontier Surfaces (Firewalled Outside `ctqc.prod.v1`):** `0x08 SeekableArchive` (`CTAI-RAAE-MERKLE-v1`, mandatory `48 B` `KMAC256` symmetric manifest MAC + optional Dual-PQC signature + RFC 9162 outboard chunk proofs; rejected under `production_v1_*`), branchless full-bucket `PADMÉ` length-hiding padding, Decoy Anonymous `0x02` bucket padding, `FlightDeck` direct-`k_root` `CTAI-FLIGHTDECK-BO-SIV-v2` AEAD, Sandwich `BUFF` (`SigDomain::BuffSandwich` & `48 B` tag), and rate-aligned `CTAI-KEM-COMB-v2`.
-- **5-Language Positive & Negative Conformance Matrix:** Continuously verified across Rust, C99, Python, Node.js WASM, and Java JEP 238 Multi-Release JAR (Java 17/21 LTS JNI under Linux `-Xcheck:jni` + Java 22–25 Panama FFM passing `jar --validate`) in per-PR CI (`ci/test_cross_lang_m2_conformance.py`) for both `0x0102` (`production_v1_sovereign`) and `0x0201` (`production_v1_compact`).
-
----
-
-## Operation-Level Security Contract
-
-Every envelope type has an explicit trust, replay, finalization, and audit contract (see [`docs/v1-production-profile.md`](docs/v1-production-profile.md) for deployment checklists and [`formal/README.md`](formal/README.md) for symbolic model boundaries):
-
-| Operation | Sender Identity Auth | Trusted Keys Required | Replay Protection | Finalization | Forward Secrecy / PCS Scope | Formal Model & Audit Status |
-|---|---|---|---|---|---|---|
-| **`0x01 SingleRecip`** *(Unsigned)* | None (anonymous sender; ciphertext integrity only) | Recipient `EncapsulationKey` (sender) & `DecapsulationSeed` (receiver) | **None built-in** (stateless; deduplicate via `ext_aad` / app cache) | Single call (`open_envelope`) | Per-message ephemeral KEM; **no** protection if static recipient KEM key is later compromised (rotate `key_epoch`) | **ProVerif `16/16` + `7/7`** (`0x0101`/`0x0102`); **v1.0 Profile** (`0x0102`/`0x0201`); external audit pending |
-| **`0x01 SingleRecip`** *(Signed `StE`)* | **Yes** — inner `CTAI-STE-v2` signature verified when `expected_sender_vk` is supplied or `require_sender_signature = true` | Recipient `ek`/`dk` + pinned sender `VerifyingKey` (receiver) & `SigningSeed` (sender) | **None built-in** (stateless; deduplicate via `ext_aad` / app cache) | Single call (`open_envelope`) | Same as unsigned `0x01`; signature remains encrypted inside AEAD | **ProVerif `16/16` + `7/7`** (incl. authorship-hijack immunity); **v1.0 Profile** (`0x0102`/`0x0201`); external audit pending |
-| **`0x02 MultiRecip`** *(`RoutingHint` / `Anonymous`)* | **Optional** (`StE` strongly recommended; required to stop an authorized co-recipient altering `ext_aad` or recipient list) | All recipients' `ek`s; pinned sender `vk` if `StE` enabled | **None built-in** (stateless; deduplicate via `ext_aad` / app cache) | Single call (`open_multi_recipient`) | Per-broadcast ephemeral KEM per slot; `Anonymous` hides recipient tags with CT dummy-DEK open | **ProVerif `16/16` + `7/7`** (incl. compromised co-recipient); **v1.0 Profile** (`0x0102`/`0x0201`); external audit pending |
-| **`0x03 Signed`** *(Attached / Detached)* | **Yes** — always authenticated against pinned `VerifyingKey` | Pinned sender `VerifyingKey` (verifier) & `SigningSeed` (signer) | **None built-in** (stateless; bind nonces/expiries in `ext_aad`) | Single call (`verify_signed_envelope`) | Not applicable (authentication/integrity only, no confidentiality) | Wire/domain separation tested; **v1.0 Profile** (`0x0102`/`0x0201`); external audit pending |
-| **`0x04 StreamChunk`** | **None** (`FLAG_ATTACHED_SIG` forbidden; `require_sender_signature` must be `false`) | Recipient `ek` (sealer) & `dk` (opener) | **Intra-stream** sequential `chunk_seq` + `stream_id`; whole-stream replay requires app deduplication | **Mandatory `opener.finish()`** (rejects silent truncation if no `is_final = 1` chunk seen) | Single ephemeral KEM at chunk 0; no intra-stream ratcheting | **ProVerif `16/16` + `7/7`** (ordering, anti-splicing, truncation); **v1.0 Profile** (`0x0102`/`0x0201`); external audit pending |
-| **`0x05 SessionChannel`** *(v0.3 track · 5-language SDK)* | **Responder KEM only** (no built-in client identity auth; authenticate client at app layer for S2C secrecy vs. active MitM) | Pinned responder `ek` (initiator) & `dk` (responder) | **Built-in** `RFC 6479` 64-bit sliding anti-replay window per direction + monotonic `rekey_epoch` | Explicit lifecycle / drop zeroization (session framed per message) | **Erased-phase FS** via one-way key-phase ratchets (`64..=2^20`) + **passive prior-state PCS** via `FLAG_SESSION_REKEY` (active MitM holding prior state requires signed peer rekey; static responder KEM compromise breaks handshake FS) | **ProVerif `20/20` + `9/9`** (`0x0102` in [`ctai_session_v1.pv`](formal/ctai_session_v1.pv)); **v0.3 track** (outside initial v1.0 audit) |
-| **`0x07 MerkleBatchSigned`** *(v0.3 track · 5-language SDK)* | **Yes** — single Dual-PQC signature over blinded RFC 9162 Merkle root (`1..=65,536` items) | Pinned signer `VerifyingKey` + `SigningSeed` | **None built-in** (stateless batch/proof verification; bind batch ID/expiry in `ext_aad`) | Verify batch header once (`verify_merkle_batch_header`), then each item proof (`verify_merkle_item_proof`) | Not applicable (authentication/integrity only; per-leaf `32 B` blind hides sibling leaf contents) | **Outside ProVerif scope**; covered by differential & fuzz suites; **v0.3 track** (outside initial v1.0 audit) |
-| **`0x08 SeekableArchive`** *(Opt-in M5 frontier · Rust core)* | **Mandatory `48 B` symmetric manifest MAC** (`KMAC256`) + **optional** Dual-PQC manifest signature | Recipient `ek`/`dk` (+ pinned sender `vk` if manifest signed; public CDN chunk verification needs only signed manifest or pinned root) | **None built-in** (stateless random-access chunk verification; bind archive ID/expiry in `ext_aad`) | Per-chunk $O(\log_2 N)$ RFC 9162 Merkle proof + `FLOE` per-chunk AEAD open (`SeekableArchiveReader`) | Per-archive ephemeral KEM + `root_salt`; independent per-chunk keys/nonces | **Outside ProVerif scope & firewalled outside `ctqc.prod.v1`** (`production_v1_*` rejects with `PolicyViolation`); covered by M5 & Gate 3 suites |
+- **Canonical Context & Authenticated Objects (`CTAI-CTX-v1`):** `ExpectedContext` encodes required application fields (tenant, purpose, object ID, canonical 8-byte big-endian `i64` timestamps) deterministically into associated data across all 5 SDKs. Authenticated object helpers force sender signatures on and can extract third-party verifiable **non-repudiation receipts (`CTAI-RCPT-v1`)** bound to both sender and recipient public keys (no recipient private key needed).
+- **Atomic Complete-Stream Decryption (`AtomicStreamOpener`):** Stages decrypted `0x04` chunks in bounded memory (`<= 256 MiB`, or crash-safe `AtomicFileSink` in Rust `std`) and releases nothing until the authenticated final chunk arrives — preventing apps from acting on truncated streams.
+- **Zero-MPC Split Custody (`SplitKemCustody` / `SplitSigCustody`):** Lets Rust deployments split each component key across separate trust boundaries (e.g., HSM + enclave) with no shared root seed and no interactive network rounds, producing wire-identical envelopes.
+- **Fault Defense & Hardened Memory:** Combines mandatory verify-after-sign, fixed-hedged `ML-DSA` dual execution, `PreparedSigningKey` memory-integrity checks, double-checked verification (`verifySignedFaultHardened` in all 5 SDKs), a latching `FaultCircuitBreaker`, and opt-in `std` `GuardedSecretBox<T>` (guard pages, canary, fork-wipe detection, constructor-temporary zeroization, `try_new_with`/`try_from_mut`, and checked-only `try_as_ref()`/`try_as_mut()` with unchecked `Deref`/`DerefMut` removed).
+- **Key Lifecycle & Crash-Safe Replay Protection (Rust):** Four-floor `CtqcKeyring` separates sealing, opening, signing, verifying, and archive-only keys; `DurableFileReplayStore` uses **WAL v3 (`CTAI-RPL-W3`)** with a dual-slot A/B 128-byte checksummed commit superblock (`bytes 0..256`), hash-chained `TX03..CMT3` frames with authenticated headers (`frame_hdr_hash`), fail-closed `CorruptWal` detection without modifying damaged files, and Unix parent-directory `sync_all()` (Windows/non-Unix directory durability relies on OS/filesystem guarantees).
 
 ---
 
-## Choose a Suite
+## What You Get (and What You Still Need)
 
-Every operation requires an explicit `MinimumPolicy`, so weaker or retired suites can never slip in silently. Timings below are measured on `x86_64-pc-windows-msvc` (`rustc 1.100.1 --release`, `1 KiB` payload; unsigned one-shot open vs. single-thread streaming/`0x05` — see [`#verification--benchmarks`](#verification--benchmarks) for signed `StE` and wire-size comparisons).
+Every envelope type has an explicit security contract (full details in [`docs/v1-production-profile.md`](docs/v1-production-profile.md)):
 
-| Suite | Best For | Algorithms | Unsigned `0x01` Open *(1 KiB, Exp)* | Streaming / `0x05` *(1 KiB Seal / Open, 1 Thread)* |
-|---|---|---|---:|---:|
-| **`0x0102`** *(Default · v1.0 Profile)*<br>`DefaultSovereignSuite` | Maximum long-term secrecy; software constant-time design (`1` PQ family: structured + unstructured LWE) | **KEM:** `X448` + `ML-KEM-1024` + `FrodoKEM-1344`<br>**Sig:** `ML-DSA-87` + `SLH-DSA-256f`<br>**AEAD:** `XChaCha20-SIV` + `RtC-384` | `2.18 ms` *(1.25 ms cached $A$)* | `4.01 / 6.43 µs` *(`0x05`, 249k / 156k/s)* |
-| **`0x0201`** *(v1.0 Profile)*<br>`CtaiInteropXWing` | Fast, compact APIs, tokens, mobile & IETF interop (`X-Wing` draft + published `RFC 10073`) | **KEM:** `ML-KEM-768` + `X25519` (`draft-connolly-cfrg-xwing-kem`)<br>**Sig:** `ML-DSA-65` + `Ed25519` (`RFC 10073`)<br>**AEAD:** `AES-256-GCM-SIV` + `RtC-384` | `71.3 µs` | `1.90 / 1.90 µs` *(`0x04`, 528k/s)* |
-| **`0x0112`** *(v0.3 Turbo MRAE)*<br>`CtaiSovereignTurboMrae` | **High-frequency sovereign MRAE + CMT-4** (accepted by default policy; v0.3 track) | **KEM:** `X448` + `ML-KEM-1024` + `FrodoKEM-1344`<br>**Sig:** `ML-DSA-87` + `SLH-DSA-256f`<br>**AEAD:** `AES-256-GCM-SIV` + `TurboSHAKE256 RtC-384` | `2.14 ms` *(1.07 ms cached $A$)* | **`0.96 / 1.34 µs`** *(`0x05`, 1,037k / 745k/s)* |
-| **`0x0113`** *(v0.3 Turbo SW-MRAE)*<br>`CtaiSovereignTurboSwMrae` | High-frequency software constant-time MRAE + CMT-4 (zero AES; v0.3 track) | **KEM:** `X448` + `ML-KEM-1024` + `FrodoKEM-1344`<br>**Sig:** `ML-DSA-87` + `SLH-DSA-256f`<br>**AEAD:** `XChaCha20-TurboSIV` + `TurboSHAKE256 RtC-384` | `2.03 ms` *(1.21 ms cached $A$)* | **`2.59 / 3.01 µs`** *(`0x05`, 386k / 333k/s)* |
-| **`0x0114`** *(Opt-In HFT Stream)*<br>`CtaiSovereignStreamAegis` | **Ultra-low-latency streaming sessions** (explicit non-MRAE opt-in; v0.3 track) | **KEM:** `X448` + `ML-KEM-1024` + `FrodoKEM-1344`<br>**Sig:** `ML-DSA-87` + `SLH-DSA-256f`<br>**AEAD:** `AEGIS-256` (`RFC 10032`) + `TurboSHAKE256 CTX-384` | `1.97 ms` *(1.04 ms cached $A$)* | **`0.72 / 0.93 µs`** *(`0x05`, **1,398k** / 1,081k/s)* |
-| **`0x0101`** *(Pre-FIPS-207)*<br>`CtaiSovereignMaxHqc` | Cross-family PQ hedge (`2` PQ families: lattice + code-based; blocked from v1.0 until final FIPS 207 `0x0111`/`0x0115` & sampler remediation) | **KEM:** `X448` + `ML-KEM-1024` + `HQC-256`<br>**Sig:** `ML-DSA-87` + `SLH-DSA-256s`<br>**AEAD:** `AES-256-GCM-SIV` + `RtC-384` | `4.09 ms` | `1.98 / 1.97 µs` *(`0x04`, 505k/s)* |
-| **`0x0103`** *(Pre-FIPS-207)*<br>`CtaiSovereignBalanced` | Balanced non-MRAE envelope profile (explicit opt-in; shares pre-FIPS-207 `HQC-256`) | **KEM:** `X25519` + `ML-KEM-1024` + `HQC-256`<br>**Sig:** `ML-DSA-87` + `Ed25519`<br>**AEAD:** `XChaCha20-Poly1305` + `RtC-384` | `4.92 ms` | `3.87 / 3.78 µs` *(`0x04`, 258k/s)* |
-| **`0x0301`** *(Opt-In)*<br>`Cnsa2Strict` | CNSA 2.0 algorithm-suite alignment only *(distinct from FIPS 140-3 module validation; `MultiRecip` forbidden)* | **KEM:** `ML-KEM-1024`<br>**Sig:** `ML-DSA-87`<br>**AEAD:** `AES-256-GCM` | `27.7 µs` | `0.96 / 0.79 µs` *(`0x04`, 1,045k/s)* |
+### v1.0 Production Profile (`ctqc.prod.v1` — Suites `0x0102` & `0x0201`)
 
-*Legacy archive hybrid suite `0x0F01` (Classic McEliece hybrid) is disabled by default behind the `legacy-mceliece-hybrid-only` Cargo feature. Core crates compile cleanly for `#![no_std]` + `alloc` (`thumbv7em-none-eabihf --no-default-features`); embedded RAM budgets depend strongly on suite choice and whether the optional `~3.45 MiB` FrodoKEM Matrix $A$ cache is enabled.*
+| Operation | Proves Who Sent It? | Built-In Replay Protection? | Must Finalize? | Formal Model & Audit |
+|---|---|---|---|---|
+| **Encrypted Message** (`0x01`, unsigned) | No (anonymous sender; tamper-evident) | No (stateless) | Single call | ProVerif `16/16 + 7/7`; audit pending |
+| **Signed & Encrypted Message** (`0x01`, `StE`) | **Yes** (inner signature encrypted inside message) | No (stateless) | Single call | ProVerif `16/16 + 7/7`; audit pending |
+| **Group Broadcast** (`0x02`, named or anonymous) | Optional (**recommended** to stop a co-recipient altering AAD/list) | No (stateless) | Single call | ProVerif `16/16 + 7/7`; audit pending |
+| **Standalone Signature** (`0x03`, attached/detached) | **Yes** (integrity & authorship only; not encrypted) | No (stateless) | Single call | KAT/fuzz/abuse tested; audit pending |
+| **Streaming File / Data** (`0x04`) | No (encryption & integrity only; signatures forbidden) | **Intra-stream** chunk order; whole-stream replay needs app check | **Yes** (`finish()` or `AtomicStreamOpener`) | ProVerif `16/16 + 7/7`; audit pending |
+
+<details>
+<summary><strong>Experimental / Opt-In Protocols (Firewalled Outside <code>ctqc.prod.v1</code>)</strong></summary>
+
+| Operation | Proves Who Sent It? | Built-In Replay Protection? | Key Boundary | Formal Model & Audit |
+|---|---|---|---|---|
+| **Persistent Session** (`0x05`, `v0.3` track) | Responder key only (auth client at app layer) | **Yes** (`RFC 6479` 64-bit sliding window + epochs) | Forward secrecy across erased phases; passive PCS rekey | ProVerif `20/20 + 9/9` (`0x0102`); outside v1.0 audit |
+| **Merkle Batch Signature** (`0x07`, `v0.3` track) | **Yes** (1 dual-PQC sig over `1..=65,536` items) | No (bind batch ID/expiry in `ext_aad`) | `32 B` per-leaf blind hides sibling items | Outside ProVerif & v1.0 audit |
+| **Seekable Archive** (`0x08`, M5 Rust-only) | Mandatory `48 B` symmetric MAC + optional dual-PQC sig | No (bind archive ID/expiry in `ext_aad`) | Random-access $O(\log_2 N)$ chunk proofs | Outside ProVerif & v1.0 audit |
+
+</details>
+
+### Four Things Your Application Still Needs to Handle
+
+1. **Trusting public keys:** CTQC validates key formats and cryptographic signatures, but it is not a certificate authority. Distribute and pin recipient encryption keys (`ek`) and sender verifying keys (`vk`) through your own PKI, mTLS, or trusted config.
+2. **Blocking replay across requests:** Stateless envelopes (`0x01`–`0x03`) can be re-sent by a network attacker unless you bind unique IDs/timestamps in `ext_aad` (e.g., via `ExpectedContext`) and deduplicate them in your database or via CTQC's WAL v3 `DurableFileReplayStore` *(note: the bundled WAL commits replay records only — not external database business mutations)*.
+3. **Finishing encrypted streams:** Always call `opener.finish()` at EOF — or use `AtomicStreamOpener` — so an attacker cannot silently cut off the tail of a stream. Remember that `0x04` streams prove ciphertext integrity and completeness, not asymmetric sender identity.
+4. **Auth vs. permissions:** A valid signature proves *which key signed* a message, not *what that user or service is allowed to do*. Always enforce authorization rules in your application after opening.
+
+---
+
+## Which Option Should I Pick?
+
+Start with one of the two **v1.0 Production Profile (`ctqc.prod.v1`)** suites enforced by `PRODUCTION_V1_*` policies. Timings below are measured on Windows x86-64 (`rustc 1.100.1 --release`, `1 KiB` payload):
+
+| v1.0 Production Suite | Best For | Algorithms | `0x01` Wire Size *(Unsigned / Signed)* | Typical `0x01` Time *(Unsigned / Signed)* |
+|---|---|---|---|---|
+| **Sovereign (`0x0102`)** · `PRODUCTION_V1_SOVEREIGN` | Maximum long-term protection against future cryptanalysis; pure software constant-time AEAD | `X448` + `ML-KEM-1024` + `FrodoKEM-1344`; `ML-DSA-87` + `SLH-DSA-256f`; `XChaCha20-SIV` + `RtC-384` | `24.5 KB` / `79.0 KB` | `~2.2 ms` / `~17.7 ms` seal (`~1.25–4.9 ms` open) |
+| **Compact (`0x0201`)** · `PRODUCTION_V1_COMPACT` | Fast, small messages for APIs, tokens, mobile, and browsers (`X-Wing` + `RFC 10073`) | `ML-KEM-768` + `X25519`; `ML-DSA-65` + `Ed25519`; `AES-256-GCM-SIV` + `RtC-384` | `2.3 KB` / `5.7 KB` | `~0.14 ms` / `~0.33 ms` seal (`~0.07–0.19 ms` open) |
+
+*Rule of thumb:* Pick **Sovereign (`0x0102`)** for long-lived archives, records, backups, and high-value secrets where `~25–79 KB` overhead is fine. Pick **Compact (`0x0201`)** for latency- or bandwidth-sensitive APIs, mobile apps, and browsers.
+
+<details>
+<summary><strong>Experimental &amp; Opt-In Suites (6 Suites Firewalled Outside <code>ctqc.prod.v1</code>)</strong></summary>
+
+These suites require explicit non-v1 policies (`ExperimentalSuiteAccess` in Rust) and are excluded from the initial v1.0 audit:
+
+| Suite | Track / Status | Best For | Algorithms | Unsigned `0x01` Open *(1 KiB)* | Streaming / `0x05` *(1 KiB, 1T)* |
+|---|---|---|---|---:|---:|
+| **`0x0112`** `CtaiSovereignTurboMrae` | `v0.3` Turbo MRAE | High-throughput sovereign MRAE + `CMT-4` | `0x0102` KEM/Sig + `AES-256-GCM-SIV` + `TurboSHAKE256 RtC-384` | `2.14 ms` *(1.07 ms cached $A$)* | `0.96 / 1.34 µs` *(`0x05`, 1.04M/s)* |
+| **`0x0113`** `CtaiSovereignTurboSwMrae` | `v0.3` SW-CT MRAE | High-throughput pure-software MRAE (zero AES) | `0x0102` KEM/Sig + `XChaCha20-TurboSIV` + `TurboSHAKE256 RtC-384` | `2.03 ms` *(1.21 ms cached $A$)* | `2.59 / 3.01 µs` *(`0x05`, 386k/s)* |
+| **`0x0114`** `CtaiSovereignStreamAegis` | Opt-in non-MRAE HFT | Ultra-low-latency streaming sessions (`sovereign_stream_hft`) | `0x0102` KEM/Sig + `AEGIS-256` (`RFC 10032`) + `CTX-384` | `1.97 ms` *(1.04 ms cached $A$)* | `0.72 / 0.93 µs` *(`0x05`, 1.40M/s)* |
+| **`0x0101`** `CtaiSovereignMaxHqc` | Pre-FIPS-207 (blocked) | Cross-family PQ hedge (lattice + code-based `HQC-256`) | `X448` + `ML-KEM-1024` + `HQC-256`; `ML-DSA-87` + `SLH-DSA-256s`; `AES-GCM-SIV` | `4.09 ms` | `1.98 / 1.97 µs` *(`0x04`, 505k/s)* |
+| **`0x0103`** `CtaiSovereignBalanced` | Pre-FIPS-207 (non-MRAE) | Balanced non-MRAE profile (shares pre-FIPS-207 `HQC-256`) | `X25519` + `ML-KEM-1024` + `HQC-256`; `ML-DSA-87` + `Ed25519`; `XChaCha20-Poly1305` | `4.92 ms` | `3.87 / 3.78 µs` *(`0x04`, 258k/s)* |
+| **`0x0301`** `Cnsa2Strict` | Opt-in alignment | NSA CNSA 2.0 algorithm alignment *(not FIPS 140-3; no `0x02`)* | `ML-KEM-1024`; `ML-DSA-87`; `AES-256-GCM` | `27.7 µs` | `0.96 / 0.79 µs` *(`0x04`, 1.05M/s)* |
+
+*Legacy archive hybrid `0x0F01` (Classic McEliece hybrid stub) is disabled behind the `legacy-mceliece-hybrid-only` Cargo feature. Core crates compile cleanly for bare-metal ARM Cortex-M4F (`#![no_std]` + `alloc`), though RAM needs depend on suite choice and the optional `~3.45 MiB` FrodoKEM Matrix $A$ cache.*
+
+</details>
 
 ---
 
 ## Quick Start
 
 > [!NOTE]
-> **New to Rust?** **Cargo** is Rust's build tool and package manager (like `npm`, `pip`, or `Maven`). You only need Rust `1.100.1` (auto-selected via [`rust-toolchain.toml`](rust-toolchain.toml)) to build the library once — Python, JavaScript/TypeScript, Java 17/21/22–25, and C/C++ apps run with **zero Rust required at runtime**.
+> **New to Rust?** **Cargo** is Rust's build tool and package manager (like `npm`, `pip`, or `Maven`). You only need Rust `1.100.1` (auto-selected via [`rust-toolchain.toml`](rust-toolchain.toml)) to compile the library once — Python, JavaScript/TypeScript, Java 17–25, and C/C++ apps run with **zero Rust required at runtime**.
 
 ### Clone & Verify Locally
 
@@ -133,7 +165,7 @@ cargo test --workspace --locked -- --skip dudect_
 # Run the release self-check across all 8 suites, KT256/HopMAC256, 0x05 & 0x07
 cargo run --release -p ctai-verify --bin ctai-verify-harness --locked
 
-# Run all 21 statistical constant-time (paired/batched 10-quantile SILENT/RTLF + Welch) gates locally
+# Run all 21 statistical constant-time (10-quantile SILENT/RTLF + Welch) gates locally
 cargo test --release -p ctai-verify --test dudect_suite --locked -- --nocapture
 
 # Verify bare-metal ARM Cortex-M4F (no_std + alloc) compilation
@@ -141,9 +173,7 @@ rustup target add thumbv7em-none-eabihf
 cargo check -p ctai-primitives -p ctai-combiners -p ctai-aead -p ctai-envelope \
   --target thumbv7em-none-eabihf --no-default-features --locked
 
-# Build & verify a 100% pure-scalar software binary (disables CTQC's own SIMD/ASM paths via
-# `--features portable-scalar` AND forces pure-Rust scalar backends across all RustCrypto deps;
-# enforced in CI by Gate 3 `--forbid-hw-simd` with zero AES-NI / VAES / PCLMULQDQ / AVX2 / NEON crypto ops)
+# Build & verify a 100% pure-scalar software binary (zero AES-NI / VAES / PCLMULQDQ / AVX2 / NEON crypto ops)
 RUSTFLAGS='--cfg aes_backend="soft" --cfg chacha20_backend="soft" --cfg polyval_backend="soft" --cfg keccak_backend="soft"' \
   cargo build --release -p ctai-verify --features portable-scalar --bin ctai-verify-harness --locked
 python3 ci/check_no_secret_div.py --binary target/release/ctai-verify-harness --audit-all-crypto-deps --forbid-hw-simd
@@ -152,7 +182,7 @@ python3 ci/check_no_secret_div.py --binary target/release/ctai-verify-harness --
 bash ci/run_timecop_docker.sh
 ```
 
-### Minimal Rust Example
+### Minimal Rust Example (`PRODUCTION_V1_SOVEREIGN`)
 
 Add to `Cargo.toml`:
 
@@ -206,22 +236,18 @@ fn roundtrip() -> Result<(), CtaiError> {
 
 ### 8 Runnable Rust Examples
 
-Every workflow ships with a standalone, Clippy-clean example in [`crates/ctai-envelope/examples/`](crates/ctai-envelope/examples/). Run any of them with:
-
-```bash
-cargo run --release -p ctai-envelope --example <name> --locked
-```
+Every workflow ships with a standalone example in [`crates/ctai-envelope/examples/`](crates/ctai-envelope/examples/). Run any of them with `cargo run --release -p ctai-envelope --example <name> --locked`:
 
 | Example (`<name>`) | Envelope | What It Demonstrates |
 |---|---|---|
-| [`01_single_recipient`](crates/ctai-envelope/examples/01_single_recipient.rs) | `0x01` SingleRecip | Sealed & signed message, AAD binding, tampered-header & unsigned-downgrade rejection |
-| [`02_multi_recipient_anonymous`](crates/ctai-envelope/examples/02_multi_recipient_anonymous.rs) | `0x02` MultiRecip | Group broadcast in `RoutingHint` and constant-time `Anonymous` mode (`0x00^16`) |
-| [`03_detached_signatures`](crates/ctai-envelope/examples/03_detached_signatures.rs) | `0x03` Signed | Attached & detached signatures under dual-PQC (`0x0102`) and IETF `RFC 10073` (`0x0201`) |
-| [`04_streaming_encryption`](crates/ctai-envelope/examples/04_streaming_encryption.rs) | `0x04` StreamChunk | Multi-chunk file/network encryption with `StreamOpener::finish()` truncation defense |
-| [`05_interop_and_cnsa2`](crates/ctai-envelope/examples/05_interop_and_cnsa2.rs) | Policy Opt-In | Default policy blocking weak suites vs. explicit `X-Wing` (`0x0201`) & `CNSA 2.0` (`0x0301`) |
-| [`06_drbg_policy_and_fault_hardening`](crates/ctai-envelope/examples/06_drbg_policy_and_fault_hardening.rs) | Hardening | Fork-safe `CtaiDrbg`, `key_epoch` rotation, non-lattice policy & simulated fault detection |
-| [`07_high_frequency_session_and_merkle`](crates/ctai-envelope/examples/07_high_frequency_session_and_merkle.rs) | `0x05` & `0x07` | Persistent `SessionChannel` (`0x0112`/`0x0114`, async PQ PCS rekey) & `MerkleBatchSigned` (1,024 items, 1 Dual-PQC sig) |
-| [`08_seekable_archive_and_padme`](crates/ctai-envelope/examples/08_seekable_archive_and_padme.rs) | `0x08` & `PADMÉ` | `0x08 SeekableArchive` ($O(\log_2 N)$ random-access range reads + public CDN verification), `PADMÉ` padding, and Decoy Anonymous `0x02` buckets |
+| [`01_single_recipient`](crates/ctai-envelope/examples/01_single_recipient.rs) | `0x01` SingleRecip | Sealed & signed message, AAD binding, tamper & unsigned-downgrade rejection |
+| [`02_multi_recipient_anonymous`](crates/ctai-envelope/examples/02_multi_recipient_anonymous.rs) | `0x02` MultiRecip | Group broadcast in `RoutingHint` and constant-time `Anonymous` mode |
+| [`03_detached_signatures`](crates/ctai-envelope/examples/03_detached_signatures.rs) | `0x03` Signed | Attached & detached signatures under `0x0102` and IETF `RFC 10073` (`0x0201`) |
+| [`04_streaming_encryption`](crates/ctai-envelope/examples/04_streaming_encryption.rs) | `0x04` StreamChunk | Multi-chunk file/network encryption with `StreamOpener::finish()` truncation check |
+| [`05_interop_and_cnsa2`](crates/ctai-envelope/examples/05_interop_and_cnsa2.rs) | Policy Opt-In | Strict policy blocking weak suites vs. explicit `X-Wing` (`0x0201`) & `CNSA 2.0` (`0x0301`) |
+| [`06_drbg_policy_and_fault_hardening`](crates/ctai-envelope/examples/06_drbg_policy_and_fault_hardening.rs) | Hardening | Fork-safe `CtaiDrbg`, `key_epoch` rotation, non-lattice policy & fault checks |
+| [`07_high_frequency_session_and_merkle`](crates/ctai-envelope/examples/07_high_frequency_session_and_merkle.rs) | `0x05` & `0x07` | Persistent `SessionChannel` (`0x0112`/`0x0114`, PQ PCS rekey) & `MerkleBatchSigned` |
+| [`08_seekable_archive_and_padme`](crates/ctai-envelope/examples/08_seekable_archive_and_padme.rs) | `0x08` & `PADMÉ` | `0x08 SeekableArchive` random-access reads, `PADMÉ` padding, and Decoy `0x02` |
 
 <details>
 <summary><strong>Preview snippets: Multi-Recipient Anonymous, Detached Signatures &amp; Streaming</strong></summary>
@@ -283,35 +309,36 @@ opener.finish()?; // Fails if the final chunk never arrived!
 
 ## Use From Any Language
 
-Every SDK calls the **same Rust cryptographic core** with **100% byte-for-byte wire compatibility** — envelopes (`0x01`), live `0x05 SessionChannel` handshakes & PQ PCS rekeys, and `0x07 MerkleBatchSigned` batches & proofs interoperate cleanly across Rust, C, Python, Node.js WebAssembly, and Java (JEP 238 Multi-Release JAR: Java 17/21 LTS JNI + Java 22–25 Panama FFM, verified continuously in CI across `0x01`, `0x05`, and `0x07`).
+Every SDK calls the **same Rust cryptographic core** with **100% byte-for-byte wire compatibility**. An envelope created in Python or JavaScript opens identically in Rust, C, or Java (verified continuously in CI).
 
 | Language | Binding Layer | Runtime Dependencies | Guide |
 |---|---|---|---|
 | **C / C++** *(+ Go, C#, Swift, Zig)* | Standard C99/C++17 header [`ctai.h`](bindings/c/ctai.h) + `ctai_ffi` | `ctai_ffi.{dll,so,dylib}` | [`bindings/c/`](bindings/c/README.md) |
-| **Python 3.9+** | Typed `ctqc` package (`ctypes`, `with` zeroization) | `ctai_ffi.{dll,so,dylib}` only | [`bindings/python/`](bindings/python/README.md) |
-| **JavaScript / TypeScript** | ESM + `.d.ts` SDK (`wasm32` + Web Crypto entropy) | `ctai_wasm.wasm` (Node 19+ / Browser) | [`bindings/js/`](bindings/js/README.md) |
-| **Java 17/21 LTS & 22–25** | JEP 238 Multi-Release JAR (`jar --validate` clean): Java 22–25 Panama FFM (`critical(false)` restricted strictly to `ctai_version`/`ctai_status_message`) + Java 17/21 LTS JNI (`ctai_jni.c`, Linux `-Xcheck:jni` CI gated) + Maven [`pom.xml`](bindings/java/pom.xml) | `ctai_ffi` (+ `ctai_jni` on Java 17/21) | [`bindings/java/`](bindings/java/README.md) |
+| **Python 3.9+** | Zero-dep `ctqc` package (`ctypes`, `with` zeroization, `ProductionV1Client`) | `ctai_ffi.{dll,so,dylib}` | [`bindings/python/`](bindings/python/README.md) |
+| **JavaScript / TypeScript** | Zero-dep ESM + `.d.ts` SDK (`wasm32`, `createProductionV1Client`) | `ctai_wasm.wasm` (Node 19+ / Browser) | [`bindings/js/`](bindings/js/README.md) |
+| **Java 17/21 LTS (JNI)** | JEP 238 Multi-Release JAR base layer (`ctai_jni.c`, `-Xcheck:jni` tested) | `ctai_ffi` + `ctai_jni` | [`bindings/java/`](bindings/java/README.md) |
+| **Java 22–25 (Panama FFM)** | JEP 238 MR-JAR `META-INF/versions/22/` overlay (`java.lang.foreign`) | `ctai_ffi` only | [`bindings/java/`](bindings/java/README.md) |
 
 ### Feature-by-Language Support Matrix
 
-| Capability | Rust Core | C99 / C++17 (`ctai-ffi`) | Python 3.9+ (`ctqc`) | JS / TS (`ctai-wasm`) | Java MR-JAR (17/21 JNI + 22–25 FFM) |
-|---|---|---|---|---|---|
-| **All 8 Suites (`0x0101`–`0x0301`) & Policy Presets** | **8 Rust presets** (`3` `production_v1_*` + `5` `ExperimentalSuiteAccess`-gated) | **9 FFI presets** (+ `SOVEREIGN_BALANCED_NON_MRAE`) | **9 presets** | **9 presets** | **9 presets** |
-| **Code-Enforced `ctqc.prod.v1` Allowlist** *(`0x0102`/`0x0201` & `0x01`–`0x04` only; rejects `0x05`/`0x07`/`0x08`)* | `MinimumPolicy::production_v1_{sovereign,compact,any}` + `AuditedV1Suite` + private `suite_allowlist` | `CTAI_POLICY_PRODUCTION_V1_{SOVEREIGN,COMPACT,ANY}` | `Policy.production_v1_{sovereign,compact,any}` | `Policy.PRODUCTION_V1_{SOVEREIGN,COMPACT,ANY}` | `Policy.PRODUCTION_V1_{SOVEREIGN,COMPACT,ANY}` |
-| **`0x01 SingleRecip`** *(Unsigned & Signed `StE`)* | Yes | Yes | Yes | Yes | Yes |
-| **`0x02 MultiRecip`** *(`RoutingHint` & `Anonymous`)* | Yes *(+ opt-in Decoy buckets)* | Yes | Yes | Yes | Yes |
-| **`0x03 Signed`** *(Attached & Detached)* | Yes *(+ `verify_signed_envelope_fault_hardened`)* | Yes *(+ `ctai_verify_fault_hardened`)* | Yes *(+ `verify_signed_fault_hardened`)* | Yes *(+ `verifySignedFaultHardened`)* | Yes *(+ `verifySignedFaultHardened`)* |
-| **`0x04 StreamChunk`** *(`StreamSealer` / `StreamOpener` + `AtomicStreamOpener`)* | Yes *(incl. `*_into`, `VerifiedStreamReceipt`, chunked `BoundedMemorySink`, `AtomicFileSink`)* | Yes *(incl. `*_into`, `CtaiAtomicStreamOpener` `<= 256 MiB`)* | Yes *(incl. `*_into`, `AtomicStreamOpener` `<= 256 MiB`)* | Yes *(64 KiB scratch + `AtomicStreamOpener` `<= 256 MiB`)* | Yes *(incl. `*Into`, `AtomicStreamOpener` `<= 256 MiB`)* |
-| **Canonical Context & Authenticated Objects** *(`CTAI-CTX-v1` BE `i64` timestamps, mandatory `StE`, recipient-bound `CTAI-RCPT-v1`)* | Yes *(+ `CtqcKeyring`, WAL v2 `CTAI-RPL-W2\0` + `.lock`, Zero-MPC Split Custody)* | Yes *(10 M2 C ABI symbols incl. 12-arg `ctai_verify_ste_receipt`)* | Yes *(`ExpectedContext`, recipient-bound `verify_ste_receipt`, `AtomicStreamOpener`)* | Yes *(`ExpectedContext`, recipient-bound `verifySteReceipt`, `AtomicStreamOpener`)* | Yes *(`ExpectedContext`, recipient-bound `verifySteReceipt`, `AtomicStreamOpener`)* |
-| **Cached Key Handles** *(`ExpandedKemKey` w/ Matrix $A$ cache, `PreparedSigKey`)* | Yes | Yes | Yes | Yes | Yes |
-| **Multi-Core Batch APIs** *(`open_batch_expanded`, `verify_batch`)* | Yes | Yes | Yes | No *(single-thread WASM)* | Yes *(defensive Arena snapshot, FFM)* |
-| **Cleartext Header Inspection** *(`inspect_header`, incl. `0x05`/`0x07`/`0x08`)* | Yes | Yes | Yes | Yes | Yes |
-| **`0x05 SessionChannel`** *(1-RTT handshake, ratchets, PQ PCS rekey)* | **Yes** *(incl. `*_into`)* | **Yes** *(incl. `*_into`)* | **Yes** *(incl. `ExclusiveOutBuffer` `*_into`)* | **Yes** *(reusable 64 KiB scratch `*Into`)* | **Yes** *(scratch-backed `*Into`)* |
-| **`0x07 MerkleBatchSigned`** *(blinded RFC 9162 batches & proofs)* | **Yes** | **Yes** | **Yes** | **Yes** | **Yes** |
-| **Opt-In M5 Frontier Surfaces** *(`0x08 SeekableArchive`, `PADMÉ`, Decoy `0x02`, `FlightDeck`, `BUFF`, `KEM-COMB-v2`)* | **Yes** *(outside `ctqc.prod.v1`)* | Header type `0x08` | Header type `0x08` | Header type `0x08` | Header type `0x08` |
-| **Bare-Metal `#![no_std]` + `alloc` Core** | **Yes** | N/A | N/A | N/A | N/A |
+| Capability | Rust Core | C99 / C++17 | Python 3.9+ | JS / TS (WASM) | Java 17/21 LTS (JNI) | Java 22–25 (FFM) |
+|---|---|---|---|---|---|---|
+| **`ctqc.prod.v1` Allowlist Presets** (`0x0102`/`0x0201`, `0x01`–`0x04`) | `production_v1_*` | `CTAI_POLICY_PRODUCTION_V1_*` | `Policy.production_v1_*` + `ProductionV1Client` | `Policy.PRODUCTION_V1_*` + `createProductionV1Client` | `Policy.PRODUCTION_V1_*` + `PRODUCTION_V1_DEFAULT` | `Policy.PRODUCTION_V1_*` + `PRODUCTION_V1_DEFAULT` |
+| **Runtime Capability Discovery** | Compile-time traits | Header macros | Module API | Module API | `CtqcRuntimeInfo.supports*()` | `CtqcRuntimeInfo.supports*()` |
+| **`0x01 SingleRecip`** *(Unsigned & Signed `StE`)* | Yes | Yes | Yes | Yes | Yes | Yes |
+| **`0x02 MultiRecip`** *(`RoutingHint` & `Anonymous`)* | Yes *(+ Decoy)* | Yes | Yes | Yes | Yes | Yes |
+| **`0x03 Signed`** *(Attached, Detached, Fault-Hardened)* | Yes | Yes | Yes | Yes | Yes | Yes |
+| **`0x04 StreamChunk`** *(Streaming & `AtomicStreamOpener`)* | Yes *(+ `AtomicFileSink`)* | Yes *(`<= 256 MiB`)* | Yes *(`<= 256 MiB`)* | Yes *(`<= 256 MiB`)* | Yes *(`<= 256 MiB`)* | Yes *(`<= 256 MiB`)* |
+| **Canonical Context, Auth Objects & `StE` Receipts** | Yes *(+ Keyring, WAL v3, Split Custody)* | Yes | Yes | Yes | Yes | Yes |
+| **Cached Key Handles** (`ExpandedKemKey`, `PreparedSigKey`) | Yes | Yes | Yes | Yes | Yes *(uncached Matrix $A$)* | Yes *(+ cached Matrix $A$)* |
+| **Cleartext Header Inspection** (`0x01`–`0x05`, `0x07`, `0x08`) | Yes | Yes | Yes | Yes | Yes | Yes |
+| **Multi-Core Batch APIs** (`openBatchExpanded`, `verifyBatch`) | Yes | Yes | Yes | No *(1T WASM)* | No *(requires Java 22+ FFM)* | Yes |
+| **`0x05 SessionChannel`** *(v0.3 track)* | Yes | Yes | Yes | Yes | No *(requires Java 22+ FFM)* | Yes |
+| **`0x07 MerkleBatchSigned`** *(v0.3 track)* | Yes | Yes | Yes | Yes | No *(requires Java 22+ FFM)* | Yes |
+| **Opt-In M5 Frontier** (`0x08`, `PADMÉ`, `FlightDeck`, `BUFF`) | Yes *(outside v1.0)* | `0x08` inspect | `0x08` inspect | `0x08` inspect | `0x08` inspect | `0x08` inspect |
+| **Bare-Metal `#![no_std]` + `alloc`** | Yes | N/A | N/A | N/A | N/A | N/A |
 
-*See [`docs/v1-production-profile.md`](docs/v1-production-profile.md) (§1.3 Code-Enforced Allowlists, §2.3 Shared-Failure Analysis, and §3.5 Per-SDK Memory Ownership & Secret Lifecycle Contract) and [`docs/release-inventory-v1.md`](docs/release-inventory-v1.md) for exact CTQC-owned vs. caller/GC-managed buffers, `GuardedSecretBox<T>`, WASM `memory.grow()` guidance, and `CtaiDrbg` vs. `CtaiFastDrbg` routing across all 5 languages.*
+*Runtime notes:* On Java, call `CtqcRuntimeInfo.supportsProductionV1()`, `supportsSessionChannel()`, `supportsMerkleBatch()`, and `supportsParallelBatch()` to check backend capabilities at runtime. On JS/WASM, `openAtomicStreamExpanded` explicitly rejects `requireSenderSignature: true` with `PolicyViolation` (`0x04` streams verify ciphertext integrity and completeness, not asymmetric sender identity). See [`docs/v1-production-profile.md`](docs/v1-production-profile.md) §3.5 for per-SDK memory-ownership and zeroization rules.
 
 Build the shared library and WebAssembly module once:
 
@@ -328,7 +355,9 @@ RUSTFLAGS="-C target-feature=+simd128" cargo build --release -p ctai-wasm --targ
 ```python
 import ctqc as ctai
 
-policy = ctai.Policy.sovereign_max(min_key_epoch=1)
+# Strict v1.0 production allowlist (0x0102 only, 0x01-0x04 only);
+# for high-level production workflows, see also `ctai.ProductionV1Client`.
+policy = ctai.Policy.production_v1_sovereign(min_key_epoch=1, require_sender_signature=True)
 with ctai.kem_keygen(ctai.Suite.DEFAULT, key_epoch=1) as bob, \
      ctai.sig_keygen(ctai.Suite.DEFAULT, key_epoch=1) as alice:
     envelope = ctai.seal(
@@ -356,14 +385,17 @@ with ctai.kem_keygen(ctai.Suite.DEFAULT, key_epoch=1) as bob, \
 ```javascript
 import { initCtai, Suite, Policy } from "./bindings/js/src/index.mjs";
 
-const ctai = await initCtai(); // Auto-loads ctai_wasm.wasm in Node.js; pass URL or Uint8Array in browsers
+// Auto-loads ctai_wasm.wasm in Node.js (pass URL or Uint8Array in browsers).
+// For production-first v1.0 defaults, see also `createProductionV1Client`.
+const ctai = await initCtai();
 const bob = ctai.kemKeygen({ suite: Suite.DEFAULT, epoch: 1 });
 const alice = ctai.sigKeygen({ suite: Suite.DEFAULT, epoch: 1 });
 
 const envelope = ctai.seal({
   suite: Suite.DEFAULT,
-  policy: Policy.SOVEREIGN_MAX,
+  policy: Policy.PRODUCTION_V1_SOVEREIGN,
   minEpoch: 1,
+  requireSenderSignature: true,
   recipientEk: bob.ek,
   senderSeed: alice.seed,
   senderEpoch: 1,
@@ -373,8 +405,9 @@ const envelope = ctai.seal({
 
 const plaintext = ctai.open({
   suite: Suite.DEFAULT,
-  policy: Policy.SOVEREIGN_MAX,
+  policy: Policy.PRODUCTION_V1_SOVEREIGN,
   minEpoch: 1,
+  requireSenderSignature: true,
   recipientSeed: bob.seed,
   recipientEpoch: 1,
   expectedSenderVk: alice.vk,
@@ -386,22 +419,23 @@ const plaintext = ctai.open({
 </details>
 
 <details>
-<summary><strong>Java Quickstart (JEP 238 MR-JAR: Java 22–25 FFM + Java 17/21 LTS JNI / Maven <code>ai.crimsontide:ctqc</code>)</strong> — <code>bindings/java/examples/Quickstart.java</code></summary>
+<summary><strong>Java Quickstart (Java 17/21 LTS JNI &amp; Java 22–25 Panama FFM)</strong> — <code>bindings/java/examples/Quickstart.java</code></summary>
 
 ```java
 import ai.crimsontide.ctai.*;
 import java.nio.charset.StandardCharsets;
 
 Ctqc ctai = Ctqc.load();
+Policy policy = Policy.productionV1Sovereign(1, true); // or Policy.PRODUCTION_V1_DEFAULT
 try (KemKeypair bob = ctai.kemKeygen(Suite.DEFAULT, 1);
      SigKeypair alice = ctai.sigKeygen(Suite.DEFAULT, 1)) {
     byte[] aad = "tenant:kingston".getBytes(StandardCharsets.UTF_8);
     byte[] envelope = ctai.seal(
-        Suite.DEFAULT, Policy.SOVEREIGN_MAX, bob.ek(),
-        alice, "Hello from Java FFM!".getBytes(StandardCharsets.UTF_8), aad
+        Suite.DEFAULT, policy, bob.ek(),
+        alice, "Hello from Java!".getBytes(StandardCharsets.UTF_8), aad
     );
     byte[] opened = ctai.open(
-        Suite.DEFAULT, Policy.SOVEREIGN_MAX, bob, alice.vk(), envelope, aad
+        Suite.DEFAULT, policy, bob, alice.vk(), envelope, aad
     );
 }
 ```
@@ -416,7 +450,7 @@ try (KemKeypair bob = ctai.kemKeygen(Suite.DEFAULT, 1);
 
 uint8_t bob_seed[CTAI_SEED_BYTES], alice_seed[CTAI_SEED_BYTES];
 CtaiBuffer bob_ek = {0}, alice_vk = {0}, env = {0}, pt = {0};
-CtaiPolicy policy = { CTAI_POLICY_SOVEREIGN_MAX, 1, 0, {0, 0, 0} };
+CtaiPolicy policy = { CTAI_POLICY_PRODUCTION_V1_SOVEREIGN, 1, 1, {0, 0, 0} };
 
 ctai_kem_keygen(CTAI_SUITE_DEFAULT, 1, bob_seed, &bob_ek);
 ctai_sig_keygen(CTAI_SUITE_DEFAULT, 1, alice_seed, &alice_vk);
@@ -436,27 +470,28 @@ ctai_buffer_free(&alice_vk); ctai_buffer_free(&bob_ek);
 
 ## Verification & Benchmarks
 
-### Assurance Gates (`0.2.0-alpha.1`)
+### What Runs Automatically vs. Manually vs. Pending Before `v1.0.0`
 
-| Assurance Gate | What Is Verified | Status |
-|---|---|---|
-| **KATs, Tests & Cross-Platform Per-PR CI** | FIPS 203/204/205, ISO `FrodoKEM-1344`, `X-Wing`, `RFC 10073`, `RFC 9861`, `RFC 10032` KATs & `independent_vectors_suite`; Linux/macOS/Windows CI; bare-metal ARM Cortex-M4F (`no_std + alloc`); 5-language SDK test suites, JEP 238 Multi-Release JAR (`jar --validate`) + Linux Java 17 JNI (`java -Xcheck:jni`), 3-way wire interop (`0x01`, `0x05`, `0x07`), and **5-language M2 positive & negative conformance matrix** (`ci/test_cross_lang_m2_conformance.py`) | **PASS** (`7/7` per-PR CI jobs) |
-| **Formal Protocol Proofs (`ProVerif 2.05`, Manual / Docker)** | Official INRIA ProVerif 2.05 in Docker (`0` warnings/errors): [`ctai_envelope_v1.pv`](formal/ctai_envelope_v1.pv) (`16/16` true) + [`ctai_envelope_v1_sanity.pv`](formal/ctai_envelope_v1_sanity.pv) (`7/7` non-vacuity, `84s`) for `0x01`–`0x04`; [`ctai_session_v1.pv`](formal/ctai_session_v1.pv) (`20/20` true in `17s` + `9/9` non-vacuity in `5s`) for `0x05 SessionChannel` (`0x0102`). *`0x07`, `0x08`, and `0x0112`–`0x0114` remain outside ProVerif scope.* | **PASS (Manual / Docker)** (`16/16 + 7/7` envelope; `20/20 + 9/9` session) |
-| **Secret Division & Pure-Scalar Scan (`Gate 3`, Per-PR CI)** | Release disassembly across `ctai-verify-harness` (linking M2 + M5 across `1,164` in-scope crypto symbols), `libctai_ffi.so`/`ctai_ffi.dll`, and `portable-scalar` + RustCrypto `soft` `ctai-verify-harness --forbid-hw-simd` proving `0` secret-path CPU `div` and `0` AES-NI/VAES/PCLMULQDQ/AVX2/NEON crypto ops in pure-scalar builds | **PASS (Per-PR CI)** (`0` owned / `0` unaudited / `0` hw-simd) |
-| **Constant-Time Timing (`Gate 4`, Manual / Local)** | Randomized paired/batched cropped Welch's *t*-test + hardened **10-quantile** (incl. `q = 0.95`) `SILENT`/`RTLF` with exact Bonferroni Student-$t$, capped $\Delta$, explicit `equivalence_established` vs. `silent_pass` reporting, and fail-closed zero-variance/`NaN`/tail-spike self-tests across **`21` secret paths** (skipped in per-PR CI via `--skip dudect_`; empirical regression evidence on tested host/builds, not a universal proof across all microarchitectures) | **PASS (Manual / Local)** (`21/21` CT classes; [`docs/side-channel-evidence-v1.md`](docs/side-channel-evidence-v1.md)) |
-| **Taint-Based CT Analysis (`Gate 5 — Valgrind TIMECOP`, Manual / Docker)** | Live Linux Docker (`valgrind-3.22.0`, Ubuntu 24.04 Noble, `rustc 1.100.1`, [`ci/run_timecop_docker.sh`](ci/run_timecop_docker.sh)) across **both** default & `portable-scalar` builds (`0x0102`, `0x0201`, `0x0112`–`0x0114`, cached Matrix $A$, `open_expanded`, `multi_open_expanded`, `0x04`). Stage 1 (`--mode=strict-seal`): `0 errors from 0 contexts`; Stage 2 + `--mode=taint-all` (`807/807` default, `762/762` scalar — 100% classified; auth-verdict declassification narrowed to `ctai_primitives::declassify_auth_verdict`): **zero real CTQC secret-dependent branches or secret-indexed memory accesses**. *`BINSEC/Rel`, `BINSEC/Haunted` & `cargo-checkct` runner ready, live campaign tracked.* | **PASS (TIMECOP, Docker)** (`BINSEC` tracked) |
-| **Differential Backend Equivalence & Fuzzing (`Gate 2`)** | `21` locked `SHA3-512` golden digests ([`differential_backend_suite.rs`](crates/ctai-verify/tests/differential_backend_suite.rs)) bit-for-bit identical between default SIMD/multi-core and `portable-scalar` + `soft`; `fuzz_regression_suite.rs` (`5/5` in per-PR CI) + standalone [`fuzz/`](fuzz/README.md) (`cargo-fuzz` / `libFuzzer`, **`5` targets** incl. `fuzz_plan_and_mutate`, `63` seeds, `256 KiB` max_len, compile-checked in per-PR CI) + `7` `#[kani::proof]` harnesses (`Miri`/`Kani` live Linux CI pending) | **PASS (Per-PR Diff/Fuzz)** (`Kani`/`Miri`/nightly fuzz tracked) |
-| **Fault, Abuse & Supply Chain (`Gate 6`, Per-PR CI)** | Synthetic signing bit-flips, policy/AAD/`0x05` rekey abuse tests, release inventory & CycloneDX 1.7 CBOM/OSCAL `--verify`, `ctqc_verify_release.py --self-test`, and `cargo-deny` v2 (advisories, licenses, bans, sources) | **PASS (Per-PR CI)** |
-| **External Third-Party Audit & Pre-v1.0 Gate** | Bounded v1.0 audit scope in [`docs/v1-production-profile.md`](docs/v1-production-profile.md); `Miri`/`Kani`, `BINSEC/Rel`/`BINSEC/Haunted`, upstream `libcrux-sha3` zeroization, and independent external audit tracked in [`docs/tier2-audit-checklist.md`](docs/tier2-audit-checklist.md) | **Tracked** |
+| Check | Cadence | What It Covers | Current Result |
+|---|---|---|---|
+| **Core Tests, KATs & 5-Language CI** | Every PR (CI) | Linux/macOS/Windows tests, FIPS 203/204/205 & ISO KATs, ARM `no_std`, 5-language interop & M2 conformance, MR-JAR `jar --validate`, Java 17 JNI `-Xcheck:jni` | **PASS** (`7/7` CI jobs) |
+| **Gate 3: Static Disassembly Scan** | Every PR (CI) | Release binary scan (`1,164` symbols + `ctai_ffi` + `portable-scalar` `--forbid-hw-simd`) for secret-path integer division and hardware crypto SIMD | **PASS** (`0` owned / `0` unaudited divs; `0` hw-simd) |
+| **Gate 2: Differential & Fuzz Regression** | Every PR (CI) | `21` golden `SHA3-512` digests (SIMD vs. pure-scalar), deterministic fuzz suite (`5/5`), and compile check of `5` standalone `fuzz/` targets | **PASS** *(nightly fuzz, `Miri`, `5/7` `Kani` pending)* |
+| **Gate 6: Fault, Abuse & Supply Chain** | Every PR (CI) | Synthetic fault injection, policy/AAD abuse tests, release inventory + CycloneDX 1.7 CBOM/OSCAL `--verify`, `cargo-deny` v2 | **PASS** |
+| **Formal Protocol Proofs (`ProVerif 2.05`)** | Manual / Docker | Symbolic proofs for `0x01`–`0x04` (`16/16` + `7/7` non-vacuity) and `0x05` (`20/20` + `9/9` non-vacuity); `0` warnings | **PASS** *(`0x07`/`0x08`/`0x0112`–`0x0114` outside scope)* |
+| **4-Lineage Independent Oracles** | Manual / Docker | Live bidirectional interop across CTQC ↔ OpenSSL `3.5.10` ↔ Botan `3.12.0` (incl. `FrodoKEM-1344`) ↔ `slh-dsa 0.2.0` | **PASS** (`11/11` live + `10/10` offline) |
+| **Gate 4: Statistical Timing (`SILENT`/`RTLF` + Welch)** | Manual / Local | `21` secret paths tested with paired/batched 10-quantile `SILENT`/`RTLF` + cropped Welch + `5/5` fail-closed self-tests | **PASS** (`21/21` on tested host; [`evidence`](docs/side-channel-evidence-v1.md)) |
+| **Gate 5: Dynamic Taint (`Valgrind TIMECOP`)** | Manual / Docker | Default & `portable-scalar` Linux ELF traces; auth-verdict declassification narrowed to `declassify_auth_verdict` | **PASS (TIMECOP)** *(`BINSEC` campaign pending)* |
+| **Independent External Audit & Pre-v1.0 Blockers** | Pre-v1.0 Gate | Independent third-party audit ([handoff pack](docs/external-audit-handoff-v1.md)), `libcrux-sha3` zeroization, full `Kani`/`Miri`/`BINSEC`, multi-hour fuzzing | **Pending** ([`tier2-audit-checklist.md`](docs/tier2-audit-checklist.md)) |
 
 ### Wire Sizes & Signed vs. Unsigned Latency (`1 KiB` Payload, `--release`)
 
-Measured on `x86_64-pc-windows-msvc` (`rustc 1.100.1 --release`, `16` logical cores, `portable-scalar` disabled). Full `mean / p50 / p95 / p99` tables, `0x05` handshake/PQ PCS rekey timings, and `CtaiFastDrbg` (`100.0 ns/op`) are published in [`docs/benchmarks-v0.3.md`](docs/benchmarks-v0.3.md) (current `21`-class paired/batched 10-quantile `SILENT`/`RTLF` + Welch CT evidence in [`docs/side-channel-evidence-v1.md`](docs/side-channel-evidence-v1.md)). *Threading:* FrodoKEM-1344 and hybrid KEM combiners use multi-threaded fan-out unless `*_serial` APIs are selected; `0x05` established frames run on **1 thread**; `0x07` SLH-DSA-256f root signing uses up to **8 workers** (`8` active on this host).
+Measured on `x86_64-pc-windows-msvc` (`rustc 1.100.1 --release`, `16` logical cores, `portable-scalar` disabled). Full `mean / p50 / p95 / p99` tables and 5-language SDK benchmarks are in [`docs/benchmarks-v0.3.md`](docs/benchmarks-v0.3.md) and [`docs/benchmarks-v0.4-sdk-equivalence.md`](docs/benchmarks-v0.4-sdk-equivalence.md). *Threading:* FrodoKEM-1344 and hybrid KEM combiners use multi-threaded fan-out unless `*_serial` APIs are selected; `0x05` frames run on **1 thread**; `0x07` SLH-DSA-256f root signing uses up to **8 workers**.
 
 | Suite | `ek` / `vk` | `0x01` Wire (`1 KiB`) *(Unsigned / Signed `StE`)* | Unsigned `0x01` *(Seal / Open Exp, mean)* | Signed `0x01 StE` *(Seal Prep / Open Exp, mean)* |
 |---|---:|---:|---:|---:|
 | **`0x0102`** *(Default · v1.0)* | `23,168 / 2,674 B` | `24,488 B` / `79,001 B` | `2.28 ms` / `2.18 ms` *(1.25 ms cached $A$)* | `17.67 ms` / `4.90 ms` *(3.96 ms cached $A$)* |
-| **`0x0201`** *(IETF · v1.0)* | `1,234 / 2,002 B` | `2,262 B` / `5,665 B` | `142.1 µs` / `71.3 µs` | `0.329 ms` / `188.3 µs` |
+| **`0x0201`** *(Compact · v1.0)* | `1,234 / 2,002 B` | `2,262 B` / `5,665 B` | `142.1 µs` / `71.3 µs` | `0.329 ms` / `188.3 µs` |
 | **`0x0112`** *(v0.3 Turbo MRAE)* | `23,168 / 2,674 B` | `24,468 B` / `78,981 B` | `2.14 ms` / `2.14 ms` *(1.07 ms cached $A$)* | `13.19 ms` / `3.98 ms` *(2.96 ms cached $A$)* |
 | **`0x0113`** *(v0.3 Turbo SW-MRAE)* | `23,168 / 2,674 B` | `24,488 B` / `79,001 B` | `2.02 ms` / `2.03 ms` *(1.21 ms cached $A$)* | `13.41 ms` / `4.01 ms` *(3.26 ms cached $A$)* |
 | **`0x0114`** *(Opt-In HFT Stream)* | `23,168 / 2,674 B` | `24,472 B` / `78,985 B` | `2.01 ms` / `1.97 ms` *(1.04 ms cached $A$)* | `12.09 ms` / `4.91 ms` *(4.21 ms cached $A$)* |
@@ -466,20 +501,20 @@ Measured on `x86_64-pc-windows-msvc` (`rustc 1.100.1 --release`, `16` logical co
 
 *Cached handle stack sizes: `ExpandedDecapsulationKey = 376 B`, `PreparedSigningKey = 176–184 B` (metadata + integrity digest + fault breaker; + heap backing); optional `Frodo1344MatrixACache = 3,612,672 B` (`~3.45 MiB` heap).*
 
-### High-Frequency Protocols (`0x05 SessionChannel` & `0x07 MerkleBatchSigned`, v0.3 Track — 5-Language Parity)
+### High-Frequency Protocols (`0x05 SessionChannel` & `0x07 MerkleBatchSigned`, v0.3 Track)
 
-| Protocol & Suite | Wire Overhead | Setup / Amortized Cost | Established / Per-Item Latency & Throughput |
+| Protocol & Suite | Wire Overhead | Setup / Amortized Cost | Established / Per-Item Throughput |
 |---|---|---|---|
-| **`0x05` · `0x0114`** *(`AEGIS-256 + CTX-384`, 1 thread)* | `client_hello 23,400 B` · `server_hello 88 B` · `rekey 23,404 B` · `1 KiB` frame `1,112 B` | Handshake `initiate 2.06 ms` / `accept 2.12 ms` (`1.37 ms` cached $A$) · Rekey `apply 2.11 ms` (`1.51 ms` cached $A$) | **`0.72 / 0.93 µs`** (`1 KiB`, **`1,398k / 1,081k/s`**, `1,432 MB/s`) · `0.62 / 0.82 µs` (`64 B`, `1,619k / 1,215k/s`) |
-| **`0x05` · `0x0112`** *(`AES-GCM-SIV + Turbo RtC-384`, MRAE, 1 thread)* | `client_hello 23,400 B` · `server_hello 88 B` · `rekey 23,404 B` · `1 KiB` frame `1,128 B` | Handshake `initiate 2.21 ms` / `accept 2.19 ms` (`1.53 ms` cached $A$) · Rekey `apply 2.12 ms` (`1.50 ms` cached $A$) | **`0.96 / 1.34 µs`** (`1 KiB`, **`1,037k / 745k/s`**, `1,062 MB/s`) · `0.64 / 0.93 µs` (`64 B`, `1,563k / 1,071k/s`) |
-| **`0x05` · `0x0113`** *(`XChaCha20-TurboSIV + RtC-384`, SW-CT MRAE, 1 thread)* | `1 KiB` frame `1,136 B` · `64 B` frame `176 B` | Handshake `initiate 2.14 ms` / `accept 2.26 ms` (`1.46 ms` cached $A$) · Rekey `apply 2.09 ms` (`1.35 ms` cached $A$) | `2.59 / 3.01 µs` (`1 KiB`, `386k / 333k/s`, `395 MB/s`) · `1.85 / 2.17 µs` (`64 B`, `540k / 460k/s`) |
-| **`0x05` · `0x0102`** *(`XChaCha20-SIV + KMAC256 RtC-384`, Default, 1 thread)* | `1 KiB` frame `1,136 B` · `64 B` frame `176 B` | Handshake `initiate 2.02 ms` / `accept 2.16 ms` (`1.39 ms` cached $A$) · Rekey `apply 2.62 ms` (`1.49 ms` cached $A$) | `4.01 / 6.43 µs` (`1 KiB`, `249k / 156k/s`, `255 MB/s`) · `1.69 / 2.07 µs` (`64 B`, `592k / 484k/s`) |
-| **`0x07` · `0x0102`** *(`MerkleBatchSigned`, $B=4,096$ × `64 B` leaves)* | `header 54,589 B` · `proof 810 B` | Batch formation + Dual-PQC root sign: **`14.13 ms`** (`p50 13.97 ms`, **8 SLH-DSA workers**, **`289.8k` amortized msgs/s**) · Header verify: `1.716 ms` | Proof extract: `0.37 µs` · Proof verify (1 thread): **`5.92 µs`** (`p50 6.10 µs`, `p99 8.50 µs`, **`169.0k` verifies/s**) |
+| **`0x05` · `0x0114`** *(`AEGIS-256 + CTX-384`, 1T)* | `hello 23,400 / 88 B` · `1 KiB` frame `1,112 B` | Handshake `2.06 / 2.12 ms` (`1.37 ms` cached $A$) · Rekey `2.11 ms` | **`0.72 / 0.93 µs`** (`1 KiB`, **`1.40M / 1.08M/s`**, `1,432 MB/s`) |
+| **`0x05` · `0x0112`** *(`AES-GCM-SIV + Turbo RtC-384`, MRAE, 1T)* | `hello 23,400 / 88 B` · `1 KiB` frame `1,128 B` | Handshake `2.21 / 2.19 ms` (`1.53 ms` cached $A$) · Rekey `2.12 ms` | **`0.96 / 1.34 µs`** (`1 KiB`, **`1.04M / 745k/s`**, `1,062 MB/s`) |
+| **`0x05` · `0x0113`** *(`XChaCha20-TurboSIV`, SW-CT MRAE, 1T)* | `1 KiB` frame `1,136 B` · `64 B` frame `176 B` | Handshake `2.14 / 2.26 ms` (`1.46 ms` cached $A$) · Rekey `2.09 ms` | `2.59 / 3.01 µs` (`1 KiB`, `386k / 333k/s`, `395 MB/s`) |
+| **`0x05` · `0x0102`** *(`XChaCha20-SIV + RtC-384`, Default, 1T)* | `1 KiB` frame `1,136 B` · `64 B` frame `176 B` | Handshake `2.02 / 2.16 ms` (`1.39 ms` cached $A$) · Rekey `2.62 ms` | `4.01 / 6.43 µs` (`1 KiB`, `249k / 156k/s`, `255 MB/s`) |
+| **`0x07` · `0x0102`** *($B=4,096$ × `64 B` leaves)* | `header 54,589 B` · `proof 810 B` | Batch + root sign: **`14.13 ms`** (8 workers, **`289.8k` msgs/s**) · Verify `1.716 ms` | Proof extract `0.37 µs` · Verify **`5.92 µs`** (**`169.0k/s`**, 1T) |
 
 <details>
 <summary><strong>Detailed primitive &amp; 0x04 StreamChunk timings (mean, all 8 suites)</strong></summary>
 
-Full `mean / p50 / p95 / p99` distributions are in [`docs/benchmarks-v0.3.md`](docs/benchmarks-v0.3.md) (historical baseline in [`docs/benchmarks-v0.1.md`](docs/benchmarks-v0.1.md); current `21`-class paired/batched 10-quantile `SILENT`/`RTLF` + Welch CT evidence in [`docs/side-channel-evidence-v1.md`](docs/side-channel-evidence-v1.md)).
+Full `mean / p50 / p95 / p99` distributions are in [`docs/benchmarks-v0.3.md`](docs/benchmarks-v0.3.md) (historical baseline in [`docs/benchmarks-v0.1.md`](docs/benchmarks-v0.1.md)).
 
 | Suite | KEM KG | KEM Encap | KEM Decap *(Raw / Exp)* | Sig Sign *(Raw / Prep, w/ verify-after-sign)* | Sig Verify | `0x04` Stream `1 KiB` *(Seal / Open)* |
 |---|---:|---:|---:|---:|---:|---:|
@@ -498,22 +533,22 @@ Full `mean / p50 / p95 / p99` distributions are in [`docs/benchmarks-v0.3.md`](d
 
 ## CTQC vs. NSA CNSA 2.0
 
-CTQC includes opt-in CNSA 2.0 algorithm-suite alignment (`0x0301`, distinct from FIPS 140-3 module validation) while going further in its Sovereign profiles (`0x0102` / `0x0101`):
+CTQC offers opt-in CNSA 2.0 algorithm alignment (`0x0301`, distinct from FIPS 140-3 module validation) while closing its gaps in Sovereign profiles (`0x0102` / `0x0101`):
 
 | Threat / Requirement | NSA CNSA 2.0 (`0x0301`) | CTQC Sovereign (`0x0102` / `0x0101`) |
 |---|---|---|
-| **Structured-lattice breakthrough** | Single family (`ML-KEM` + `ML-DSA`) | **Multi-layer hedge** (`0x0102`: `X448` + `ML-KEM-1024` + unstructured `FrodoKEM-1344`; `0x0101`: + code-based `HQC-256`; dual `ML-DSA-87` + hash-based `SLH-DSA`) |
-| **Nonce reuse (VM snapshot / fork)** | `AES-256-GCM` fails catastrophically | **Nonce-reuse-resistant** (`XChaCha20-SIV` / `AES-256-GCM-SIV`) |
-| **Multi-key forgery (`CMT-4`)** | Not key-committing | **`KMAC256` / `TurboSHAKE256` commitment** binds key, nonce, AAD & message |
-| **Hidden group recipients** | Not specified (forbidden in `0x0301`) | **Anonymous `MultiRecip`** with shuffled slots & CT dummy open |
-| **Co-recipient header tampering** | Left to application code | **Encrypted inner `StE`** binds AAD & full recipient list (opt-in or policy-enforced) |
-| **Silent stream truncation** | Left to application code | **Stateful `StreamOpener::finish()`** enforces final chunk |
-| **Signing CPU fault injection** | Not mandated | **Mandatory verify-after-sign** + opt-in dual execution + ARM `DIT` |
-| **Weak-suite / old-key downgrade** | Left to application code | **Symmetric `MinimumPolicy` + `key_epoch`** on seal & open |
-| **Memory-safety bugs** | Common risk in C/C++ stacks | **Pure `#![no_std]` + `alloc` Rust** — zero `panic!()`/`unwrap()`, RAII wipe |
+| **Structured-lattice breakthrough** | Single family (`ML-KEM` + `ML-DSA`) | Multi-layer hedge (`X448` + `ML-KEM-1024` + unstructured `FrodoKEM-1344`; `0x0101` adds `HQC-256`; dual `ML-DSA-87` + `SLH-DSA`) |
+| **Nonce reuse (VM snapshot / fork)** | `AES-256-GCM` fails catastrophically | Nonce-reuse-resistant (`XChaCha20-SIV` / `AES-256-GCM-SIV`) |
+| **Multi-key forgery (`CMT-4`)** | Not key-committing | 384-bit `KMAC256` / `TurboSHAKE256` key commitment |
+| **Hidden group recipients** | Not specified (`0x02` forbidden) | Anonymous `MultiRecip` with shuffled slots & CT dummy open |
+| **Co-recipient header tampering** | Left to application code | Encrypted inner `StE` binds AAD & full recipient list |
+| **Silent stream truncation** | Left to application code | Mandatory `StreamOpener::finish()` & `AtomicStreamOpener` |
+| **Signing CPU fault injection** | Not mandated | Mandatory verify-after-sign + dual-exec + ARM `DIT` |
+| **Weak-suite / old-key downgrade** | Left to application code | Symmetric `MinimumPolicy` + `key_epoch` on seal & open |
+| **Memory-safety bugs** | Common risk in C/C++ stacks | Pure `#![no_std]` + `alloc` Rust, zero `panic!()`/`unwrap()`, RAII wipe |
 
 > [!TIP]
-> **Honest Tradeoff:** CNSA 2.0 (`0x0301`, `2.7–7.3 KB`) and IETF X-Wing (`0x0201`, `2.3–5.7 KB`) have compact wire footprints and `28–142 µs` unsigned (`0.27–0.33 ms` signed `StE`) one-shot latency compared to Sovereign `0x0102` envelopes (`24.5 KB` unsigned / `79.0 KB` signed `StE`, `1.25–2.28 ms` unsigned / `17.67 ms` signed `StE`) — while persistent `0x05 SessionChannel` (`0x0112`/`0x0114`) brings Sovereign streaming to **`0.72–1.34 µs/frame` (`1,062–1,432 MB/s`, single thread)**. `libcrux-ml-kem` and `libcrux-sha3` carry Tier-1 F* proofs, `libcrux-ml-dsa` carries Tier-1.5 `hax` / F* runtime-safety verification (distinct from full functional-correctness proof), and Tier-2 defense-in-depth / v0.3 / M5 modules await independent pre-v1.0 audit ([`docs/v1-production-profile.md`](docs/v1-production-profile.md), [`docs/tier2-audit-checklist.md`](docs/tier2-audit-checklist.md)). CTQC lets you choose consciously per workload.
+> **Honest Tradeoff:** Compact `0x0201` (`2.3–5.7 KB`, `71–329 µs`) and CNSA 2.0 `0x0301` (`2.7–7.3 KB`, `28–272 µs`) are much smaller and faster per message than Sovereign `0x0102` (`24.5 KB` unsigned / `79.0 KB` signed, `1.25–17.7 ms`). For high-frequency sovereign streams, `v0.3` `0x05 SessionChannel` (`0x0112`/`0x0114`) reaches `0.72–1.34 µs/frame` (`1,062–1,432 MB/s` single-threaded). `libcrux-ml-kem` and `libcrux-sha3` carry Tier-1 F* proofs, `libcrux-ml-dsa` carries Tier-1.5 runtime-safety proofs, and Tier-2 modules await independent pre-v1.0 audit ([`docs/tier2-audit-checklist.md`](docs/tier2-audit-checklist.md)).
 
 ---
 
@@ -522,23 +557,23 @@ CTQC includes opt-in CNSA 2.0 algorithm-suite alignment (`0x0301`, distinct from
 ```text
 CTQC/
 ├── crates/
-│   ├── ctai-primitives/   # Core no_std + alloc algorithms, validated keys, epoch seeds, fork-safe dual-PRNG
-│   ├── ctai-combiners/    # Hybrid KEM combiners (CTAI-KEM-COMB-v1, X-Wing, v2 rate-aligned) & dual signatures (RFC 10073, Sandwich BUFF)
-│   ├── ctai-aead/         # Nonce-reuse-resistant + key-committing AEAD (XChaCha20-SIV, AES-GCM-SIV, AEGIS-256, FlightDeck Deck-BO)
-│   ├── ctai-envelope/     # Wire envelope (0x01–0x04, 0x05 SessionChannel, 0x07 MerkleBatch, 0x08 SeekableArchive, PADMÉ, Decoy 0x02) + 8 examples
+│   ├── ctai-primitives/   # no_std + alloc algorithms, validated keys, epoch seeds, fork-safe dual-PRNG, hw_guard
+│   ├── ctai-combiners/    # Hybrid KEM combiners (CTAI-KEM-COMB-v1, X-Wing, v2) & dual signatures (RFC 10073, BUFF)
+│   ├── ctai-aead/         # Nonce-reuse-resistant + key-committing AEAD (XChaCha20-SIV, AES-GCM-SIV, AEGIS-256, FlightDeck)
+│   ├── ctai-envelope/     # Wire envelopes (0x01–0x05, 0x07, 0x08), M2 objects/receipts, WAL v3 replay, keyring + 8 examples
 │   ├── ctai-ffi/          # Panic-safe C99 ABI library powering C, Python, and Java
 │   ├── ctai-wasm/         # WebAssembly engine (wasm32-unknown-unknown +simd128) for Node.js & Browsers
 │   └── ctai-verify/       # Benchmarks, 21-class SILENT/RTLF + dudect CT, independent vectors, differential, fuzz & fault suites
 ├── bindings/
 │   ├── c/                 # C99/C++17 header (ctai.h) & quickstart
-│   ├── python/            # Zero-dep Python 3.9+ package (ctqc)
-│   ├── js/                # Zero-dep ESM + TypeScript SDK for Node.js & Browsers
-│   └── java/              # JEP 238 Multi-Release JAR (jar --validate): Java 22–25 Panama FFM + Java 17/21 LTS JNI bridge (Linux -Xcheck:jni)
+│   ├── python/            # Zero-dep Python 3.9+ package (ctqc + ProductionV1Client)
+│   ├── js/                # Zero-dep ESM + TypeScript SDK (Node.js & Browsers + createProductionV1Client)
+│   └── java/              # JEP 238 MR-JAR: Java 17/21 LTS JNI (full ctqc.prod.v1) + Java 22–25 Panama FFM
 ├── assurance/             # Machine-verifiable GSN v3 claim-to-evidence graph (claims-v1.yaml)
-├── formal/                # ProVerif 2.05 protocol models (ctai_envelope_v1.pv 16/16 + sanity 7/7; ctai_session_v1.pv 20/20 + 9/9)
-├── fuzz/                  # Standalone cargo-fuzz workspace (5 targets incl. Plan-and-Mutate + 63-seed corpus generator, 256 KiB max_len)
-├── ci/                    # Gate 3 scanner, release inventory, CycloneDX 1.7 CBOM/CDXA + OSCAL, release verifier, SDK benchmarks & Docker oracles
-└── docs/                  # Production Profile, release inventory, CycloneDX/OSCAL assurance, side-channel evidence, benchmarks & ADRs
+├── formal/                # ProVerif 2.05 protocol models (0x01–0x04 16/16 + 7/7; 0x05 20/20 + 9/9)
+├── fuzz/                  # Standalone cargo-fuzz workspace (5 targets incl. Plan-and-Mutate + seed generator)
+├── ci/                    # Gate 3 scanner, Markdown table linter, release inventory, CBOM/OSCAL, benchmarks & Docker oracles
+└── docs/                  # Production Profile, auditor handoff, release inventory, side-channel evidence, benchmarks & ADRs
 ```
 
 ---
@@ -547,19 +582,17 @@ CTQC/
 
 | Document | Purpose |
 |---|---|
-| [`docs/v1-production-profile.md`](docs/v1-production-profile.md) | Narrow, audit-first v1.0 Production Profile (`ctqc.prod.v1`: code-enforced `PRODUCTION_V1_*` allowlists, Shared-Failure analysis, Per-SDK Memory Ownership contract & audit exit criteria) |
-| [`docs/release-inventory-v1.md`](docs/release-inventory-v1.md) | Machine-generated v1.0 release component, RNG, formal proof SHA-256, 5-language entrypoint & pinned `Cargo.lock` dependency inventory ([JSON](docs/release-inventory-v1.json); CI-verified) |
-| [`docs/assurance/claim-to-evidence-matrix-v1.md`](docs/assurance/claim-to-evidence-matrix-v1.md) | CI-verified GSN v3 Claim-to-Evidence matrix ([`assurance/claims-v1.yaml`](assurance/claims-v1.yaml)), **CycloneDX 1.7** SBOM+CBOM+CDXA ([JSON](docs/assurance/ctqc-v1-sbom-cbom-cdxa.cdx.json)), and **NIST OSCAL 1.1.3** assessment ([JSON](docs/assurance/ctqc-v1-oscal-assessment.json)) |
-| [`docs/benchmarks-v0.4-sdk-equivalence.md`](docs/benchmarks-v0.4-sdk-equivalence.md) | Live equivalent-work authenticated object (`0x0102` & `0x0201`) & high-frequency 5-language SDK marshalling benchmarks (`ci/bench_sdk_marshalling.py`) |
-| [`docs/hax-extraction-roadmap.md`](docs/hax-extraction-roadmap.md) | Thin `hax -> F* / ProVerif` extraction roadmap for `#![no_std]` zero-`unsafe` wire, policy & combiner core |
-| [`SPEC.md`](SPEC.md) | Complete wire-format, combiner, AEAD, DRBG, security-contract, and API specification |
-| [`CAPABILITY-MAP.md`](CAPABILITY-MAP.md) | Crate-by-crate architecture and capability boundaries |
-| [`docs/decisions/`](docs/decisions/) | Architecture Decision Records (`ADR-001` through `ADR-005`) |
-| [`docs/benchmarks-v0.3.md`](docs/benchmarks-v0.3.md) | Full v0.3 benchmarks (unsigned & signed `StE`, `0x05` handshake/rekey/frames, `0x07`, `p50/p95/p99`, wire sizes) & historical 6-gate log ([v0.1 baseline](docs/benchmarks-v0.1.md)) |
-| [`docs/side-channel-evidence-v1.md`](docs/side-channel-evidence-v1.md) | Reproducible side-channel verification specification: Gate 3 disassembly, Gate 4 `SILENT`/`RTLF` + Welch JSON reporting, Gate 5 `TIMECOP` & BINSEC `cargo-checkct`, and permitted-exceptions scope |
+| [`docs/v1-production-profile.md`](docs/v1-production-profile.md) | Narrow v1.0 Production Profile (`ctqc.prod.v1`), shared-failure analysis, memory ownership & audit exit criteria |
+| [`docs/external-audit-handoff-v1.md`](docs/external-audit-handoff-v1.md) | Independent third-party auditor handoff pack, `unsafe` inventory & copy-paste verification commands |
+| [`docs/release-inventory-v1.md`](docs/release-inventory-v1.md) | Machine-generated v1.0 component, RNG, formal proof SHA-256, 5-language entrypoint & dependency inventory ([JSON](docs/release-inventory-v1.json)) |
+| [`docs/assurance/claim-to-evidence-matrix-v1.md`](docs/assurance/claim-to-evidence-matrix-v1.md) | CI-verified GSN v3 matrix, CycloneDX 1.7 SBOM+CBOM+CDXA ([JSON](docs/assurance/ctqc-v1-sbom-cbom-cdxa.cdx.json)), and NIST OSCAL 1.1.3 ([JSON](docs/assurance/ctqc-v1-oscal-assessment.json)) |
+| [`docs/benchmarks-v0.4-sdk-equivalence.md`](docs/benchmarks-v0.4-sdk-equivalence.md) | Live 5-language SDK equivalent-work & marshalling benchmarks (`ci/bench_sdk_marshalling.py`) |
+| [`docs/benchmarks-v0.3.md`](docs/benchmarks-v0.3.md) | Full Rust core v0.3 benchmarks (`p50/p95/p99`, wire sizes, `0x05`, `0x07`) & v0.1 baseline ([v0.1](docs/benchmarks-v0.1.md)) |
+| [`docs/side-channel-evidence-v1.md`](docs/side-channel-evidence-v1.md) | Reproducible side-channel evidence: Gate 3 disassembly, Gate 4 `SILENT`/`RTLF` + Welch, Gate 5 TIMECOP & BINSEC |
 | [`docs/tier2-audit-checklist.md`](docs/tier2-audit-checklist.md) | Pre-v1.0 Tier-1 vs. Tier-2 external audit & FIPS 207 tracker |
-| [`formal/README.md`](formal/README.md) | ProVerif 2.05 symbolic verification models (`0x01`–`0x05`), non-vacuity witnesses & modeling boundaries |
-| [`fuzz/README.md`](fuzz/README.md) | Standalone `cargo-fuzz` / `libFuzzer` targets (`-max_len=262144`, `gen_seed_corpus`, `fuzz_plan_and_mutate`), `cargo kani` harnesses, and deterministic CI fuzz regression companion |
+| [`docs/hax-extraction-roadmap.md`](docs/hax-extraction-roadmap.md) | Post-v1.0 `hax -> F* / ProVerif` formal extraction roadmap for pure `#![no_std]` core modules |
+| [`SPEC.md`](SPEC.md) · [`CAPABILITY-MAP.md`](CAPABILITY-MAP.md) · [`docs/decisions/`](docs/decisions/) | Complete cryptographic/wire specification, crate map, and Architecture Decision Records (`ADR-001`–`ADR-005`) |
+| [`formal/README.md`](formal/README.md) · [`fuzz/README.md`](fuzz/README.md) | ProVerif 2.05 symbolic models, standalone `cargo-fuzz` targets, and `cargo kani` harnesses |
 | [`SECURITY.md`](SECURITY.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`CHANGELOG.md`](CHANGELOG.md) | Vulnerability disclosure, contributor guide, and release history |
 
 ### License

@@ -18,7 +18,7 @@ All timings measured on host `x86_64-pc-windows-msvc` across `20` iterations per
 
 ## 2. Empirical Constant-Time Verification (`Gate 4` — `dudect_suite --release`, 8 Classes)
 
-| Operation Under Test | Mean Class 0 | Mean Class 1 | Welch `|t|` | Gate (`< 4.5`) |
+| Operation Under Test | Mean Class 0 | Mean Class 1 | Welch `\|t\|` | Gate (`< 4.5`) |
 |---|---:|---:|---:|---|
 | `ct_eq(64B equal vs diff@0)` | 302.9 ns | 303.0 ns | `0.204` | **PASS** |
 | `X25519` DH-KEM decap (valid vs low-order implicit reject) | 56,452.1 ns | 55,411.8 ns | `1.670` | **PASS** |
@@ -36,7 +36,7 @@ All timings measured on host `x86_64-pc-windows-msvc` across `20` iterations per
 | **Gate 1** | `cargo fmt --all -- --check`, default workspace tests (`63` passed, `4 dudect` filtered), `legacy-mceliece-hybrid-only` tests (`64` passed, `4 dudect` filtered), strict `clippy` (`-D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::indexing_slicing`), `#![no_std]` `thumbv7em-none-eabihf --no-default-features --locked` across all 4 core crates | **PASS** |
 | **Gate 2** | `portable-scalar` workspace tests (`63` passed, `4 dudect` filtered); `MIRI` + `Kani` require nightly + Linux/Kani CI | **PARTIAL** (`portable-scalar` tests PASS; `MIRI`/`Kani` pending nightly/Linux CI) |
 | **Gate 3** | `ci/check_no_secret_div.py --binary target/release/ctai-verify-harness.exe --audit-all-crypto-deps` (`563` in-scope crypto symbols scanned) | **PASS** (`0` divs in all 4 owned crates; `20` audited public-parameter divs in upstream deps; `0` unaudited dependency divs) |
-| **Gate 4** | `cargo test --release -p ctai-verify --test dudect_suite --locked -- --nocapture` | **PASS** (all 8 classes `|t| <= 1.670 < 4.5`) |
+| **Gate 4** | `cargo test --release -p ctai-verify --test dudect_suite --locked -- --nocapture` | **PASS** (all 8 classes `\|t\| <= 1.670 < 4.5`) |
 | **Gate 5** | `ci/run_timecop_binsec.sh` (Valgrind TIMECOP + `BINSEC/Rel` + `BINSEC/Haunted`) | **PENDING LINUX CI** (script authored; requires Linux `valgrind` + `binsec`) |
 | **Gate 6** | Synthetic fault-injection suite (`fault_injection_suite --release`, `2` passed), `negative_abuse_suite --release` (`2` passed), `ctai-verify-harness` self-check (`all 5 v0.1.1 suites verified OK`), `deny.toml` (`cargo audit`/`cargo deny`) | **PARTIAL** (fault, negative abuse & harness suites PASS; `cargo-audit`/`cargo-deny` binaries not installed on host) |
 | **Formal** | `formal/ctai_envelope_v1.pv` (`SHA-256: 79463cdce082c7f98bebddb33c730ef92854f510cf20612cd85a1cc342cb541c`) | **PASS** (Docker ProVerif 2.05 `eclipse-temurin:25.0.5_8-jre-noble`, `2026-12-08 UTC`, `45m13s`: `16/16` queries `is true` + `7/7` non-vacuity reachability checks, `0` warnings/errors; automated CI re-run pending) |

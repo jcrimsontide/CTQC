@@ -169,7 +169,9 @@ impl Drop for GuardedRegion {
 /// allocation still succeeds cleanly with `is_memory_locked() == false` while preserving guard
 /// pages, dump/fork advice, canary checks, and full volatile page wipe on drop.
 ///
-/// Deliberately omits `Clone` and `Debug` to prevent accidental secret duplication or logging.
+/// Deliberately omits `Clone`, `Debug`, `Deref`, and `DerefMut` to prevent accidental secret
+/// duplication, logging, or unchecked dereferencing that would bypass fork-epoch and canary checks;
+/// callers access the secret exclusively through [`Self::try_as_ref`] and [`Self::try_as_mut`].
 #[cfg(feature = "std")]
 pub struct GuardedSecretBox<T: ZeroValidSecret> {
     region: GuardedRegion,
@@ -187,7 +189,7 @@ unsafe impl<T: ZeroValidSecret + Send> Send for GuardedSecretBox<T> {}
 
 #[cfg(feature = "std")]
 #[allow(unsafe_code)]
-// SAFETY: Shared references `&GuardedSecretBox<T>` expose only `&T` through `Deref` / `try_as_ref`.
+// SAFETY: Shared references `&GuardedSecretBox<T>` expose only `&T` through `try_as_ref`.
 unsafe impl<T: ZeroValidSecret + Sync> Sync for GuardedSecretBox<T> {}
 
 #[cfg(feature = "std")]
@@ -195,18 +197,11 @@ impl<T: ZeroValidSecret> zeroize::ZeroizeOnDrop for GuardedSecretBox<T> {}
 
 #[cfg(feature = "std")]
 impl<T: ZeroValidSecret> GuardedSecretBox<T> {
-    /// Allocates a dedicated guarded, page-aligned OS memory region holding `val`.
-    ///
-    /// Fails closed (and zeroizes `val`) if `align_of::<T>()` exceeds the OS page size,
-    /// allocation sizing overflows, OS entropy fails, or OS mapping/guard-page setup fails.
-    /// If only `mlock`/`VirtualLock` fails due to low quota, allocation succeeds cleanly with
-    /// [`Self::is_memory_locked`] returning `false`.
-    pub fn try_new(mut val: T) -> Result<Self, CtaiError> {
+    fn try_new_zeroed() -> Result<Self, CtaiError> {
         const {
             assert!(!core::mem::needs_drop::<T>());
         }
         if core::mem::needs_drop::<T>() {
-            val.zeroize();
             return Err(CtaiError::InvalidKeyLength);
         }
 
@@ -217,28 +212,23 @@ impl<T: ZeroValidSecret> GuardedSecretBox<T> {
             || !align.is_power_of_two()
             || align > page_size
         {
-            val.zeroize();
             return Err(CtaiError::InvalidKeyLength);
         }
 
         let size = core::mem::size_of::<T>();
         let slot_size = if size == 0 { align } else { size };
-        let Some(required) = GUARDED_CANARY_BYTES.checked_add(slot_size) else {
-            val.zeroize();
-            return Err(CtaiError::InvalidKeyLength);
-        };
+        let required = GUARDED_CANARY_BYTES
+            .checked_add(slot_size)
+            .ok_or(CtaiError::InvalidKeyLength)?;
         let page_mask = page_size - 1;
-        let Some(data_len) = required.checked_add(page_mask).map(|v| v & !page_mask) else {
-            val.zeroize();
-            return Err(CtaiError::InvalidKeyLength);
-        };
-        let Some(total_len) = data_len
+        let data_len = required
+            .checked_add(page_mask)
+            .map(|v| v & !page_mask)
+            .ok_or(CtaiError::InvalidKeyLength)?;
+        let total_len = data_len
             .checked_add(page_size)
             .and_then(|v| v.checked_add(page_size))
-        else {
-            val.zeroize();
-            return Err(CtaiError::InvalidKeyLength);
-        };
+            .ok_or(CtaiError::InvalidKeyLength)?;
 
         // Right-align payload flush against the trailing guard page with zero hardware divisions.
         // Because `size_of::<T>()` (and `slot_size`) and `data_len` are both multiples of `align`,
@@ -248,7 +238,6 @@ impl<T: ZeroValidSecret> GuardedSecretBox<T> {
 
         let mut canary = [0u8; GUARDED_CANARY_BYTES];
         if getrandom::fill(&mut canary).is_err() {
-            val.zeroize();
             return Err(CtaiError::EntropyFailure);
         }
 
@@ -257,7 +246,6 @@ impl<T: ZeroValidSecret> GuardedSecretBox<T> {
             Ok(r) => r,
             Err(err) => {
                 canary.zeroize();
-                val.zeroize();
                 return Err(err);
             }
         };
@@ -266,6 +254,7 @@ impl<T: ZeroValidSecret> GuardedSecretBox<T> {
         // SAFETY: `region.base + region.data_offset` is a page-aligned RW region of `data_len`
         // bytes (`canary_offset + 16 == payload_offset`, `payload_offset + size <= data_len`).
         // Alignment is guaranteed because `page_size >= align` and both are powers of two.
+        // `T: ZeroValidSecret` guarantees the all-zero bit pattern is a valid inhabited `T`.
         let (canary_ptr, payload_ptr) = unsafe {
             let data_base = region.base.add(region.data_offset);
             let raw_canary = data_base
@@ -273,7 +262,7 @@ impl<T: ZeroValidSecret> GuardedSecretBox<T> {
                 .cast::<[u8; GUARDED_CANARY_BYTES]>();
             let raw_payload = data_base.add(payload_offset).cast::<T>();
             core::ptr::write(raw_canary, canary);
-            core::ptr::write(raw_payload, val);
+            core::ptr::write_bytes(raw_payload, 0, 1);
             (
                 core::ptr::NonNull::new_unchecked(raw_canary),
                 core::ptr::NonNull::new_unchecked(raw_payload),
@@ -288,6 +277,78 @@ impl<T: ZeroValidSecret> GuardedSecretBox<T> {
             fork_epoch,
             _marker: core::marker::PhantomData,
         })
+    }
+
+    /// Allocates a dedicated guarded, page-aligned OS memory region holding `val`, zeroizing the
+    /// local parameter copy `val` on both success and failure.
+    ///
+    /// Prefer [`Self::try_new_with`] (zero intermediate stack copies) or [`Self::try_from_mut`]
+    /// (zeroizes caller's source buffer unconditionally) whenever constructing from sensitive
+    /// key material.
+    ///
+    /// Fails closed (and zeroizes `val`) if `align_of::<T>()` exceeds the OS page size,
+    /// allocation sizing overflows, OS entropy fails, or OS mapping/guard-page setup fails.
+    /// If only `mlock`/`VirtualLock` fails due to low quota, allocation succeeds cleanly with
+    /// [`Self::is_memory_locked`] returning `false`.
+    pub fn try_new(mut val: T) -> Result<Self, CtaiError> {
+        let boxed = match Self::try_new_zeroed() {
+            Ok(b) => b,
+            Err(err) => {
+                val.zeroize();
+                return Err(err);
+            }
+        };
+
+        #[allow(unsafe_code)]
+        // SAFETY: `boxed.payload_ptr` points to uniquely owned, properly aligned RW memory inside
+        // `boxed.region`, and `T: ZeroValidSecret` is `Copy` (`!needs_drop`).
+        unsafe {
+            core::ptr::write(boxed.payload_ptr.as_ptr(), val);
+        }
+        val.zeroize();
+        Ok(boxed)
+    }
+
+    /// Allocates a zero-initialized guarded page and initializes the secret in-place via `init`
+    /// with zero intermediate stack copies.
+    ///
+    /// Because `T: ZeroValidSecret`, the backing slot is valid when all-zero prior to calling
+    /// `init`. If `init` returns `Err(e)`, the guarded mapping is immediately dropped,
+    /// volatile-wiped, unlocked, and unmapped before returning `Err(e)`.
+    pub fn try_new_with<F>(init: F) -> Result<Self, CtaiError>
+    where
+        F: FnOnce(&mut T) -> Result<(), CtaiError>,
+    {
+        let mut boxed = Self::try_new_zeroed()?;
+        #[allow(unsafe_code)]
+        // SAFETY: `boxed.payload_ptr` points to a uniquely owned, aligned, zero-initialized
+        // `T: ZeroValidSecret` inside `boxed.region`.
+        let init_res = init(unsafe { boxed.payload_ptr.as_mut() });
+        match init_res {
+            Ok(()) => Ok(boxed),
+            Err(err) => {
+                drop(boxed);
+                Err(err)
+            }
+        }
+    }
+
+    /// Allocates a guarded page, copies `*src` directly into guarded memory without an
+    /// intermediate by-value stack parameter, and unconditionally calls `src.zeroize()` before
+    /// returning on both success and error.
+    pub fn try_from_mut(src: &mut T) -> Result<Self, CtaiError> {
+        let res = Self::try_new_with(|dst| {
+            #[allow(unsafe_code)]
+            // SAFETY: `src` is a valid caller-owned `&mut T` and `dst` lies inside a freshly
+            // allocated dedicated OS mapping, so they cannot overlap. Both are properly aligned
+            // and valid for `size_of::<T>()` bytes, and `T: ZeroValidSecret` is `Copy`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(core::ptr::from_ref(src), dst, 1);
+            }
+            Ok(())
+        });
+        src.zeroize();
+        res
     }
 
     /// Returns `true` if the backing secret data pages are locked in RAM (`mlock` / `VirtualLock`).
@@ -349,33 +410,6 @@ impl<T: ZeroValidSecret> GuardedSecretBox<T> {
             Ok(())
         } else {
             Err(CtaiError::FaultDetected)
-        }
-    }
-}
-
-#[cfg(feature = "std")]
-impl<T: ZeroValidSecret> core::ops::Deref for GuardedSecretBox<T> {
-    type Target = T;
-
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        #[allow(unsafe_code)]
-        // SAFETY: `payload_ptr` points to an initialized, properly aligned `T: ZeroValidSecret`
-        // (valid even if all-zero after OS fork-wipe) owned by `self`.
-        unsafe {
-            self.payload_ptr.as_ref()
-        }
-    }
-}
-
-#[cfg(feature = "std")]
-impl<T: ZeroValidSecret> core::ops::DerefMut for GuardedSecretBox<T> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        #[allow(unsafe_code)]
-        // SAFETY: `&mut self` grants exclusive access to the initialized `T: ZeroValidSecret`.
-        unsafe {
-            self.payload_ptr.as_mut()
         }
     }
 }
@@ -882,16 +916,16 @@ mod tests {
         assert_zeroize_on_drop::<GuardedSecretBox<[u8; 64]>>();
 
         let mut secret = GuardedSecretBox::<[u8; 64]>::try_new([0x42u8; 64])?;
-        assert_eq!(*secret, [0x42u8; 64]);
+        assert_eq!(secret.try_as_ref()?, &[0x42u8; 64]);
         assert!(secret.canary_intact());
         let _locked = secret.is_memory_locked();
 
-        secret.fill(0xA5);
-        if let Some(first) = secret.first_mut() {
+        secret.try_as_mut()?.fill(0xA5);
+        if let Some(first) = secret.try_as_mut()?.first_mut() {
             *first = 0x19;
         }
-        assert_eq!(secret.first().copied(), Some(0x19));
-        assert_eq!(secret.last().copied(), Some(0xA5));
+        assert_eq!(secret.try_as_ref()?.first().copied(), Some(0x19));
+        assert_eq!(secret.try_as_ref()?.last().copied(), Some(0xA5));
         assert!(secret.canary_intact());
 
         drop(secret);
@@ -907,8 +941,8 @@ mod tests {
         assert!(page_size.is_power_of_two());
         assert!(page_size >= 4096);
 
-        let ptr_a = (&*box_a as *const [u8; 64]) as usize;
-        let ptr_b = (&*box_b as *const [u8; 64]) as usize;
+        let ptr_a = (box_a.try_as_ref()? as *const [u8; 64]) as usize;
+        let ptr_b = (box_b.try_as_ref()? as *const [u8; 64]) as usize;
         assert_ne!(ptr_a / page_size, ptr_b / page_size);
         assert_ne!(ptr_a & !(page_size - 1), ptr_b & !(page_size - 1));
 
@@ -920,7 +954,7 @@ mod tests {
 
         // Dropping Box A MUST NEVER unlock or disturb Box B
         assert!(box_b.canary_intact());
-        assert_eq!(*box_b, [0x22u8; 64]);
+        assert_eq!(box_b.try_as_ref()?, &[0x22u8; 64]);
         assert_eq!(box_b.is_memory_locked(), b_locked_before);
 
         drop(box_b);
@@ -930,11 +964,11 @@ mod tests {
     #[test]
     fn guarded_secret_box_supports_aligned_and_multi_page_types() -> Result<(), CtaiError> {
         let mut payload = MultiPageSecret([0x55AA_33CC_7788_9900u64; 1024]);
-        let mut boxed = GuardedSecretBox::try_new(MultiPageSecret(payload.0))?;
-        payload.zeroize();
+        let mut boxed = GuardedSecretBox::try_from_mut(&mut payload)?;
+        assert_eq!(payload.0, [0u64; 1024]);
 
         let page_size = os_page_size();
-        let addr = (&*boxed as *const MultiPageSecret) as usize;
+        let addr = (boxed.try_as_ref()? as *const MultiPageSecret) as usize;
         assert_eq!(addr & (core::mem::align_of::<MultiPageSecret>() - 1), 0);
         // Right-aligned flush against trailing guard page
         assert_eq!(
@@ -942,11 +976,17 @@ mod tests {
             0
         );
         assert!(boxed.canary_intact());
-        assert_eq!(boxed.0.first().copied(), Some(0x55AA_33CC_7788_9900u64));
-        if let Some(last) = boxed.0.last_mut() {
+        assert_eq!(
+            boxed.try_as_ref()?.0.first().copied(),
+            Some(0x55AA_33CC_7788_9900u64)
+        );
+        if let Some(last) = boxed.try_as_mut()?.0.last_mut() {
             *last = 0xDEAD_BEEF_CAFE_BABEu64;
         }
-        assert_eq!(boxed.0.last().copied(), Some(0xDEAD_BEEF_CAFE_BABEu64));
+        assert_eq!(
+            boxed.try_as_ref()?.0.last().copied(),
+            Some(0xDEAD_BEEF_CAFE_BABEu64)
+        );
         assert!(boxed.canary_intact());
 
         drop(boxed);
@@ -1058,6 +1098,89 @@ mod tests {
         assert_eq!(forked.try_as_mut(), Err(CtaiError::FaultDetected));
         assert_eq!(forked.into_verified_drop(), Err(CtaiError::FaultDetected));
         assert_eq!(guarded_canary_violation_count(), before_fork);
+        Ok(())
+    }
+
+    #[test]
+    fn guarded_secret_box_does_not_implement_deref_or_deref_mut() {
+        trait Fallback {
+            const IS_IMPL: bool = false;
+        }
+        struct CheckDeref<T: ?Sized>(core::marker::PhantomData<T>);
+        impl<T: ?Sized> Fallback for CheckDeref<T> {}
+        impl<T: core::ops::Deref + ?Sized> CheckDeref<T> {
+            const IS_IMPL: bool = true;
+        }
+
+        struct CheckDerefMut<T: ?Sized>(core::marker::PhantomData<T>);
+        impl<T: ?Sized> Fallback for CheckDerefMut<T> {}
+        impl<T: core::ops::DerefMut + ?Sized> CheckDerefMut<T> {
+            const IS_IMPL: bool = true;
+        }
+
+        const {
+            assert!(CheckDeref::<std::boxed::Box<u8>>::IS_IMPL);
+            assert!(CheckDerefMut::<std::boxed::Box<u8>>::IS_IMPL);
+            assert!(!CheckDeref::<GuardedSecretBox<[u8; 32]>>::IS_IMPL);
+            assert!(!CheckDerefMut::<GuardedSecretBox<[u8; 32]>>::IS_IMPL);
+        }
+    }
+
+    #[test]
+    fn guarded_secret_box_try_new_with_initializes_in_place_and_wipes_on_error()
+    -> Result<(), CtaiError> {
+        let _lock = CANARY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let before = guarded_canary_violation_count();
+
+        let boxed = GuardedSecretBox::<[u8; 64]>::try_new_with(|slot| {
+            // Fresh guarded page must be zero-initialized prior to caller population.
+            assert_eq!(*slot, [0u8; 64]);
+            for (i, b) in slot.iter_mut().enumerate() {
+                *b = (i as u8).wrapping_add(1);
+            }
+            Ok(())
+        })?;
+        assert!(boxed.canary_intact());
+        let observed = boxed.try_as_ref()?;
+        assert_eq!(observed.first().copied(), Some(1));
+        assert_eq!(observed.last().copied(), Some(64));
+        assert_eq!(boxed.into_verified_drop(), Ok(()));
+
+        // Returning an error from `init` must fail closed and drop/wipe the guarded mapping cleanly.
+        let failed = GuardedSecretBox::<[u8; 64]>::try_new_with(|slot| {
+            slot.fill(0xEE);
+            Err(CtaiError::EntropyFailure)
+        });
+        assert!(matches!(failed, Err(CtaiError::EntropyFailure)));
+        assert_eq!(guarded_canary_violation_count(), before);
+        Ok(())
+    }
+
+    #[test]
+    fn guarded_secret_box_try_from_mut_scrubs_source_on_success_and_error() -> Result<(), CtaiError>
+    {
+        let mut src = [0xABu8; 64];
+        let boxed = GuardedSecretBox::try_from_mut(&mut src)?;
+        // Caller's buffer MUST be scrubbed to all-zero on success.
+        assert_eq!(src, [0u8; 64]);
+        assert_eq!(boxed.try_as_ref()?, &[0xABu8; 64]);
+        assert_eq!(boxed.into_verified_drop(), Ok(()));
+
+        // Over-aligned type (> OS page size) forces allocation failure; source MUST still be zeroized!
+        #[repr(align(131_072))]
+        #[derive(Clone, Copy, Zeroize)]
+        struct OverAlignedSecret([u8; 64]);
+
+        #[allow(unsafe_code)]
+        // SAFETY: Wraps `[u8; 64]`, which is `Copy` (`!needs_drop`) and all-zero valid.
+        unsafe impl ZeroValidSecret for OverAlignedSecret {}
+
+        let mut over = std::boxed::Box::new(OverAlignedSecret([0xCDu8; 64]));
+        let err = GuardedSecretBox::try_from_mut(&mut *over);
+        assert!(matches!(err, Err(CtaiError::InvalidKeyLength)));
+        assert_eq!(over.0, [0u8; 64]);
         Ok(())
     }
 }

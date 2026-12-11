@@ -26,9 +26,12 @@ from ctqc import (
     InvalidArgumentError,
     KeyEpochExpiredError,
     MalformedHeaderError,
+    PRODUCTION_V1_PRESETS,
     Policy,
+    PolicyPreset,
     PolicyViolationError,
     PreparedSigKey,
+    ProductionV1Client,
     STANDARD_OBJECT_V1_KEYS,
     STANDARD_RPC_V1_KEYS,
     StatusCode,
@@ -1124,6 +1127,125 @@ class TestFaultHardenedVerify(unittest.TestCase):
                     aad=b"aad",
                     policy=Policy.production_v1_sovereign(),
                 )
+
+
+class TestProductionV1Client(unittest.TestCase):
+    def test_accepts_production_v1_and_rejects_non_production_policies(self) -> None:
+        self.assertEqual(
+            PRODUCTION_V1_PRESETS,
+            frozenset(
+                {
+                    PolicyPreset.PRODUCTION_V1_SOVEREIGN,
+                    PolicyPreset.PRODUCTION_V1_COMPACT,
+                    PolicyPreset.PRODUCTION_V1_ANY,
+                }
+            ),
+        )
+
+        default_client = ProductionV1Client()
+        self.assertEqual(default_client.policy, Policy.production_v1_sovereign(min_key_epoch=1))
+        self.assertEqual(default_client.default_suite, Suite.SOVEREIGN_MAX_FRODO)
+
+        compact_client = ProductionV1Client(Policy.production_v1_compact(min_key_epoch=2))
+        self.assertEqual(compact_client.default_suite, Suite.INTEROP_XWING)
+
+        any_client = ProductionV1Client(Policy.production_v1_any(min_key_epoch=1))
+        self.assertEqual(any_client.policy.preset, PolicyPreset.PRODUCTION_V1_ANY)
+
+        for disallowed in (
+            Policy.sovereign_max(),
+            Policy.sovereign_max_non_lattice(),
+            Policy.interop_xwing(),
+            Policy.cnsa2_strict_opt_in(),
+            Policy.sovereign_balanced_non_mrae(),
+            Policy.sovereign_stream_hft(),
+        ):
+            with self.assertRaises(PolicyViolationError) as ctx_err:
+                ProductionV1Client(disallowed)
+            self.assertEqual(ctx_err.exception.status_code, StatusCode.POLICY_VIOLATION)
+
+    def test_authenticated_roundtrip_across_production_v1_profiles(self) -> None:
+        ctx = ExpectedContext.standard_object_v1(_object_entries(purpose="prod-v1-client"))
+        matrix = [
+            (
+                Policy.production_v1_sovereign(min_key_epoch=2),
+                Suite.SOVEREIGN_MAX_FRODO,
+                Suite.INTEROP_XWING,
+                "0x0102/sovereign",
+            ),
+            (
+                Policy.production_v1_compact(min_key_epoch=2),
+                Suite.INTEROP_XWING,
+                Suite.SOVEREIGN_MAX_FRODO,
+                "0x0201/compact",
+            ),
+        ]
+
+        for pol, suite, disallowed_suite, label in matrix:
+            with self.subTest(case=label):
+                client = ProductionV1Client(pol)
+                payload = f"prod-v1-payload-{label}".encode("utf-8")
+
+                with client.kem_keygen() as recip, \
+                     client.sig_keygen() as sender, \
+                     ExpandedKemKey.from_keypair(recip) as recip_dk, \
+                     PreparedSigKey.from_keypair(sender) as sender_prep:
+                    self.assertEqual(recip.suite_id, suite)
+                    self.assertEqual(recip.key_epoch, 2)
+
+                    # Authenticated object + third-party receipt
+                    auth_env = client.seal_authenticated_object(
+                        recip.ek, sender_prep, payload, ctx
+                    )
+                    self.assertEqual(
+                        client.open_authenticated_object(recip_dk, sender.vk, auth_env, ctx),
+                        payload,
+                    )
+                    opened_pt, receipt = client.open_authenticated_object_with_receipt(
+                        recip_dk, sender.vk, auth_env, ctx
+                    )
+                    self.assertEqual(opened_pt, payload)
+                    client.verify_ste_receipt(sender.vk, recip.ek, opened_pt, ctx, receipt)
+
+                    # 0x01 seal / open_envelope + 0x03 sign / verify / verify_signed_fault_hardened
+                    sealed = client.seal(
+                        recip.ek,
+                        payload,
+                        aad=b"prod-aad",
+                        sender_sk_seed=sender.sk_seed,
+                        sender_epoch=2,
+                        require_sender_signature=True,
+                    )
+                    self.assertEqual(
+                        client.open_envelope(
+                            recip.sk_seed,
+                            sealed,
+                            aad=b"prod-aad",
+                            recipient_epoch=2,
+                            expected_sender_vk=sender.vk,
+                            require_sender_signature=True,
+                        ),
+                        payload,
+                    )
+                    signed = client.sign(sender.sk_seed, payload, aad=b"sig-aad")
+                    self.assertEqual(client.verify(sender.vk, signed, aad=b"sig-aad"), payload)
+                    self.assertEqual(
+                        client.verify_signed_fault_hardened(sender.vk, signed, aad=b"sig-aad"),
+                        payload,
+                    )
+
+                    # 0x04 atomic stream roundtrip
+                    ctx_aad = ctx.to_canonical_aad()
+                    with StreamSealer(recip.ek, aad=ctx_aad, suite=suite, policy=pol) as sealer:
+                        c0 = sealer.seal_chunk(payload, is_final=True)
+                    with client.open_atomic_stream_expanded(recip_dk, ctx) as opener:
+                        self.assertTrue(opener.push_chunk(c0))
+                        self.assertEqual(opener.finish_and_commit(), payload)
+
+                # Cross-suite attempt rejected by pinned policy
+                with kem_keygen(suite=disallowed_suite, key_epoch=2) as wrong_recip:
+                    with self.assertRaises(PolicyViolationError):
+                        client.seal(wrong_recip.ek, payload, suite=disallowed_suite)
 
 
 if __name__ == "__main__":

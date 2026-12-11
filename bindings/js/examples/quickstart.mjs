@@ -38,7 +38,7 @@ async function main() {
 
     const envelope = ctai.seal({
       suite: Suite.DEFAULT,
-      policy: Policy.SOVEREIGN_MAX,
+      policy: Policy.PRODUCTION_V1_SOVEREIGN,
       minEpoch: 1,
       requireSenderSignature: true,
       recipientEk: bob.ek,
@@ -56,7 +56,7 @@ async function main() {
 
     const opened = ctai.open({
       suite: Suite.DEFAULT,
-      policy: Policy.SOVEREIGN_MAX,
+      policy: Policy.PRODUCTION_V1_SOVEREIGN,
       minEpoch: 1,
       requireSenderSignature: true,
       recipientSeed: bob.seed,
@@ -73,7 +73,7 @@ async function main() {
     // 4. Anonymous multi-recipient broadcast (0x02 MultiRecip).
     const broadcast = ctai.multiSeal({
       suite: Suite.DEFAULT,
-      policy: Policy.SOVEREIGN_MAX,
+      policy: Policy.PRODUCTION_V1_SOVEREIGN,
       minEpoch: 1,
       requireSenderSignature: true,
       recipientEks: [bob.ek, charlie.ek],
@@ -86,7 +86,7 @@ async function main() {
 
     const charlieOpened = ctai.multiOpen({
       suite: Suite.DEFAULT,
-      policy: Policy.SOVEREIGN_MAX,
+      policy: Policy.PRODUCTION_V1_SOVEREIGN,
       minEpoch: 1,
       requireSenderSignature: true,
       recipientSeed: charlie.seed,
@@ -103,7 +103,7 @@ async function main() {
     const releaseArtifact = new TextEncoder().encode('release-v0.2.0-alpha.1-sha256:deadbeef');
     const detachedSig = ctai.sign({
       suite: Suite.DEFAULT,
-      policy: Policy.SOVEREIGN_MAX,
+      policy: Policy.PRODUCTION_V1_SOVEREIGN,
       minEpoch: 1,
       senderSeed: alice.seed,
       senderEpoch: alice.epoch,
@@ -113,7 +113,7 @@ async function main() {
     });
     ctai.verify({
       suite: Suite.DEFAULT,
-      policy: Policy.SOVEREIGN_MAX,
+      policy: Policy.PRODUCTION_V1_SOVEREIGN,
       minEpoch: 1,
       senderVk: alice.vk,
       envelope: detachedSig,
@@ -125,7 +125,7 @@ async function main() {
     // 6. Stateful streaming AEAD (0x04 StreamChunk) with mandatory finish().
     const sealer = ctai.createStreamSealer({
       suite: Suite.DEFAULT,
-      policy: Policy.SOVEREIGN_MAX,
+      policy: Policy.PRODUCTION_V1_SOVEREIGN,
       minEpoch: 1,
       recipientEk: bob.ek,
       aad: 'stream:telemetry',
@@ -143,7 +143,7 @@ async function main() {
 
     const opener = ctai.createStreamOpener({
       suite: Suite.DEFAULT,
-      policy: Policy.SOVEREIGN_MAX,
+      policy: Policy.PRODUCTION_V1_SOVEREIGN,
       minEpoch: 1,
       recipientSeed: bob.seed,
       recipientEpoch: bob.epoch,
@@ -167,6 +167,7 @@ async function main() {
     }
 
     // 7. Bidirectional high-frequency PQ session channel (0x05 SessionChannel) with async PQ PCS rekey.
+    //    (0x05/0x07 are outside the ctqc.prod.v1 allowlist and use Policy.SOVEREIGN_MAX.)
     const bobExpanded = ctai.expandKemKey({
       suite: Suite.DEFAULT,
       epoch: bob.epoch,

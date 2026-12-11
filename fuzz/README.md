@@ -6,11 +6,11 @@ This directory is an independent Cargo workspace (excluded from the root workspa
 
 | Target | Scope |
 |---|---|
-| `fuzz_plan_and_mutate` | Structure-aware `arbitrary::Arbitrary` Plan-and-Mutate fuzzer over pre-sealed valid objects (`SingleRecipStE` including `79,001 B` `0x0102`, `MultiRecip`, `Signed`, `AtomicStream`, `SteReceipt`, `CanonicalContext`, `SessionChannel`) exercising deep post-authentication paths, receipt parsing, atomic stream rollbacks, and policy boundaries. |
-| `fuzz_envelope_parse` | `parse_header`, `0x01 SingleRecip` (`open_envelope_expanded` unsigned + `StE`), `0x02 MultiRecip` (`open_multi_recipient_expanded`), `0x03 Signed` (`verify_signed_envelope` attached + detached), and `0x04 StreamChunk` (`StreamOpener::open_chunk` + `finish`) across `0x0201`, `0x0301`, `0x0102`, and `0x0114`. |
-| `fuzz_keys_and_tlv` | `parse_tlvs` + canonical `encode_tlvs` roundtrip, `inspect_header_untrusted`, `ExpectedContext::from_canonical_aad` (`CTAI-CTX-v1`), `SteNonRepudiationReceipt::from_bytes` (`CTAI-RCPT-v1`), `parse_encapsulation_key`, `parse_verifying_key`, and `parse_header` across all 8 suites (`0x0101`–`0x0301`). |
-| `fuzz_session_channel` | `0x05 SessionChannel` handshake (`accept_expanded`, `PendingSessionInitiator::finish`) and deep 64-op state-machine fuzzing across `0x0201` and `0x0114` (multi-phase symmetric key rotations, out-of-order RFC 6479 replay windows, multiple sequential PQ PCS rekeys/cancellations, and payloads up to `16 KiB`). |
-| `fuzz_merkle_proof` | `0x07 MerkleBatchSigned` header verification (`verify_merkle_batch_header`), `MerkleInclusionProof::from_bytes` + canonical `to_bytes` roundtrip, and `verify_merkle_item_proof`. |
+| `fuzz_plan_and_mutate` | Structure-aware `Arbitrary` Plan-and-Mutate fuzzer over valid sealed objects (`79,001 B` `0x0102` `StE`, `0x02`, `0x03`, `AtomicStream`, `CTAI-RCPT-v1`, `CTAI-CTX-v1`, `0x05`). |
+| `fuzz_envelope_parse` | `parse_header` and `0x01`–`0x04` decoders (`open_envelope_expanded`, `open_multi_recipient_expanded`, `verify_signed_envelope`, `StreamOpener`) across `0x0201`, `0x0301`, `0x0102`, `0x0114`. |
+| `fuzz_keys_and_tlv` | `parse_tlvs`/`encode_tlvs` roundtrips, `inspect_header_untrusted`, `ExpectedContext`, `SteNonRepudiationReceipt`, `parse_encapsulation_key`, `parse_verifying_key`, and `parse_header` across all 8 suites. |
+| `fuzz_session_channel` | `0x05 SessionChannel` handshake and 64-op state-machine fuzzing (`0x0201`, `0x0114`): key-phase rotations, out-of-order RFC 6479 windows, multi-rekey/cancel, payloads up to `16 KiB`. |
+| `fuzz_merkle_proof` | `0x07 MerkleBatchSigned` header verification (`verify_merkle_batch_header`), `MerkleInclusionProof` wire roundtrips, and `verify_merkle_item_proof`. |
 
 ## Prerequisites
 

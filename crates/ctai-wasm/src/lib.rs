@@ -5887,6 +5887,9 @@ pub unsafe extern "C" fn ctai_wasm_verify_ste_receipt(
 /// Creates an atomic complete-stream opener (`AtomicStreamOpener` + `BoundedMemorySink`) backed
 /// by a cached expanded KEM key handle (`recip_dk_handle`) and canonical `CTAI-CTX-v1` AAD.
 ///
+/// `0x04 StreamChunk` / atomic streams authenticate complete-stream integrity under
+/// `ExpectedContext` rather than an asymmetric sender signature; passing
+/// `require_sender_signature != 0` fails closed with [`CTAI_ERR_POLICY_VIOLATION`].
 /// `max_output_bytes == 0` defaults to [`CTAI_DEFAULT_ATOMIC_STREAM_MAX_BYTES`] (`64 MiB`), and
 /// values exceeding `256 MiB` are rejected with [`CTAI_ERR_INVALID_ARGUMENT`].
 ///
@@ -5899,6 +5902,7 @@ pub unsafe extern "C" fn ctai_wasm_atomic_stream_opener_new_expanded(
     suite_id: u16,
     policy_preset: u32,
     min_epoch: u32,
+    require_sender_signature: u32,
     recip_dk_handle: u32,
     ctx_aad_ptr: *const u8,
     ctx_aad_len: usize,
@@ -5917,7 +5921,11 @@ pub unsafe extern "C" fn ctai_wasm_atomic_stream_opener_new_expanded(
         } else {
             max_output_bytes
         };
-        let policy = build_policy(policy_preset, min_epoch, 0)?;
+        let policy = build_policy(
+            policy_preset,
+            min_epoch,
+            u8::from(require_sender_signature != 0),
+        )?;
         let key = get_kem_key(recip_dk_handle)?;
         let ctx_aad = read_slice(ctx_aad_ptr, ctx_aad_len)?;
         let expected_ctx = ExpectedContext::from_canonical_aad(ctx_aad).map_err(error_to_code)?;
@@ -11776,6 +11784,7 @@ mod tests {
                         suite_id,
                         policy_preset,
                         1,
+                        0,
                         dk_h,
                         ctx.as_ptr(),
                         ctx.len(),
@@ -11786,6 +11795,26 @@ mod tests {
                 CTAI_ERR_INVALID_ARGUMENT
             );
 
+            // require_sender_signature != 0 fails closed with CTAI_ERR_POLICY_VIOLATION
+            // SAFETY: Valid handle, slice, and output slot.
+            assert_eq!(
+                unsafe {
+                    ctai_wasm_atomic_stream_opener_new_expanded(
+                        suite_id,
+                        policy_preset,
+                        1,
+                        1,
+                        dk_h,
+                        ctx.as_ptr(),
+                        ctx.len(),
+                        0,
+                        &mut bad_h,
+                    )
+                },
+                CTAI_ERR_POLICY_VIOLATION
+            );
+            assert_eq!(bad_h, 0);
+
             // Raw non-canonical AAD rejected
             let raw = b"raw-aad";
             // SAFETY: Valid handle, slice, and output slot.
@@ -11795,6 +11824,7 @@ mod tests {
                         suite_id,
                         policy_preset,
                         1,
+                        0,
                         dk_h,
                         raw.as_ptr(),
                         raw.len(),
@@ -11813,6 +11843,7 @@ mod tests {
                         suite_id,
                         policy_preset,
                         1,
+                        0,
                         dk_h,
                         ctx.as_ptr(),
                         ctx.len(),
@@ -11908,6 +11939,7 @@ mod tests {
                         suite_id,
                         policy_preset,
                         1,
+                        0,
                         dk_h2,
                         ctx.as_ptr(),
                         ctx.len(),
@@ -11949,6 +11981,7 @@ mod tests {
                         suite_id,
                         policy_preset,
                         1,
+                        0,
                         dk_h2,
                         ctx.as_ptr(),
                         ctx.len(),

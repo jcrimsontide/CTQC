@@ -1,10 +1,39 @@
 # CTQC C / C++ Bindings (`ctai-ffi` 0.2.0-alpha.1)
 
-C99/C++17 Foreign Function Interface for **CTQC** (`0.2.0-alpha.1`, `CTAI-PQ-ENV v1`).
+Standard C99/C++17 library interface for **CTQC** (`0.2.0-alpha.1`, `CTAI-PQ-ENV v1`). Link against `ctai_ffi` from C, C++, Go, C#, Swift, or Zig — no Rust runtime required after compiling the shared or static library once.
+
+For new integrations, use the strict **`CTAI_POLICY_PRODUCTION_V1_SOVEREIGN`** (`0x0102`) or **`CTAI_POLICY_PRODUCTION_V1_COMPACT`** (`0x0201`) policy presets so experimental protocols (`0x05`, `0x07`, `0x08`) and non-v1 suites are automatically blocked.
 
 - Header: [`ctai.h`](./ctai.h)
 - Example: [`examples/quickstart.c`](./examples/quickstart.c)
 - Rust ABI crate: [`crates/ctai-ffi`](../../crates/ctai-ffi/Cargo.toml)
+
+---
+
+## Minimal Production Quickstart (`CTAI_POLICY_PRODUCTION_V1_SOVEREIGN`)
+
+```c
+#include "ctai.h"
+
+uint8_t bob_seed[CTAI_SEED_BYTES], alice_seed[CTAI_SEED_BYTES];
+CtaiBuffer bob_ek = {0}, alice_vk = {0}, env = {0}, pt = {0};
+CtaiPolicy policy = { CTAI_POLICY_PRODUCTION_V1_SOVEREIGN, 1u, 1u, {0, 0, 0} };
+
+ctai_kem_keygen(CTAI_SUITE_DEFAULT, 1u, bob_seed, &bob_ek);
+ctai_sig_keygen(CTAI_SUITE_DEFAULT, 1u, alice_seed, &alice_vk);
+ctai_seal(CTAI_SUITE_DEFAULT, &policy, bob_ek.ptr, bob_ek.len,
+          alice_seed, 1u, (const uint8_t *)"Hello from C99!", 15u,
+          (const uint8_t *)"tenant:kingston", 15u, &env);
+ctai_open(CTAI_SUITE_DEFAULT, &policy, bob_seed, 1u,
+          alice_vk.ptr, alice_vk.len, env.ptr, env.len,
+          (const uint8_t *)"tenant:kingston", 15u, &pt);
+
+/* Cryptographically wipes [0..cap] before freeing; also wipe bob_seed/alice_seed. */
+ctai_buffer_free(&pt);
+ctai_buffer_free(&env);
+ctai_buffer_free(&alice_vk);
+ctai_buffer_free(&bob_ek);
+```
 
 ---
 

@@ -35,9 +35,11 @@ from ctqc import (  # noqa: E402
 def main() -> None:
     print(f"Initialized CTQC Python SDK (native ctai-ffi v{ctai.version()})")
 
-    # Enforce the default sovereign minimum policy with mandatory StE sender signatures.
-    sovereign_policy = Policy.sovereign_max(min_key_epoch=1, require_sender_signature=True)
-    stream_policy = Policy.sovereign_max(min_key_epoch=1)
+    # Enforce the production ctqc.prod.v1 sovereign allowlist policy (0x0102 over 0x01-0x04).
+    sovereign_policy = Policy.production_v1_sovereign(min_key_epoch=1, require_sender_signature=True)
+    stream_policy = Policy.production_v1_sovereign(min_key_epoch=1)
+    # 0x05 SessionChannel and 0x07 MerkleBatchSigned are outside ctqc.prod.v1 and use sovereign_max.
+    experimental_policy = Policy.sovereign_max(min_key_epoch=1)
 
     # 1. Provision post-quantum hybrid keypairs under the interim default Sovereign suite
     #    (0x0102: X448 + ML-KEM-1024 + FrodoKEM-1344-SHAKE | ML-DSA-87 + SLH-DSA-256f).
@@ -176,14 +178,14 @@ def main() -> None:
             pending, client_hello = SessionChannel.initiate(
                 bob.ek,
                 suite_id=Suite.DEFAULT,
-                policy=stream_policy,
+                policy=experimental_policy,
                 aad=session_aad,
             )
             with pending:
                 responder_ch, server_hello = SessionChannel.accept_expanded(
                     bob_dk,
                     client_hello,
-                    policy=stream_policy,
+                    policy=experimental_policy,
                     aad=session_aad,
                 )
                 initiator_ch = pending.finish(server_hello)
@@ -203,13 +205,13 @@ def main() -> None:
                 # Initiator-owned async Triple-Hedge PQ PCS rekey.
                 pending_rk, rekey_wire = initiator_ch.initiate_pq_rekey(
                     bob.ek,
-                    policy=stream_policy,
+                    policy=experimental_policy,
                 )
                 with pending_rk:
                     responder_ch.apply_pq_rekey_expanded(
                         bob_dk,
                         rekey_wire,
-                        policy=stream_policy,
+                        policy=experimental_policy,
                     )
                     initiator_ch.activate_pq_rekey(pending_rk)
 
@@ -229,7 +231,7 @@ def main() -> None:
             with MerkleBatch.sign_prepared(
                 alice_prep,
                 batch_messages,
-                policy=stream_policy,
+                policy=experimental_policy,
                 aad=merkle_aad,
             ) as batch:
                 assert len(batch) == len(batch_messages)
@@ -238,7 +240,7 @@ def main() -> None:
                     alice.vk,
                     header_wire,
                     suite_id=Suite.DEFAULT,
-                    policy=stream_policy,
+                    policy=experimental_policy,
                     aad=merkle_aad,
                 ) as verified_root:
                     for idx, msg in enumerate(batch_messages):

@@ -49,7 +49,7 @@ public final class Quickstart {
              KemKeypair charlie = ctai.kemKeygen(Suite.DEFAULT, 1);
              SigKeypair alice = ctai.sigKeygen(Suite.DEFAULT, 1)) {
 
-            Policy stePolicy = Policy.sovereignMax(1, true);
+            Policy stePolicy = Policy.productionV1Sovereign(1, true);
             byte[] aad = "tenant:kingston|channel:treasury".getBytes(StandardCharsets.UTF_8);
             byte[] plaintext = "Disbursement #88412 authorized under post-quantum hybrid MRAE + CMT-4."
                     .getBytes(StandardCharsets.UTF_8);
@@ -110,7 +110,7 @@ public final class Quickstart {
                     + new String(charlieOpened, StandardCharsets.UTF_8) + "\"");
 
             // 3. 0x03 Signed detached dual-PQC signature
-            Policy sigPolicy = Policy.sovereignMax(1, false);
+            Policy sigPolicy = Policy.PRODUCTION_V1_SOVEREIGN;
             byte[] artifact = "release-v0.2.0-sha256:deadbeef".getBytes(StandardCharsets.UTF_8);
             byte[] sigAad = "release-manifest".getBytes(StandardCharsets.UTF_8);
             byte[] detachedSig = ctai.sign(
@@ -157,12 +157,14 @@ public final class Quickstart {
             }
 
             // 5. 0x05 SessionChannel (1-RTT PQ KEM, caller-buffer Into hot path, async PQ PCS rekey)
+            //    0x05/0x07 are outside the ctqc.prod.v1 allowlist and require explicit non-v1 policy opt-in.
+            Policy experimentalPolicy = Policy.sovereignMax(1, false);
             byte[] sessionAad = "session:orderbook".getBytes(StandardCharsets.UTF_8);
             try (ExpandedKemKey bobDk = ctai.expandKemKeyCachedMatrixA(Suite.DEFAULT, bob)) {
-                SessionInitiateResult init = ctai.sessionInitiate(Suite.DEFAULT, sigPolicy, bob.ek(), sessionAad);
+                SessionInitiateResult init = ctai.sessionInitiate(Suite.DEFAULT, experimentalPolicy, bob.ek(), sessionAad);
                 try (SessionPending pending = init.pending()) {
                     SessionAcceptResult acc = ctai.sessionAcceptExpanded(
-                            Suite.DEFAULT, sigPolicy, bobDk, init.clientHello(), sessionAad);
+                            Suite.DEFAULT, experimentalPolicy, bobDk, init.clientHello(), sessionAad);
                     try (SessionChannel server = acc.channel();
                          SessionChannel client = pending.finish(acc.serverHello())) {
                         byte[] orderMsg = "BUY 500 CTAI @ 142.50".getBytes(StandardCharsets.UTF_8);
@@ -175,9 +177,9 @@ public final class Quickstart {
                         }
 
                         // Async initiator-owned Triple-Hedge PQ PCS rekey
-                        SessionRekeyResult rekey = client.initiatePqRekey(sigPolicy, bob.ek());
+                        SessionRekeyResult rekey = client.initiatePqRekey(experimentalPolicy, bob.ek());
                         try (SessionPendingRekey pendingRekey = rekey.pendingRekey()) {
-                            server.applyPqRekeyExpanded(sigPolicy, bobDk, rekey.rekeyWire());
+                            server.applyPqRekeyExpanded(experimentalPolicy, bobDk, rekey.rekeyWire());
                             client.activatePqRekey(pendingRekey);
                         }
                         SessionInfo info = client.info();
@@ -197,9 +199,9 @@ public final class Quickstart {
                     "tx-004:audit-close".getBytes(StandardCharsets.UTF_8));
             try (PreparedSigKey alicePrep = ctai.prepareSigKey(Suite.DEFAULT, alice);
                  MerkleBatch batch = ctai.merkleSignBatchPrepared(
-                         Suite.DEFAULT, sigPolicy, alicePrep, records, merkleAad);
+                         Suite.DEFAULT, experimentalPolicy, alicePrep, records, merkleAad);
                  VerifiedMerkleRoot root = ctai.merkleVerifyHeader(
-                         Suite.DEFAULT, sigPolicy, alice.vk(), batch.headerWire(), merkleAad)) {
+                         Suite.DEFAULT, experimentalPolicy, alice.vk(), batch.headerWire(), merkleAad)) {
                 for (int i = 0; i < batch.leafCount(); i++) {
                     byte[] proof = batch.extractProof(i);
                     root.verifyItemProof(records.get(i), proof);
@@ -213,8 +215,8 @@ public final class Quickstart {
         try (KemKeypair cnsaBob = ctai.kemKeygen(Suite.CNSA2_STRICT, 1)) {
             byte[] payload = "CNSA 2.0 payload".getBytes(StandardCharsets.UTF_8);
             try {
-                ctai.seal(Suite.CNSA2_STRICT, Policy.SOVEREIGN_MAX, cnsaBob.ek(), payload, null);
-                throw new AssertionError("Expected default SOVEREIGN_MAX policy to reject 0x0301");
+                ctai.seal(Suite.CNSA2_STRICT, Policy.PRODUCTION_V1_SOVEREIGN, cnsaBob.ek(), payload, null);
+                throw new AssertionError("Expected PRODUCTION_V1_SOVEREIGN policy to reject 0x0301");
             } catch (CtaiException ex) {
                 if (ex.statusCode() != CtaiException.ERR_POLICY_VIOLATION) {
                     throw ex;

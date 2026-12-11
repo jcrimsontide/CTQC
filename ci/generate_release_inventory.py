@@ -196,11 +196,9 @@ SHARED_CORE_COMPONENTS: tuple[dict[str, Any], ...] = (
         "profile_scope": "ctqc.prod.v1",
         "in_v1_audit_scope": True,
         "role": (
-            "Opt-in feature='std' application-layer secret custody container "
-            "(GuardedSecretBox<T: ZeroValidSecret> with fork_epoch tracking via is_fork_wiped(), "
-            "PROT_NONE/PAGE_NOACCESS guard pages, 16 B canary, mlock/VirtualLock, "
-            "MADV_DONTDUMP/MADV_WIPEONFORK, volatile drop wipe — distinct from internal #![no_std] "
-            "ZeroizeOnDrop/Zeroizing buffers) plus runtime-checked AArch64 FEAT_DIT (PSTATE.DIT) RAII guard."
+            "Opt-in std GuardedSecretBox<T: ZeroValidSecret> (try_new_with/try_from_mut, "
+            "checked-only try_as_ref/try_as_mut with no unchecked Deref, guard pages, "
+            "16 B canary, mlock/VirtualLock, MADV_DONTDUMP/WIPEONFORK) + AArch64 FEAT_DIT guard."
         ),
         "secret_containers": ["GuardedSecretBox<T: ZeroValidSecret>", "MemoryLockGuard<'a>", "ZeroizeOnDrop"],
     },
@@ -302,8 +300,9 @@ SHARED_CORE_COMPONENTS: tuple[dict[str, Any], ...] = (
         "in_v1_audit_scope": True,
         "role": (
             "Authenticate-before-claim transactional replay prevention (compute_replay_id, "
-            "open_authenticated_object_once) and crash-safe WAL DurableFileReplayStore "
-            "with sync_all() and atomic temp+rename watermark compaction."
+            "open_authenticated_object_once) and crash-safe WAL v3 (CTAI-RPL-W3) "
+            "DurableFileReplayStore (dual-slot commit superblock, hash-chained TX03..CMT3, "
+            "atomic compaction; Unix dir-sync)."
         ),
         "secret_containers": ["Zeroizing<Vec<u8>>"],
     },
@@ -1320,6 +1319,14 @@ def verify_static_invariants(
         hw_guard_rs = (REPO_ROOT / "crates/ctai-primitives/src/hw_guard.rs").read_text(encoding="utf-8")
         if "GuardedSecretBox" not in hw_guard_rs:
             errors.append("--check-code-bindings: `GuardedSecretBox` not found in crates/ctai-primitives/src/hw_guard.rs")
+        if "impl<T: ZeroValidSecret> core::ops::Deref for GuardedSecretBox<T>" in hw_guard_rs:
+            errors.append("--check-code-bindings: unchecked `Deref` must not be implemented on GuardedSecretBox<T>")
+        if "pub fn try_new_with" not in hw_guard_rs or "pub fn try_from_mut" not in hw_guard_rs:
+            errors.append("--check-code-bindings: `try_new_with` / `try_from_mut` missing in crates/ctai-primitives/src/hw_guard.rs")
+
+        replay_rs = (REPO_ROOT / "crates/ctai-envelope/src/replay.rs").read_text(encoding="utf-8")
+        if "CTAI-RPL-W3" not in replay_rs:
+            errors.append("--check-code-bindings: WAL v3 (`CTAI-RPL-W3`) not found in crates/ctai-envelope/src/replay.rs")
 
         ffi_dispatch = (REPO_ROOT / "crates/ctai-ffi/src/dispatch.rs").read_text(encoding="utf-8")
         if "CtaiDrbg" not in ffi_dispatch:

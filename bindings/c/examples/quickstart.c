@@ -76,8 +76,8 @@ static int demo_single_recipient_ste(void) {
     const char *aad = "vault:record-001";
     const char *bad_aad = "vault:tampered";
 
-    const CtaiPolicy pol_ste = {CTAI_POLICY_SOVEREIGN_MAX, 1u, 1u, {0, 0, 0}};
-    const CtaiPolicy pol_anon = {CTAI_POLICY_SOVEREIGN_MAX, 1u, 0u, {0, 0, 0}};
+    const CtaiPolicy pol_ste = {CTAI_POLICY_PRODUCTION_V1_SOVEREIGN, 1u, 1u, {0, 0, 0}};
+    const CtaiPolicy pol_anon = {CTAI_POLICY_PRODUCTION_V1_SOVEREIGN, 1u, 0u, {0, 0, 0}};
 
     if (!expect_status("kem_keygen(0x0102)",
                        ctai_kem_keygen(CTAI_SUITE_DEFAULT, 1u, recip_sk, &recip_ek),
@@ -223,7 +223,7 @@ static int demo_multi_recipient_anonymous(void) {
     CtaiBuffer pt_carol = {NULL, 0, 0};
     CtaiBuffer pt_eve = {NULL, 0, 0};
 
-    const CtaiPolicy pol = {CTAI_POLICY_SOVEREIGN_MAX, 1u, 1u, {0, 0, 0}};
+    const CtaiPolicy pol = {CTAI_POLICY_PRODUCTION_V1_SOVEREIGN, 1u, 1u, {0, 0, 0}};
     const char *msg = "Anonymous multi-recipient quorum directive";
     const char *aad = "broadcast:quorum-3";
 
@@ -323,7 +323,7 @@ static int demo_detached_signature(void) {
     CtaiBuffer sig_env = {NULL, 0, 0};
     CtaiHeaderInfo info = {0};
 
-    const CtaiPolicy pol = {CTAI_POLICY_INTEROP_XWING, 1u, 0u, {0, 0, 0}};
+    const CtaiPolicy pol = {CTAI_POLICY_PRODUCTION_V1_COMPACT, 1u, 0u, {0, 0, 0}};
     const char *artifact = "ctqc-0.2.0-alpha.1-release.tar.zst";
     const char *tampered = "ctqc-0.2.0-alpha.1-release.tar.bad";
     const char *aad = "channel:stable";
@@ -416,7 +416,7 @@ static int demo_streaming(void) {
     CtaiBuffer p2 = {NULL, 0, 0};
     CtaiBuffer tp0 = {NULL, 0, 0};
 
-    const CtaiPolicy pol = {CTAI_POLICY_SOVEREIGN_MAX, 1u, 0u, {0, 0, 0}};
+    const CtaiPolicy pol = {CTAI_POLICY_PRODUCTION_V1_SOVEREIGN, 1u, 0u, {0, 0, 0}};
     const char *aad = "stream:backup-2026";
     const char *s0 = "chunk-0:";
     const char *s1 = "chunk-1:";
@@ -523,7 +523,7 @@ static int demo_cnsa2_opt_in(void) {
     CtaiBuffer opened = {NULL, 0, 0};
     CtaiBuffer rejected_pt = {NULL, 0, 0};
 
-    const CtaiPolicy default_pol = {CTAI_POLICY_SOVEREIGN_MAX, 1u, 0u, {0, 0, 0}};
+    const CtaiPolicy default_pol = {CTAI_POLICY_PRODUCTION_V1_SOVEREIGN, 1u, 0u, {0, 0, 0}};
     const CtaiPolicy cnsa_pol = {CTAI_POLICY_CNSA2_STRICT_OPT_IN, 1u, 0u, {0, 0, 0}};
     const char *msg = "DoD/NSS CNSA-2.0-Strict (0x0301) opt-in payload";
     const char *aad = "compliance:cnsa2";
@@ -853,6 +853,7 @@ static int demo_merkle_batch_signed(void) {
     size_t leaf_count = 0u;
     size_t idx = 0u;
 
+    /* 0x07 MerkleBatchSigned is outside ctqc.prod.v1 and uses CTAI_POLICY_SOVEREIGN_MAX. */
     const CtaiPolicy pol = {CTAI_POLICY_SOVEREIGN_MAX, 1u, 0u, {0, 0, 0}};
     const char *aad = "audit-log:batch-2026-001";
     const char *tampered = "tx-tampered-payload";

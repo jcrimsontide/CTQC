@@ -170,6 +170,15 @@ class PolicyPreset(IntEnum):
     PRODUCTION_V1_ANY = CTAI_POLICY_PRODUCTION_V1_ANY
 
 
+PRODUCTION_V1_PRESETS: frozenset[PolicyPreset] = frozenset(
+    {
+        PolicyPreset.PRODUCTION_V1_SOVEREIGN,
+        PolicyPreset.PRODUCTION_V1_COMPACT,
+        PolicyPreset.PRODUCTION_V1_ANY,
+    }
+)
+
+
 class RecipientMode(IntEnum):
     """Recipient slot identification mode for ``0x02 MultiRecip`` envelopes."""
 
@@ -3516,6 +3525,329 @@ class AtomicStreamOpener(_OwnedHandle):
         return self
 
 
+class ProductionV1Client:
+    """Production-first ``ctqc.prod.v1`` client pinned to a ``PRODUCTION_V1_*`` policy preset.
+
+    Defaults to :meth:`Policy.production_v1_sovereign` (``min_key_epoch=1``) and rejects any
+    non-``PRODUCTION_V1_*`` policy preset immediately with :class:`PolicyViolationError`.
+    """
+
+    def __init__(
+        self,
+        policy: Optional[Policy] = None,
+        *,
+        default_suite: Optional[Union[Suite, int]] = None,
+    ) -> None:
+        resolved_policy = (
+            Policy.production_v1_sovereign(min_key_epoch=1) if policy is None else policy
+        )
+        if not isinstance(resolved_policy, Policy):
+            raise TypeError(f"policy must be a Policy, got {type(resolved_policy).__name__}")
+        if (
+            isinstance(resolved_policy.preset, bool)
+            or resolved_policy.preset not in PRODUCTION_V1_PRESETS
+        ):
+            raise PolicyViolationError(
+                CTAI_ERR_POLICY_VIOLATION,
+                "ProductionV1Client requires a PolicyPreset.PRODUCTION_V1_* preset, "
+                f"got {resolved_policy.preset!r}",
+            )
+        self._policy: Policy = resolved_policy
+        if default_suite is not None:
+            self._default_suite: Union[Suite, int] = _coerce_suite(
+                _validate_uint(default_suite, bits=16, name="default_suite")
+            )
+        elif resolved_policy.preset == PolicyPreset.PRODUCTION_V1_COMPACT:
+            self._default_suite = Suite.INTEROP_XWING
+        else:
+            self._default_suite = Suite.SOVEREIGN_MAX_FRODO
+
+    @property
+    def policy(self) -> Policy:
+        """Return the pinned ``ctqc.prod.v1`` :class:`Policy`."""
+        return self._policy
+
+    @property
+    def default_suite(self) -> Union[Suite, int]:
+        """Return the default cryptographic suite for this client."""
+        return self._default_suite
+
+    def _effective_policy(self, require_sender_signature: Optional[bool] = None) -> Policy:
+        if require_sender_signature is None:
+            return self._policy
+        if not isinstance(require_sender_signature, bool):
+            raise TypeError(
+                "require_sender_signature must be a bool, "
+                f"got {type(require_sender_signature).__name__}"
+            )
+        return Policy(
+            preset=self._policy.preset,
+            min_key_epoch=self._policy.min_key_epoch,
+            require_sender_signature=require_sender_signature,
+        )
+
+    def _default_epoch(self, key_epoch: Optional[int]) -> int:
+        if key_epoch is not None:
+            return key_epoch
+        return max(1, int(self._policy.min_key_epoch))
+
+    def kem_keygen(
+        self,
+        suite: Optional[int] = None,
+        key_epoch: Optional[int] = None,
+    ) -> KemKeypair:
+        """Generate a KEM keypair defaulting to this client's suite and minimum epoch."""
+        return kem_keygen(
+            suite=self._default_suite if suite is None else suite,
+            key_epoch=self._default_epoch(key_epoch),
+        )
+
+    def sig_keygen(
+        self,
+        suite: Optional[int] = None,
+        key_epoch: Optional[int] = None,
+    ) -> SigKeypair:
+        """Generate a signing keypair defaulting to this client's suite and minimum epoch."""
+        return sig_keygen(
+            suite=self._default_suite if suite is None else suite,
+            key_epoch=self._default_epoch(key_epoch),
+        )
+
+    def seal_authenticated_object(
+        self,
+        recipient_ek: BufferLike,
+        sender_prepared_key: PreparedSigKey,
+        plaintext: BufferLike,
+        expected_ctx: Union[ExpectedContext, BufferLike],
+        *,
+        suite_id: Optional[int] = None,
+    ) -> bytes:
+        """Seal a sender-authenticated ``0x01`` object under this client's pinned policy."""
+        resolved_suite = (
+            suite_id
+            if suite_id is not None
+            else (
+                int(sender_prepared_key.suite_id)
+                if isinstance(sender_prepared_key, PreparedSigKey)
+                else int(self._default_suite)
+            )
+        )
+        return seal_authenticated_object_prepared(
+            resolved_suite,
+            recipient_ek,
+            sender_prepared_key,
+            plaintext,
+            expected_ctx,
+            policy=self._policy,
+        )
+
+    def open_authenticated_object(
+        self,
+        recipient_expanded_key: ExpandedKemKey,
+        expected_sender_vk: BufferLike,
+        envelope: BufferLike,
+        expected_ctx: Union[ExpectedContext, BufferLike],
+        *,
+        suite_id: Optional[int] = None,
+    ) -> bytes:
+        """Open a sender-authenticated ``0x01`` object under this client's pinned policy."""
+        resolved_suite = (
+            suite_id
+            if suite_id is not None
+            else (
+                int(recipient_expanded_key.suite_id)
+                if isinstance(recipient_expanded_key, ExpandedKemKey)
+                else int(self._default_suite)
+            )
+        )
+        return open_authenticated_object_expanded(
+            resolved_suite,
+            recipient_expanded_key,
+            expected_sender_vk,
+            envelope,
+            expected_ctx,
+            policy=self._policy,
+        )
+
+    def open_authenticated_object_with_receipt(
+        self,
+        recipient_expanded_key: ExpandedKemKey,
+        expected_sender_vk: BufferLike,
+        envelope: BufferLike,
+        expected_ctx: Union[ExpectedContext, BufferLike],
+        *,
+        suite_id: Optional[int] = None,
+    ) -> tuple[bytes, bytes]:
+        """Open a sender-authenticated ``0x01`` object and extract its ``CTAI-RCPT-v1`` receipt."""
+        resolved_suite = (
+            suite_id
+            if suite_id is not None
+            else (
+                int(recipient_expanded_key.suite_id)
+                if isinstance(recipient_expanded_key, ExpandedKemKey)
+                else int(self._default_suite)
+            )
+        )
+        return open_authenticated_object_expanded_with_receipt(
+            resolved_suite,
+            recipient_expanded_key,
+            expected_sender_vk,
+            envelope,
+            expected_ctx,
+            policy=self._policy,
+        )
+
+    def verify_ste_receipt(
+        self,
+        sender_vk: BufferLike,
+        expected_recipient_ek: BufferLike,
+        plaintext: BufferLike,
+        expected_ctx: Union[ExpectedContext, BufferLike],
+        receipt: BufferLike,
+        *,
+        suite_id: Optional[int] = None,
+    ) -> None:
+        """Verify a third-party ``CTAI-RCPT-v1`` receipt under this client's pinned policy."""
+        return verify_ste_receipt(
+            int(self._default_suite) if suite_id is None else suite_id,
+            sender_vk,
+            expected_recipient_ek,
+            plaintext,
+            expected_ctx,
+            receipt,
+            policy=self._policy,
+        )
+
+    def seal(
+        self,
+        recipient_ek: BufferLike,
+        plaintext: BufferLike,
+        aad: Optional[BufferLike] = b"",
+        *,
+        suite: Optional[int] = None,
+        sender_sk_seed: Optional[BufferLike] = None,
+        sender_epoch: Optional[int] = None,
+        require_sender_signature: Optional[bool] = None,
+    ) -> bytes:
+        """Seal a ``0x01 SingleRecip`` envelope under this client's pinned ``ctqc.prod.v1`` policy."""
+        return seal(
+            recipient_ek,
+            plaintext,
+            aad=aad,
+            suite=self._default_suite if suite is None else suite,
+            policy=self._effective_policy(require_sender_signature),
+            sender_sk_seed=sender_sk_seed,
+            sender_epoch=self._default_epoch(sender_epoch),
+        )
+
+    def open_envelope(
+        self,
+        recipient_sk_seed: BufferLike,
+        envelope: BufferLike,
+        aad: Optional[BufferLike] = b"",
+        *,
+        recipient_epoch: Optional[int] = None,
+        suite: Optional[int] = None,
+        expected_sender_vk: Optional[BufferLike] = None,
+        require_sender_signature: Optional[bool] = None,
+    ) -> bytes:
+        """Open a ``0x01 SingleRecip`` envelope under this client's pinned ``ctqc.prod.v1`` policy."""
+        return open_envelope(
+            recipient_sk_seed,
+            envelope,
+            aad=aad,
+            recipient_epoch=self._default_epoch(recipient_epoch),
+            suite=self._default_suite if suite is None else suite,
+            policy=self._effective_policy(require_sender_signature),
+            expected_sender_vk=expected_sender_vk,
+        )
+
+    def sign(
+        self,
+        sender_sk_seed: BufferLike,
+        message: BufferLike,
+        aad: Optional[BufferLike] = b"",
+        *,
+        detached: bool = False,
+        sender_epoch: Optional[int] = None,
+        suite: Optional[int] = None,
+    ) -> bytes:
+        """Create a ``0x03 Signed`` envelope under this client's pinned ``ctqc.prod.v1`` policy."""
+        return sign(
+            sender_sk_seed,
+            message,
+            aad=aad,
+            detached=detached,
+            sender_epoch=self._default_epoch(sender_epoch),
+            suite=self._default_suite if suite is None else suite,
+            policy=self._policy,
+        )
+
+    def verify(
+        self,
+        sender_vk: BufferLike,
+        envelope: BufferLike,
+        *,
+        detached_msg: Optional[BufferLike] = None,
+        aad: Optional[BufferLike] = b"",
+        suite: Optional[int] = None,
+    ) -> bytes:
+        """Verify an attached or detached ``0x03 Signed`` envelope under this client's pinned policy."""
+        return verify(
+            sender_vk,
+            envelope,
+            detached_msg=detached_msg,
+            aad=aad,
+            suite=self._default_suite if suite is None else suite,
+            policy=self._policy,
+        )
+
+    def verify_signed_fault_hardened(
+        self,
+        sender_vk: BufferLike,
+        envelope: BufferLike,
+        aad: Optional[Union[ExpectedContext, BufferLike]] = b"",
+        *,
+        detached_payload: Optional[BufferLike] = None,
+        suite_id: Optional[int] = None,
+    ) -> bytes:
+        """Fault-hardened verify of a ``0x03 Signed`` envelope under this client's pinned policy."""
+        return verify_signed_fault_hardened(
+            int(self._default_suite) if suite_id is None else suite_id,
+            sender_vk,
+            envelope,
+            aad=aad,
+            policy=self._policy,
+            detached_payload=detached_payload,
+        )
+
+    def open_atomic_stream_expanded(
+        self,
+        recipient_expanded_key: ExpandedKemKey,
+        expected_ctx: Union[ExpectedContext, BufferLike],
+        *,
+        suite_id: Optional[int] = None,
+        max_output_bytes: int = 0,
+    ) -> AtomicStreamOpener:
+        """Initialize an :class:`AtomicStreamOpener` under this client's pinned policy."""
+        resolved_suite = (
+            suite_id
+            if suite_id is not None
+            else (
+                int(recipient_expanded_key.suite_id)
+                if isinstance(recipient_expanded_key, ExpandedKemKey)
+                else int(self._default_suite)
+            )
+        )
+        return AtomicStreamOpener.open_expanded(
+            resolved_suite,
+            recipient_expanded_key,
+            expected_ctx,
+            policy=self._policy,
+            max_output_bytes=max_output_bytes,
+        )
+
+
 __all__ = [
     "AtomicStreamOpener",
     "AuthenticationFailedError",
@@ -3547,10 +3879,12 @@ __all__ = [
     "POLICY_PRODUCTION_V1_ANY",
     "POLICY_PRODUCTION_V1_COMPACT",
     "POLICY_PRODUCTION_V1_SOVEREIGN",
+    "PRODUCTION_V1_PRESETS",
     "Policy",
     "PolicyPreset",
     "PolicyViolationError",
     "PreparedSigKey",
+    "ProductionV1Client",
     "RecipientMode",
     "SEED_BYTES",
     "SESSION_KEY_PHASE_MAX",

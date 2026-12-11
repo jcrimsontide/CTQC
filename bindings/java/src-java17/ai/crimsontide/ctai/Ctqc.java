@@ -8,15 +8,29 @@ import java.util.Objects;
 
 /**
  * Java 17 / Java 21 LTS base SDK for <strong>CTQC</strong> ({@code CTAI-PQ-ENV v1}), backed live
- * by the thin C99 JNI bridge ({@link CtqcJniBridge}) for {@code ctqc.prod.v1} key generation,
- * canonical {@code CTAI-CTX-v1} context encoding, authenticated objects, Malone-Lee {@code StE}
- * non-repudiation receipts, atomic complete-stream decryption, and fault-hardened verification.
+ * by the thin C99 JNI bridge ({@link CtqcJniBridge}) with full {@code ctqc.prod.v1}
+ * ({@code 0x01}–{@code 0x04}) functional parity: key generation, single-recipient and
+ * multi-recipient seal/open (raw and cached expanded/prepared keys), attached/detached signing
+ * and verification, stateful and atomic {@code 0x04} streaming, header inspection, canonical
+ * {@code CTAI-CTX-v1} context encoding, authenticated objects, Malone-Lee {@code StE}
+ * non-repudiation receipts, and fault-hardened verification.
+ *
+ * <pre>{@code
+ * Ctqc ctai = Ctqc.load();
+ * try (KemKeypair bob = ctai.kemKeygen(Suite.DEFAULT, 1);
+ *      SigKeypair alice = ctai.sigKeygen(Suite.DEFAULT, 1)) {
+ *     Policy policy = Policy.productionV1Sovereign(1, true);
+ *     byte[] env = ctai.seal(Suite.DEFAULT, policy, bob.ek(), alice, plaintext, aad);
+ *     byte[] pt = ctai.open(Suite.DEFAULT, policy, bob, alice.vk(), env, aad);
+ * }
+ * }</pre>
  *
  * <p>On Java 22–25+ JVMs, the JEP 238 Multi-Release JAR automatically selects the overlaid Panama
  * Foreign Function &amp; Memory ({@code java.lang.foreign}) implementation under
- * {@code META-INF/versions/22/}, which supports the complete FFM API surface including
- * {@code 0x05 SessionChannel}, {@code 0x07 MerkleBatchSigned}, and multi-core batch operations.
- * Methods requiring Panama FFM throw {@link UnsupportedOperationException} on Java 17–21 runtimes.
+ * {@code META-INF/versions/22/}, which additionally supports {@code 0x05 SessionChannel},
+ * {@code 0x07 MerkleBatchSigned}, zero-copy {@code *Into} buffers, and multi-core batch FFM.
+ * Methods requiring Panama FFM throw {@link UnsupportedOperationException} on Java 17–21 runtimes
+ * (discoverable at runtime via {@link CtqcRuntimeInfo}).
  */
 public final class Ctqc {
 
@@ -101,6 +115,7 @@ public final class Ctqc {
         }
     }
 
+    /** Seals a {@code 0x01 SingleRecip} envelope with optional inner {@code StE} signature via the JNI bridge. */
     public byte[] seal(
             Suite suite,
             Policy policy,
@@ -109,9 +124,25 @@ public final class Ctqc {
             int senderEpoch,
             byte[] plaintext,
             byte[] aad) {
-        throw new UnsupportedOperationException(FFM_REQUIRED);
+        Objects.requireNonNull(suite, "suite");
+        Objects.requireNonNull(policy, "policy");
+        try {
+            return bridge.seal(
+                    suite.code(),
+                    policy.preset().code(),
+                    policy.minKeyEpoch(),
+                    policy.requireSenderSignature(),
+                    recipientEk,
+                    senderSeed,
+                    senderEpoch,
+                    plaintext,
+                    aad);
+        } catch (CtqcJniBridge.StatusException ex) {
+            throw toCtaiException(ex, "ctai_seal");
+        }
     }
 
+    /** Seals a {@code 0x01 SingleRecip} envelope using a {@link SigKeypair} (or unsigned when {@code sender == null}). */
     public byte[] seal(
             Suite suite,
             Policy policy,
@@ -119,18 +150,28 @@ public final class Ctqc {
             SigKeypair sender,
             byte[] plaintext,
             byte[] aad) {
-        throw new UnsupportedOperationException(FFM_REQUIRED);
+        if (sender == null) {
+            return seal(suite, policy, recipientEk, null, 0, plaintext, aad);
+        }
+        byte[] seedCopy = sender.copySeedIfOpen();
+        try {
+            return seal(suite, policy, recipientEk, seedCopy, sender.epoch(), plaintext, aad);
+        } finally {
+            Arrays.fill(seedCopy, (byte) 0);
+        }
     }
 
+    /** Seals an unsigned {@code 0x01 SingleRecip} envelope without an inner sender signature. */
     public byte[] seal(
             Suite suite,
             Policy policy,
             byte[] recipientEk,
             byte[] plaintext,
             byte[] aad) {
-        throw new UnsupportedOperationException(FFM_REQUIRED);
+        return seal(suite, policy, recipientEk, null, 0, plaintext, aad);
     }
 
+    /** Opens and authenticates a {@code 0x01 SingleRecip} envelope via the JNI bridge. */
     public byte[] open(
             Suite suite,
             Policy policy,
@@ -139,9 +180,25 @@ public final class Ctqc {
             byte[] expectedSenderVk,
             byte[] envelope,
             byte[] aad) {
-        throw new UnsupportedOperationException(FFM_REQUIRED);
+        Objects.requireNonNull(suite, "suite");
+        Objects.requireNonNull(policy, "policy");
+        try {
+            return bridge.open(
+                    suite.code(),
+                    policy.preset().code(),
+                    policy.minKeyEpoch(),
+                    policy.requireSenderSignature(),
+                    recipientSeed,
+                    recipientEpoch,
+                    expectedSenderVk,
+                    envelope,
+                    aad);
+        } catch (CtqcJniBridge.StatusException ex) {
+            throw toCtaiException(ex, "ctai_open");
+        }
     }
 
+    /** Opens and authenticates a {@code 0x01 SingleRecip} envelope using a {@link KemKeypair}. */
     public byte[] open(
             Suite suite,
             Policy policy,
@@ -149,18 +206,26 @@ public final class Ctqc {
             byte[] expectedSenderVk,
             byte[] envelope,
             byte[] aad) {
-        throw new UnsupportedOperationException(FFM_REQUIRED);
+        Objects.requireNonNull(recipient, "recipient");
+        byte[] seedCopy = recipient.copySeedIfOpen();
+        try {
+            return open(suite, policy, seedCopy, recipient.epoch(), expectedSenderVk, envelope, aad);
+        } finally {
+            Arrays.fill(seedCopy, (byte) 0);
+        }
     }
 
+    /** Opens and authenticates a {@code 0x01 SingleRecip} envelope using a {@link KemKeypair} without an expected sender VK. */
     public byte[] open(
             Suite suite,
             Policy policy,
             KemKeypair recipient,
             byte[] envelope,
             byte[] aad) {
-        throw new UnsupportedOperationException(FFM_REQUIRED);
+        return open(suite, policy, recipient, null, envelope, aad);
     }
 
+    /** Opens and authenticates a {@code 0x01 SingleRecip} envelope without an expected sender VK. */
     public byte[] open(
             Suite suite,
             Policy policy,
@@ -168,9 +233,10 @@ public final class Ctqc {
             int recipientEpoch,
             byte[] envelope,
             byte[] aad) {
-        throw new UnsupportedOperationException(FFM_REQUIRED);
+        return open(suite, policy, recipientSeed, recipientEpoch, null, envelope, aad);
     }
 
+    /** Seals a {@code 0x02 MultiRecip} broadcast envelope via the JNI bridge. */
     public byte[] multiSeal(
             Suite suite,
             Policy policy,
@@ -180,9 +246,27 @@ public final class Ctqc {
             int senderEpoch,
             byte[] plaintext,
             byte[] aad) {
-        throw new UnsupportedOperationException(FFM_REQUIRED);
+        Objects.requireNonNull(suite, "suite");
+        Objects.requireNonNull(policy, "policy");
+        Objects.requireNonNull(mode, "mode");
+        try {
+            return bridge.multiSeal(
+                    suite.code(),
+                    policy.preset().code(),
+                    policy.minKeyEpoch(),
+                    policy.requireSenderSignature(),
+                    recipientEks,
+                    mode.code(),
+                    senderSeed,
+                    senderEpoch,
+                    plaintext,
+                    aad);
+        } catch (CtqcJniBridge.StatusException ex) {
+            throw toCtaiException(ex, "ctai_multi_seal");
+        }
     }
 
+    /** Seals a {@code 0x02 MultiRecip} broadcast envelope using a {@link SigKeypair} (or unsigned when {@code sender == null}). */
     public byte[] multiSeal(
             Suite suite,
             Policy policy,
@@ -191,9 +275,18 @@ public final class Ctqc {
             SigKeypair sender,
             byte[] plaintext,
             byte[] aad) {
-        throw new UnsupportedOperationException(FFM_REQUIRED);
+        if (sender == null) {
+            return multiSeal(suite, policy, recipientEks, mode, null, 0, plaintext, aad);
+        }
+        byte[] seedCopy = sender.copySeedIfOpen();
+        try {
+            return multiSeal(suite, policy, recipientEks, mode, seedCopy, sender.epoch(), plaintext, aad);
+        } finally {
+            Arrays.fill(seedCopy, (byte) 0);
+        }
     }
 
+    /** Seals an unsigned {@code 0x02 MultiRecip} broadcast envelope. */
     public byte[] multiSeal(
             Suite suite,
             Policy policy,
@@ -201,9 +294,10 @@ public final class Ctqc {
             RecipientMode mode,
             byte[] plaintext,
             byte[] aad) {
-        throw new UnsupportedOperationException(FFM_REQUIRED);
+        return multiSeal(suite, policy, recipientEks, mode, null, 0, plaintext, aad);
     }
 
+    /** Opens and authenticates a {@code 0x02 MultiRecip} broadcast envelope via the JNI bridge. */
     public byte[] multiOpen(
             Suite suite,
             Policy policy,
@@ -212,9 +306,25 @@ public final class Ctqc {
             byte[] expectedSenderVk,
             byte[] envelope,
             byte[] aad) {
-        throw new UnsupportedOperationException(FFM_REQUIRED);
+        Objects.requireNonNull(suite, "suite");
+        Objects.requireNonNull(policy, "policy");
+        try {
+            return bridge.multiOpen(
+                    suite.code(),
+                    policy.preset().code(),
+                    policy.minKeyEpoch(),
+                    policy.requireSenderSignature(),
+                    recipientSeed,
+                    recipientEpoch,
+                    expectedSenderVk,
+                    envelope,
+                    aad);
+        } catch (CtqcJniBridge.StatusException ex) {
+            throw toCtaiException(ex, "ctai_multi_open");
+        }
     }
 
+    /** Opens and authenticates a {@code 0x02 MultiRecip} broadcast envelope using a {@link KemKeypair}. */
     public byte[] multiOpen(
             Suite suite,
             Policy policy,
@@ -222,18 +332,26 @@ public final class Ctqc {
             byte[] expectedSenderVk,
             byte[] envelope,
             byte[] aad) {
-        throw new UnsupportedOperationException(FFM_REQUIRED);
+        Objects.requireNonNull(recipient, "recipient");
+        byte[] seedCopy = recipient.copySeedIfOpen();
+        try {
+            return multiOpen(suite, policy, seedCopy, recipient.epoch(), expectedSenderVk, envelope, aad);
+        } finally {
+            Arrays.fill(seedCopy, (byte) 0);
+        }
     }
 
+    /** Opens and authenticates a {@code 0x02 MultiRecip} broadcast envelope using a {@link KemKeypair} without an expected sender VK. */
     public byte[] multiOpen(
             Suite suite,
             Policy policy,
             KemKeypair recipient,
             byte[] envelope,
             byte[] aad) {
-        throw new UnsupportedOperationException(FFM_REQUIRED);
+        return multiOpen(suite, policy, recipient, null, envelope, aad);
     }
 
+    /** Opens and authenticates a {@code 0x02 MultiRecip} broadcast envelope without an expected sender VK. */
     public byte[] multiOpen(
             Suite suite,
             Policy policy,
@@ -241,7 +359,7 @@ public final class Ctqc {
             int recipientEpoch,
             byte[] envelope,
             byte[] aad) {
-        throw new UnsupportedOperationException(FFM_REQUIRED);
+        return multiOpen(suite, policy, recipientSeed, recipientEpoch, null, envelope, aad);
     }
 
     /** Creates an attached or detached {@code 0x03 Signed} envelope via the JNI bridge. */
@@ -288,6 +406,7 @@ public final class Ctqc {
         }
     }
 
+    /** Verifies an attached or detached {@code 0x03 Signed} envelope via the JNI bridge. */
     public byte[] verify(
             Suite suite,
             Policy policy,
@@ -295,16 +414,31 @@ public final class Ctqc {
             byte[] envelope,
             byte[] detachedMessage,
             byte[] aad) {
-        throw new UnsupportedOperationException(FFM_REQUIRED);
+        Objects.requireNonNull(suite, "suite");
+        Objects.requireNonNull(policy, "policy");
+        try {
+            return bridge.verify(
+                    suite.code(),
+                    policy.preset().code(),
+                    policy.minKeyEpoch(),
+                    policy.requireSenderSignature(),
+                    senderVk,
+                    envelope,
+                    detachedMessage,
+                    aad);
+        } catch (CtqcJniBridge.StatusException ex) {
+            throw toCtaiException(ex, "ctai_verify");
+        }
     }
 
+    /** Verifies an attached {@code 0x03 Signed} envelope and returns the authenticated message bytes. */
     public byte[] verify(
             Suite suite,
             Policy policy,
             byte[] senderVk,
             byte[] envelope,
             byte[] aad) {
-        throw new UnsupportedOperationException(FFM_REQUIRED);
+        return verify(suite, policy, senderVk, envelope, null, aad);
     }
 
     /** Initializes a stateful {@code 0x04 StreamChunk} sealer handle via the JNI bridge. */
@@ -325,25 +459,57 @@ public final class Ctqc {
         }
     }
 
+    /** Initializes a stateful {@code 0x04 StreamChunk} opener handle using a {@link KemKeypair}. */
     public StreamOpener createStreamOpener(
             Suite suite,
             Policy policy,
             KemKeypair recipient,
             byte[] aad) {
-        throw new UnsupportedOperationException(FFM_REQUIRED);
+        Objects.requireNonNull(recipient, "recipient");
+        byte[] seedCopy = recipient.copySeedIfOpen();
+        try {
+            return createStreamOpener(suite, policy, seedCopy, recipient.epoch(), aad);
+        } finally {
+            Arrays.fill(seedCopy, (byte) 0);
+        }
     }
 
+    /** Initializes a stateful {@code 0x04 StreamChunk} opener handle via the JNI bridge. */
     public StreamOpener createStreamOpener(
             Suite suite,
             Policy policy,
             byte[] recipientSeed,
             int recipientEpoch,
             byte[] aad) {
-        throw new UnsupportedOperationException(FFM_REQUIRED);
+        Objects.requireNonNull(suite, "suite");
+        Objects.requireNonNull(policy, "policy");
+        try {
+            CtqcJniBridge.StreamOpenerHandle handle = bridge.streamOpenerNew(
+                    suite.code(),
+                    policy.preset().code(),
+                    policy.minKeyEpoch(),
+                    policy.requireSenderSignature(),
+                    recipientSeed,
+                    recipientEpoch,
+                    aad);
+            return new StreamOpener(handle);
+        } catch (CtqcJniBridge.StatusException ex) {
+            throw toCtaiException(ex, "ctai_stream_opener_new");
+        }
     }
 
+    /** Parses cleartext {@code CTAI-PQ-ENV v1} header metadata without authenticating payload bytes. */
     public HeaderInfo inspectHeader(byte[] envelope) {
-        throw new UnsupportedOperationException(FFM_REQUIRED);
+        try {
+            CtqcJniBridge.HeaderFields h = bridge.inspectHeader(envelope);
+            return new HeaderInfo(
+                    Suite.fromId(h.suiteId()),
+                    EnvelopeType.fromCode(h.envelopeType()),
+                    h.flags(),
+                    h.keyEpoch());
+        } catch (CtqcJniBridge.StatusException ex) {
+            throw toCtaiException(ex, "ctai_inspect_header");
+        }
     }
 
     /** Expands a 64-byte KEM private seed once into a reusable, thread-safe {@link ExpandedKemKey}. */
@@ -398,53 +564,111 @@ public final class Ctqc {
         }
     }
 
+    /** Opens and authenticates a {@code 0x01 SingleRecip} envelope using a cached {@link ExpandedKemKey}. */
     public byte[] openExpanded(
             ExpandedKemKey recipientKey,
             Policy policy,
             byte[] expectedSenderVk,
             byte[] envelope,
             byte[] aad) {
-        throw new UnsupportedOperationException(FFM_REQUIRED);
+        Objects.requireNonNull(recipientKey, "recipientKey");
+        Objects.requireNonNull(policy, "policy");
+        try {
+            return bridge.openExpanded(
+                    recipientKey.jniHandle(),
+                    policy.preset().code(),
+                    policy.minKeyEpoch(),
+                    policy.requireSenderSignature(),
+                    expectedSenderVk,
+                    envelope,
+                    aad);
+        } catch (CtqcJniBridge.StatusException ex) {
+            throw toCtaiException(ex, "ctai_open_expanded");
+        }
     }
 
+    /** Opens and authenticates a {@code 0x01 SingleRecip} envelope using a cached {@link ExpandedKemKey} without an expected sender VK. */
     public byte[] openExpanded(
             ExpandedKemKey recipientKey,
             Policy policy,
             byte[] envelope,
             byte[] aad) {
-        throw new UnsupportedOperationException(FFM_REQUIRED);
+        return openExpanded(recipientKey, policy, null, envelope, aad);
     }
 
+    /** Opens and authenticates a {@code 0x02 MultiRecip} broadcast envelope using a cached {@link ExpandedKemKey}. */
     public byte[] multiOpenExpanded(
             ExpandedKemKey recipientKey,
             Policy policy,
             byte[] expectedSenderVk,
             byte[] envelope,
             byte[] aad) {
-        throw new UnsupportedOperationException(FFM_REQUIRED);
+        Objects.requireNonNull(recipientKey, "recipientKey");
+        Objects.requireNonNull(policy, "policy");
+        try {
+            return bridge.multiOpenExpanded(
+                    recipientKey.jniHandle(),
+                    policy.preset().code(),
+                    policy.minKeyEpoch(),
+                    policy.requireSenderSignature(),
+                    expectedSenderVk,
+                    envelope,
+                    aad);
+        } catch (CtqcJniBridge.StatusException ex) {
+            throw toCtaiException(ex, "ctai_multi_open_expanded");
+        }
     }
 
+    /** Opens and authenticates a {@code 0x02 MultiRecip} broadcast envelope using a cached {@link ExpandedKemKey} without an expected sender VK. */
     public byte[] multiOpenExpanded(
             ExpandedKemKey recipientKey,
             Policy policy,
             byte[] envelope,
             byte[] aad) {
-        throw new UnsupportedOperationException(FFM_REQUIRED);
+        return multiOpenExpanded(recipientKey, policy, null, envelope, aad);
     }
 
+    /** Initializes a stateful {@code 0x04 StreamChunk} opener backed by a cached {@link ExpandedKemKey}. */
     public StreamOpener streamOpenerNewExpanded(ExpandedKemKey recipientKey, Policy policy, byte[] aad) {
-        throw new UnsupportedOperationException(FFM_REQUIRED);
+        Objects.requireNonNull(recipientKey, "recipientKey");
+        Objects.requireNonNull(policy, "policy");
+        try {
+            CtqcJniBridge.StreamOpenerHandle handle = bridge.streamOpenerNewExpanded(
+                    recipientKey.jniHandle(),
+                    policy.preset().code(),
+                    policy.minKeyEpoch(),
+                    policy.requireSenderSignature(),
+                    aad);
+            return new StreamOpener(handle);
+        } catch (CtqcJniBridge.StatusException ex) {
+            throw toCtaiException(ex, "ctai_stream_opener_new_expanded");
+        }
     }
 
+    /** Seals a signed ({@code StE}) {@code 0x01 SingleRecip} envelope using a cached {@link PreparedSigKey}. */
     public byte[] sealPrepared(
             PreparedSigKey senderKey,
             Policy policy,
             byte[] recipientEk,
             byte[] plaintext,
             byte[] aad) {
-        throw new UnsupportedOperationException(FFM_REQUIRED);
+        Objects.requireNonNull(senderKey, "senderKey");
+        Objects.requireNonNull(policy, "policy");
+        try {
+            return bridge.sealPrepared(
+                    senderKey.jniHandle(),
+                    policy.preset().code(),
+                    policy.minKeyEpoch(),
+                    policy.requireSenderSignature(),
+                    recipientEk,
+                    plaintext,
+                    aad);
+        } catch (CtqcJniBridge.StatusException ex) {
+            throw toCtaiException(ex, "ctai_seal_prepared");
+        }
     }
 
+    /** Seals a signed ({@code StE}) {@code 0x02 MultiRecip} broadcast envelope using a cached {@link PreparedSigKey}. */
     public byte[] multiSealPrepared(
             PreparedSigKey senderKey,
             Policy policy,
@@ -452,16 +676,45 @@ public final class Ctqc {
             RecipientMode mode,
             byte[] plaintext,
             byte[] aad) {
-        throw new UnsupportedOperationException(FFM_REQUIRED);
+        Objects.requireNonNull(senderKey, "senderKey");
+        Objects.requireNonNull(policy, "policy");
+        Objects.requireNonNull(mode, "mode");
+        try {
+            return bridge.multiSealPrepared(
+                    senderKey.jniHandle(),
+                    policy.preset().code(),
+                    policy.minKeyEpoch(),
+                    policy.requireSenderSignature(),
+                    recipientEks,
+                    mode.code(),
+                    plaintext,
+                    aad);
+        } catch (CtqcJniBridge.StatusException ex) {
+            throw toCtaiException(ex, "ctai_multi_seal_prepared");
+        }
     }
 
+    /** Creates a {@code 0x03 Signed} envelope using a cached {@link PreparedSigKey}. */
     public byte[] signPrepared(
             PreparedSigKey senderKey,
             Policy policy,
             byte[] message,
             byte[] aad,
             boolean detached) {
-        throw new UnsupportedOperationException(FFM_REQUIRED);
+        Objects.requireNonNull(senderKey, "senderKey");
+        Objects.requireNonNull(policy, "policy");
+        try {
+            return bridge.signPrepared(
+                    senderKey.jniHandle(),
+                    policy.preset().code(),
+                    policy.minKeyEpoch(),
+                    policy.requireSenderSignature(),
+                    message,
+                    aad,
+                    detached);
+        } catch (CtqcJniBridge.StatusException ex) {
+            throw toCtaiException(ex, "ctai_sign_prepared");
+        }
     }
 
     public List<BatchOpenResult> openBatchExpanded(

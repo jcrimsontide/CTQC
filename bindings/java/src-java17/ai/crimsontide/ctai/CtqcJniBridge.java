@@ -530,6 +530,336 @@ public final class CtqcJniBridge {
                 aad);
     }
 
+    /** Parses cleartext {@code CTAI-PQ-ENV v1} header metadata ({@code ctai_inspect_header}). */
+    public HeaderFields inspectHeader(byte[] envelope) {
+        Objects.requireNonNull(envelope, "envelope");
+        int[] fields = nativeInspectHeader(envelope);
+        return new HeaderFields(fields[0], fields[1], fields[2], fields[3]);
+    }
+
+    /** Seals a {@code 0x01 SingleRecip} envelope with optional inner {@code StE} signature ({@code ctai_seal}). */
+    public byte[] seal(
+            int suiteId,
+            int policyPreset,
+            int minKeyEpoch,
+            boolean requireSenderSignature,
+            byte[] recipientEk,
+            byte[] senderSeed,
+            int senderEpoch,
+            byte[] plaintext,
+            byte[] aad) {
+        requireNonNegative(minKeyEpoch, "minKeyEpoch");
+        requireNonNegative(senderEpoch, "senderEpoch");
+        Objects.requireNonNull(recipientEk, "recipientEk");
+        Objects.requireNonNull(plaintext, "plaintext");
+        return nativeSeal(
+                suiteId,
+                policyPreset,
+                minKeyEpoch,
+                requireSenderSignature,
+                recipientEk,
+                senderSeed,
+                senderEpoch,
+                plaintext,
+                aad);
+    }
+
+    /** Opens and authenticates a {@code 0x01 SingleRecip} envelope ({@code ctai_open}). */
+    public byte[] open(
+            int suiteId,
+            int policyPreset,
+            int minKeyEpoch,
+            boolean requireSenderSignature,
+            byte[] recipientSeed,
+            int recipientEpoch,
+            byte[] expectedSenderVk,
+            byte[] envelope,
+            byte[] aad) {
+        requireNonNegative(minKeyEpoch, "minKeyEpoch");
+        requireNonNegative(recipientEpoch, "recipientEpoch");
+        Objects.requireNonNull(recipientSeed, "recipientSeed");
+        Objects.requireNonNull(envelope, "envelope");
+        return nativeOpen(
+                suiteId,
+                policyPreset,
+                minKeyEpoch,
+                requireSenderSignature,
+                recipientSeed,
+                recipientEpoch,
+                expectedSenderVk,
+                envelope,
+                aad);
+    }
+
+    /** Opens a {@code 0x01 SingleRecip} envelope using a cached {@link ExpandedKemKeyHandle} ({@code ctai_open_expanded}). */
+    public byte[] openExpanded(
+            ExpandedKemKeyHandle recipientDk,
+            int policyPreset,
+            int minKeyEpoch,
+            boolean requireSenderSignature,
+            byte[] expectedSenderVk,
+            byte[] envelope,
+            byte[] aad) {
+        requireNonNegative(minKeyEpoch, "minKeyEpoch");
+        Objects.requireNonNull(recipientDk, "recipientDk");
+        Objects.requireNonNull(envelope, "envelope");
+        return recipientDk.withHandle(handle -> nativeOpenExpanded(
+                handle,
+                policyPreset,
+                minKeyEpoch,
+                requireSenderSignature,
+                expectedSenderVk,
+                envelope,
+                aad));
+    }
+
+    /** Seals a {@code 0x02 MultiRecip} broadcast envelope ({@code ctai_multi_seal}). */
+    public byte[] multiSeal(
+            int suiteId,
+            int policyPreset,
+            int minKeyEpoch,
+            boolean requireSenderSignature,
+            List<byte[]> recipientEks,
+            int recipientMode,
+            byte[] senderSeed,
+            int senderEpoch,
+            byte[] plaintext,
+            byte[] aad) {
+        requireNonNegative(minKeyEpoch, "minKeyEpoch");
+        requireNonNegative(recipientMode, "recipientMode");
+        requireNonNegative(senderEpoch, "senderEpoch");
+        Objects.requireNonNull(recipientEks, "recipientEks");
+        Objects.requireNonNull(plaintext, "plaintext");
+        byte[][] ekSnapshot = snapshotRecipientEks(recipientEks);
+        return nativeMultiSeal(
+                suiteId,
+                policyPreset,
+                minKeyEpoch,
+                requireSenderSignature,
+                ekSnapshot,
+                recipientMode,
+                senderSeed,
+                senderEpoch,
+                plaintext,
+                aad);
+    }
+
+    /** Opens and authenticates a {@code 0x02 MultiRecip} broadcast envelope ({@code ctai_multi_open}). */
+    public byte[] multiOpen(
+            int suiteId,
+            int policyPreset,
+            int minKeyEpoch,
+            boolean requireSenderSignature,
+            byte[] recipientSeed,
+            int recipientEpoch,
+            byte[] expectedSenderVk,
+            byte[] envelope,
+            byte[] aad) {
+        requireNonNegative(minKeyEpoch, "minKeyEpoch");
+        requireNonNegative(recipientEpoch, "recipientEpoch");
+        Objects.requireNonNull(recipientSeed, "recipientSeed");
+        Objects.requireNonNull(envelope, "envelope");
+        return nativeMultiOpen(
+                suiteId,
+                policyPreset,
+                minKeyEpoch,
+                requireSenderSignature,
+                recipientSeed,
+                recipientEpoch,
+                expectedSenderVk,
+                envelope,
+                aad);
+    }
+
+    /** Opens a {@code 0x02 MultiRecip} envelope using a cached {@link ExpandedKemKeyHandle} ({@code ctai_multi_open_expanded}). */
+    public byte[] multiOpenExpanded(
+            ExpandedKemKeyHandle recipientDk,
+            int policyPreset,
+            int minKeyEpoch,
+            boolean requireSenderSignature,
+            byte[] expectedSenderVk,
+            byte[] envelope,
+            byte[] aad) {
+        requireNonNegative(minKeyEpoch, "minKeyEpoch");
+        Objects.requireNonNull(recipientDk, "recipientDk");
+        Objects.requireNonNull(envelope, "envelope");
+        return recipientDk.withHandle(handle -> nativeMultiOpenExpanded(
+                handle,
+                policyPreset,
+                minKeyEpoch,
+                requireSenderSignature,
+                expectedSenderVk,
+                envelope,
+                aad));
+    }
+
+    /** Seals a signed ({@code StE}) {@code 0x01 SingleRecip} envelope using a cached {@link PreparedSigKeyHandle} ({@code ctai_seal_prepared}). */
+    public byte[] sealPrepared(
+            PreparedSigKeyHandle senderKey,
+            int policyPreset,
+            int minKeyEpoch,
+            boolean requireSenderSignature,
+            byte[] recipientEk,
+            byte[] plaintext,
+            byte[] aad) {
+        requireNonNegative(minKeyEpoch, "minKeyEpoch");
+        Objects.requireNonNull(senderKey, "senderKey");
+        Objects.requireNonNull(recipientEk, "recipientEk");
+        Objects.requireNonNull(plaintext, "plaintext");
+        return senderKey.withHandle(handle -> nativeSealPrepared(
+                handle,
+                policyPreset,
+                minKeyEpoch,
+                requireSenderSignature,
+                recipientEk,
+                plaintext,
+                aad));
+    }
+
+    /** Seals a signed ({@code StE}) {@code 0x02 MultiRecip} envelope using a cached {@link PreparedSigKeyHandle} ({@code ctai_multi_seal_prepared}). */
+    public byte[] multiSealPrepared(
+            PreparedSigKeyHandle senderKey,
+            int policyPreset,
+            int minKeyEpoch,
+            boolean requireSenderSignature,
+            List<byte[]> recipientEks,
+            int recipientMode,
+            byte[] plaintext,
+            byte[] aad) {
+        requireNonNegative(minKeyEpoch, "minKeyEpoch");
+        requireNonNegative(recipientMode, "recipientMode");
+        Objects.requireNonNull(senderKey, "senderKey");
+        Objects.requireNonNull(recipientEks, "recipientEks");
+        Objects.requireNonNull(plaintext, "plaintext");
+        byte[][] ekSnapshot = snapshotRecipientEks(recipientEks);
+        return senderKey.withHandle(handle -> nativeMultiSealPrepared(
+                handle,
+                policyPreset,
+                minKeyEpoch,
+                requireSenderSignature,
+                ekSnapshot,
+                recipientMode,
+                plaintext,
+                aad));
+    }
+
+    /** Creates a {@code 0x03 Signed} envelope using a cached {@link PreparedSigKeyHandle} ({@code ctai_sign_prepared}). */
+    public byte[] signPrepared(
+            PreparedSigKeyHandle senderKey,
+            int policyPreset,
+            int minKeyEpoch,
+            boolean requireSenderSignature,
+            byte[] message,
+            byte[] aad,
+            boolean detached) {
+        requireNonNegative(minKeyEpoch, "minKeyEpoch");
+        Objects.requireNonNull(senderKey, "senderKey");
+        Objects.requireNonNull(message, "message");
+        return senderKey.withHandle(handle -> nativeSignPrepared(
+                handle,
+                policyPreset,
+                minKeyEpoch,
+                requireSenderSignature,
+                message,
+                aad,
+                detached));
+    }
+
+    /** Verifies an attached or detached {@code 0x03 Signed} envelope ({@code ctai_verify}). */
+    public byte[] verify(
+            int suiteId,
+            int policyPreset,
+            int minKeyEpoch,
+            boolean requireSenderSignature,
+            byte[] senderVk,
+            byte[] envelope,
+            byte[] detachedMessage,
+            byte[] aad) {
+        requireNonNegative(minKeyEpoch, "minKeyEpoch");
+        Objects.requireNonNull(senderVk, "senderVk");
+        Objects.requireNonNull(envelope, "envelope");
+        return nativeVerify(
+                suiteId,
+                policyPreset,
+                minKeyEpoch,
+                requireSenderSignature,
+                senderVk,
+                envelope,
+                detachedMessage,
+                aad);
+    }
+
+    /** Initializes a stateful {@code 0x04 StreamChunk} opener handle ({@code ctai_stream_opener_new}). */
+    public StreamOpenerHandle streamOpenerNew(
+            int suiteId,
+            int policyPreset,
+            int minKeyEpoch,
+            boolean requireSenderSignature,
+            byte[] recipientSeed,
+            int recipientEpoch,
+            byte[] aad) {
+        requireNonNegative(minKeyEpoch, "minKeyEpoch");
+        requireNonNegative(recipientEpoch, "recipientEpoch");
+        Objects.requireNonNull(recipientSeed, "recipientSeed");
+        long ptr = nativeStreamOpenerNew(
+                suiteId,
+                policyPreset,
+                minKeyEpoch,
+                requireSenderSignature,
+                recipientSeed,
+                recipientEpoch,
+                aad);
+        try {
+            return new StreamOpenerHandle(ptr);
+        } catch (Throwable t) {
+            if (ptr != 0L) {
+                try {
+                    nativeStreamOpenerFree(ptr);
+                } catch (Throwable freeErr) {
+                    t.addSuppressed(freeErr);
+                }
+            }
+            throw t;
+        }
+    }
+
+    /** Initializes a stateful {@code 0x04 StreamChunk} opener backed by a cached {@link ExpandedKemKeyHandle} ({@code ctai_stream_opener_new_expanded}). */
+    public StreamOpenerHandle streamOpenerNewExpanded(
+            ExpandedKemKeyHandle recipientDk,
+            int policyPreset,
+            int minKeyEpoch,
+            boolean requireSenderSignature,
+            byte[] aad) {
+        requireNonNegative(minKeyEpoch, "minKeyEpoch");
+        Objects.requireNonNull(recipientDk, "recipientDk");
+        long ptr = recipientDk.withHandle(handle -> nativeStreamOpenerNewExpanded(
+                handle,
+                policyPreset,
+                minKeyEpoch,
+                requireSenderSignature,
+                aad));
+        try {
+            return new StreamOpenerHandle(ptr);
+        } catch (Throwable t) {
+            if (ptr != 0L) {
+                try {
+                    nativeStreamOpenerFree(ptr);
+                } catch (Throwable freeErr) {
+                    t.addSuppressed(freeErr);
+                }
+            }
+            throw t;
+        }
+    }
+
+    private static byte[][] snapshotRecipientEks(List<byte[]> recipientEks) {
+        byte[][] snapshot = recipientEks.toArray(new byte[0][]);
+        for (int i = 0; i < snapshot.length; i++) {
+            Objects.requireNonNull(snapshot[i], "recipientEks[" + i + "]");
+        }
+        return snapshot;
+    }
+
     private static void requireNonNegative(int value, String name) {
         if (value < 0) {
             throw new IllegalArgumentException(name + " must be non-negative: " + value);
@@ -784,6 +1114,131 @@ public final class CtqcJniBridge {
             byte[] detachedPayload,
             byte[] aad);
 
+    private static native int[] nativeInspectHeader(byte[] envelope);
+
+    private static native byte[] nativeSeal(
+            int suiteId,
+            int policyPreset,
+            int minKeyEpoch,
+            boolean requireSenderSignature,
+            byte[] recipientEk,
+            byte[] senderSeed,
+            int senderEpoch,
+            byte[] plaintext,
+            byte[] aad);
+
+    private static native byte[] nativeOpen(
+            int suiteId,
+            int policyPreset,
+            int minKeyEpoch,
+            boolean requireSenderSignature,
+            byte[] recipientSeed,
+            int recipientEpoch,
+            byte[] expectedSenderVk,
+            byte[] envelope,
+            byte[] aad);
+
+    private static native byte[] nativeOpenExpanded(
+            long recipientDkHandle,
+            int policyPreset,
+            int minKeyEpoch,
+            boolean requireSenderSignature,
+            byte[] expectedSenderVk,
+            byte[] envelope,
+            byte[] aad);
+
+    private static native byte[] nativeMultiSeal(
+            int suiteId,
+            int policyPreset,
+            int minKeyEpoch,
+            boolean requireSenderSignature,
+            byte[][] recipientEks,
+            int recipientMode,
+            byte[] senderSeed,
+            int senderEpoch,
+            byte[] plaintext,
+            byte[] aad);
+
+    private static native byte[] nativeMultiOpen(
+            int suiteId,
+            int policyPreset,
+            int minKeyEpoch,
+            boolean requireSenderSignature,
+            byte[] recipientSeed,
+            int recipientEpoch,
+            byte[] expectedSenderVk,
+            byte[] envelope,
+            byte[] aad);
+
+    private static native byte[] nativeMultiOpenExpanded(
+            long recipientDkHandle,
+            int policyPreset,
+            int minKeyEpoch,
+            boolean requireSenderSignature,
+            byte[] expectedSenderVk,
+            byte[] envelope,
+            byte[] aad);
+
+    private static native byte[] nativeSealPrepared(
+            long senderKeyHandle,
+            int policyPreset,
+            int minKeyEpoch,
+            boolean requireSenderSignature,
+            byte[] recipientEk,
+            byte[] plaintext,
+            byte[] aad);
+
+    private static native byte[] nativeMultiSealPrepared(
+            long senderKeyHandle,
+            int policyPreset,
+            int minKeyEpoch,
+            boolean requireSenderSignature,
+            byte[][] recipientEks,
+            int recipientMode,
+            byte[] plaintext,
+            byte[] aad);
+
+    private static native byte[] nativeSignPrepared(
+            long senderKeyHandle,
+            int policyPreset,
+            int minKeyEpoch,
+            boolean requireSenderSignature,
+            byte[] message,
+            byte[] aad,
+            boolean detached);
+
+    private static native byte[] nativeVerify(
+            int suiteId,
+            int policyPreset,
+            int minKeyEpoch,
+            boolean requireSenderSignature,
+            byte[] senderVk,
+            byte[] envelope,
+            byte[] detachedMessage,
+            byte[] aad);
+
+    private static native long nativeStreamOpenerNew(
+            int suiteId,
+            int policyPreset,
+            int minKeyEpoch,
+            boolean requireSenderSignature,
+            byte[] recipientSeed,
+            int recipientEpoch,
+            byte[] aad);
+
+    private static native long nativeStreamOpenerNewExpanded(
+            long recipientDkHandle,
+            int policyPreset,
+            int minKeyEpoch,
+            boolean requireSenderSignature,
+            byte[] aad);
+
+    private static native byte[] nativeStreamOpenerOpenChunk(long handle, byte[] chunk);
+
+    private static native void nativeStreamOpenerFinish(long handle);
+
+    private static native void nativeStreamOpenerFree(long handle);
+
     // ---- Public Java 17 value & AutoCloseable handle types ----
 
     /**
@@ -835,6 +1290,10 @@ public final class CtqcJniBridge {
         public String statusMessage() {
             return statusMessage;
         }
+    }
+
+    /** Parsed cleartext {@code CTAI-PQ-ENV v1} header fields returned by {@link #inspectHeader(byte[])}. */
+    public record HeaderFields(int suiteId, int envelopeType, int flags, int keyEpoch) {
     }
 
     /** Verified plaintext and third-party verifiable {@code CTAI-RCPT-v1} receipt. */
@@ -1105,6 +1564,79 @@ public final class CtqcJniBridge {
                                 "ctai_stream_sealer_seal_chunk");
                     }
                     return nativeStreamSealerSealChunk(h, plaintext, isFinal);
+                } finally {
+                    Reference.reachabilityFence(this);
+                }
+            }
+        }
+
+        public boolean isClosed() {
+            synchronized (lock) {
+                try {
+                    return state.get() == 0L;
+                } finally {
+                    Reference.reachabilityFence(this);
+                }
+            }
+        }
+
+        @Override
+        public void close() {
+            synchronized (lock) {
+                try {
+                    if (state.get() != 0L) {
+                        cleanable.clean();
+                    }
+                } finally {
+                    Reference.reachabilityFence(this);
+                }
+            }
+        }
+    }
+
+    /** Stateful {@code 0x04 StreamChunk} opener handle ({@code CtaiStreamOpener}). */
+    public static final class StreamOpenerHandle implements AutoCloseable {
+        private final Object lock = new Object();
+        private final NativeFreeState state;
+        private final Cleaner.Cleanable cleanable;
+
+        StreamOpenerHandle(long handle) {
+            if (handle == 0L) {
+                throw new IllegalStateException("Native ctai_stream_opener_new returned NULL handle");
+            }
+            this.state = new NativeFreeState(handle, CtqcJniBridge::nativeStreamOpenerFree);
+            this.cleanable = CLEANER.register(this, this.state);
+        }
+
+        public byte[] openChunk(byte[] chunk) {
+            Objects.requireNonNull(chunk, "chunk");
+            synchronized (lock) {
+                try {
+                    long h = state.get();
+                    if (h == 0L) {
+                        throw new StatusException(
+                                StatusException.ERR_STREAM_STATE_VIOLATION,
+                                "StreamOpenerHandle has been closed",
+                                "ctai_stream_opener_open_chunk");
+                    }
+                    return nativeStreamOpenerOpenChunk(h, chunk);
+                } finally {
+                    Reference.reachabilityFence(this);
+                }
+            }
+        }
+
+        public void finish() {
+            synchronized (lock) {
+                try {
+                    long h = state.get();
+                    if (h == 0L) {
+                        throw new StatusException(
+                                StatusException.ERR_STREAM_STATE_VIOLATION,
+                                "StreamOpenerHandle has been closed",
+                                "ctai_stream_opener_finish");
+                    }
+                    nativeStreamOpenerFinish(h);
                 } finally {
                     Reference.reachabilityFence(this);
                 }
