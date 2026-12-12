@@ -29,6 +29,7 @@ MSYS_NO_PATHCONV=1 docker run --rm \
             build-essential \
             ca-certificates \
             curl \
+            python3 \
             valgrind >/dev/null
 
         for attempt in 1 2 3 4 5; do
