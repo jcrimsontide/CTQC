@@ -209,7 +209,11 @@ echo "[gate5-checkct] Launching Linux Docker container (${BASE_IMAGE})..."
 
 # Inner container script runs inside `/work` (mounted read-only) with all ephemeral build
 # artifacts and generated cargo-checkct driver workspaces isolated under `/tmp/ctai-checkct-*`.
+# `--user 0:0` ensures apt-get/rustup succeed even on images whose default USER is non-root
+# (such as `binsec/binsec:latest`, which defaults to `opam`).
 MSYS_NO_PATHCONV=1 docker run --rm \
+    --user 0:0 \
+    -e "HOME=/root" \
     -v "${REPO_ROOT}:/work:ro" \
     -e "CTAI_RUST_VERSION=${RUST_VERSION}" \
     -e "CTAI_BINSEC_VERSION=${BINSEC_VERSION}" \
