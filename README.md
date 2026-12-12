@@ -34,7 +34,7 @@
 >
 > **What CTQC is:** CTQC is an open-source library for post-quantum encryption and digital signatures across Rust, C/C++, Python, JavaScript/TypeScript, and Java. It wraps modern cryptography in a single, strict binary format so ordinary applications cannot easily downgrade algorithms, drop signatures, reuse nonces catastrophically, or truncate encrypted streams.
 >
-> **Where it stands today:** CTQC is ready for development, integration testing, and independent third-party security review. It remains labeled **alpha** (and is **not** FIPS 140-3 validated) while independent cryptographic and implementation audits, upstream `libcrux-sha3` zeroization fixes, and remaining automated verification campaigns (`Kani`, `Miri`, `BINSEC`, sustained fuzzing) complete.
+> **Where it stands today:** CTQC is ready for development, integration testing, and independent third-party security review. It remains labeled **alpha** (and is **not** FIPS 140-3 validated) while independent cryptographic and implementation audits, remaining upstream `libcrux-sha3` zeroization fixes, and sustained multi-hour fuzzing complete.
 >
 > **Start here for evaluation:** [`docs/v1-production-profile.md`](docs/v1-production-profile.md) (narrow `ctqc.prod.v1` scope) · [`docs/external-audit-handoff-v1.md`](docs/external-audit-handoff-v1.md) (auditor pack) · [`docs/release-inventory-v1.md`](docs/release-inventory-v1.md) (machine-verified inventory) · [`SECURITY.md`](SECURITY.md) (vulnerability disclosure).
 
@@ -476,13 +476,13 @@ ctai_buffer_free(&alice_vk); ctai_buffer_free(&bob_ek);
 |---|---|---|---|
 | **Core Tests, KATs & 5-Language CI** | Every PR (CI) | Linux/macOS/Windows tests, FIPS 203/204/205 & ISO KATs, ARM `no_std`, 5-language interop & M2 conformance, MR-JAR `jar --validate`, Java 17 JNI `-Xcheck:jni` | **PASS** (`7/7` CI jobs) |
 | **Gate 3: Static Disassembly Scan** | Every PR (CI) | Release binary scan (`1,164` symbols + `ctai_ffi` + `portable-scalar` `--forbid-hw-simd`) for secret-path integer division and hardware crypto SIMD | **PASS** (`0` owned / `0` unaudited divs; `0` hw-simd) |
-| **Gate 2: Differential & Fuzz Regression** | Every PR (CI) | `21` golden `SHA3-512` digests (SIMD vs. pure-scalar), deterministic fuzz suite (`5/5`), and compile check of `5` standalone `fuzz/` targets | **PASS** *(nightly fuzz, `Miri`, `5/7` `Kani` pending)* |
+| **Gate 2: Differential, Fuzz, `Kani` & `Miri`** | Per-PR & Nightly CI | Per-PR: `21` golden `SHA3-512` digests (SIMD vs. pure-scalar), deterministic fuzz suite (`5/5`), `fuzz/` compile check. Nightly/Docker: **`Kani 0.68.0` (`11/11` proofs, `0/50,256` failed)**, **`Miri` (`51/51` tests, `0` UB)**, `libFuzzer` (`5/5` targets, `1.65M` smoke execs) | **PASS** *(sustained multi-hour fuzzing tracked in `OPEN-4`)* |
 | **Gate 6: Fault, Abuse & Supply Chain** | Every PR (CI) | Synthetic fault injection, policy/AAD abuse tests, release inventory + CycloneDX 1.7 CBOM/OSCAL `--verify`, `cargo-deny` v2 | **PASS** |
 | **Formal Protocol Proofs (`ProVerif 2.05`)** | Manual / Docker | Symbolic proofs for `0x01`–`0x04` (`16/16` + `7/7` non-vacuity) and `0x05` (`20/20` + `9/9` non-vacuity); `0` warnings | **PASS** *(`0x07`/`0x08`/`0x0112`–`0x0114` outside scope)* |
-| **4-Lineage Independent Oracles** | Manual / Docker | Live bidirectional interop across CTQC ↔ OpenSSL `3.5.10` ↔ Botan `3.12.0` (incl. `FrodoKEM-1344`) ↔ `slh-dsa 0.2.0` | **PASS** (`11/11` live + `10/10` offline) |
+| **4-Lineage Independent Oracles** | Nightly CI & Docker | Live bidirectional interop across CTQC ↔ OpenSSL `3.5.10` ↔ Botan `3.12.0` (incl. `FrodoKEM-1344`) ↔ `slh-dsa 0.2.0` | **PASS** (`11/11` live + `10/10` offline) |
 | **Gate 4: Statistical Timing (`SILENT`/`RTLF` + Welch)** | Manual / Local | `21` secret paths tested with paired/batched 10-quantile `SILENT`/`RTLF` + cropped Welch + `5/5` fail-closed self-tests | **PASS** (`21/21` on tested host; [`evidence`](docs/side-channel-evidence-v1.md)) |
-| **Gate 5: Dynamic Taint (`Valgrind TIMECOP`)** | Manual / Docker | Default & `portable-scalar` Linux ELF traces; auth-verdict declassification narrowed to `declassify_auth_verdict` | **PASS (TIMECOP)** *(`BINSEC` campaign pending)* |
-| **Independent External Audit & Pre-v1.0 Blockers** | Pre-v1.0 Gate | Independent third-party audit ([handoff pack](docs/external-audit-handoff-v1.md)), `libcrux-sha3` zeroization, full `Kani`/`Miri`/`BINSEC`, multi-hour fuzzing | **Pending** ([`tier2-audit-checklist.md`](docs/tier2-audit-checklist.md)) |
+| **Gate 5: Dynamic Taint & Symbolic CT (`TIMECOP` + `BINSEC/Rel`)** | Nightly CI & Docker | Valgrind TIMECOP (default & `portable-scalar`, narrowed `declassify_auth_verdict`) + **`BINSEC/Rel` `cargo-checkct` (`11/11` `SECURE`, `16.68M` unrolled x86-64 insns, `0` SMT timeouts)** | **PASS** *(speculative `BINSEC/Haunted` absent in mainline `binsec`)* |
+| **Independent External Audit & Pre-v1.0 Blockers** | Pre-v1.0 Gate | Independent third-party audit ([handoff pack](docs/external-audit-handoff-v1.md)), remaining upstream `libcrux-sha3` zeroization (`OPEN-2`, narrowed), sustained multi-hour fuzzing (`OPEN-4`) | **Pending** ([`tier2-audit-checklist.md`](docs/tier2-audit-checklist.md)) |
 
 ### Wire Sizes & Signed vs. Unsigned Latency (`1 KiB` Payload, `--release`)
 

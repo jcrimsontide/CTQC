@@ -163,21 +163,41 @@ impl<S: EnvelopeSuite> SteNonRepudiationReceipt<S> {
             .and_then(|n| n.checked_add(self.sig_bundle.len()))
             .ok_or(CtaiError::MalformedHeader)?;
 
-        let mut out = Vec::with_capacity(total);
-        out.extend_from_slice(STE_RECEIPT_MAGIC);
-        out.extend_from_slice(&self.suite_id.to_be_bytes());
-        out.extend_from_slice(&self.sender_epoch.to_be_bytes());
-        out.extend_from_slice(&self.sender_vk_dig);
-        out.extend_from_slice(&self.recip_pk_dig);
-        out.extend_from_slice(&self.canonical_aad_digest);
-        out.extend_from_slice(&sig_len.to_be_bytes());
-        out.extend_from_slice(&self.sig_bundle);
+        let mut out = alloc::vec![0u8; total];
+        out.get_mut(0..12)
+            .ok_or(CtaiError::MalformedHeader)?
+            .copy_from_slice(STE_RECEIPT_MAGIC);
+        out.get_mut(12..14)
+            .ok_or(CtaiError::MalformedHeader)?
+            .copy_from_slice(&self.suite_id.to_be_bytes());
+        out.get_mut(14..18)
+            .ok_or(CtaiError::MalformedHeader)?
+            .copy_from_slice(&self.sender_epoch.to_be_bytes());
+        out.get_mut(18..82)
+            .ok_or(CtaiError::MalformedHeader)?
+            .copy_from_slice(&self.sender_vk_dig);
+        out.get_mut(82..146)
+            .ok_or(CtaiError::MalformedHeader)?
+            .copy_from_slice(&self.recip_pk_dig);
+        out.get_mut(146..210)
+            .ok_or(CtaiError::MalformedHeader)?
+            .copy_from_slice(&self.canonical_aad_digest);
+        out.get_mut(210..214)
+            .ok_or(CtaiError::MalformedHeader)?
+            .copy_from_slice(&sig_len.to_be_bytes());
+        out.get_mut(214..total)
+            .ok_or(CtaiError::MalformedHeader)?
+            .copy_from_slice(&self.sig_bundle);
         Ok(out)
     }
 
     /// Strictly parses a serialized [`SteNonRepudiationReceipt<S>`], rejecting wrong suites,
     /// truncated inputs, oversized signature bundles, or trailing bytes.
     pub fn from_bytes(wire: &[u8]) -> Result<Self, CtaiError> {
+        const FIXED_PREFIX_BYTES: usize = 12 + 2 + 4 + (64 * 3) + 4;
+        if wire.len() <= FIXED_PREFIX_BYTES {
+            return Err(CtaiError::MalformedHeader);
+        }
         let mut cursor = wire;
         let magic = read_exact(&mut cursor, STE_RECEIPT_MAGIC.len())?;
         if magic != STE_RECEIPT_MAGIC {

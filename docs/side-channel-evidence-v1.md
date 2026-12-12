@@ -151,24 +151,36 @@ cargo test --release -p ctai-verify --test dudect_suite -- --nocapture
 
 ### 4.2 Symbolic Binary CT: Linux Docker `BINSEC` & Ledger Donjon `cargo-checkct`
 
-[`ci/run_checkct_binsec_docker.sh`](../ci/run_checkct_binsec_docker.sh) provides a reproducible Linux Docker workflow (with `--dry-run`, `--syntax-check`, `--suite`, `--portable-scalar`, and `--with-timecop` handoff to `ci/run_timecop_docker.sh`) automating two complementary symbolic engines over compiled ELF binaries:
+[`ci/run_checkct_binsec_docker.sh`](../ci/run_checkct_binsec_docker.sh) provides a reproducible Linux Docker workflow (using prebuilt `binsec/binsec:latest` by default with an opam fallback for custom images, automated in [`.github/workflows/nightly-assurance.yml`](../.github/workflows/nightly-assurance.yml)) running two complementary symbolic engines over compiled x86-64 ELF binaries (`--checks control-flow,memory-access,dividend,divisor`):
 
-1. **Ledger Donjon `cargo-checkct` (Rust ELF Symbolic Taint-Tracking):** Builds isolated `#[checkct]` verification drivers using `PrivateRng` (symbolic secret taint) and `PublicRng` (public inputs) directly against `/work/crates/{ctai-primitives,ctai-aead,ctai-combiners}`:
-   - `ctai-primitives`: `checkct_ct_eq_64b`, `checkct_x25519_dh_kem_decap`, `checkct_x448_dh_kem_decap`
-   - `ctai-aead`: `checkct_xchacha20_siv_rtc384_open` (+ `unwrap_dek_ct`), `checkct_turbo_sw_mrae_open_in_place`, `checkct_aegis256_ctx384_open`
-   - `ctai-combiners`: `checkct_xwing_split_custody_decap`, `checkct_derive_multirecip_kek`
-2. **Direct `BINSEC/Rel` & `BINSEC/Haunted` (`ci/binsec_ct.ini`):** Runs `binsec -sse -checkct -isa x86-64` and `binsec -sse -checkct -sse-spectre-pht -sse-spectre-stl` against the static-linked `ctai-timecop-harness` entrypoints (`ctai_binsec_target_open`, `ctai_binsec_target_multi_open`) with concrete stack pointer and symbolic secret globals (`ctai_binsec_secret_sk`, `ctai_binsec_secret_pt`).
+1. **Ledger Donjon `cargo-checkct` (Rust ELF Symbolic Taint-Tracking — `11/11` `SECURE`):** Builds freestanding `#![no_std]` + `alloc` `#[checkct]` verification drivers (with `ALLOC_OFFSET` placed in concrete `.data`, not `.bss`, and pinned `rustc 1.100.1` + `rust-src`) using `PrivateRng` (symbolic secret taint) and `PublicRng` (public inputs) directly against `/work/crates/{ctai-primitives,ctai-aead,ctai-combiners}`. Branchless `seal`/`wrap_dek`/`unwrap_dek_ct` drivers avoid `open_detached`'s intentional `declassify_auth_verdict` branch (which is dynamically verified by Valgrind TIMECOP), and `Symbolic*Custody` isolates combiners and KDFs from ML-KEM public-`rho` keygen rejection sampling.
+2. **Direct `BINSEC/Rel` & Capability-Gated `BINSEC/Haunted` (`ci/binsec_ct.ini`):** Runs `binsec -sse -checkct -isa x86-64` against the C-ABI `ctai-timecop-harness` entrypoints (`ctai_binsec_target_open`, `ctai_binsec_target_multi_open`) and probes `binsec --help` for `-sse-spectre-pht`/`-sse-spectre-stl` (honestly skipping speculative `BINSEC/Haunted` checks on mainline `binsec` builds where those flags are absent).
+
+| Suite (`portable-scalar` + `soft`) | Entrypoint | Status | Unrolled / Static x86-64 Insns | SMT Timeouts | Runtime |
+|---|---|---|---:|---:|---:|
+| **`ctai-primitives`** | `checkct_ct_eq_64b` | **SECURE** | `1,242` / `294` | `0` | `0.082s` |
+| **`ctai-primitives`** | `checkct_x25519_dh_kem_decap` | **SECURE** | `664,330` / `4,763` | `0` | `2.644s` |
+| **`ctai-primitives`** | `checkct_x448_dh_kem_decap` | **SECURE** | `5,986,859` / `5,944` | `0` | `15.167s` |
+| **`ctai-aead`** | `checkct_xchacha20_siv_rtc384_seal` (`0x0102`) | **SECURE** | `96,308` / `4,345` | `0` | `1.484s` |
+| **`ctai-aead`** | `checkct_aes_gcm_siv_rtc384_seal` (`0x0201`) | **SECURE** | `88,801` / `6,975` | `0` | `2.289s` |
+| **`ctai-aead`** | `checkct_dek_wrap_and_unwrap_ct` (`0x02` wrap/unwrap) | **SECURE** | `209,533` / `5,479` | `0` | `3.857s` |
+| **`ctai-aead`** | `checkct_turbo_sw_mrae_seal_in_place` (`0x0113`) | **SECURE** | `43,064` / `4,180` | `0` | `1.407s` |
+| **`ctai-aead`** | `checkct_aegis256_ctx384_seal_in_place` (`0x0114`) | **SECURE** | `75,516` / `4,507` | `0` | `1.552s` |
+| **`ctai-combiners`** | `checkct_sovereign_0102_kem_comb_v1_and_kdf` (`0x0102`) | **SECURE** | `9,046,561` / `7,744` | `0` | `95.417s` |
+| **`ctai-combiners`** | `checkct_xwing_combiner_and_kdf` (`0x0201`) | **SECURE** | `415,633` / `7,731` | `0` | `2.809s` |
+| **`ctai-combiners`** | `checkct_kem_comb_v2_triple_hybrid` (M5) | **SECURE** | `55,516` / `3,904` | `0` | `0.911s` |
 
 ```bash
 # Syntax check & dry-run plan verification (no container required)
 bash ci/run_checkct_binsec_docker.sh --syntax-check
-bash ci/run_checkct_binsec_docker.sh --dry-run
+bash ci/run_checkct_binsec_docker.sh --portable-scalar --suite checkct --dry-run
 
-# Full Linux Docker symbolic BINSEC + dynamic Valgrind TIMECOP handoff
-bash ci/run_checkct_binsec_docker.sh --suite all --with-timecop
+# Live Linux Docker BINSEC/Rel cargo-checkct campaign (all 11 Rust ELF entrypoints)
+bash ci/run_checkct_binsec_docker.sh --portable-scalar --suite checkct
 ```
 
-- **Current Status:** [`ci/run_checkct_binsec_docker.sh`](../ci/run_checkct_binsec_docker.sh) is verified via `bash -n` (outer and inner container script), `--syntax-check`, and `--dry-run`. Executing the full live `BINSEC/Rel`, `BINSEC/Haunted`, and `cargo-checkct` campaign in Linux CI remains an open pre-v1.0 release exit criterion (tracked in [`docs/v1-production-profile.md`](v1-production-profile.md) §5.2).
+- **Recorded Baseline (`2026-12-12`, `binsec/binsec:latest` `Binsec dfe4739`, `rustc 1.100.1`, `cargo-checkct 0.1.0 @ 85271e5c`, `portable-scalar` + RustCrypto `soft`):** **11 / 11** Rust ELF entrypoints verified **`SECURE`** (`16,683,363` total unrolled x86-64 instructions, `1` path per target, `0` secret-dependent control-flow/memory-access/dividend/divisor violations, `0` SMT timeouts).
+- **Honest Boundaries:** (1) Speculative `BINSEC/Haunted` (`-sse-spectre-pht`/`-sse-spectre-stl`) is absent in mainline `binsec dfe4739` and is skipped cleanly by the capability probe (tracked in `OPEN-3`). (2) Direct `ci/binsec_ct.ini` C-ABI checks over glibc-linked `ctai-timecop-harness` pass `50/50` control-flow and `533/533` memory checks on visited paths before reporting `unknown` at external glibc PLT stubs, so freestanding Rust ELF `cargo-checkct` provides the complete end-to-end symbolic proofs while Valgrind TIMECOP verifies the full C-ABI open paths dynamically.
 
 ### 4.3 Hardware Data-Independent Timing (`FEAT_DIT` / `DitGuard`) & Guarded Memory Posture
 
@@ -199,7 +211,7 @@ Every non-zero allowance below is strictly scoped to upstream third-party crates
 |---|---|---|---|
 | **Gate 3 Upstream Public-Param Divs** | `libcrux_ml_dsa::matrix_flat` (<= `8`), `hqc_kem::sample_fixed_wt_rej` (<= `1`), `hqc_kem::code_decode` (<= `2`), `curve25519_dalek::as_radix_2w` (<= `1`) | Source-audited divisions over compile-time/public parameters only (matrix dimensions, `p.n`, `p.delta`, radix `w`) — never secret data. Hard per-symbol caps enforced in `check_no_secret_div.py` (`--strict-no-allowlist` disables even these). | Automated in Gate 3 CI; `hqc-kem` excluded from `ctqc.prod.v1`. |
 | **Gate 5 TIMECOP Public-Boundary Declassifications** | `libcrux_ml_kem` public matrix/pk unpack, `EncapsulationKey::from_validated_parts`, `ctai_primitives::declassify_auth_verdict`, `aes_gcm_siv::decrypt_inout_detached` | Black-box C ABI testing propagates taint from `sk_seed` into public `rho`/`ek` and the final `Ok`/`Err` auth verdict. All CTQC auth verdicts funnel through one `#[inline(never)]` symbol (`declassify_auth_verdict`) with exact stack matching in `run_timecop_binsec.sh`. | Automated in `ci/run_timecop_docker.sh`; `0` unclassified across `807` default / `762` scalar traces. |
-| **Upstream `libcrux` Zeroization Boundary** | `libcrux-sha3 0.0.12` (`Shake256Xof`, `CShake256`, AVX2 `x4` / NEON `x2` sponge buffers) | Tier-1 F* functional/CT proofs exist, **but** internal sponge state is private without `ZeroizeOnDrop` and batched SIMD stack buffers are not scrubbed on return (relevant to `SLH-DSA` chains). | Open pre-v1.0 blocker in [`tier2-audit-checklist.md`](tier2-audit-checklist.md) and [`v1-production-profile.md`](v1-production-profile.md) §5.2. |
+| **Upstream `libcrux` Zeroization Boundary (Narrowed)** | `libcrux-sha3 0.0.12` (`sha256`/`sha512` one-shot sponges, AVX2 `x4` / NEON `x2` `SHAKE` buffers, internal ML-KEM/ML-DSA sponges) | Runtime `KMAC256`/`SHAKE256` in `hash.rs` now execute on CTQC's owned `ZeroizeOnDrop` sponges (`libcrux-kmac` is dev-only); upstream `libcrux-sha3` one-shot `sha256`/`sha512` and batched SIMD stack buffers remain unzeroized on return. | Open pre-v1.0 blocker (`OPEN-2`) in [`tier2-audit-checklist.md`](tier2-audit-checklist.md) and [`v1-production-profile.md`](v1-production-profile.md) §5.2. |
 | **Upstream `aes-gcm-siv 0.12.1` Boundary** | `aes-gcm-siv 0.12.1` (`0x0201`, `0x0101`, `0x0112`, `0x0F01` payload AEAD) | Underlying `aes`/`polyval` are audited, while the composition crate is unaudited upstream (Tier 1.5). A ~41 ns MAC-failure timing gap found by Gate 4 was closed via `blind_tag_on_p_mismatch` and `aes-gcm-siv` was removed from `MultiRecip` DEK wrapping. | Regression-tested in Gate 4 & Gate 5 TIMECOP; external audit tracked pre-v1.0. |
 | **Blocked Pre-Standard Crate (`HQC-256`)** | `hqc-kem 0.1.0-rc.0` (`pke.rs:147-150`, `sampling.rs:78-83,135-154`) | **NOT permitted in production.** Contains known secret-dependent loop stops, rejection branches, and secret-indexed bit-scatter during decapsulation. Blocked by `PRODUCTION_V1_*` allowlists and `ExperimentalSuiteAccess`. | Excluded from `ctqc.prod.v1`; awaits upstream CT fix + final FIPS 207 (`0x0111`/`0x0115`) + Gate 5. |
 

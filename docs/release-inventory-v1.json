@@ -122,11 +122,11 @@
       ]
     },
     {
-      "component": "ctai-primitives::suite::{AuditedV1Suite, MinimumPolicy::production_v1_*}",
+      "component": "ctai-primitives::suite::{V1ProfileSuite, MinimumPolicy::production_v1_*}",
       "module": "crates/ctai-primitives/src/suite.rs",
       "profile_scope": "ctqc.prod.v1",
       "in_v1_audit_scope": true,
-      "role": "Compile-time sealed AuditedV1Suite marker ({0x0102, 0x0201}), code-enforced production_v1_{sovereign,compact,any} allowlist presets (rejecting non-v1 suites and 0x05/0x07/0x08), and compile-time enforced capability tokens (ExperimentalSuiteAccess on all non-v1 MinimumPolicy constructors, RawSeedExportAccess on DecapsulationSeed/SigningSeed::export_raw_seed, ArchiveReadCapability).",
+      "role": "Sealed V1ProfileSuite profile marker ({0x0102, 0x0201}; scope lock, not completed audit), production_v1_{sovereign,compact,any} allowlist presets (rejecting non-v1 suites and 0x05/0x07/0x08), and compile-time capability tokens (ExperimentalSuiteAccess, RawSeedExportAccess on export_raw_seed, ArchiveReadCapability).",
       "secret_containers": [
         "ZeroizeOnDrop"
       ]
@@ -345,7 +345,7 @@
       "rust_type": "CtaiSovereignMaxFrodo (DefaultSovereignSuite)",
       "name": "CTAI-Sovereign-Max-Frodo",
       "profile_scope": "ctqc.prod.v1",
-      "audited_v1_marker": true,
+      "v1_profile_marker": true,
       "production_policy_presets": [
         "production_v1_sovereign",
         "production_v1_any"
@@ -371,7 +371,7 @@
       "rust_type": "CtaiInteropXWing",
       "name": "CTAI-Interop-XWing",
       "profile_scope": "ctqc.prod.v1",
-      "audited_v1_marker": true,
+      "v1_profile_marker": true,
       "production_policy_presets": [
         "production_v1_compact",
         "production_v1_any"
@@ -394,7 +394,7 @@
       "rust_type": "CtaiSovereignTurboMrae",
       "name": "CTAI-Sovereign-Turbo-MRAE",
       "profile_scope": "v0.3-track",
-      "audited_v1_marker": false,
+      "v1_profile_marker": false,
       "production_policy_presets": [],
       "kem": [
         "X448",
@@ -417,7 +417,7 @@
       "rust_type": "CtaiSovereignTurboSwMrae",
       "name": "CTAI-Sovereign-Turbo-SW-MRAE",
       "profile_scope": "v0.3-track",
-      "audited_v1_marker": false,
+      "v1_profile_marker": false,
       "production_policy_presets": [],
       "kem": [
         "X448",
@@ -440,7 +440,7 @@
       "rust_type": "CtaiSovereignStreamAegis",
       "name": "CTAI-Sovereign-Stream-AEGIS",
       "profile_scope": "v0.3-track",
-      "audited_v1_marker": false,
+      "v1_profile_marker": false,
       "production_policy_presets": [],
       "kem": [
         "X448",
@@ -463,7 +463,7 @@
       "rust_type": "CtaiSovereignMaxHqc",
       "name": "CTAI-Sovereign-Max-HQC",
       "profile_scope": "experimental-pre-fips-207",
-      "audited_v1_marker": false,
+      "v1_profile_marker": false,
       "production_policy_presets": [],
       "kem": [
         "X448",
@@ -486,7 +486,7 @@
       "rust_type": "CtaiSovereignBalanced",
       "name": "CTAI-Sovereign-Balanced",
       "profile_scope": "experimental-pre-fips-207",
-      "audited_v1_marker": false,
+      "v1_profile_marker": false,
       "production_policy_presets": [],
       "kem": [
         "X25519",
@@ -509,7 +509,7 @@
       "rust_type": "Cnsa2Strict",
       "name": "CNSA-2.0-Strict",
       "profile_scope": "opt-in-compliance",
-      "audited_v1_marker": false,
+      "v1_profile_marker": false,
       "production_policy_presets": [],
       "kem": [
         "ML-KEM-1024 (raw FIPS 203)"
@@ -529,7 +529,7 @@
       "rust_type": "CtaiArchiveMcElieceHybrid",
       "name": "CTAI-Archive-McEliece-Hybrid",
       "profile_scope": "feature-gated-archive",
-      "audited_v1_marker": false,
+      "v1_profile_marker": false,
       "production_policy_presets": [],
       "kem": [
         "X448",
@@ -1181,14 +1181,6 @@
           "checksum": "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
         },
         {
-          "name": "libcrux-kmac",
-          "version": "0.0.3",
-          "workspace_internal": false,
-          "optional": false,
-          "source": "registry+https://github.com/rust-lang/crates.io-index",
-          "checksum": "dcb358d828df1f46a35bfee4f03d8b8c88e02d79954a974d9e28d789c08bddaf"
-        },
-        {
           "name": "libcrux-ml-dsa",
           "version": "0.0.12",
           "workspace_internal": false,
@@ -1263,6 +1255,14 @@
         }
       ],
       "dev_dependencies": [
+        {
+          "name": "libcrux-kmac",
+          "version": "0.0.3",
+          "workspace_internal": false,
+          "optional": false,
+          "source": "registry+https://github.com/rust-lang/crates.io-index",
+          "checksum": "dcb358d828df1f46a35bfee4f03d8b8c88e02d79954a974d9e28d789c08bddaf"
+        },
         {
           "name": "slh-dsa",
           "version": "0.2.0",
@@ -1678,16 +1678,6 @@
       ]
     },
     {
-      "name": "libcrux-kmac",
-      "version": "0.0.3",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "dcb358d828df1f46a35bfee4f03d8b8c88e02d79954a974d9e28d789c08bddaf",
-      "usage": "runtime",
-      "used_by": [
-        "ctai-primitives"
-      ]
-    },
-    {
       "name": "libcrux-ml-dsa",
       "version": "0.0.12",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -1783,6 +1773,16 @@
         "ctai-envelope",
         "ctai-ffi",
         "ctai-wasm"
+      ]
+    },
+    {
+      "name": "libcrux-kmac",
+      "version": "0.0.3",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "dcb358d828df1f46a35bfee4f03d8b8c88e02d79954a974d9e28d789c08bddaf",
+      "usage": "dev-only",
+      "used_by": [
+        "ctai-primitives (dev)"
       ]
     },
     {

@@ -1702,6 +1702,113 @@ mod durable_file_store {
             Ok(ReplayDecision::Fresh)
         }
     }
+
+    #[cfg(test)]
+    mod miri_pure_wal_tests {
+        use super::*;
+
+        #[test]
+        fn wal_v3_pure_in_memory_parse_recovery_and_fail_closed() -> Result<(), ReplayStoreError> {
+            let gen_hash = compute_genesis_hash(1, 100);
+            let slot0 = SuperblockSlot {
+                commit_epoch: 0,
+                generation: 1,
+                watermark_unix_s: 100,
+                last_seq: 0,
+                committed_offset: WAL_HEADER_BYTES as u64,
+                tip_chain_hash: gen_hash,
+            };
+            let s0_bytes = encode_superblock_slot(&slot0);
+
+            // 1. Valid empty dual-slot WAL image.
+            let mut img = Vec::with_capacity(512);
+            img.extend_from_slice(&s0_bytes);
+            img.extend_from_slice(&s0_bytes);
+            let rec0 = parse_wal_v3(&img)?;
+            assert!(rec0.entries.is_empty());
+            assert!(matches!(rec0.action, RecoveryAction::Clean));
+
+            // 2. Append committed batch #1 (updates slot B -> epoch 1) and uncommitted complete batch #2.
+            let id1 = [0x11u8; 32];
+            let id2 = [0x22u8; 32];
+            let (b1, h1) = encode_tx_batch(&gen_hash, 1, &[(id1, 1_000)])?;
+            let (b2, _h2) = encode_tx_batch(&h1, 2, &[(id2, 2_000)])?;
+            let slot1 = SuperblockSlot {
+                commit_epoch: 1,
+                generation: 1,
+                watermark_unix_s: 100,
+                last_seq: 1,
+                committed_offset: (WAL_HEADER_BYTES + b1.len()) as u64,
+                tip_chain_hash: h1,
+            };
+            let s1_bytes = encode_superblock_slot(&slot1);
+            if let Some(slot_b) = img.get_mut(WAL_SLOT_BYTES..WAL_HEADER_BYTES) {
+                slot_b.copy_from_slice(&s1_bytes);
+            }
+            img.extend_from_slice(&b1);
+
+            // 2a. Valid committed batch #1 + truncated incomplete tail -> recovers batch #1, schedules tail truncation.
+            let mut with_partial_tail = img.clone();
+            with_partial_tail.extend_from_slice(b2.get(..12).ok_or(ReplayStoreError::CorruptWal)?);
+            let rec_tail = parse_wal_v3(&with_partial_tail)?;
+            assert_eq!(rec_tail.entries.len(), 1);
+            assert_eq!(rec_tail.entries.get(&id1), Some(&1_000));
+            assert!(matches!(
+                rec_tail.action,
+                RecoveryAction::TruncateTo(off) if off == (WAL_HEADER_BYTES + b1.len()) as u64
+            ));
+
+            // 2b. Complete committed-on-disk batch #2 with lagged superblock -> rolls forward cleanly.
+            let mut with_complete_b2 = img.clone();
+            with_complete_b2.extend_from_slice(&b2);
+            let rec_b2 = parse_wal_v3(&with_complete_b2)?;
+            assert_eq!(rec_b2.entries.len(), 2);
+            assert_eq!(rec_b2.entries.get(&id2), Some(&2_000));
+            assert!(matches!(rec_b2.action, RecoveryAction::RollForward { .. }));
+
+            // 3. Corrupted byte inside committed prefix -> MUST fail closed.
+            let mut corrupt_committed = img.clone();
+            if let Some(byte) = corrupt_committed.get_mut(WAL_HEADER_BYTES + 20) {
+                *byte ^= 0xFF;
+            }
+            assert!(matches!(
+                parse_wal_v3(&corrupt_committed),
+                Err(ReplayStoreError::CorruptWal)
+            ));
+
+            // 4a. Single torn superblock slot with NO matching Step-2 batch in tail -> MUST fail closed.
+            let mut torn_slot_a_no_tail = img.clone();
+            if let Some(byte) = torn_slot_a_no_tail.get_mut(10) {
+                *byte ^= 0xAA;
+            }
+            assert!(matches!(
+                parse_wal_v3(&torn_slot_a_no_tail),
+                Err(ReplayStoreError::CorruptWal)
+            ));
+
+            // 4b. Single torn superblock slot WITH complete verified Step-2 batch #2 -> rolls forward.
+            let mut torn_slot_a_with_b2 = torn_slot_a_no_tail.clone();
+            torn_slot_a_with_b2.extend_from_slice(&b2);
+            let rec_torn = parse_wal_v3(&torn_slot_a_with_b2)?;
+            assert_eq!(rec_torn.entries.len(), 2);
+            assert_eq!(rec_torn.entries.get(&id2), Some(&2_000));
+            assert!(matches!(
+                rec_torn.action,
+                RecoveryAction::RollForward { .. }
+            ));
+
+            // 5. Both superblock slots corrupted -> MUST fail closed.
+            let mut both_torn = torn_slot_a_with_b2;
+            if let Some(byte) = both_torn.get_mut(WAL_SLOT_BYTES + 10) {
+                *byte ^= 0x55;
+            }
+            assert!(matches!(
+                parse_wal_v3(&both_torn),
+                Err(ReplayStoreError::CorruptWal)
+            ));
+            Ok(())
+        }
+    }
 }
 
 #[cfg(feature = "std")]
@@ -1709,16 +1816,25 @@ pub use durable_file_store::{DurableFileReplayStore, DurableReplayTx, ReplayStor
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "std")]
     use alloc::format;
 
+    #[cfg(feature = "std")]
     use ctai_aead::AeadSession;
-    use ctai_combiners::{encapsulate, keygen_from_seed, sig_keygen_from_seed};
-    use ctai_primitives::drbg::{CtaiDrbg, CtaiRng, EntropySource};
+    use ctai_combiners::keygen_from_seed;
+    #[cfg(feature = "std")]
+    use ctai_combiners::{encapsulate, sig_keygen_from_seed};
+    #[cfg(feature = "std")]
+    use ctai_primitives::drbg::CtaiRng;
+    use ctai_primitives::drbg::{CtaiDrbg, EntropySource};
     use ctai_primitives::{CtaiInteropXWing, SigningSeed};
 
     use super::*;
     use crate::context::RequiredContextSchema;
-    use crate::object_api::{open_authenticated_object_with_receipt, seal_authenticated_object};
+    #[cfg(feature = "std")]
+    use crate::object_api::open_authenticated_object_with_receipt;
+    use crate::object_api::seal_authenticated_object;
+    #[cfg(feature = "std")]
     use crate::wire::{
         FLAG_ATTACHED_SIG, append_ste_msg_and_sig, derive_root_aead_material, write_header,
     };

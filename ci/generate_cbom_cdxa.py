@@ -1086,7 +1086,7 @@ def build_cbom_crypto_components() -> Tuple[List[Dict[str, Any]], List[Dict[str,
             },
             "suites": "0x0102, 0x0201",
             "standard": "NIST SP 800-185",
-            "audit_tier": "Tier-1.5 (libcrux-kmac 0.0.3 + streaming CShake256; zeroization gap tracked)",
+            "audit_tier": "Tier-2 (owned ZeroizeOnDrop Kmac256Hasher in ctai-primitives/src/hash.rs; libcrux-kmac 0.0.3 dev-only oracle)",
             "impl": "crates/ctai-primitives/src/hash.rs",
         },
         {

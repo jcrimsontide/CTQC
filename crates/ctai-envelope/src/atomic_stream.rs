@@ -41,13 +41,50 @@ pub trait StagedSink: Sized {
 /// Maximum number of non-empty chunk slabs retained simultaneously in [`BoundedMemorySink`].
 pub const MAX_STAGED_MEMORY_CHUNKS: usize = 65_536;
 
+/// Wipes a secret byte slab `[0..cap]` via `zeroize::Zeroize` (non-generic seam so Kani proofs
+/// can stub `zeroize`'s x86_64 `asm!("")` barrier without weakening production zeroization).
+#[inline]
+pub(crate) fn zeroize_secret_slab(buf: &mut Vec<u8>) {
+    buf.zeroize();
+}
+
+pub(crate) struct SecretSlab(pub(crate) Vec<u8>);
+
+impl Drop for SecretSlab {
+    #[inline]
+    fn drop(&mut self) {
+        zeroize_secret_slab(&mut self.0);
+    }
+}
+
+impl ZeroizeOnDrop for SecretSlab {}
+
+/// Reserves one slot in `chunks` and appends an exact-sized [`SecretSlab`] without over-allocating
+/// or copying plaintext on grow.
+#[inline]
+pub(crate) fn push_secret_slab(
+    chunks: &mut Vec<SecretSlab>,
+    plaintext_chunk: &[u8],
+) -> Result<(), CtaiError> {
+    chunks
+        .try_reserve(1)
+        .map_err(|_| CtaiError::StreamStateViolation)?;
+    let mut slab = SecretSlab(Vec::new());
+    slab.0
+        .try_reserve_exact(plaintext_chunk.len())
+        .map_err(|_| CtaiError::StreamStateViolation)?;
+    slab.0.extend_from_slice(plaintext_chunk);
+    chunks.push(slab);
+    Ok(())
+}
+
 /// `#![no_std]` + `alloc` bounded in-memory [`StagedSink`] storing each non-empty authenticated
-/// chunk in an exact-sized `Zeroizing<Vec<u8>>` slab (eliminating plaintext realloc copies and
+/// chunk in an exact-sized zeroizing slab (eliminating plaintext realloc copies and
 /// zero-byte slab growth), binding a running `SHAKE256` plaintext digest to
 /// [`VerifiedStreamReceipt`], and permanently poisoning on capacity overflow, chunk-slab limit
 /// breach, or allocation failure.
 pub struct BoundedMemorySink {
-    chunks: Vec<Zeroizing<Vec<u8>>>,
+    chunks: Vec<SecretSlab>,
     max_bytes: usize,
     written_bytes: u64,
     chunk_count: u64,
@@ -107,7 +144,7 @@ impl BoundedMemorySink {
     fn wipe_and_poison(&mut self) {
         self.poisoned = true;
         for slab in &mut self.chunks {
-            slab.zeroize();
+            zeroize_secret_slab(&mut slab.0);
         }
         self.chunks.clear();
         self.hasher.zeroize();
@@ -155,18 +192,11 @@ impl StagedSink for BoundedMemorySink {
             self.wipe_and_poison();
             return Err(CtaiError::StreamStateViolation);
         }
-        if self.chunks.try_reserve(1).is_err() {
+        if push_secret_slab(&mut self.chunks, plaintext_chunk).is_err() {
             self.wipe_and_poison();
             return Err(CtaiError::StreamStateViolation);
         }
-        let mut slab = Zeroizing::new(Vec::new());
-        if slab.try_reserve_exact(plaintext_chunk.len()).is_err() {
-            self.wipe_and_poison();
-            return Err(CtaiError::StreamStateViolation);
-        }
-        slab.extend_from_slice(plaintext_chunk);
         absorb_stream_pt_chunk(&mut self.hasher, self.chunk_count, plaintext_chunk);
-        self.chunks.push(slab);
         self.written_bytes = next_u64;
         self.chunk_count = next_chunks;
         Ok(())
@@ -193,7 +223,7 @@ impl StagedSink for BoundedMemorySink {
             return Err(CtaiError::StreamStateViolation);
         }
         for slab in &self.chunks {
-            out.extend_from_slice(slab);
+            out.extend_from_slice(&slab.0);
         }
         self.wipe_and_poison();
         Ok(out)

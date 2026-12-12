@@ -1,8 +1,10 @@
 //! Cryptographic hashing, XOF, MAC, and KDF primitives (`SPEC.md` §2.2, §3).
 //!
-//! Backed by F*-verified `libcrux-sha3` (`SHA3-512`, `SHAKE256`), `libcrux-kmac`
-//! (`KMAC256` with F* runtime-safety verification), and RustCrypto `sha2` / `hkdf`
-//! (`SHA-384`, `SHA-512`, `HKDF-SHA-512` for `0x0201` RFC 10073 & `0x0301` CNSA 2.0).
+//! Backed by F*-verified `libcrux-sha3` (`SHA3-256`, `SHA3-512`), CTQC's owned
+//! `ZeroizeOnDrop` `Keccak-f[1600]` sponges (`Shake256Hasher` / `Kmac256Hasher`,
+//! cross-verified against `libcrux-kmac 0.0.3` as a dev-only test oracle and OpenSSL `3.5`),
+//! and RustCrypto `sha2` / `hkdf` (`SHA-384`, `SHA-512`, `HKDF-SHA-512` for `0x0201`
+//! RFC 10073 & `0x0301` CNSA 2.0).
 
 use hkdf::Hkdf;
 use libcrux_sha3::portable::incremental::{left_encode, left_encode_byte, right_encode};
@@ -33,20 +35,38 @@ pub fn sha3_512(data: &[u8]) -> [u8; 64] {
     out
 }
 
-/// Computes one-shot `SHAKE256` (NIST FIPS 202) writing `out.len()` XOF bytes.
+/// Computes one-shot `SHAKE256` (NIST FIPS 202) writing `out.len()` XOF bytes over an owned
+/// `ZeroizeOnDrop` Keccak sponge so secret-keyed or seed-derived transcripts are scrubbed on exit.
 #[inline]
 pub fn shake256(data: &[u8], out: &mut [u8]) {
-    libcrux_sha3::portable::shake256(out, data);
+    let mut h = Shake256Hasher::new();
+    h.update(data);
+    h.finalize_xof(out);
 }
 
 /// Incremental `SHAKE256` XOF absorber/squeezer over an owned `Keccak-f[1600]` sponge
 /// (`ZeroizeOnDrop`).
-#[derive(Zeroize, ZeroizeOnDrop)]
 pub struct Shake256Hasher {
     lanes: [u64; 25],
-    #[zeroize(skip)]
     pos: usize,
 }
+
+impl Zeroize for Shake256Hasher {
+    #[inline]
+    fn zeroize(&mut self) {
+        self.lanes.zeroize();
+        self.pos = 0;
+    }
+}
+
+impl Drop for Shake256Hasher {
+    #[inline]
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for Shake256Hasher {}
 
 impl Default for Shake256Hasher {
     fn default() -> Self {
@@ -148,7 +168,8 @@ impl Shake256Hasher {
     }
 }
 
-/// Computes one-shot `KMAC256(K, X, L, S)` (NIST SP 800-185 §4.3.1).
+/// Computes one-shot `KMAC256(K, X, L, S)` (NIST SP 800-185 §4.3.1) over an owned
+/// `ZeroizeOnDrop` Keccak sponge so keyed state is scrubbed unconditionally on exit.
 ///
 /// Rejects keys shorter than [`KMAC256_MIN_KEY_BYTES`] (`32` bytes) instead of panicking.
 pub fn kmac256(
@@ -157,10 +178,9 @@ pub fn kmac256(
     customization: &[u8],
     out: &mut [u8],
 ) -> Result<(), CtaiError> {
-    if key.len() < KMAC256_MIN_KEY_BYTES {
-        return Err(CtaiError::InvalidKeyLength);
-    }
-    let _ = libcrux_kmac::kmac_256(out, key, data, customization);
+    let mut h = Kmac256Hasher::new(key, customization)?;
+    h.update(data);
+    h.finalize(out);
     Ok(())
 }
 
@@ -431,15 +451,27 @@ mod tests {
 
     #[test]
     fn shake256_hasher_matches_oneshot_across_boundaries_and_multi_block_squeezes() {
-        let input_lens = [0usize, 1, 135, 136, 137, 272, 500];
-        let out_lens = [0usize, 32, 64, 136, 300];
+        #[cfg(not(miri))]
+        let input_lens: &[usize] = &[0, 1, 135, 136, 137, 272, 500];
+        #[cfg(miri)]
+        let input_lens: &[usize] = &[0, 136, 137];
+        #[cfg(not(miri))]
+        let out_lens: &[usize] = &[0, 32, 64, 136, 300];
+        #[cfg(miri)]
+        let out_lens: &[usize] = &[0, 32, 140];
+        #[cfg(not(miri))]
         let chunk_plans: &[&[usize]] = &[&[500], &[1, 7, 136, 3, 135, 500], &[13, 17, 19, 23, 500]];
+        #[cfg(miri)]
+        let chunk_plans: &[&[usize]] = &[&[1, 7, 136, 3]];
 
-        for &in_len in &input_lens {
+        for &in_len in input_lens {
             let input = pattern_bytes(in_len, (in_len as u8).wrapping_add(0x11));
-            for &out_len in &out_lens {
+            for &out_len in out_lens {
                 let mut expected = vec![0u8; out_len];
-                shake256(&input, &mut expected);
+                libcrux_sha3::portable::shake256(&mut expected, &input);
+                let mut oneshot = vec![0u8; out_len];
+                shake256(&input, &mut oneshot);
+                assert_eq!(oneshot, expected);
 
                 for &plan in chunk_plans {
                     let mut h = Shake256Hasher::new();
@@ -474,24 +506,39 @@ mod tests {
     #[test]
     fn kmac256_hasher_matches_oneshot_across_boundaries_and_multi_block_squeezes()
     -> Result<(), CtaiError> {
-        let key_lens = [32usize, 64, 132, 136, 200];
-        let input_lens = [0usize, 1, 135, 136, 137, 500];
-        let out_lens = [32usize, 64, 136, 300];
+        #[cfg(not(miri))]
+        let key_lens: &[usize] = &[32, 64, 132, 136, 200];
+        #[cfg(miri)]
+        let key_lens: &[usize] = &[32, 136];
+        #[cfg(not(miri))]
+        let input_lens: &[usize] = &[0, 1, 135, 136, 137, 500];
+        #[cfg(miri)]
+        let input_lens: &[usize] = &[0, 136, 137];
+        #[cfg(not(miri))]
+        let out_lens: &[usize] = &[32, 64, 136, 300];
+        #[cfg(miri)]
+        let out_lens: &[usize] = &[32, 140];
+        #[cfg(not(miri))]
         let customs: &[&[u8]] = &[b"", b"CTAI-KMAC-DIFF-v1"];
+        #[cfg(miri)]
+        let customs: &[&[u8]] = &[b"CTAI-KMAC-DIFF-v1"];
 
         assert_eq!(
             Kmac256Hasher::new(&[0u8; 31], b"short").err(),
             Some(CtaiError::InvalidKeyLength)
         );
 
-        for &key_len in &key_lens {
+        for &key_len in key_lens {
             let key = pattern_bytes(key_len, 0x33);
             for &custom in customs {
-                for &in_len in &input_lens {
+                for &in_len in input_lens {
                     let input = pattern_bytes(in_len, (in_len as u8).wrapping_add(0x55));
-                    for &out_len in &out_lens {
+                    for &out_len in out_lens {
                         let mut expected = vec![0u8; out_len];
-                        kmac256(&key, &input, custom, &mut expected)?;
+                        let _ = libcrux_kmac::kmac_256(&mut expected, &key, &input, custom);
+                        let mut oneshot = vec![0u8; out_len];
+                        kmac256(&key, &input, custom, &mut oneshot)?;
+                        assert_eq!(oneshot, expected);
 
                         let mut h = Kmac256Hasher::new(&key, custom)?;
                         // Split across irregular boundaries to exercise partial & full rate paths

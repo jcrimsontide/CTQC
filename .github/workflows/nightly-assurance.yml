@@ -1,0 +1,241 @@
+name: Nightly Assurance
+
+on:
+  schedule:
+    # Daily at 03:00 UTC
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      run_kani:
+        description: "Run Kani 0.68.0 bounded model checking (11 harnesses)"
+        type: boolean
+        default: true
+      run_miri:
+        description: "Run Miri (-Zmiri-strict-provenance, 51 tests)"
+        type: boolean
+        default: true
+      run_binsec:
+        description: "Run BINSEC/Rel + cargo-checkct symbolic CT (primitives, aead, combiners)"
+        type: boolean
+        default: true
+      run_timecop:
+        description: "Run Linux Docker Valgrind TIMECOP (default & portable-scalar)"
+        type: boolean
+        default: true
+      run_fuzz:
+        description: "Run coverage-guided libFuzzer across all 5 standalone fuzz/ targets"
+        type: boolean
+        default: true
+      run_oracles:
+        description: "Run 4-lineage independent cryptographic oracles (OpenSSL 3.5 + Botan 3.x + slh-dsa)"
+        type: boolean
+        default: true
+      fuzz_seconds:
+        description: "Seconds per libFuzzer target (1..=3600; nightly schedule uses 300s)"
+        type: string
+        default: "300"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  kani-bounded-proofs:
+    name: Gate 2 - Kani 0.68.0 Bounded Proofs (11 Harnesses)
+    if: ${{ github.event_name == 'schedule' || inputs.run_kani }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain (1.100.1)
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.100.1"
+
+      - name: Cache Cargo registry and Kani installation
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install Kani 0.68.0 and CBMC
+        run: |
+          cargo install --locked kani-verifier --version 0.68.0
+          cargo kani setup
+          cargo kani --version
+
+      - name: Run all 11 Kani #[kani::proof] harnesses on ctai-envelope
+        run: |
+          rm -rf /tmp/ctqc-kani-work
+          mkdir -p /tmp/ctqc-kani-work
+          cp -a Cargo.toml Cargo.lock crates /tmp/ctqc-kani-work/
+          # Kani 0.68.0 bundles rustc 1.100.0-nightly; patch ephemeral copy MSRV only when needed.
+          sed -i 's/rust-version = "1.100.1"/rust-version = "1.100.0"/' /tmp/ctqc-kani-work/Cargo.toml
+          cd /tmp/ctqc-kani-work
+          RUSTFLAGS='--cfg aes_backend="soft" --cfg chacha20_backend="soft" --cfg polyval_backend="soft" --cfg keccak_backend="soft"' \
+            cargo kani -p ctai-envelope \
+              --no-default-features \
+              --features portable-scalar \
+              -Z stubbing \
+              --output-format terse
+
+  miri-strict-provenance:
+    name: Gate 2 - Miri Strict Provenance (51 Tests)
+    if: ${{ github.event_name == 'schedule' || inputs.run_miri }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      RUSTUP_TOOLCHAIN: nightly
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust nightly with Miri and rust-src
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: nightly
+          components: miri, rust-src
+
+      - name: Cache Cargo registry and Miri build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Run 51-test Miri strict-provenance sweep (primitives, aead, envelope + pure WAL v3)
+        env:
+          MIRIFLAGS: "-Zmiri-strict-provenance"
+          RUSTFLAGS: '--cfg aes_backend="soft" --cfg chacha20_backend="soft" --cfg polyval_backend="soft" --cfg keccak_backend="soft"'
+        run: |
+          cargo +nightly miri --version
+          echo "::group::1/6 ctai-primitives --lib (29 tests)"
+          cargo +nightly miri test -p ctai-primitives --features portable-scalar --lib --locked -- \
+            --skip hw_guard::tests \
+            --skip sig::ml_dsa::tests \
+            --skip sig::slh_dsa::tests \
+            --skip sig::slh_dsa_fast::tests
+          echo "::endgroup::"
+
+          echo "::group::2/6 ctai-aead --lib (4 tests)"
+          cargo +nightly miri test -p ctai-aead --features portable-scalar --lib --locked
+          echo "::endgroup::"
+
+          echo "::group::3/6 ctai-aead --test kat_aead (8 tests)"
+          cargo +nightly miri test -p ctai-aead --features portable-scalar --test kat_aead --locked
+          echo "::endgroup::"
+
+          echo "::group::4/6 ctai-aead --test kat_turbo_aead (3 tests)"
+          cargo +nightly miri test -p ctai-aead --features portable-scalar --test kat_turbo_aead --locked -- \
+            aead_session_multipart_aad_equivalence_and_zeroize_on_error \
+            aegis256_enforces_rfc10032_length_bounds \
+            official_rfc10032_aegis256_update_and_test_vectors
+          echo "::endgroup::"
+
+          echo "::group::5/6 ctai-envelope --lib context, padme & pure WAL v3 (5 tests)"
+          cargo +nightly miri test -p ctai-envelope --features portable-scalar --lib --locked -- \
+            context::tests \
+            padme::tests \
+            replay::durable_file_store::miri_pure_wal_tests::wal_v3_pure_in_memory_parse_recovery_and_fail_closed
+          echo "::endgroup::"
+
+          echo "::group::6/6 ctai-envelope --test envelope_suite wire/TLV/recipset (2 tests)"
+          cargo +nightly miri test -p ctai-envelope --features portable-scalar --test envelope_suite --locked -- \
+            strict_tlv_parser_rejects_unsorted_duplicate_and_critical_tags \
+            compute_recip_set_digest_rejects_empty_and_over_max_recipients
+          echo "::endgroup::"
+
+  binsec-checkct:
+    name: Gate 5 - Symbolic Binary CT (BINSEC/Rel + cargo-checkct)
+    if: ${{ github.event_name == 'schedule' || inputs.run_binsec }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Verify Gate 5 BINSEC runner syntax and plan
+        run: |
+          bash ci/run_checkct_binsec_docker.sh --syntax-check
+          bash ci/run_checkct_binsec_docker.sh --portable-scalar --suite checkct --dry-run
+
+      - name: Run cargo-checkct + BINSEC/Rel on primitives, aead, and combiners (portable-scalar)
+        run: bash ci/run_checkct_binsec_docker.sh --portable-scalar --suite checkct
+
+  valgrind-timecop:
+    name: Gate 5 - Dynamic Taint CT (Valgrind TIMECOP Dual-Profile)
+    if: ${{ github.event_name == 'schedule' || inputs.run_timecop }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run dual-profile Valgrind TIMECOP in Docker (default & portable-scalar)
+        run: bash ci/run_timecop_docker.sh
+
+  libfuzzer-campaign:
+    name: Gate 2 - Seeded Coverage-Guided libFuzzer (5 Targets)
+    if: ${{ github.event_name == 'schedule' || inputs.run_fuzz }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: nightly
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust nightly toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: nightly
+
+      - name: Cache Cargo registry and fuzz build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            .
+            fuzz -> fuzz/target
+
+      - name: Install cargo-fuzz
+        run: cargo +nightly install --locked cargo-fuzz
+
+      - name: Generate deterministic valid-wire seed corpus (incl. 79,001 B 0x0102 StE)
+        run: |
+          rm -rf /tmp/ctqc-fuzz-corpus
+          cargo +nightly run --release --manifest-path fuzz/Cargo.toml --bin gen_seed_corpus -- --out /tmp/ctqc-fuzz-corpus
+
+      - name: Run all 5 coverage-guided libFuzzer targets with ASan
+        env:
+          INPUT_FUZZ_SECONDS: ${{ inputs.fuzz_seconds || '300' }}
+        run: |
+          if [[ ! "${INPUT_FUZZ_SECONDS}" =~ ^[0-9]+$ ]] || [[ "${INPUT_FUZZ_SECONDS}" -lt 1 ]] || [[ "${INPUT_FUZZ_SECONDS}" -gt 3600 ]]; then
+            echo "ERROR: fuzz_seconds must be an integer in 1..=3600 (got '${INPUT_FUZZ_SECONDS}')" >&2
+            exit 2
+          fi
+          echo "Running each libFuzzer target for ${INPUT_FUZZ_SECONDS}s..."
+
+          echo "::group::1/5 fuzz_plan_and_mutate (-max_len=4096)"
+          cargo +nightly fuzz run --fuzz-dir fuzz fuzz_plan_and_mutate /tmp/ctqc-fuzz-corpus/fuzz_plan_and_mutate -- \
+            -max_total_time="${INPUT_FUZZ_SECONDS}" -max_len=4096
+          echo "::endgroup::"
+
+          for target in fuzz_envelope_parse fuzz_keys_and_tlv fuzz_session_channel fuzz_merkle_proof; do
+            echo "::group::${target} (-max_len=262144)"
+            cargo +nightly fuzz run --fuzz-dir fuzz "${target}" "/tmp/ctqc-fuzz-corpus/${target}" -- \
+              -max_total_time="${INPUT_FUZZ_SECONDS}" -max_len=262144
+            echo "::endgroup::"
+          done
+
+  independent-oracles:
+    name: Gate 1 - 4-Lineage Independent Cryptographic Oracles
+    if: ${{ github.event_name == 'schedule' || inputs.run_oracles }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run 4-lineage independent oracle Docker verification (OpenSSL 3.5 + Botan 3.x + slh-dsa)
+        run: bash ci/run_independent_oracles_docker.sh
