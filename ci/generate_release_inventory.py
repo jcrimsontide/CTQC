@@ -12,7 +12,7 @@ Modes:
                          with a unified diff if either committed artifact is
                          stale or if any invariant fails.
   --check-code-bindings  Optional extra check verifying post-M1 Rust/FFI/WASM
-                         source bindings (AuditedV1Suite, GuardedSecretBox,
+                         source bindings (V1ProfileSuite, GuardedSecretBox,
                          CtaiDrbg wiring on ctqc.prod.v1 FFI/WASM paths).
 """
 
@@ -203,16 +203,15 @@ SHARED_CORE_COMPONENTS: tuple[dict[str, Any], ...] = (
         "secret_containers": ["GuardedSecretBox<T: ZeroValidSecret>", "MemoryLockGuard<'a>", "ZeroizeOnDrop"],
     },
     {
-        "component": "ctai-primitives::suite::{AuditedV1Suite, MinimumPolicy::production_v1_*}",
+        "component": "ctai-primitives::suite::{V1ProfileSuite, MinimumPolicy::production_v1_*}",
         "module": "crates/ctai-primitives/src/suite.rs",
         "profile_scope": "ctqc.prod.v1",
         "in_v1_audit_scope": True,
         "role": (
-            "Compile-time sealed AuditedV1Suite marker ({0x0102, 0x0201}), "
-            "code-enforced production_v1_{sovereign,compact,any} allowlist presets "
-            "(rejecting non-v1 suites and 0x05/0x07/0x08), and compile-time enforced capability tokens "
-            "(ExperimentalSuiteAccess on all non-v1 MinimumPolicy constructors, RawSeedExportAccess on "
-            "DecapsulationSeed/SigningSeed::export_raw_seed, ArchiveReadCapability)."
+            "Sealed V1ProfileSuite profile marker ({0x0102, 0x0201}; scope lock, not completed audit), "
+            "production_v1_{sovereign,compact,any} allowlist presets (rejecting non-v1 suites and "
+            "0x05/0x07/0x08), and compile-time capability tokens (ExperimentalSuiteAccess, "
+            "RawSeedExportAccess on export_raw_seed, ArchiveReadCapability)."
         ),
         "secret_containers": ["ZeroizeOnDrop"],
     },
@@ -482,7 +481,7 @@ SUITE_INVENTORY: tuple[dict[str, Any], ...] = (
         "rust_type": "CtaiSovereignMaxFrodo (DefaultSovereignSuite)",
         "name": "CTAI-Sovereign-Max-Frodo",
         "profile_scope": "ctqc.prod.v1",
-        "audited_v1_marker": True,
+        "v1_profile_marker": True,
         "production_policy_presets": ["production_v1_sovereign", "production_v1_any"],
         "kem": ["X448", "ML-KEM-1024", "FrodoKEM-1344-SHAKE"],
         "signature": ["ML-DSA-87", "SLH-DSA-SHAKE-256f"],
@@ -498,7 +497,7 @@ SUITE_INVENTORY: tuple[dict[str, Any], ...] = (
         "rust_type": "CtaiInteropXWing",
         "name": "CTAI-Interop-XWing",
         "profile_scope": "ctqc.prod.v1",
-        "audited_v1_marker": True,
+        "v1_profile_marker": True,
         "production_policy_presets": ["production_v1_compact", "production_v1_any"],
         "kem": ["X-Wing (X25519 + ML-KEM-768, draft-connolly-cfrg-xwing-kem-11)"],
         "signature": ["RFC 10073 ML-DSA-65 + Ed25519"],
@@ -514,7 +513,7 @@ SUITE_INVENTORY: tuple[dict[str, Any], ...] = (
         "rust_type": "CtaiSovereignTurboMrae",
         "name": "CTAI-Sovereign-Turbo-MRAE",
         "profile_scope": "v0.3-track",
-        "audited_v1_marker": False,
+        "v1_profile_marker": False,
         "production_policy_presets": [],
         "kem": ["X448", "ML-KEM-1024", "FrodoKEM-1344-SHAKE"],
         "signature": ["ML-DSA-87", "SLH-DSA-SHAKE-256f"],
@@ -530,7 +529,7 @@ SUITE_INVENTORY: tuple[dict[str, Any], ...] = (
         "rust_type": "CtaiSovereignTurboSwMrae",
         "name": "CTAI-Sovereign-Turbo-SW-MRAE",
         "profile_scope": "v0.3-track",
-        "audited_v1_marker": False,
+        "v1_profile_marker": False,
         "production_policy_presets": [],
         "kem": ["X448", "ML-KEM-1024", "FrodoKEM-1344-SHAKE"],
         "signature": ["ML-DSA-87", "SLH-DSA-SHAKE-256f"],
@@ -546,7 +545,7 @@ SUITE_INVENTORY: tuple[dict[str, Any], ...] = (
         "rust_type": "CtaiSovereignStreamAegis",
         "name": "CTAI-Sovereign-Stream-AEGIS",
         "profile_scope": "v0.3-track",
-        "audited_v1_marker": False,
+        "v1_profile_marker": False,
         "production_policy_presets": [],
         "kem": ["X448", "ML-KEM-1024", "FrodoKEM-1344-SHAKE"],
         "signature": ["ML-DSA-87", "SLH-DSA-SHAKE-256f"],
@@ -562,7 +561,7 @@ SUITE_INVENTORY: tuple[dict[str, Any], ...] = (
         "rust_type": "CtaiSovereignMaxHqc",
         "name": "CTAI-Sovereign-Max-HQC",
         "profile_scope": "experimental-pre-fips-207",
-        "audited_v1_marker": False,
+        "v1_profile_marker": False,
         "production_policy_presets": [],
         "kem": ["X448", "ML-KEM-1024", "HQC-256 (pre-FIPS-207)"],
         "signature": ["ML-DSA-87", "SLH-DSA-SHAKE-256s"],
@@ -578,7 +577,7 @@ SUITE_INVENTORY: tuple[dict[str, Any], ...] = (
         "rust_type": "CtaiSovereignBalanced",
         "name": "CTAI-Sovereign-Balanced",
         "profile_scope": "experimental-pre-fips-207",
-        "audited_v1_marker": False,
+        "v1_profile_marker": False,
         "production_policy_presets": [],
         "kem": ["X25519", "ML-KEM-1024", "HQC-256 (pre-FIPS-207)"],
         "signature": ["ML-DSA-87", "Ed25519 (CTAI-SIG-COMB-v1)"],
@@ -594,7 +593,7 @@ SUITE_INVENTORY: tuple[dict[str, Any], ...] = (
         "rust_type": "Cnsa2Strict",
         "name": "CNSA-2.0-Strict",
         "profile_scope": "opt-in-compliance",
-        "audited_v1_marker": False,
+        "v1_profile_marker": False,
         "production_policy_presets": [],
         "kem": ["ML-KEM-1024 (raw FIPS 203)"],
         "signature": ["ML-DSA-87 (raw FIPS 204)"],
@@ -610,7 +609,7 @@ SUITE_INVENTORY: tuple[dict[str, Any], ...] = (
         "rust_type": "CtaiArchiveMcElieceHybrid",
         "name": "CTAI-Archive-McEliece-Hybrid",
         "profile_scope": "feature-gated-archive",
-        "audited_v1_marker": False,
+        "v1_profile_marker": False,
         "production_policy_presets": [],
         "kem": ["X448", "ML-KEM-1024", "Classic-McEliece-8192128f (stub)"],
         "signature": ["ML-DSA-87", "SLH-DSA-SHAKE-256s"],
@@ -1308,7 +1307,7 @@ def verify_static_invariants(
     if check_code_bindings:
         suite_rs = (REPO_ROOT / "crates/ctai-primitives/src/suite.rs").read_text(encoding="utf-8")
         for sym in (
-            "AuditedV1Suite",
+            "V1ProfileSuite",
             "production_v1_sovereign",
             "production_v1_compact",
             "production_v1_any",
@@ -1620,13 +1619,13 @@ def render_markdown(inv: dict[str, Any]) -> str:
             "",
             "## 4. Cryptographic Suite Inventory",
             "",
-            "| Suite ID | Canonical Name | Profile Scope | `AuditedV1Suite` | KEM | Signature | AEAD & Commitment | RNG |",
+            "| Suite ID | Canonical Name | Profile Scope | `V1ProfileSuite` | KEM | Signature | AEAD & Commitment | RNG |",
             "|---|---|---|---|---|---|---|---|",
         ]
     )
 
     for s in inv["suites"]:
-        marker = "**Yes**" if s["audited_v1_marker"] else "No"
+        marker = "**Yes**" if s["v1_profile_marker"] else "No"
         kem = " + ".join(s["kem"])
         sig = " + ".join(s["signature"])
         lines.append(
@@ -1743,7 +1742,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--check-code-bindings",
         action="store_true",
-        help="Also assert M1 Rust/FFI/WASM code bindings (AuditedV1Suite, GuardedSecretBox, CtaiDrbg).",
+        help="Also assert M1 Rust/FFI/WASM code bindings (V1ProfileSuite, GuardedSecretBox, CtaiDrbg).",
     )
     args = parser.parse_args(argv)
 

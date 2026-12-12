@@ -15,7 +15,7 @@
 | **CycloneDX 1.7 Cryptographic Assets (CBOM)** | `21` (`docs/assurance/ctqc-v1-sbom-cbom-cdxa.cdx.json`) |
 | **Pinned Third-Party Crates (`Cargo.lock`)** | `22` (exact SHA-256 verified) |
 | **`Cargo.lock` LF SHA-256** | `96bd3f5e9a9c01a047f83f83496717ca40cd0b5bf8cc661d58bee97d5ff015e5` |
-| **`assurance/claims-v1.yaml` LF SHA-256** | `6b02ee61e36776fa41da666e2033bc201c7deef35ea7433bcdc969073e083443` |
+| **`assurance/claims-v1.yaml` LF SHA-256** | `5b14601a36a2ecf8a5e489a339d3850e81554d7721b5c88332886a0aed60b804` |
 | **External Audit Status** | `pending_independent_external_audit` |
 
 ## 2. GSN v3 Top Goal, Strategies & Global Assumptions
@@ -41,26 +41,26 @@
 |---|---|---|---|---|
 | **`G1.1`** | Code-Enforced ctqc.prod.v1 Suite and Operation Allowlist Across All 5 SDKs | `SPEC.md §2.1`, `SPEC.md §5`, `docs/v1-production-profile.md §1.1-§1.3` | 7 files (25 syms) | `verified_in_ci` x2, `verified_locally_docker` x1, `pending_external_audit` x1 |
 | **`G1.2`** | Mandatory Sender Identity and Malone-Lee Third-Party StE Non-Repudiation | `SPEC.md §2.6`, `docs/v1-production-profile.md §1.4`, `docs/specs/SPEC-ctai-envelope.md` | 7 files (31 syms) | `verified_in_ci` x2, `verified_locally_docker` x1, `pending_external_audit` x1 |
-| **`G1.3`** | Canonical Context Binding and Cross-Tenant Swap Immunity (CTAI-CTX-v1) | `SPEC.md §2.6`, `docs/v1-production-profile.md §1.4`, `docs/v1-production-profile.md §3.1` | 6 files (15 syms) | `verified_in_ci` x2, `harness_ready_linux_ci_pending` x1, `pending_external_audit` x1 |
-| **`G1.4`** | Complete-Stream Truncation Immunity via Linear Receipts and Atomic Sinks | `SPEC.md §2.6`, `docs/v1-production-profile.md §1.4`, `docs/v1-production-profile.md §3.4` | 6 files (21 syms) | `verified_in_ci` x2, `verified_locally_docker` x1, `harness_ready_linux_ci_pending` x1, `pending_external_audit` x1 |
+| **`G1.3`** | Canonical Context Binding and Cross-Tenant Swap Immunity (CTAI-CTX-v1) | `SPEC.md §2.6`, `docs/v1-production-profile.md §1.4`, `docs/v1-production-profile.md §3.1` | 6 files (15 syms) | `verified_in_ci` x2, `verified_locally_docker` x1, `pending_external_audit` x1 |
+| **`G1.4`** | Complete-Stream Truncation Immunity via Linear Receipts and Atomic Sinks | `SPEC.md §2.6`, `docs/v1-production-profile.md §1.4`, `docs/v1-production-profile.md §3.4` | 6 files (21 syms) | `verified_in_ci` x2, `verified_locally_docker` x2, `pending_external_audit` x1 |
 | **`G1.5`** | Hybrid KEM Combiner, Composite Signature, and 4-Lineage Primitive Correctness | `SPEC.md §2.1-§2.3`, `docs/decisions/ADR-002-triple-hedge-kem-and-dual-pqc-signatures.md`, `docs/specs/SPEC-ctai-combiners.md` | 6 files (20 syms) | `verified_in_ci` x2, `verified_locally_docker` x1, `pending_external_audit` x1 |
 | **`G1.6`** | Nonce-Misuse-Resistant and Key-Committing AEAD (RtC-384 CMT-4 and AeadSession) | `SPEC.md §2.4`, `docs/decisions/ADR-003-nmr-cmt4-aead-and-dual-drbg.md`, `docs/specs/SPEC-ctai-aead.md` | 3 files (11 syms) | `verified_in_ci` x1, `verified_locally_docker` x2, `pending_external_audit` x1 |
 | **`G1.7`** | Per-Draw Fork-Safe Entropy Isolation on All ctqc.prod.v1 Paths | `SPEC.md §2.5`, `docs/v1-production-profile.md §1.3`, `docs/release-inventory-v1.json` | 3 files (9 syms) | `verified_in_ci` x2, `pending_external_audit` x1 |
 | **`G1.8`** | Signature Fault Defenses and Zero-MPC Split Custody | `SPEC.md §2.3`, `docs/v1-production-profile.md §1.4`, `docs/v1-production-profile.md §2.2-§2.3`, `docs/decisions/ADR-004-verified-rust-core-sidechannel-and-fault-defenses.md` | 8 files (19 syms) | `verified_in_ci` x2, `verified_locally_docker` x1, `pending_external_audit` x1 |
-| **`G1.9`** | Controlled Secret-Dependent Execution and Opt-In Guarded Memory Custody | `SPEC.md §3`, `docs/side-channel-evidence-v1.md §1-§5`, `docs/v1-production-profile.md §3.5`, `docs/decisions/ADR-004-verified-rust-core-sidechannel-and-fault-defenses.md` | 5 files (16 syms) | `verified_in_ci` x1, `verified_locally_docker` x2, `harness_ready_linux_ci_pending` x1, `pending_external_audit` x1 |
-| **`G1.10`** | Symbolic Protocol Verification, Differential Equivalence, Fuzzing, and Bounded Model Checking | `SPEC.md §3`, `formal/README.md`, `fuzz/README.md`, `docs/v1-production-profile.md §5.2` | 5 files (15 syms) | `verified_locally_docker` x3, `verified_in_ci` x2, `harness_ready_linux_ci_pending` x1, `pending_external_audit` x1 |
+| **`G1.9`** | Controlled Secret-Dependent Execution and Opt-In Guarded Memory Custody | `SPEC.md §3`, `docs/side-channel-evidence-v1.md §1-§5`, `docs/v1-production-profile.md §3.5`, `docs/decisions/ADR-004-verified-rust-core-sidechannel-and-fault-defenses.md` | 5 files (16 syms) | `verified_in_ci` x1, `verified_locally_docker` x3, `harness_ready_linux_ci_pending` x1, `pending_external_audit` x1 |
+| **`G1.10`** | Symbolic Protocol Verification, Differential Equivalence, Fuzzing, and Bounded Model Checking | `SPEC.md §3`, `formal/README.md`, `fuzz/README.md`, `docs/v1-production-profile.md §5.2` | 5 files (15 syms) | `verified_locally_docker` x5, `verified_in_ci` x2, `harness_ready_linux_ci_pending` x1, `pending_external_audit` x1 |
 
 ### Detailed Claim Cards (`G1.1`–`G1.10`)
 
 #### `G1.1` — Code-Enforced ctqc.prod.v1 Suite and Operation Allowlist Across All 5 SDKs
 
-- **Property:** Compile-time AuditedV1Suite, compile-time enforced ExperimentalSuiteAccess (required by all non-v1 MinimumPolicy constructors) and RawSeedExportAccess (required by DecapsulationSeed/SigningSeed::export_raw_seed), and runtime PRODUCTION_V1_* allowlist presets strictly permit ONLY suites {0x0102, 0x0201} over envelope operations {0x01, 0x02, 0x03, 0x04}, rejecting all non-v1 suites (0x0101, 0x0103, 0x0112-0x0114, 0x0301, 0x0F01) and non-v1 protocols (0x05 SessionChannel, 0x07 MerkleBatchSigned, 0x08 SeekableArchive) with PolicyViolation across Rust, C99, Python, JS/WASM, and Java 17 JNI / Java 22-25 FFM.
+- **Property:** Compile-time V1ProfileSuite (profile-membership marker without implying completed external audit), compile-time enforced ExperimentalSuiteAccess (required by all non-v1 MinimumPolicy constructors) and RawSeedExportAccess (required by DecapsulationSeed/SigningSeed::export_raw_seed), and runtime PRODUCTION_V1_* allowlist presets strictly permit ONLY suites {0x0102, 0x0201} over envelope operations {0x01, 0x02, 0x03, 0x04}, rejecting all non-v1 suites (0x0101, 0x0103, 0x0112-0x0114, 0x0301, 0x0F01) and non-v1 protocols (0x05 SessionChannel, 0x07 MerkleBatchSigned, 0x08 SeekableArchive) with PolicyViolation across Rust, C99, Python, JS/WASM, and Java 17 JNI / Java 22-25 FFM.
 - **Spec Refs:** `SPEC.md §2.1`, `SPEC.md §5`, `docs/v1-production-profile.md §1.1-§1.3`
 - **Live Code Refs:** `crates/ctai-primitives/src/suite.rs` (9 syms), `crates/ctai-primitives/src/keys.rs` (2 syms), `bindings/c/ctai.h` (3 syms), `bindings/python/ctqc/__init__.py` (3 syms), `bindings/js/src/index.mjs` (3 syms), `bindings/java/src/ai/crimsontide/ctai/Policy.java` (3 syms), `bindings/java/build_mrjar.py` (2 syms)
 - **Evidence & Status:**
   - **Gate 6 / Per-PR CI Cross-Language & JEP 238 MR-JAR / JNI Conformance**: `verified_in_ci` (`ci/test_cross_lang_m2_conformance.py`)
   - **Gate 6 / Per-PR CI Negative Abuse Suite**: `verified_in_ci` (`crates/ctai-verify/tests/negative_abuse_suite.rs`)
-  - **Gate 2 / Kani 0.68.0 Bounded Proof (Manual / Local Docker)**: `verified_locally_docker` (`crates/ctai-envelope/src/kani_proofs.rs`)
+  - **Gate 2 / Kani 0.68.0 Bounded Proof (Live Docker + Nightly Workflow)**: `verified_locally_docker` (`crates/ctai-envelope/src/kani_proofs.rs`)
   - **External Audit**: `pending_external_audit` (`docs/v1-production-profile.md`)
 - **Key Assumptions:**
   - Deployments select MinimumPolicy::production_v1_{sovereign,compact,any} (or equivalent SDK presets); non-v1 MinimumPolicy constructors and export_raw_seed require compile-time ExperimentalSuiteAccess and RawSeedExportAccess capability tokens in Rust.
@@ -78,7 +78,7 @@
 - **Evidence & Status:**
   - **Gate 6 / Per-PR CI M2 Misuse-Resistance Suite**: `verified_in_ci` (`crates/ctai-envelope/tests/m2_misuse_resistance_suite.rs`)
   - **Gate 6 / Per-PR CI Cross-Language & Java JNI Conformance**: `verified_in_ci` (`ci/test_cross_lang_m2_conformance.py`)
-  - **Gate 2 / Kani 0.68.0 Bounded Proof (1/2 Live Docker, 1/2 Pending Linux CI)**: `verified_locally_docker` (`crates/ctai-envelope/src/kani_proofs.rs`)
+  - **Gate 2 / Kani 0.68.0 Bounded Proofs (2/2 Live Docker + Nightly Workflow)**: `verified_locally_docker` (`crates/ctai-envelope/src/kani_proofs.rs`)
   - **External Audit**: `pending_external_audit` (`docs/tier2-audit-checklist.md`)
 - **Key Assumptions:**
   - Callers requiring sender authenticity invoke the Authenticated Object APIs (or set require_sender_signature=true with a trusted VerifyingKey) rather than anonymous entrypoints.
@@ -95,7 +95,7 @@
 - **Evidence & Status:**
   - **Gate 6 / M2 Misuse-Resistance & FFI Suites**: `verified_in_ci` (`crates/ctai-ffi/tests/m2_ffi_suite.rs`)
   - **Gate 6 / Cross-Language Conformance**: `verified_in_ci` (`ci/test_cross_lang_m2_conformance.py`)
-  - **Gate 2 / Kani Bounded Proof**: `harness_ready_linux_ci_pending` (`crates/ctai-envelope/src/kani_proofs.rs`)
+  - **Gate 2 / Kani 0.68.0 Bounded Proofs (4/4 Live Docker + Nightly Workflow)**: `verified_locally_docker` (`crates/ctai-envelope/src/kani_proofs.rs`)
   - **External Audit**: `pending_external_audit` (`docs/tier2-audit-checklist.md`)
 - **Key Assumptions:**
   - Receivers reconstruct ExpectedContext strictly from trusted local application state (tenant, route, record ID), never from untrusted cleartext headers.
@@ -113,7 +113,7 @@
   - **Gate 6 / M2 Misuse-Resistance Suite**: `verified_in_ci` (`crates/ctai-envelope/tests/m2_misuse_resistance_suite.rs`)
   - **Gate 6 / Cross-Language Conformance**: `verified_in_ci` (`ci/test_cross_lang_m2_conformance.py`)
   - **Formal Symbolic Proof (ProVerif 2.05)**: `verified_locally_docker` (`formal/ctai_envelope_v1.pv`)
-  - **Gate 2 / Kani Bounded Proof**: `harness_ready_linux_ci_pending` (`crates/ctai-envelope/src/kani_proofs.rs`)
+  - **Gate 2 / Kani 0.68.0 Bounded Proof (Live Docker + Nightly Workflow)**: `verified_locally_docker` (`crates/ctai-envelope/src/kani_proofs.rs`)
   - **External Audit**: `pending_external_audit` (`docs/tier2-audit-checklist.md`)
 - **Key Assumptions:**
   - Streaming applications that bypass AtomicStreamOpener and use low-level StreamOpener::open_chunk directly MUST invoke opener.finish() upon EOF and roll back if finish() fails.
@@ -203,8 +203,9 @@
   - **Gate 3 / Per-PR CI Static Disassembly & Pure-Scalar SIMD Scan**: `verified_in_ci` (`ci/check_no_secret_div.py`)
   - **Gate 4 / Empirical Statistical CT (Manual / Local — skipped in per-PR CI via --skip dudect_)**: `verified_locally_docker` (`crates/ctai-verify/tests/dudect_suite.rs`)
   - **Gate 5 / Dynamic Valgrind TIMECOP (Manual / Local Docker)**: `verified_locally_docker` (`ci/run_timecop_docker.sh`)
-  - **Gate 5 / Symbolic Binary CT (BINSEC + cargo-checkct, Pending Linux CI)**: `harness_ready_linux_ci_pending` (`ci/run_checkct_binsec_docker.sh`)
-  - **External Audit & Upstream libcrux-sha3 Zeroization**: `pending_external_audit` (`docs/tier2-audit-checklist.md`)
+  - **Gate 5 / Symbolic Binary CT (BINSEC/Rel + cargo-checkct, Live Docker + Nightly Workflow)**: `verified_locally_docker` (`ci/run_checkct_binsec_docker.sh`)
+  - **Gate 5 / Speculative Binary CT (BINSEC/Haunted, Pending Toolchain Support)**: `harness_ready_linux_ci_pending` (`ci/run_checkct_binsec_docker.sh`)
+  - **External Audit & Upstream libcrux-sha3 Zeroization (Narrowed)**: `pending_external_audit` (`docs/tier2-audit-checklist.md`)
 - **Key Assumptions:**
   - Empirical Gate 4 and binary Gate 3/5 passes are regression evidence for the exact tested compiler, flags, and CPU — not a universal microarchitectural proof across untested CPUs.
   - PSTATE.DIT does not mitigate Apple M1/M2 DMP or SLAP; x86-64 Intel DOITM (MSR 0x1B01) requires host OS/hypervisor Ring-0 enablement; managed runtimes (Python/JS/JVM) hold heap copies outside Rust zeroization.
@@ -214,7 +215,7 @@
 
 #### `G1.10` — Symbolic Protocol Verification, Differential Equivalence, Fuzzing, and Bounded Model Checking
 
-- **Property:** Symbolic Dolev-Yao proofs (ProVerif 2.05) verify 16/16 security queries plus 7/7 non-vacuity reachability witnesses over 0x01/0x02/0x04; 21 locked SHA3-512 golden digests prove bit-for-bit scalar-vs-SIMD equivalence; structure-aware Plan-and-Mutate fuzzing (up to 256 KiB) and 7 Kani #[kani::proof] harnesses guard untrusted wire parsers and policy boundaries against panics and logic bypasses.
+- **Property:** Symbolic Dolev-Yao proofs (ProVerif 2.05) verify 16/16 security queries plus 7/7 non-vacuity reachability witnesses over 0x01/0x02/0x04; 21 locked SHA3-512 golden digests prove bit-for-bit scalar-vs-SIMD equivalence; structure-aware Plan-and-Mutate fuzzing (up to 256 KiB), 51 Miri strict-provenance tests, and 11 Kani #[kani::proof] harnesses guard untrusted wire parsers, WAL v3 recovery, and policy boundaries against UB, panics, and logic bypasses.
 - **Spec Refs:** `SPEC.md §3`, `formal/README.md`, `fuzz/README.md`, `docs/v1-production-profile.md §5.2`
 - **Live Code Refs:** `formal/ctai_envelope_v1.pv` (4 syms), `formal/ctai_envelope_v1_sanity.pv` (2 syms), `crates/ctai-envelope/src/kani_proofs.rs` (7 syms), `fuzz/fuzz_targets/fuzz_plan_and_mutate.rs` (1 syms), `crates/ctai-verify/tests/differential_backend_suite.rs` (1 syms)
 - **Evidence & Status:**
@@ -222,8 +223,10 @@
   - **Formal Symbolic Proof (ProVerif 2.05 Non-Vacuity, Manual / Local Docker)**: `verified_locally_docker` (`formal/ctai_envelope_v1_sanity.pv`)
   - **Gate 2 / Per-PR CI Differential Backend Equivalence**: `verified_in_ci` (`crates/ctai-verify/tests/differential_backend_suite.rs`)
   - **Gate 2 / Per-PR CI Deterministic Plan-and-Mutate Fuzz Regression**: `verified_in_ci` (`crates/ctai-verify/tests/fuzz_regression_suite.rs`)
-  - **Gate 2 / Seeded Coverage-Guided libFuzzer Smoke Campaign (Manual / Local Docker)**: `verified_locally_docker` (`fuzz/fuzz_targets/fuzz_plan_and_mutate.rs`)
-  - **Gate 2 / Kani 0.68.0 Bounded Model Checking (2/7 Live Docker, 5/7 Pending Linux CI)**: `harness_ready_linux_ci_pending` (`crates/ctai-envelope/src/kani_proofs.rs`)
+  - **Gate 2 / Seeded Coverage-Guided libFuzzer Smoke Campaign (Live Docker + Nightly Workflow)**: `verified_locally_docker` (`fuzz/fuzz_targets/fuzz_plan_and_mutate.rs`)
+  - **Gate 2 / Sustained Multi-Hour Nightly libFuzzer & Scheduled Nightly Assurance**: `harness_ready_linux_ci_pending` (`.github/workflows/nightly-assurance.yml`)
+  - **Gate 2 / Kani 0.68.0 Bounded Model Checking (11/11 Live Docker + Nightly Workflow)**: `verified_locally_docker` (`crates/ctai-envelope/src/kani_proofs.rs`)
+  - **Gate 2 / Miri Strict-Provenance UB Verification (51/51 Live Docker + Nightly Workflow)**: `verified_locally_docker` (`crates/ctai-envelope/src/replay.rs`)
   - **External Audit**: `pending_external_audit` (`docs/v1-production-profile.md`)
 - **Key Assumptions:**
   - ProVerif models symbolic Dolev-Yao protocol invariants under idealized cryptographic equations; it does not prove computational QROM bounds or Rust-to-ProVerif code refinement equivalence.
@@ -256,7 +259,7 @@
 | **`Ed25519`** | `algorithm` | `signature` | `Ed25519` | 128b / Cat 0 | `1.3.101.112` | Tier-1 (ed25519-dalek 3.0.0 externally audited) |
 | **`XChaCha20-SIV`** | `algorithm` | `ae` | `256` | 256b / Cat 1 | `—` | Tier-2 (bespoke CTAI SIV composition; pending independent external audit) |
 | **`AES-256-GCM-SIV`** | `algorithm` | `ae` | `256` | 256b / Cat 1 | `—` | Tier-1.5 (aes-gcm-siv 0.12.1 composition unaudited upstream) |
-| **`KMAC256`** | `algorithm` | `mac` | `256` | 256b / Cat 5 | `2.16.840.1.101.3.4.2.22` | Tier-1.5 (libcrux-kmac 0.0.3 + streaming CShake256; zeroization gap tracked) |
+| **`KMAC256`** | `algorithm` | `mac` | `256` | 256b / Cat 5 | `2.16.840.1.101.3.4.2.22` | Tier-2 (owned ZeroizeOnDrop Kmac256Hasher in ctai-primitives/src/hash.rs; libcrux-kmac 0.0.3 dev-only oracle) |
 | **`SHA3-512`** | `algorithm` | `hash` | `512` | 256b / Cat 5 | `2.16.840.1.101.3.4.2.10` | Tier-1 (libcrux-sha3 0.0.12 F*-verified) |
 | **`SHA3-256`** | `algorithm` | `hash` | `256` | 128b / Cat 3 | `2.16.840.1.101.3.4.2.8` | Tier-1 (libcrux-sha3 0.0.12 F*-verified) |
 | **`SHAKE256`** | `algorithm` | `xof` | `256` | 256b / Cat 5 | `2.16.840.1.101.3.4.2.12` | Tier-1 (libcrux-sha3 0.0.12 F*-verified; incremental/SIMD zeroization gap tracked) |
@@ -272,13 +275,13 @@
 | ID | Category | Status | Item | Tracking Reference |
 |---|---|---|---|---|
 | **`OPEN-1`** | `external_audit` | `pending_external_audit` | **Independent third-party cryptographic and Rust/FFI implementation audit** | `docs/v1-production-profile.md` |
-| **`OPEN-2`** | `upstream_zeroization` | `pending_external_audit` | **Upstream libcrux-sha3 0.0.12 sponge and AVX2/NEON stack buffer zeroization** | `docs/tier2-audit-checklist.md` |
-| **`OPEN-3`** | `linux_ci_verification` | `harness_ready_linux_ci_pending` | **Linux CI execution of Gate 2 (Miri + remaining 5/7 cargo kani proofs) and Gate 5 symbolic BINSEC/Rel + BINSEC/Haunted + cargo-checkct** | `docs/side-channel-evidence-v1.md` |
+| **`OPEN-2`** | `upstream_zeroization` | `pending_external_audit` | **Upstream libcrux-sha3 0.0.12 one-shot SHA3 and AVX2/NEON stack buffer zeroization (narrowed)** | `docs/tier2-audit-checklist.md` |
+| **`OPEN-3`** | `linux_ci_verification` | `harness_ready_linux_ci_pending` | **Scheduled Linux CI execution of nightly-assurance.yml plus speculative BINSEC/Haunted coverage** | `docs/side-channel-evidence-v1.md` |
 | **`OPEN-4`** | `extended_fuzzing` | `harness_ready_linux_ci_pending` | **Sustained multi-hour nightly coverage-guided libFuzzer campaigns over standalone fuzz/ targets** | `fuzz/README.md` |
 
 ### Open Exit Criteria Details
 
 - **`OPEN-1` (Independent third-party cryptographic and Rust/FFI implementation audit):** Full external audit of the bounded ctqc.prod.v1 surface (0x01-0x04 over 0x0102 and 0x0201 across core crates and 5-language bindings) with Critical and High findings remediated.
-- **`OPEN-2` (Upstream libcrux-sha3 0.0.12 sponge and AVX2/NEON stack buffer zeroization):** libcrux-sha3 0.0.12 Shake256Xof and CShake256 keep internal sponge state private without ZeroizeOnDrop and leave transient AVX2 x4 / NEON x2 stack buffers unzeroized on return.
-- **`OPEN-3` (Linux CI execution of Gate 2 (Miri + remaining 5/7 cargo kani proofs) and Gate 5 symbolic BINSEC/Rel + BINSEC/Haunted + cargo-checkct):** 2/7 Kani 0.68.0 proofs (proof_production_v1_policy_exact_allowlist 0/43,547 and proof_validate_attached_sig_policy_no_silent_downgrade 0/754) are live-verified in Docker; the remaining 5 parser/sink harnesses in crates/ctai-envelope/src/kani_proofs.rs, Miri, and live BINSEC/Rel + BINSEC/Haunted + cargo-checkct execution (ci/run_checkct_binsec_docker.sh) remain pending in Linux CI.
-- **`OPEN-4` (Sustained multi-hour nightly coverage-guided libFuzzer campaigns over standalone fuzz/ targets):** Deterministic Plan-and-Mutate fuzz_regression_suite runs in CI, and a live 30s/target Docker coverage-guided libFuzzer smoke campaign passed 5/5 targets (71 seeds up to 79,001 B, -max_len=262144, 1,648,588 total executions, 0 crashes, 0 ASan errors); sustained multi-hour nightly libFuzzer campaigns remain pending before v1.0.0.
+- **`OPEN-2` (Upstream libcrux-sha3 0.0.12 one-shot SHA3 and AVX2/NEON stack buffer zeroization (narrowed)):** One-shot and streaming KMAC256 and SHAKE256 in ctai-primitives/src/hash.rs now execute on CTQC's owned ZeroizeOnDrop Keccak-f[1600] sponges (libcrux-kmac 0.0.3 moved to dev-dependencies oracle only). Remaining OPEN-2 scope is upstream libcrux-sha3 0.0.12 one-shot sha256/sha512 stack sponges, batched AVX2 x4 / NEON x2 SHAKE stack buffers (simd_accel.rs), and internal libcrux-ml-kem / libcrux-ml-dsa sponge locals.
+- **`OPEN-3` (Scheduled Linux CI execution of nightly-assurance.yml plus speculative BINSEC/Haunted coverage):** All 11/11 Kani 0.68.0 / CBMC 6.11.0 proofs (0 of 50,256 checks failed), 51/51 Miri -Zmiri-strict-provenance tests (0 UB, incl. pure WAL v3 recovery), and 11/11 BINSEC/Rel cargo-checkct symbolic CT targets (16.68M unrolled x86-64 insns, 0 SMT timeouts) are live-verified locally in Docker and wired into .github/workflows/nightly-assurance.yml. Ongoing scheduled Linux CI runs and speculative BINSEC/Haunted (-sse-spectre-pht/-sse-spectre-stl, absent in mainline binsec dfe4739) remain tracked pre-v1.0.
+- **`OPEN-4` (Sustained multi-hour nightly coverage-guided libFuzzer campaigns over standalone fuzz/ targets):** Deterministic Plan-and-Mutate fuzz_regression_suite runs in per-PR CI, a live 30s/target Docker coverage-guided libFuzzer smoke campaign passed 5/5 targets (71 seeds up to 79,001 B, -max_len=262144, 1,648,588 total executions, 0 crashes, 0 ASan errors), and .github/workflows/nightly-assurance.yml automates recurring 5-target runs (300s/target default); sustained multi-hour nightly campaigns remain tracked before v1.0.0.

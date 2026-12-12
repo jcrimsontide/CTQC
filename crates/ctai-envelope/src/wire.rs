@@ -127,7 +127,7 @@ pub struct ParsedHeader {
 
 /// Encodes strictly ascending unique non-critical TLV entries (`<= 4,096 B`).
 pub fn encode_tlvs(entries: &[TlvEntry]) -> Result<Vec<u8>, CtaiError> {
-    let mut out = Vec::new();
+    let mut total_len = 0usize;
     let mut prev_tag: Option<u16> = None;
     for entry in entries {
         if entry.tag >= CRITICAL_TLV_THRESHOLD {
@@ -138,14 +138,36 @@ pub fn encode_tlvs(entries: &[TlvEntry]) -> Result<Vec<u8>, CtaiError> {
         {
             return Err(CtaiError::MalformedHeader);
         }
-        let val_len = u16::try_from(entry.value.len()).map_err(|_| CtaiError::MalformedHeader)?;
-        out.extend_from_slice(&entry.tag.to_be_bytes());
-        out.extend_from_slice(&val_len.to_be_bytes());
-        out.extend_from_slice(&entry.value);
-        if out.len() > MAX_HEADER_EXT_BYTES {
+        let _ = u16::try_from(entry.value.len()).map_err(|_| CtaiError::MalformedHeader)?;
+        total_len = total_len
+            .checked_add(4)
+            .and_then(|n| n.checked_add(entry.value.len()))
+            .ok_or(CtaiError::MalformedHeader)?;
+        if total_len > MAX_HEADER_EXT_BYTES {
             return Err(CtaiError::MalformedHeader);
         }
         prev_tag = Some(entry.tag);
+    }
+
+    let mut out = alloc::vec![0u8; total_len];
+    let mut pos = 0usize;
+    for entry in entries {
+        let val_len = u16::try_from(entry.value.len()).map_err(|_| CtaiError::MalformedHeader)?;
+        let hdr_end = pos.checked_add(4).ok_or(CtaiError::MalformedHeader)?;
+        let val_end = hdr_end
+            .checked_add(entry.value.len())
+            .ok_or(CtaiError::MalformedHeader)?;
+        let [t0, t1] = entry.tag.to_be_bytes();
+        let [l0, l1] = val_len.to_be_bytes();
+        out.get_mut(pos..hdr_end)
+            .ok_or(CtaiError::MalformedHeader)?
+            .copy_from_slice(&[t0, t1, l0, l1]);
+        if !entry.value.is_empty() {
+            out.get_mut(hdr_end..val_end)
+                .ok_or(CtaiError::MalformedHeader)?
+                .copy_from_slice(&entry.value);
+        }
+        pos = val_end;
     }
     Ok(out)
 }
@@ -155,7 +177,7 @@ pub fn parse_tlvs(mut bytes: &[u8]) -> Result<Vec<TlvEntry>, CtaiError> {
     if bytes.len() > MAX_HEADER_EXT_BYTES {
         return Err(CtaiError::MalformedHeader);
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(bytes.len() >> 2);
     let mut prev_tag: Option<u16> = None;
     while !bytes.is_empty() {
         let tag = read_u16_be(&mut bytes)?;
@@ -194,22 +216,39 @@ pub fn write_header(
         return Err(CtaiError::MalformedHeader);
     }
     let ext_len = u16::try_from(header_ext.len()).map_err(|_| CtaiError::MalformedHeader)?;
-    out.extend_from_slice(MAGIC);
-    out.push(VERSION_V1);
-    out.push(envelope_type as u8);
-    out.extend_from_slice(&suite_id.to_be_bytes());
-    out.extend_from_slice(&key_epoch.to_be_bytes());
-    out.extend_from_slice(&flags.to_be_bytes());
-    out.extend_from_slice(&ext_len.to_be_bytes());
-    out.extend_from_slice(header_ext);
+    let [s0, s1] = suite_id.to_be_bytes();
+    let [e0, e1, e2, e3] = key_epoch.to_be_bytes();
+    let [f0, f1] = flags.to_be_bytes();
+    let [x0, x1] = ext_len.to_be_bytes();
+    let base = [
+        MAGIC[0],
+        MAGIC[1],
+        MAGIC[2],
+        MAGIC[3],
+        VERSION_V1,
+        envelope_type as u8,
+        s0,
+        s1,
+        e0,
+        e1,
+        e2,
+        e3,
+        f0,
+        f1,
+        x0,
+        x1,
+    ];
+    out.extend_from_slice(&base);
+    if !header_ext.is_empty() {
+        out.extend_from_slice(header_ext);
+    }
     Ok(())
 }
 
 /// Parses and validates a `CTAI-PQ-ENV v1` common header against expected suite `S`.
 pub fn parse_header<S: Suite>(cursor: &mut &[u8]) -> Result<ParsedHeader, CtaiError> {
     let start_len = cursor.len();
-    let magic = read_exact(cursor, 4)?;
-    if magic != MAGIC {
+    if read_u32_be(cursor)? != u32::from_be_bytes(*MAGIC) {
         return Err(CtaiError::MalformedHeader);
     }
     let version = read_u8(cursor)?;

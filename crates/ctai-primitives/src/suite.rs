@@ -125,9 +125,12 @@ mod sealed_v1 {
     pub trait Sealed {}
 }
 
-/// Sealed marker trait implemented ONLY by suites approved in the narrow v1.0 Production Profile
+/// Sealed marker trait implemented ONLY by suites scoped to the narrow `ctqc.prod.v1` profile
 /// (`0x0102 CTAI-Sovereign-Max-Frodo` and `0x0201 CTAI-Interop-XWing`).
-pub trait AuditedV1Suite: Suite + sealed_v1::Sealed {}
+///
+/// This marker enforces profile membership at compile time; it does not assert that independent
+/// third-party audits have completed (see `docs/v1-production-profile.md`).
+pub trait V1ProfileSuite: Suite + sealed_v1::Sealed {}
 
 /// Compile-time cryptographic suite contract preventing cross-suite key or envelope confusion.
 pub trait Suite: sealed::Sealed + Copy + 'static {
@@ -190,7 +193,7 @@ impl Suite for CtaiSovereignMaxHqc {
 pub struct CtaiSovereignMaxFrodo;
 impl sealed::Sealed for CtaiSovereignMaxFrodo {}
 impl sealed_v1::Sealed for CtaiSovereignMaxFrodo {}
-impl AuditedV1Suite for CtaiSovereignMaxFrodo {}
+impl V1ProfileSuite for CtaiSovereignMaxFrodo {}
 impl Suite for CtaiSovereignMaxFrodo {
     const ID: SuiteId = SuiteId::CtaiSovereignMaxFrodo;
     const NAME: &'static str = "CTAI-Sovereign-Max-Frodo";
@@ -240,7 +243,7 @@ impl Suite for CtaiSovereignBalanced {
 pub struct CtaiInteropXWing;
 impl sealed::Sealed for CtaiInteropXWing {}
 impl sealed_v1::Sealed for CtaiInteropXWing {}
-impl AuditedV1Suite for CtaiInteropXWing {}
+impl V1ProfileSuite for CtaiInteropXWing {}
 impl Suite for CtaiInteropXWing {
     const ID: SuiteId = SuiteId::CtaiInteropXWing;
     const NAME: &'static str = "CTAI-Interop-XWing";
@@ -1050,13 +1053,13 @@ mod tests {
         );
     }
 
-    fn assert_audited_v1_suite<S: AuditedV1Suite>() {}
+    fn assert_v1_profile_suite<S: V1ProfileSuite>() {}
 
     #[test]
     fn production_v1_allowlist_profiles_and_capability_tokens() {
         assert_eq!(PRODUCTION_PROFILE_V1_ID, "ctqc.prod.v1");
-        assert_audited_v1_suite::<CtaiSovereignMaxFrodo>();
-        assert_audited_v1_suite::<CtaiInteropXWing>();
+        assert_v1_profile_suite::<CtaiSovereignMaxFrodo>();
+        assert_v1_profile_suite::<CtaiInteropXWing>();
 
         let exp = ExperimentalSuiteAccess::acknowledge_non_v1_profile();
 

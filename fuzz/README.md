@@ -68,12 +68,13 @@ cargo test -p ctai-verify --test fuzz_regression_suite --release -- --nocapture
 
 ## Kani Bounded Model Checking (`crates/ctai-envelope`)
 
-`crates/ctai-envelope/src/kani_proofs.rs` provides 7 `#[kani::proof]` harnesses (`#[cfg(kani)]`) proving panic-freedom, strict canonical wire roundtrips, attached-signature anti-downgrade invariants, `ctqc.prod.v1` suite/protocol allowlist enforcement, and `BoundedMemorySink` capacity bounds.
+`crates/ctai-envelope/src/kani_proofs.rs` provides **11 `#[kani::proof]` harnesses** (`#[cfg(kani)]`) proving panic-freedom, strict canonical wire/TLV/context/receipt roundtrips, attached-signature anti-downgrade invariants, exact `ctqc.prod.v1` suite/protocol allowlist enforcement, and `BoundedMemorySink` capacity bounds (`11/11` live-verified in Kani `0.68.0` / CBMC `6.11.0`, `0` of `50,256` checks failed, and automated in [`.github/workflows/nightly-assurance.yml`](../.github/workflows/nightly-assurance.yml)).
 
-Install Kani (Linux / macOS / WSL2) and run all proof harnesses from the repository root:
+Install Kani (Linux / macOS / WSL2) and run all 11 proof harnesses from the repository root:
 
 ```bash
-cargo install --locked kani-verifier
+cargo install --locked kani-verifier --version 0.68.0
 cargo kani setup
-cargo kani -p ctai-envelope
+RUSTFLAGS='--cfg aes_backend="soft" --cfg chacha20_backend="soft" --cfg polyval_backend="soft" --cfg keccak_backend="soft"' \
+  cargo kani -p ctai-envelope --no-default-features --features portable-scalar -Z stubbing --output-format terse
 ```

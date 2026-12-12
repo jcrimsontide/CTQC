@@ -182,32 +182,116 @@ impl ExpectedContext {
                 .ok_or(CtaiError::PolicyViolation)?;
         }
 
-        let mut out = Vec::with_capacity(total_len);
-        out.extend_from_slice(CTAI_CTX_V1_MAGIC);
-        out.extend_from_slice(&self.schema_version.to_be_bytes());
-        out.extend_from_slice(&entry_count.to_be_bytes());
+        let mut out = alloc::vec![0u8; total_len];
+        out.get_mut(0..12)
+            .ok_or(CtaiError::PolicyViolation)?
+            .copy_from_slice(CTAI_CTX_V1_MAGIC);
+        out.get_mut(12..14)
+            .ok_or(CtaiError::PolicyViolation)?
+            .copy_from_slice(&self.schema_version.to_be_bytes());
+        out.get_mut(14..16)
+            .ok_or(CtaiError::PolicyViolation)?
+            .copy_from_slice(&entry_count.to_be_bytes());
 
+        let mut pos = 16usize;
         for (k, v) in &self.entries {
             let k_len = u16::try_from(k.len()).map_err(|_| CtaiError::PolicyViolation)?;
             let v_len = u32::try_from(v.len()).map_err(|_| CtaiError::PolicyViolation)?;
-            out.extend_from_slice(&k_len.to_be_bytes());
-            out.extend_from_slice(k.as_bytes());
-            out.extend_from_slice(&v_len.to_be_bytes());
-            out.extend_from_slice(v);
+            let k_start = pos.checked_add(2).ok_or(CtaiError::PolicyViolation)?;
+            let k_end = k_start
+                .checked_add(k.len())
+                .ok_or(CtaiError::PolicyViolation)?;
+            let v_start = k_end.checked_add(4).ok_or(CtaiError::PolicyViolation)?;
+            let v_end = v_start
+                .checked_add(v.len())
+                .ok_or(CtaiError::PolicyViolation)?;
+            out.get_mut(pos..k_start)
+                .ok_or(CtaiError::PolicyViolation)?
+                .copy_from_slice(&k_len.to_be_bytes());
+            out.get_mut(k_start..k_end)
+                .ok_or(CtaiError::PolicyViolation)?
+                .copy_from_slice(k.as_bytes());
+            out.get_mut(k_end..v_start)
+                .ok_or(CtaiError::PolicyViolation)?
+                .copy_from_slice(&v_len.to_be_bytes());
+            out.get_mut(v_start..v_end)
+                .ok_or(CtaiError::PolicyViolation)?
+                .copy_from_slice(v);
+            pos = v_end;
         }
 
         Ok(out)
     }
 
-    /// Parses and strictly validates a canonical `CTAI-CTX-v1` binary TLV byte slice produced by
-    /// [`Self::to_canonical_aad`].
-    ///
-    /// Rejects invalid magic, version `0`, empty entry maps, non-UTF-8 keys, empty keys or
-    /// values, unsorted or duplicate keys, truncated frames, or trailing bytes.
-    pub fn from_canonical_aad(aad: &[u8]) -> Result<Self, CtaiError> {
+    /// Loop-free exact 15-byte slice comparison for reserved timestamp keys.
+    #[inline]
+    pub(crate) fn eq_15_bytes(bytes: &[u8], expected: &[u8; 15]) -> bool {
+        let Ok(
+            [
+                a0,
+                a1,
+                a2,
+                a3,
+                a4,
+                a5,
+                a6,
+                a7,
+                a8,
+                a9,
+                a10,
+                a11,
+                a12,
+                a13,
+                a14,
+            ],
+        ): Result<[u8; 15], _> = bytes.try_into()
+        else {
+            return false;
+        };
+        let &[
+            b0,
+            b1,
+            b2,
+            b3,
+            b4,
+            b5,
+            b6,
+            b7,
+            b8,
+            b9,
+            b10,
+            b11,
+            b12,
+            b13,
+            b14,
+        ] = expected;
+        u64::from_be_bytes([a0, a1, a2, a3, a4, a5, a6, a7])
+            == u64::from_be_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
+            && u32::from_be_bytes([a8, a9, a10, a11]) == u32::from_be_bytes([b8, b9, b10, b11])
+            && u16::from_be_bytes([a12, a13]) == u16::from_be_bytes([b12, b13])
+            && a14 == b14
+    }
+
+    /// Validates UTF-8 encoding of a context key slice (`core::str::from_utf8`).
+    #[inline]
+    pub(crate) fn validate_utf8_key(bytes: &[u8]) -> Result<&str, CtaiError> {
+        core::str::from_utf8(bytes).map_err(|_| CtaiError::MalformedHeader)
+    }
+
+    /// Zero-allocation wire validator executed before populating `BTreeMap` in
+    /// [`Self::from_canonical_aad`] so malformed, unsorted, non-UTF-8, or inverted-time-bound
+    /// inputs fail closed without any heap allocation.
+    pub(crate) fn validate_canonical_aad_wire(
+        aad: &[u8],
+    ) -> Result<(u16, usize, Option<i64>, Option<i64>), CtaiError> {
         let mut cursor = aad;
-        let magic = read_exact(&mut cursor, CTAI_CTX_V1_MAGIC.len())?;
-        if magic != CTAI_CTX_V1_MAGIC {
+        let magic_hi = read_u32_be(&mut cursor)?;
+        let magic_mid = read_u32_be(&mut cursor)?;
+        let magic_lo = read_u32_be(&mut cursor)?;
+        if magic_hi != u32::from_be_bytes(*b"CTAI")
+            || magic_mid != u32::from_be_bytes(*b"-CTX")
+            || magic_lo != u32::from_be_bytes(*b"-v1\0")
+        {
             return Err(CtaiError::MalformedHeader);
         }
         let schema_version = read_u16_be(&mut cursor)?;
@@ -219,17 +303,18 @@ impl ExpectedContext {
             return Err(CtaiError::PolicyViolation);
         }
 
-        let mut entries = BTreeMap::new();
-        let mut prev_key: Option<String> = None;
+        let mut prev_key: Option<&str> = None;
+        let mut expires_at_unix_s: Option<i64> = None;
+        let mut not_before_unix_s: Option<i64> = None;
         for _ in 0..entry_count {
             let k_len = usize::from(read_u16_be(&mut cursor)?);
             if k_len == 0 {
                 return Err(CtaiError::PolicyViolation);
             }
             let k_bytes = read_exact(&mut cursor, k_len)?;
-            let k_str = core::str::from_utf8(k_bytes).map_err(|_| CtaiError::MalformedHeader)?;
-            if let Some(prev) = &prev_key
-                && k_str <= prev.as_str()
+            let k_str = Self::validate_utf8_key(k_bytes)?;
+            if let Some(prev) = prev_key
+                && k_str <= prev
             {
                 return Err(CtaiError::MalformedHeader);
             }
@@ -239,39 +324,51 @@ impl ExpectedContext {
                 return Err(CtaiError::PolicyViolation);
             }
             let v_bytes = read_exact(&mut cursor, v_len)?;
-            let key_owned = String::from(k_str);
-            prev_key = Some(key_owned.clone());
-            entries.insert(key_owned, v_bytes.to_vec());
+            if Self::eq_15_bytes(k_str.as_bytes(), b"expires_at_unix") {
+                let arr: [u8; 8] = v_bytes.try_into().map_err(|_| CtaiError::PolicyViolation)?;
+                expires_at_unix_s = Some(i64::from_be_bytes(arr));
+            } else if Self::eq_15_bytes(k_str.as_bytes(), b"not_before_unix") {
+                let arr: [u8; 8] = v_bytes.try_into().map_err(|_| CtaiError::PolicyViolation)?;
+                not_before_unix_s = Some(i64::from_be_bytes(arr));
+            }
+            prev_key = Some(k_str);
         }
 
         if !cursor.is_empty() {
             return Err(CtaiError::MalformedHeader);
         }
-
-        let expires_at_unix_s = match entries.get("expires_at_unix") {
-            Some(v) => {
-                let arr: [u8; 8] = v
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| CtaiError::PolicyViolation)?;
-                Some(i64::from_be_bytes(arr))
-            }
-            None => None,
-        };
-        let not_before_unix_s = match entries.get("not_before_unix") {
-            Some(v) => {
-                let arr: [u8; 8] = v
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| CtaiError::PolicyViolation)?;
-                Some(i64::from_be_bytes(arr))
-            }
-            None => None,
-        };
         if let (Some(nb), Some(exp)) = (not_before_unix_s, expires_at_unix_s)
             && nb > exp
         {
             return Err(CtaiError::PolicyViolation);
+        }
+        Ok((
+            schema_version,
+            entry_count,
+            expires_at_unix_s,
+            not_before_unix_s,
+        ))
+    }
+
+    pub(crate) fn populate_validated_entries(
+        aad: &[u8],
+        schema_version: u16,
+        entry_count: usize,
+        expires_at_unix_s: Option<i64>,
+        not_before_unix_s: Option<i64>,
+    ) -> Result<Self, CtaiError> {
+        let mut cursor = aad
+            .get(CTAI_CTX_V1_MAGIC.len() + 4..)
+            .ok_or(CtaiError::MalformedHeader)?;
+        let mut entries = BTreeMap::new();
+        for _ in 0..entry_count {
+            let k_len = usize::from(read_u16_be(&mut cursor)?);
+            let k_bytes = read_exact(&mut cursor, k_len)?;
+            let k_str = Self::validate_utf8_key(k_bytes)?;
+            let v_len = usize::try_from(read_u32_be(&mut cursor)?)
+                .map_err(|_| CtaiError::MalformedHeader)?;
+            let v_bytes = read_exact(&mut cursor, v_len)?;
+            entries.insert(String::from(k_str), v_bytes.to_vec());
         }
 
         Ok(Self {
@@ -280,6 +377,37 @@ impl ExpectedContext {
             expires_at_unix_s,
             not_before_unix_s,
         })
+    }
+
+    #[cfg(kani)]
+    pub(crate) fn from_validated_meta_for_kani(
+        schema_version: u16,
+        expires_at_unix_s: Option<i64>,
+        not_before_unix_s: Option<i64>,
+    ) -> Result<Self, CtaiError> {
+        Ok(Self {
+            schema_version,
+            entries: BTreeMap::new(),
+            expires_at_unix_s,
+            not_before_unix_s,
+        })
+    }
+
+    /// Parses and strictly validates a canonical `CTAI-CTX-v1` binary TLV byte slice produced by
+    /// [`Self::to_canonical_aad`].
+    ///
+    /// Rejects invalid magic, version `0`, empty entry maps, non-UTF-8 keys, empty keys or
+    /// values, unsorted or duplicate keys, truncated frames, or trailing bytes.
+    pub fn from_canonical_aad(aad: &[u8]) -> Result<Self, CtaiError> {
+        let (schema_version, entry_count, expires_at_unix_s, not_before_unix_s) =
+            Self::validate_canonical_aad_wire(aad)?;
+        Self::populate_validated_entries(
+            aad,
+            schema_version,
+            entry_count,
+            expires_at_unix_s,
+            not_before_unix_s,
+        )
     }
 
     /// Validates `now_unix_s` against optional `not_before_unix_s` and `expires_at_unix_s`

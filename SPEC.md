@@ -309,7 +309,7 @@ Exact normative body layouts (zero outer trailing bytes on every envelope type):
 
 ### 2.7 Operation-Level Security Contract & v1.0 Production Profile
 
-Deployments targeting the initial audit-first production release MUST follow the narrow scope, code-enforced `ctqc.prod.v1` allowlist (`AuditedV1Suite` + `production_v1_{sovereign,compact,any}`), Shared-Failure boundaries (§2.3), and Per-SDK Memory Ownership & Secret Lifecycle contract (§3.5) defined in **[`docs/v1-production-profile.md`](docs/v1-production-profile.md)** and verified against the machine-generated release inventory in **[`docs/release-inventory-v1.md`](docs/release-inventory-v1.md)** (`0x01`–`0x04` over `0x0102` and `0x0201` with full 5-language parity and `CtaiDrbg`; `0x05`, `0x07`, `0x0112`–`0x0114`, pre-FIPS-207 `0x0101`/`0x0103`, `0x0301`, and `0x0F01` remain outside `ctqc.prod.v1`).
+Deployments targeting the initial audit-first production release MUST follow the narrow scope, code-enforced `ctqc.prod.v1` allowlist (`V1ProfileSuite` + `production_v1_{sovereign,compact,any}`), Shared-Failure boundaries (§2.3), and Per-SDK Memory Ownership & Secret Lifecycle contract (§3.5) defined in **[`docs/v1-production-profile.md`](docs/v1-production-profile.md)** and verified against the machine-generated release inventory in **[`docs/release-inventory-v1.md`](docs/release-inventory-v1.md)** (`0x01`–`0x04` over `0x0102` and `0x0201` with full 5-language parity and `CtaiDrbg`; `0x05`, `0x07`, `0x0112`–`0x0114`, pre-FIPS-207 `0x0101`/`0x0103`, `0x0301`, and `0x0F01` remain outside `ctqc.prod.v1`).
 
 | Operation | Sender Identity Auth | Replay Protection | Finalization | FS / PCS Boundary | Formal Model Scope (`formal/README.md`) |
 |---|---|---|---|---|---|
@@ -330,7 +330,7 @@ See [docs/tier2-audit-checklist.md](docs/tier2-audit-checklist.md) for the exact
 | Component | Crate / Implementation | Honest Audit & Verification Tier | Scope & Constraints |
 |---|---|---|---|
 | **ML-KEM, SHA-3** | `libcrux-ml-kem`, `libcrux-sha3` | **Tier 1 (F* Verified: panic-free, memory-safe, functional & CT)** | Production-deployed in Firefox/NSS; `ml_kem.rs` zeroizes expanded `MlKemPrivateKey` on both `public_key_from_seed` and `decapsulate_from_seed`. Upstream `libcrux-sha3 0.0.12` `Shake256Xof`/`CShake256` and AVX2/NEON `x4`/`x2` batched sponge stack buffers lack `Zeroize` (tracked pre-v1.0) |
-| **KMAC256** | `libcrux-kmac` + streaming `CShake256` | **Tier 1.5 (F* Verified: runtime/memory safety)** | Cryptographic functional/CT audit tracked in `ctai-verify` |
+| **KMAC256 & SHAKE256** | Owned `ZeroizeOnDrop` `Kmac256Hasher` / `Shake256Hasher` (`crates/ctai-primitives/src/hash.rs`; `libcrux-kmac 0.0.3` dev-only oracle) | **Tier 2 (No External Third-Party Audit Yet — Zeroize-on-Drop + Differential Oracle Verified)** | Eliminates unzeroized `libcrux-kmac`/`CShake256` runtime sponge state; cross-verified against `libcrux-kmac 0.0.3` + OpenSSL `3.5.10` |
 | **ML-DSA** | `libcrux-ml-dsa` (portable + AVX2) | **Tier 1.5 (`hax` extraction / F* runtime-safety verification, distinct from full functional-correctness proof; NEON parity tracked)** | Paired with verify-after-sign + fixed-hedged dual-exec |
 | **X25519 / Ed25519** | `x25519-dalek`, `ed25519-dalek` | **Tier 1 (Externally Audited CT)** | Constant-time Montgomery & Edwards arithmetic |
 | **`AES-256-GCM-SIV`** | `aes-gcm-siv` (RustCrypto) | **Tier 1.5 (Underlying `aes`/`polyval` audited; `aes-gcm-siv` composition crate itself unaudited upstream)** | Used for `0x0101`/`0x0112`/`0x0201`/`0x0F01` payload AEAD with `blind_tag_on_p_mismatch` closing 41 ns MAC failure oracle; **removed from `MultiRecip` DEK wrapping** |
@@ -457,8 +457,9 @@ impl MinimumPolicy {
     pub const fn cnsa2_strict_opt_in(min_key_epoch: u32, _access: &ExperimentalSuiteAccess) -> Self;       // opt-in 0x0301 (rejects 0x0114; MultiRecip still forbidden)
 }
 
-/// Compile-time sealed marker trait implemented strictly for `ctqc.prod.v1` suites (`0x0102`, `0x0201`).
-pub trait AuditedV1Suite: Suite {}
+/// Compile-time sealed marker trait implemented strictly for `ctqc.prod.v1` profile suites (`0x0102`, `0x0201`).
+/// Enforces profile membership at compile time and does NOT assert completed external audit.
+pub trait V1ProfileSuite: Suite {}
 
 /// Compile-time enforced capability tokens gating non-v1 policies, raw seed export (`export_raw_seed`), and archive reads.
 pub struct ExperimentalSuiteAccess(/* private */);

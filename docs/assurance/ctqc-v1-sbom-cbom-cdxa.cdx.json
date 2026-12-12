@@ -2,7 +2,7 @@
   "$schema": "http://cyclonedx.org/schema/bom-1.7.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.7",
-  "serialNumber": "urn:uuid:4a91e023-b97c-5889-b48c-62e36ac51777",
+  "serialNumber": "urn:uuid:7781126e-e527-5342-babb-d18dd46dc3ca",
   "version": 1,
   "metadata": {
     "tools": {
@@ -37,7 +37,7 @@
       },
       {
         "name": "ctqc:assessment_epoch",
-        "value": "2026-12-10T00:00:00Z"
+        "value": "2026-12-12T00:00:00Z"
       },
       {
         "name": "ctqc:cargo_lock_lf_sha256",
@@ -45,11 +45,11 @@
       },
       {
         "name": "ctqc:claims_graph_lf_sha256",
-        "value": "6b02ee61e36776fa41da666e2033bc201c7deef35ea7433bcdc969073e083443"
+        "value": "5b14601a36a2ecf8a5e489a339d3850e81554d7721b5c88332886a0aed60b804"
       },
       {
         "name": "ctqc:release_inventory_lf_sha256",
-        "value": "c10da7e9d77ad5c3107493b655ced8b1b3f606eff529e5a49dcd144cbf883c8f"
+        "value": "5566f5ebe273041ef036fe90c222426a992e1a0eea508d089d654f44d15234ed"
       },
       {
         "name": "ctqc:external_audit_status",
@@ -566,34 +566,6 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/libcrux-kmac@0.0.3",
-      "name": "libcrux-kmac",
-      "version": "0.0.3",
-      "purl": "pkg:cargo/libcrux-kmac@0.0.3",
-      "scope": "required",
-      "hashes": [
-        {
-          "alg": "SHA-256",
-          "content": "dcb358d828df1f46a35bfee4f03d8b8c88e02d79954a974d9e28d789c08bddaf"
-        }
-      ],
-      "properties": [
-        {
-          "name": "ctqc:usage",
-          "value": "runtime"
-        },
-        {
-          "name": "ctqc:used_by",
-          "value": "ctai-primitives"
-        },
-        {
-          "name": "ctqc:source",
-          "value": "registry+https://github.com/rust-lang/crates.io-index"
-        }
-      ]
-    },
-    {
-      "type": "library",
       "bom-ref": "pkg:cargo/libcrux-ml-dsa@0.0.12",
       "name": "libcrux-ml-dsa",
       "version": "0.0.12",
@@ -837,6 +809,34 @@
         {
           "name": "ctqc:used_by",
           "value": "ctai-primitives,ctai-combiners,ctai-aead,ctai-envelope,ctai-ffi,ctai-wasm"
+        },
+        {
+          "name": "ctqc:source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/libcrux-kmac@0.0.3",
+      "name": "libcrux-kmac",
+      "version": "0.0.3",
+      "purl": "pkg:cargo/libcrux-kmac@0.0.3",
+      "scope": "excluded",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "dcb358d828df1f46a35bfee4f03d8b8c88e02d79954a974d9e28d789c08bddaf"
+        }
+      ],
+      "properties": [
+        {
+          "name": "ctqc:usage",
+          "value": "dev-only"
+        },
+        {
+          "name": "ctqc:used_by",
+          "value": "ctai-primitives (dev)"
         },
         {
           "name": "ctqc:source",
@@ -1448,7 +1448,7 @@
         },
         {
           "name": "ctqc:audit_tier",
-          "value": "Tier-1.5 (libcrux-kmac 0.0.3 + streaming CShake256; zeroization gap tracked)"
+          "value": "Tier-2 (owned ZeroizeOnDrop Kmac256Hasher in ctai-primitives/src/hash.rs; libcrux-kmac 0.0.3 dev-only oracle)"
         },
         {
           "name": "ctqc:implementation_module",
@@ -1917,7 +1917,6 @@
         "pkg:cargo/hqc-kem@0.1.0-rc.0",
         "pkg:cargo/keccak@0.2.2",
         "pkg:cargo/libc@0.2.191",
-        "pkg:cargo/libcrux-kmac@0.0.3",
         "pkg:cargo/libcrux-ml-dsa@0.0.12",
         "pkg:cargo/libcrux-ml-kem@0.0.12",
         "pkg:cargo/libcrux-sha3@0.0.12",
@@ -2017,7 +2016,7 @@
             "bom-ref": "req-g1-1",
             "identifier": "G1.1",
             "title": "Code-Enforced ctqc.prod.v1 Suite and Operation Allowlist Across All 5 SDKs",
-            "text": "Compile-time AuditedV1Suite, compile-time enforced ExperimentalSuiteAccess (required by all non-v1 MinimumPolicy constructors) and RawSeedExportAccess (required by DecapsulationSeed/SigningSeed::export_raw_seed), and runtime PRODUCTION_V1_* allowlist presets strictly permit ONLY suites {0x0102, 0x0201} over envelope operations {0x01, 0x02, 0x03, 0x04}, rejecting all non-v1 suites (0x0101, 0x0103, 0x0112-0x0114, 0x0301, 0x0F01) and non-v1 protocols (0x05 SessionChannel, 0x07 MerkleBatchSigned, 0x08 SeekableArchive) with PolicyViolation across Rust, C99, Python, JS/WASM, and Java 17 JNI / Java 22-25 FFM.",
+            "text": "Compile-time V1ProfileSuite (profile-membership marker without implying completed external audit), compile-time enforced ExperimentalSuiteAccess (required by all non-v1 MinimumPolicy constructors) and RawSeedExportAccess (required by DecapsulationSeed/SigningSeed::export_raw_seed), and runtime PRODUCTION_V1_* allowlist presets strictly permit ONLY suites {0x0102, 0x0201} over envelope operations {0x01, 0x02, 0x03, 0x04}, rejecting all non-v1 suites (0x0101, 0x0103, 0x0112-0x0114, 0x0301, 0x0F01) and non-v1 protocols (0x05 SessionChannel, 0x07 MerkleBatchSigned, 0x08 SeekableArchive) with PolicyViolation across Rust, C99, Python, JS/WASM, and Java 17 JNI / Java 22-25 FFM.",
             "descriptions": [
               "SPEC.md §2.1",
               "SPEC.md §5",
@@ -2118,7 +2117,7 @@
             "bom-ref": "req-g1-10",
             "identifier": "G1.10",
             "title": "Symbolic Protocol Verification, Differential Equivalence, Fuzzing, and Bounded Model Checking",
-            "text": "Symbolic Dolev-Yao proofs (ProVerif 2.05) verify 16/16 security queries plus 7/7 non-vacuity reachability witnesses over 0x01/0x02/0x04; 21 locked SHA3-512 golden digests prove bit-for-bit scalar-vs-SIMD equivalence; structure-aware Plan-and-Mutate fuzzing (up to 256 KiB) and 7 Kani #[kani::proof] harnesses guard untrusted wire parsers and policy boundaries against panics and logic bypasses.",
+            "text": "Symbolic Dolev-Yao proofs (ProVerif 2.05) verify 16/16 security queries plus 7/7 non-vacuity reachability witnesses over 0x01/0x02/0x04; 21 locked SHA3-512 golden digests prove bit-for-bit scalar-vs-SIMD equivalence; structure-aware Plan-and-Mutate fuzzing (up to 256 KiB), 51 Miri strict-provenance tests, and 11 Kani #[kani::proof] harnesses guard untrusted wire parsers, WAL v3 recovery, and policy boundaries against UB, panics, and logic bypasses.",
             "descriptions": [
               "SPEC.md §3",
               "formal/README.md",
@@ -2196,11 +2195,11 @@
               "claim-g1-3"
             ],
             "conformance": {
-              "score": 0.8,
-              "rationale": "All automated CI and local Docker verification gates pass; Linux CI Kani/BINSEC/libFuzzer harness execution remains open, and independent external audit is pending."
+              "score": 1.0,
+              "rationale": "All automated CI and local Docker verification gates for this claim pass; independent external third-party audit remains pending."
             },
             "confidence": {
-              "score": 0.7,
+              "score": 0.85,
               "rationale": "First-party automated verification only; third-party independent audit has not yet been completed."
             }
           },
@@ -2210,11 +2209,11 @@
               "claim-g1-4"
             ],
             "conformance": {
-              "score": 0.8,
-              "rationale": "All automated CI and local Docker verification gates pass; Linux CI Kani/BINSEC/libFuzzer harness execution remains open, and independent external audit is pending."
+              "score": 1.0,
+              "rationale": "All automated CI and local Docker verification gates for this claim pass; independent external third-party audit remains pending."
             },
             "confidence": {
-              "score": 0.7,
+              "score": 0.85,
               "rationale": "First-party automated verification only; third-party independent audit has not yet been completed."
             }
           },
@@ -2333,7 +2332,7 @@
       {
         "bom-ref": "claim-g1-1",
         "target": "ctqc-core-target@0.2.0-alpha.1",
-        "predicate": "Compile-time AuditedV1Suite, compile-time enforced ExperimentalSuiteAccess (required by all non-v1 MinimumPolicy constructors) and RawSeedExportAccess (required by DecapsulationSeed/SigningSeed::export_raw_seed), and runtime PRODUCTION_V1_* allowlist presets strictly permit ONLY suites {0x0102, 0x0201} over envelope operations {0x01, 0x02, 0x03, 0x04}, rejecting all non-v1 suites (0x0101, 0x0103, 0x0112-0x0114, 0x0301, 0x0F01) and non-v1 protocols (0x05 SessionChannel, 0x07 MerkleBatchSigned, 0x08 SeekableArchive) with PolicyViolation across Rust, C99, Python, JS/WASM, and Java 17 JNI / Java 22-25 FFM.",
+        "predicate": "Compile-time V1ProfileSuite (profile-membership marker without implying completed external audit), compile-time enforced ExperimentalSuiteAccess (required by all non-v1 MinimumPolicy constructors) and RawSeedExportAccess (required by DecapsulationSeed/SigningSeed::export_raw_seed), and runtime PRODUCTION_V1_* allowlist presets strictly permit ONLY suites {0x0102, 0x0201} over envelope operations {0x01, 0x02, 0x03, 0x04}, rejecting all non-v1 suites (0x0101, 0x0103, 0x0112-0x0114, 0x0301, 0x0F01) and non-v1 protocols (0x05 SessionChannel, 0x07 MerkleBatchSigned, 0x08 SeekableArchive) with PolicyViolation across Rust, C99, Python, JS/WASM, and Java 17 JNI / Java 22-25 FFM.",
         "reasoning": "Backed by 7 verified source files and 4 evidence records. Assumptions: Deployments select MinimumPolicy::production_v1_{sovereign,compact,any} (or equivalent SDK presets); non-v1 MinimumPolicy constructors and export_raw_seed require compile-time ExperimentalSuiteAccess and RawSeedExportAccess capability tokens in Rust.; Enterprise builds enforce clippy::disallowed_methods on ExperimentalSuiteAccess::acknowledge_non_v1_profile and RawSeedExportAccess::acknowledge_raw_seed_export where non-v1 suites or raw seed exports must be prohibited.",
         "evidence": [
           "ev-g1-1-1",
@@ -2430,20 +2429,21 @@
         "bom-ref": "claim-g1-9",
         "target": "ctqc-core-target@0.2.0-alpha.1",
         "predicate": "Owned CTQC crates maintain zero variable-time hardware division opcodes in per-PR CI (Gate 3), zero forbidden hardware crypto SIMD instructions in portable-scalar + soft builds, 21/21 passing empirical Welch + SILENT/RTLF timing classes in manual local runs (Gate 4, skipped in per-PR CI), zero CTQC secret-dependent branches or secret-indexed memory accesses under manually invoked Linux Docker Valgrind TIMECOP (Gate 5), opt-in application-layer page-isolated GuardedSecretBox<T: ZeroValidSecret> allocations (checked-only try_as_ref/try_as_mut with no unchecked Deref, in-place try_new_with, source-scrubbing try_from_mut, fork_epoch tracking), and runtime-guarded AArch64 FEAT_DIT (DitGuard::enter()).",
-        "reasoning": "Backed by 5 verified source files and 5 evidence records. Assumptions: Empirical Gate 4 and binary Gate 3/5 passes are regression evidence for the exact tested compiler, flags, and CPU — not a universal microarchitectural proof across untested CPUs.; PSTATE.DIT does not mitigate Apple M1/M2 DMP or SLAP; x86-64 Intel DOITM (MSR 0x1B01) requires host OS/hypervisor Ring-0 enablement; managed runtimes (Python/JS/JVM) hold heap copies outside Rust zeroization.",
+        "reasoning": "Backed by 5 verified source files and 6 evidence records. Assumptions: Empirical Gate 4 and binary Gate 3/5 passes are regression evidence for the exact tested compiler, flags, and CPU — not a universal microarchitectural proof across untested CPUs.; PSTATE.DIT does not mitigate Apple M1/M2 DMP or SLAP; x86-64 Intel DOITM (MSR 0x1B01) requires host OS/hypervisor Ring-0 enablement; managed runtimes (Python/JS/JVM) hold heap copies outside Rust zeroization.",
         "evidence": [
           "ev-g1-9-1",
           "ev-g1-9-2",
           "ev-g1-9-3",
           "ev-g1-9-4",
-          "ev-g1-9-5"
+          "ev-g1-9-5",
+          "ev-g1-9-6"
         ]
       },
       {
         "bom-ref": "claim-g1-10",
         "target": "ctqc-core-target@0.2.0-alpha.1",
-        "predicate": "Symbolic Dolev-Yao proofs (ProVerif 2.05) verify 16/16 security queries plus 7/7 non-vacuity reachability witnesses over 0x01/0x02/0x04; 21 locked SHA3-512 golden digests prove bit-for-bit scalar-vs-SIMD equivalence; structure-aware Plan-and-Mutate fuzzing (up to 256 KiB) and 7 Kani #[kani::proof] harnesses guard untrusted wire parsers and policy boundaries against panics and logic bypasses.",
-        "reasoning": "Backed by 5 verified source files and 7 evidence records. Assumptions: ProVerif models symbolic Dolev-Yao protocol invariants under idealized cryptographic equations; it does not prove computational QROM bounds or Rust-to-ProVerif code refinement equivalence.; 0x03 Signed is a signature-only container outside ProVerif scope and verified via KAT, fault-injection, abuse, differential, and fuzz suites.",
+        "predicate": "Symbolic Dolev-Yao proofs (ProVerif 2.05) verify 16/16 security queries plus 7/7 non-vacuity reachability witnesses over 0x01/0x02/0x04; 21 locked SHA3-512 golden digests prove bit-for-bit scalar-vs-SIMD equivalence; structure-aware Plan-and-Mutate fuzzing (up to 256 KiB), 51 Miri strict-provenance tests, and 11 Kani #[kani::proof] harnesses guard untrusted wire parsers, WAL v3 recovery, and policy boundaries against UB, panics, and logic bypasses.",
+        "reasoning": "Backed by 5 verified source files and 9 evidence records. Assumptions: ProVerif models symbolic Dolev-Yao protocol invariants under idealized cryptographic equations; it does not prove computational QROM bounds or Rust-to-ProVerif code refinement equivalence.; 0x03 Signed is a signature-only container outside ProVerif scope and verified via KAT, fault-injection, abuse, differential, and fuzz suites.",
         "evidence": [
           "ev-g1-10-1",
           "ev-g1-10-2",
@@ -2451,7 +2451,9 @@
           "ev-g1-10-4",
           "ev-g1-10-5",
           "ev-g1-10-6",
-          "ev-g1-10-7"
+          "ev-g1-10-7",
+          "ev-g1-10-8",
+          "ev-g1-10-9"
         ]
       },
       {
@@ -2499,7 +2501,7 @@
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
@@ -2520,15 +2522,15 @@
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
       },
       {
         "bom-ref": "ev-g1-1-3",
-        "propertyName": "Gate 2 / Kani 0.68.0 Bounded Proof (Manual / Local Docker)",
-        "description": "[verified_locally_docker] crates/ctai-envelope/src/kani_proofs.rs: proof_production_v1_policy_exact_allowlist live-verified in Docker Kani 0.68.0 / CBMC 6.11.0 (--no-default-features --features portable-scalar + soft RUSTFLAGS): 0 of 43,547 checks failed (38.7s), exhaustively verifying u16 suite IDs, epoch bounds, and 0x05/0x07/0x08 rejection.",
+        "propertyName": "Gate 2 / Kani 0.68.0 Bounded Proof (Live Docker + Nightly Workflow)",
+        "description": "[verified_locally_docker] crates/ctai-envelope/src/kani_proofs.rs: proof_production_v1_policy_exact_allowlist live-verified in Docker Kani 0.68.0 / CBMC 6.11.0 (--no-default-features --features portable-scalar -Z stubbing + soft RUSTFLAGS): 0 of 41,815 checks failed (37.3s), exhaustively verifying u16 suite IDs, epoch bounds, and 0x05/0x07/0x08 rejection; wired into .github/workflows/nightly-assurance.yml.",
         "data": [
           {
             "name": "verification-record",
@@ -2536,12 +2538,12 @@
             "contents": {
               "attachment": {
                 "contentType": "application/json",
-                "content": "{\"artifact_or_test\": \"crates/ctai-envelope/src/kani_proofs.rs\", \"gate\": \"Gate 2 / Kani 0.68.0 Bounded Proof (Manual / Local Docker)\", \"status\": \"verified_locally_docker\", \"summary\": \"proof_production_v1_policy_exact_allowlist live-verified in Docker Kani 0.68.0 / CBMC 6.11.0 (--no-default-features --features portable-scalar + soft RUSTFLAGS): 0 of 43,547 checks failed (38.7s), exhaustively verifying u16 suite IDs, epoch bounds, and 0x05/0x07/0x08 rejection.\"}"
+                "content": "{\"artifact_or_test\": \"crates/ctai-envelope/src/kani_proofs.rs\", \"gate\": \"Gate 2 / Kani 0.68.0 Bounded Proof (Live Docker + Nightly Workflow)\", \"status\": \"verified_locally_docker\", \"summary\": \"proof_production_v1_policy_exact_allowlist live-verified in Docker Kani 0.68.0 / CBMC 6.11.0 (--no-default-features --features portable-scalar -Z stubbing + soft RUSTFLAGS): 0 of 41,815 checks failed (37.3s), exhaustively verifying u16 suite IDs, epoch bounds, and 0x05/0x07/0x08 rejection; wired into .github/workflows/nightly-assurance.yml.\"}"
               }
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
@@ -2562,7 +2564,7 @@
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
@@ -2583,7 +2585,7 @@
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
@@ -2604,15 +2606,15 @@
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
       },
       {
         "bom-ref": "ev-g1-2-3",
-        "propertyName": "Gate 2 / Kani 0.68.0 Bounded Proof (1/2 Live Docker, 1/2 Pending Linux CI)",
-        "description": "[verified_locally_docker] crates/ctai-envelope/src/kani_proofs.rs: proof_validate_attached_sig_policy_no_silent_downgrade live-verified in Docker Kani 0.68.0 / CBMC 6.11.0 (-Z stubbing): 0 of 754 checks failed (14.5s). proof_ste_receipt_from_bytes_never_panics_and_bounds_sig remains pending Linux CI execution.",
+        "propertyName": "Gate 2 / Kani 0.68.0 Bounded Proofs (2/2 Live Docker + Nightly Workflow)",
+        "description": "[verified_locally_docker] crates/ctai-envelope/src/kani_proofs.rs: Both proof_validate_attached_sig_policy_no_silent_downgrade (0 of 754 checks failed, 14.7s) and proof_ste_receipt_from_bytes_never_panics_and_bounds_sig (0 of 516 checks failed, 41.7s) live-verified in Docker Kani 0.68.0 / CBMC 6.11.0 (-Z stubbing) and wired into .github/workflows/nightly-assurance.yml.",
         "data": [
           {
             "name": "verification-record",
@@ -2620,12 +2622,12 @@
             "contents": {
               "attachment": {
                 "contentType": "application/json",
-                "content": "{\"artifact_or_test\": \"crates/ctai-envelope/src/kani_proofs.rs\", \"gate\": \"Gate 2 / Kani 0.68.0 Bounded Proof (1/2 Live Docker, 1/2 Pending Linux CI)\", \"status\": \"verified_locally_docker\", \"summary\": \"proof_validate_attached_sig_policy_no_silent_downgrade live-verified in Docker Kani 0.68.0 / CBMC 6.11.0 (-Z stubbing): 0 of 754 checks failed (14.5s). proof_ste_receipt_from_bytes_never_panics_and_bounds_sig remains pending Linux CI execution.\"}"
+                "content": "{\"artifact_or_test\": \"crates/ctai-envelope/src/kani_proofs.rs\", \"gate\": \"Gate 2 / Kani 0.68.0 Bounded Proofs (2/2 Live Docker + Nightly Workflow)\", \"status\": \"verified_locally_docker\", \"summary\": \"Both proof_validate_attached_sig_policy_no_silent_downgrade (0 of 754 checks failed, 14.7s) and proof_ste_receipt_from_bytes_never_panics_and_bounds_sig (0 of 516 checks failed, 41.7s) live-verified in Docker Kani 0.68.0 / CBMC 6.11.0 (-Z stubbing) and wired into .github/workflows/nightly-assurance.yml.\"}"
               }
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
@@ -2646,7 +2648,7 @@
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
@@ -2667,7 +2669,7 @@
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
@@ -2688,15 +2690,15 @@
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
       },
       {
         "bom-ref": "ev-g1-3-3",
-        "propertyName": "Gate 2 / Kani Bounded Proof",
-        "description": "[harness_ready_linux_ci_pending] crates/ctai-envelope/src/kani_proofs.rs: proof_expected_context_from_canonical_aad_strict_canonical proves panic-freedom, canonical roundtrip, and not_before > expires_at rejection; live Linux cargo kani pending.",
+        "propertyName": "Gate 2 / Kani 0.68.0 Bounded Proofs (4/4 Live Docker + Nightly Workflow)",
+        "description": "[verified_locally_docker] crates/ctai-envelope/src/kani_proofs.rs: All 4 context proofs (proof_expected_context_from_canonical_aad_strict_canonical 0/987, proof_expected_context_truncated_headers_fail_closed 0/702, proof_expected_context_malformed_timestamp_rejected 0/1,093, proof_expected_context_two_entry_order_and_bad_timestamp 0/1,123) live-verified in Docker Kani 0.68.0 / CBMC 6.11.0 and wired into .github/workflows/nightly-assurance.yml.",
         "data": [
           {
             "name": "verification-record",
@@ -2704,12 +2706,12 @@
             "contents": {
               "attachment": {
                 "contentType": "application/json",
-                "content": "{\"artifact_or_test\": \"crates/ctai-envelope/src/kani_proofs.rs\", \"gate\": \"Gate 2 / Kani Bounded Proof\", \"status\": \"harness_ready_linux_ci_pending\", \"summary\": \"proof_expected_context_from_canonical_aad_strict_canonical proves panic-freedom, canonical roundtrip, and not_before > expires_at rejection; live Linux cargo kani pending.\"}"
+                "content": "{\"artifact_or_test\": \"crates/ctai-envelope/src/kani_proofs.rs\", \"gate\": \"Gate 2 / Kani 0.68.0 Bounded Proofs (4/4 Live Docker + Nightly Workflow)\", \"status\": \"verified_locally_docker\", \"summary\": \"All 4 context proofs (proof_expected_context_from_canonical_aad_strict_canonical 0/987, proof_expected_context_truncated_headers_fail_closed 0/702, proof_expected_context_malformed_timestamp_rejected 0/1,093, proof_expected_context_two_entry_order_and_bad_timestamp 0/1,123) live-verified in Docker Kani 0.68.0 / CBMC 6.11.0 and wired into .github/workflows/nightly-assurance.yml.\"}"
               }
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
@@ -2730,7 +2732,7 @@
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
@@ -2751,7 +2753,7 @@
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
@@ -2772,7 +2774,7 @@
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
@@ -2793,15 +2795,15 @@
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
       },
       {
         "bom-ref": "ev-g1-4-4",
-        "propertyName": "Gate 2 / Kani Bounded Proof",
-        "description": "[harness_ready_linux_ci_pending] crates/ctai-envelope/src/kani_proofs.rs: proof_bounded_memory_sink_never_exceeds_cap proves overflow-free capacity bounds; live Linux cargo kani pending.",
+        "propertyName": "Gate 2 / Kani 0.68.0 Bounded Proof (Live Docker + Nightly Workflow)",
+        "description": "[verified_locally_docker] crates/ctai-envelope/src/kani_proofs.rs: proof_bounded_memory_sink_never_exceeds_cap live-verified in Docker Kani 0.68.0 / CBMC 6.11.0 (-Z stubbing): 0 of 492 checks failed (1.14s), proving overflow-free capacity bounds; wired into .github/workflows/nightly-assurance.yml.",
         "data": [
           {
             "name": "verification-record",
@@ -2809,12 +2811,12 @@
             "contents": {
               "attachment": {
                 "contentType": "application/json",
-                "content": "{\"artifact_or_test\": \"crates/ctai-envelope/src/kani_proofs.rs\", \"gate\": \"Gate 2 / Kani Bounded Proof\", \"status\": \"harness_ready_linux_ci_pending\", \"summary\": \"proof_bounded_memory_sink_never_exceeds_cap proves overflow-free capacity bounds; live Linux cargo kani pending.\"}"
+                "content": "{\"artifact_or_test\": \"crates/ctai-envelope/src/kani_proofs.rs\", \"gate\": \"Gate 2 / Kani 0.68.0 Bounded Proof (Live Docker + Nightly Workflow)\", \"status\": \"verified_locally_docker\", \"summary\": \"proof_bounded_memory_sink_never_exceeds_cap live-verified in Docker Kani 0.68.0 / CBMC 6.11.0 (-Z stubbing): 0 of 492 checks failed (1.14s), proving overflow-free capacity bounds; wired into .github/workflows/nightly-assurance.yml.\"}"
               }
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
@@ -2835,7 +2837,7 @@
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
@@ -2856,7 +2858,7 @@
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
@@ -2877,7 +2879,7 @@
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
@@ -2898,7 +2900,7 @@
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
@@ -2919,7 +2921,7 @@
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
@@ -2940,7 +2942,7 @@
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
@@ -2961,7 +2963,7 @@
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
@@ -2982,7 +2984,7 @@
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
@@ -3003,7 +3005,7 @@
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
@@ -3024,7 +3026,7 @@
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
@@ -3045,7 +3047,7 @@
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
@@ -3066,7 +3068,7 @@
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
@@ -3087,7 +3089,7 @@
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
@@ -3108,7 +3110,7 @@
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
@@ -3129,7 +3131,7 @@
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
@@ -3150,7 +3152,7 @@
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
@@ -3171,7 +3173,7 @@
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
@@ -3192,7 +3194,7 @@
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
@@ -3213,15 +3215,15 @@
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
       },
       {
         "bom-ref": "ev-g1-9-4",
-        "propertyName": "Gate 5 / Symbolic Binary CT (BINSEC + cargo-checkct, Pending Linux CI)",
-        "description": "[harness_ready_linux_ci_pending] ci/run_checkct_binsec_docker.sh: Docker runner verified via --syntax-check and --dry-run; live BINSEC/Rel, BINSEC/Haunted, and cargo-checkct container campaign not yet executed in Linux CI.",
+        "propertyName": "Gate 5 / Symbolic Binary CT (BINSEC/Rel + cargo-checkct, Live Docker + Nightly Workflow)",
+        "description": "[verified_locally_docker] ci/run_checkct_binsec_docker.sh: 11/11 Rust ELF #[checkct] entrypoints live-verified SECURE under BINSEC/Rel (Binsec dfe4739, x86-64 portable-scalar + soft, 16,683,363 unrolled insns, 0 SMT timeouts): ctai-primitives 3/3 (ct_eq, X25519, X448), ctai-aead 5/5 (0x0102 XChaCha20-SIV+RtC-384, 0x0201 AES-GCM-SIV+RtC-384, MultiRecip wrap/unwrap_dek_ct, 0x0113 TurboSIV, 0x0114 AEGIS-256), ctai-combiners 3/3 (0x0102 CTAI-KEM-COMB-v1 + KDFs, 0x0201 X-Wing + KDFs, CTAI-KEM-COMB-v2); wired into .github/workflows/nightly-assurance.yml.",
         "data": [
           {
             "name": "verification-record",
@@ -3229,20 +3231,20 @@
             "contents": {
               "attachment": {
                 "contentType": "application/json",
-                "content": "{\"artifact_or_test\": \"ci/run_checkct_binsec_docker.sh\", \"gate\": \"Gate 5 / Symbolic Binary CT (BINSEC + cargo-checkct, Pending Linux CI)\", \"status\": \"harness_ready_linux_ci_pending\", \"summary\": \"Docker runner verified via --syntax-check and --dry-run; live BINSEC/Rel, BINSEC/Haunted, and cargo-checkct container campaign not yet executed in Linux CI.\"}"
+                "content": "{\"artifact_or_test\": \"ci/run_checkct_binsec_docker.sh\", \"gate\": \"Gate 5 / Symbolic Binary CT (BINSEC/Rel + cargo-checkct, Live Docker + Nightly Workflow)\", \"status\": \"verified_locally_docker\", \"summary\": \"11/11 Rust ELF #[checkct] entrypoints live-verified SECURE under BINSEC/Rel (Binsec dfe4739, x86-64 portable-scalar + soft, 16,683,363 unrolled insns, 0 SMT timeouts): ctai-primitives 3/3 (ct_eq, X25519, X448), ctai-aead 5/5 (0x0102 XChaCha20-SIV+RtC-384, 0x0201 AES-GCM-SIV+RtC-384, MultiRecip wrap/unwrap_dek_ct, 0x0113 TurboSIV, 0x0114 AEGIS-256), ctai-combiners 3/3 (0x0102 CTAI-KEM-COMB-v1 + KDFs, 0x0201 X-Wing + KDFs, CTAI-KEM-COMB-v2); wired into .github/workflows/nightly-assurance.yml.\"}"
               }
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
       },
       {
         "bom-ref": "ev-g1-9-5",
-        "propertyName": "External Audit & Upstream libcrux-sha3 Zeroization",
-        "description": "[pending_external_audit] docs/tier2-audit-checklist.md: Line-by-line unsafe review of hw_guard.rs and simd_accel.rs plus upstream libcrux-sha3 0.0.12 sponge/SIMD stack zeroization remediation remain open pre-v1.0.",
+        "propertyName": "Gate 5 / Speculative Binary CT (BINSEC/Haunted, Pending Toolchain Support)",
+        "description": "[harness_ready_linux_ci_pending] ci/run_checkct_binsec_docker.sh: Speculative Spectre-PHT/STL flags (-sse-spectre-pht/-sse-spectre-stl) are absent in mainline binsec dfe4739 (honestly skipped by live capability probe); glibc-linked binsec_ct.ini C-ABI targets report 50/50 CF and 533/533 mem checks on visited paths with unknown status at external PLT stubs.",
         "data": [
           {
             "name": "verification-record",
@@ -3250,12 +3252,33 @@
             "contents": {
               "attachment": {
                 "contentType": "application/json",
-                "content": "{\"artifact_or_test\": \"docs/tier2-audit-checklist.md\", \"gate\": \"External Audit & Upstream libcrux-sha3 Zeroization\", \"status\": \"pending_external_audit\", \"summary\": \"Line-by-line unsafe review of hw_guard.rs and simd_accel.rs plus upstream libcrux-sha3 0.0.12 sponge/SIMD stack zeroization remediation remain open pre-v1.0.\"}"
+                "content": "{\"artifact_or_test\": \"ci/run_checkct_binsec_docker.sh\", \"gate\": \"Gate 5 / Speculative Binary CT (BINSEC/Haunted, Pending Toolchain Support)\", \"status\": \"harness_ready_linux_ci_pending\", \"summary\": \"Speculative Spectre-PHT/STL flags (-sse-spectre-pht/-sse-spectre-stl) are absent in mainline binsec dfe4739 (honestly skipped by live capability probe); glibc-linked binsec_ct.ini C-ABI targets report 50/50 CF and 533/533 mem checks on visited paths with unknown status at external PLT stubs.\"}"
               }
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-9-6",
+        "propertyName": "External Audit & Upstream libcrux-sha3 Zeroization (Narrowed)",
+        "description": "[pending_external_audit] docs/tier2-audit-checklist.md: Line-by-line unsafe review of hw_guard.rs and simd_accel.rs plus remaining upstream libcrux-sha3 0.0.12 one-shot sha256/sha512 and AVX2/NEON stack buffer zeroization (after moving KMAC256/SHAKE256 onto owned ZeroizeOnDrop sponges) remain open pre-v1.0.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"docs/tier2-audit-checklist.md\", \"gate\": \"External Audit & Upstream libcrux-sha3 Zeroization (Narrowed)\", \"status\": \"pending_external_audit\", \"summary\": \"Line-by-line unsafe review of hw_guard.rs and simd_accel.rs plus remaining upstream libcrux-sha3 0.0.12 one-shot sha256/sha512 and AVX2/NEON stack buffer zeroization (after moving KMAC256/SHAKE256 onto owned ZeroizeOnDrop sponges) remain open pre-v1.0.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
@@ -3276,7 +3299,7 @@
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
@@ -3297,7 +3320,7 @@
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
@@ -3318,7 +3341,7 @@
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
@@ -3339,15 +3362,15 @@
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
       },
       {
         "bom-ref": "ev-g1-10-5",
-        "propertyName": "Gate 2 / Seeded Coverage-Guided libFuzzer Smoke Campaign (Manual / Local Docker)",
-        "description": "[verified_locally_docker] fuzz/fuzz_targets/fuzz_plan_and_mutate.rs: Live Docker coverage-guided libFuzzer campaign (30s/target, -max_len=262144, 71 deterministic seeds up to 79,001 B) passed 5/5 targets with 1,648,588 total executions, 0 crashes, and 0 ASan errors; sustained multi-hour nightly fuzzing remains tracked in OPEN-4.",
+        "propertyName": "Gate 2 / Seeded Coverage-Guided libFuzzer Smoke Campaign (Live Docker + Nightly Workflow)",
+        "description": "[verified_locally_docker] fuzz/fuzz_targets/fuzz_plan_and_mutate.rs: Live Docker coverage-guided libFuzzer campaign (30s/target, -max_len=262144, 71 deterministic seeds up to 79,001 B) passed 5/5 targets with 1,648,588 total executions, 0 crashes, and 0 ASan errors; recurring 5-target runs are automated in .github/workflows/nightly-assurance.yml.",
         "data": [
           {
             "name": "verification-record",
@@ -3355,20 +3378,20 @@
             "contents": {
               "attachment": {
                 "contentType": "application/json",
-                "content": "{\"artifact_or_test\": \"fuzz/fuzz_targets/fuzz_plan_and_mutate.rs\", \"gate\": \"Gate 2 / Seeded Coverage-Guided libFuzzer Smoke Campaign (Manual / Local Docker)\", \"status\": \"verified_locally_docker\", \"summary\": \"Live Docker coverage-guided libFuzzer campaign (30s/target, -max_len=262144, 71 deterministic seeds up to 79,001 B) passed 5/5 targets with 1,648,588 total executions, 0 crashes, and 0 ASan errors; sustained multi-hour nightly fuzzing remains tracked in OPEN-4.\"}"
+                "content": "{\"artifact_or_test\": \"fuzz/fuzz_targets/fuzz_plan_and_mutate.rs\", \"gate\": \"Gate 2 / Seeded Coverage-Guided libFuzzer Smoke Campaign (Live Docker + Nightly Workflow)\", \"status\": \"verified_locally_docker\", \"summary\": \"Live Docker coverage-guided libFuzzer campaign (30s/target, -max_len=262144, 71 deterministic seeds up to 79,001 B) passed 5/5 targets with 1,648,588 total executions, 0 crashes, and 0 ASan errors; recurring 5-target runs are automated in .github/workflows/nightly-assurance.yml.\"}"
               }
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
       },
       {
         "bom-ref": "ev-g1-10-6",
-        "propertyName": "Gate 2 / Kani 0.68.0 Bounded Model Checking (2/7 Live Docker, 5/7 Pending Linux CI)",
-        "description": "[harness_ready_linux_ci_pending] crates/ctai-envelope/src/kani_proofs.rs: 2/7 harnesses live-verified in Docker Kani 0.68.0 / CBMC 6.11.0 (proof_production_v1_policy_exact_allowlist 0/43,547 in 38.7s; proof_validate_attached_sig_policy_no_silent_downgrade 0/754 in 14.5s); remaining 5/7 parser/sink harnesses and Miri remain pending in Linux CI (OPEN-3).",
+        "propertyName": "Gate 2 / Sustained Multi-Hour Nightly libFuzzer & Scheduled Nightly Assurance",
+        "description": "[harness_ready_linux_ci_pending] .github/workflows/nightly-assurance.yml: Nightly workflow automates Kani (11/11), Miri (51/51), BINSEC/Rel cargo-checkct (11/11), Valgrind TIMECOP, 4-lineage oracles, and 5-target libFuzzer; sustained multi-hour nightly fuzzing campaigns remain tracked pre-v1.0 (OPEN-4).",
         "data": [
           {
             "name": "verification-record",
@@ -3376,18 +3399,60 @@
             "contents": {
               "attachment": {
                 "contentType": "application/json",
-                "content": "{\"artifact_or_test\": \"crates/ctai-envelope/src/kani_proofs.rs\", \"gate\": \"Gate 2 / Kani 0.68.0 Bounded Model Checking (2/7 Live Docker, 5/7 Pending Linux CI)\", \"status\": \"harness_ready_linux_ci_pending\", \"summary\": \"2/7 harnesses live-verified in Docker Kani 0.68.0 / CBMC 6.11.0 (proof_production_v1_policy_exact_allowlist 0/43,547 in 38.7s; proof_validate_attached_sig_policy_no_silent_downgrade 0/754 in 14.5s); remaining 5/7 parser/sink harnesses and Miri remain pending in Linux CI (OPEN-3).\"}"
+                "content": "{\"artifact_or_test\": \".github/workflows/nightly-assurance.yml\", \"gate\": \"Gate 2 / Sustained Multi-Hour Nightly libFuzzer & Scheduled Nightly Assurance\", \"status\": \"harness_ready_linux_ci_pending\", \"summary\": \"Nightly workflow automates Kani (11/11), Miri (51/51), BINSEC/Rel cargo-checkct (11/11), Valgrind TIMECOP, 4-lineage oracles, and 5-target libFuzzer; sustained multi-hour nightly fuzzing campaigns remain tracked pre-v1.0 (OPEN-4).\"}"
               }
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
       },
       {
         "bom-ref": "ev-g1-10-7",
+        "propertyName": "Gate 2 / Kani 0.68.0 Bounded Model Checking (11/11 Live Docker + Nightly Workflow)",
+        "description": "[verified_locally_docker] crates/ctai-envelope/src/kani_proofs.rs: All 11/11 #[kani::proof] harnesses live-verified in ONE Docker Kani 0.68.0 / CBMC 6.11.0 sweep (--no-default-features --features portable-scalar -Z stubbing + soft RUSTFLAGS): 0 of 50,256 checks failed in 451s (wire headers, canonical TLVs, attached-sig anti-downgrade, CTAI-CTX-v1, CTAI-RCPT-v1, exact ctqc.prod.v1 allowlist, BoundedMemorySink); wired into .github/workflows/nightly-assurance.yml.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"crates/ctai-envelope/src/kani_proofs.rs\", \"gate\": \"Gate 2 / Kani 0.68.0 Bounded Model Checking (11/11 Live Docker + Nightly Workflow)\", \"status\": \"verified_locally_docker\", \"summary\": \"All 11/11 #[kani::proof] harnesses live-verified in ONE Docker Kani 0.68.0 / CBMC 6.11.0 sweep (--no-default-features --features portable-scalar -Z stubbing + soft RUSTFLAGS): 0 of 50,256 checks failed in 451s (wire headers, canonical TLVs, attached-sig anti-downgrade, CTAI-CTX-v1, CTAI-RCPT-v1, exact ctqc.prod.v1 allowlist, BoundedMemorySink); wired into .github/workflows/nightly-assurance.yml.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-12T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-10-8",
+        "propertyName": "Gate 2 / Miri Strict-Provenance UB Verification (51/51 Live Docker + Nightly Workflow)",
+        "description": "[verified_locally_docker] crates/ctai-envelope/src/replay.rs: 51/51 tests pass with 0 UB under nightly Miri (-Zmiri-strict-provenance, portable-scalar + soft RUSTFLAGS): ctai-primitives 29/29, ctai-aead 15/15 (incl. AeadSession & RFC 10032 AEGIS-256), ctai-envelope 7/7 (incl. CTAI-CTX-v1, PADME, strict TLVs, recip-set digest, and pure in-memory WAL v3 dual-slot superblock/hash-chain recovery); wired into .github/workflows/nightly-assurance.yml.",
+        "data": [
+          {
+            "name": "verification-record",
+            "classification": "public",
+            "contents": {
+              "attachment": {
+                "contentType": "application/json",
+                "content": "{\"artifact_or_test\": \"crates/ctai-envelope/src/replay.rs\", \"gate\": \"Gate 2 / Miri Strict-Provenance UB Verification (51/51 Live Docker + Nightly Workflow)\", \"status\": \"verified_locally_docker\", \"summary\": \"51/51 tests pass with 0 UB under nightly Miri (-Zmiri-strict-provenance, portable-scalar + soft RUSTFLAGS): ctai-primitives 29/29, ctai-aead 15/15 (incl. AeadSession & RFC 10032 AEGIS-256), ctai-envelope 7/7 (incl. CTAI-CTX-v1, PADME, strict TLVs, recip-set digest, and pure in-memory WAL v3 dual-slot superblock/hash-chain recovery); wired into .github/workflows/nightly-assurance.yml.\"}"
+              }
+            }
+          }
+        ],
+        "created": "2026-12-12T00:00:00Z",
+        "author": {
+          "name": "CTQC Automated Assurance Pipeline"
+        }
+      },
+      {
+        "bom-ref": "ev-g1-10-9",
         "propertyName": "External Audit",
         "description": "[pending_external_audit] docs/v1-production-profile.md: Formal model-to-code refinement audit (and future hax extraction seam in docs/hax-extraction-roadmap.md) pending.",
         "data": [
@@ -3402,7 +3467,7 @@
             }
           }
         ],
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }
@@ -3411,7 +3476,7 @@
         "bom-ref": "ev-ext-audit-v1-pending",
         "propertyName": "External Third-Party Audit Status",
         "description": "[pending_independent_external_audit] No independent third-party audit report has been completed or published yet for ctqc.prod.v1.",
-        "created": "2026-12-10T00:00:00Z",
+        "created": "2026-12-12T00:00:00Z",
         "author": {
           "name": "CTQC Automated Assurance Pipeline"
         }

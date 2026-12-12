@@ -46,11 +46,10 @@ pub use hw_guard::{DitGuard, MemoryLockGuard, MemoryLockPolicy, ZeroValidSecret}
 pub use hw_guard::{GuardedSecretBox, guarded_canary_violation_count, set_process_undumpable};
 pub use keys::{DecapsulationSeed, EncapsulationKey, SigningSeed, VerifyingKey};
 pub use suite::{
-    AlgId, ArchiveReadCapability, AuditedV1Suite, Cnsa2Strict, CtaiInteropXWing,
-    CtaiSovereignBalanced, CtaiSovereignMaxFrodo, CtaiSovereignMaxHqc, CtaiSovereignStreamAegis,
-    CtaiSovereignTurboMrae, CtaiSovereignTurboSwMrae, DefaultSovereignSuite,
-    ExperimentalSuiteAccess, MinimumPolicy, PRODUCTION_PROFILE_V1_ID, RawSeedExportAccess, Suite,
-    SuiteAllowlist, SuiteId,
+    AlgId, ArchiveReadCapability, Cnsa2Strict, CtaiInteropXWing, CtaiSovereignBalanced,
+    CtaiSovereignMaxFrodo, CtaiSovereignMaxHqc, CtaiSovereignStreamAegis, CtaiSovereignTurboMrae,
+    CtaiSovereignTurboSwMrae, DefaultSovereignSuite, ExperimentalSuiteAccess, MinimumPolicy,
+    PRODUCTION_PROFILE_V1_ID, RawSeedExportAccess, Suite, SuiteAllowlist, SuiteId, V1ProfileSuite,
 };
 pub use transcript::CtaiTranscript;
 
