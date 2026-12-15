@@ -30,7 +30,7 @@ hqc-kem = { version = "0.1.0-rc.0", default-features = false, features = ["kgen"
 keccak = { version = "0.2.2", default-features = false }
 libc = { version = "0.2.191", default-features = false }
 libcrux-kmac = { version = "0.0.3", default-features = false }
-libcrux-ml-dsa = { version = "0.0.12", default-features = false, features = ["mldsa65", "mldsa87"] }
+libcrux-ml-dsa = { version = "0.0.13", default-features = false, features = ["mldsa65", "mldsa87"] }
 libcrux-ml-kem = { version = "0.0.12", default-features = false, features = ["mlkem768", "mlkem1024"] }
 libcrux-sha3 = { version = "0.0.12", default-features = false }
 sha2 = { version = "0.11.3", default-features = false, features = ["zeroize"] }
